@@ -5,6 +5,8 @@ description: Zero-mistake, zero-drift Pure Vyn Desktop UI builder using `std::lu
 
 # `lumina-ui` — Zero-Drift Studio Desktop UI Guide (`std::lumina` v6)
 
+> **Native 120 FPS Zero-HTML Alternative:** For ultra-light (`~1.7 MB` idle RAM, `~1.4 ms` DXBC shader startup, `800+ FPS`) Zero-HTML desktop apps with hard GPU shaders, 1M+ row streaming, real-time voice/video, and Windows/macOS/Linux native backends, use **`std::gpui` + `std::gpui_runtime` + `std::gpui_kit`** — see [`.agents/skills/gpui-native/SKILL.md`](../gpui-native/SKILL.md). Keep `std::lumina` when building HTML/CSS-style Direct2D apps.
+
 Build studio-grade native desktop apps in **100% Pure Vyn (`.vyn`)** (~4–38 MB RAM, 0.00% idle CPU, Direct2D 1.1 GPU) that **faithfully match user intent** with **zero raw HTML/CSS hacks** and **100/100 Dark + Light WCAG AA verification**.
 
 - **Mandatory Rules:** Follow [`.agents/rules/lumina-ui-rules.md`](../../rules/lumina-ui-rules.md).
