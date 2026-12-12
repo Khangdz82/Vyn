@@ -16,17 +16,35 @@ use std::str
 fn sanitize_ai_prompt(input: tainted[str], max_bytes: i64 = 32768) -> str ! i64 {
     raw := unsafe { tainted_raw_str(input) }
     n := str_len(raw)
-    if n <= 0 or n > max_bytes {
+    if n <= 0 or max_bytes <= 0 or n > max_bytes {
         return err(505)
     }
-    mut i := 0
-    while i < n {
-        b := str_byte(raw, i)
-        // Block NUL and non-whitespace ASCII control characters (< 32 except \t=9, \n=10, \r=13)
-        if b < 32 and b != 9 and b != 10 and b != 13 {
-            return err(505)
+    unsafe {
+        p := c_str_ptr(raw)
+        mut i := 0
+        while i < n {
+            b := ptr_read_u8(p, i) & 255
+            // Block NUL, non-whitespace C0 controls, and DEL (0x7F)
+            if (b < 32 and b != 9 and b != 10 and b != 13) or b == 127 {
+                return err(505)
+            }
+            // Block BiDi override & invisible Unicode Tag-block smuggling (CVE-2021-42574) while preserving normal UTF-8
+            if b == 0xE2 and i + 2 < n {
+                b1 := ptr_read_u8(p, i + 1) & 255
+                b2 := ptr_read_u8(p, i + 2) & 255
+                if (b1 == 0x80 and b2 >= 0xAA and b2 <= 0xAE) or (b1 == 0x81 and b2 >= 0xA6 and b2 <= 0xA9) {
+                    return err(505)
+                }
+            }
+            if b == 0xF3 and i + 3 < n {
+                b1 := ptr_read_u8(p, i + 1) & 255
+                b2 := ptr_read_u8(p, i + 2) & 255
+                if b1 == 0xA0 and (b2 == 0x80 or b2 == 0x81) {
+                    return err(505)
+                }
+            }
+            i += 1
         }
-        i += 1
     }
     return ok(unsafe { trusted_str_unwrap(input) })
 }
@@ -44,37 +62,41 @@ fn verify_ai_endpoint_cap(cap: NetCap, host: str, port: i64) -> bool {
 // Returns compressed byte length (typically saves 10%-35% input tokens on noisy prompts).
 fn compress_prompt_lossless(raw: str, out: ByteBuf) -> i64 {
     n := str_len(raw)
-    mut i := 0
-    // Skip leading whitespace
-    while i < n {
-        b := str_byte(raw, i)
-        if b == 32 or b == 9 or b == 10 or b == 13 { i += 1 } else { break }
-    }
+    if n <= 0 { return 0 }
     start_out := buf_len(out)
-    mut prev_space := false
-    mut nl_run := 0
-    while i < n {
-        b := str_byte(raw, i)
-        if b == 13 {
-            i += 1
-        } else if b == 10 {
-            nl_run += 1
-            prev_space = false
-            if nl_run <= 2 {
-                buf_push(out, 10)
+    unsafe {
+        sp := c_str_ptr(raw)
+        mut i := 0
+        // Skip leading whitespace
+        while i < n {
+            b := ptr_read_u8(sp, i) & 255
+            if b == 32 or b == 9 or b == 10 or b == 13 { i += 1 } else { break }
+        }
+        mut prev_space := false
+        mut nl_run := 0
+        while i < n {
+            b := ptr_read_u8(sp, i) & 255
+            if b == 13 {
+                i += 1
+            } else if b == 10 {
+                nl_run += 1
+                prev_space = false
+                if nl_run <= 2 {
+                    buf_push(out, 10)
+                }
+                i += 1
+            } else if b == 32 or b == 9 {
+                if nl_run == 0 and not prev_space {
+                    buf_push(out, 32)
+                    prev_space = true
+                }
+                i += 1
+            } else {
+                nl_run = 0
+                prev_space = false
+                buf_push(out, b)
+                i += 1
             }
-            i += 1
-        } else if b == 32 or b == 9 {
-            if nl_run == 0 and not prev_space {
-                buf_push(out, 32)
-                prev_space = true
-            }
-            i += 1
-        } else {
-            nl_run = 0
-            prev_space = false
-            buf_push(out, b)
-            i += 1
         }
     }
     // Trim trailing spaces/newlines
@@ -96,19 +118,22 @@ fn estimate_prompt_tokens(s: str) -> i64 {
     mut words := 0
     mut non_ascii := 0
     mut in_word := false
-    mut i := 0
-    while i < n {
-        b := str_byte(s, i)
-        if b >= 128 {
-            non_ascii += 1
+    unsafe {
+        sp := c_str_ptr(s)
+        mut i := 0
+        while i < n {
+            b := ptr_read_u8(sp, i) & 255
+            if b >= 128 {
+                non_ascii += 1
+            }
+            if b == 32 or b == 9 or b == 10 or b == 13 {
+                in_word = false
+            } else if not in_word {
+                in_word = true
+                words += 1
+            }
+            i += 1
         }
-        if b == 32 or b == 9 or b == 10 or b == 13 {
-            in_word = false
-        } else if not in_word {
-            in_word = true
-            words += 1
-        }
-        i += 1
     }
     est_chars := (n + 3) / 4
     est_words := (words * 4 + 2) / 3 + (non_ascii / 2)
@@ -442,16 +467,25 @@ fn ai_router_record_success(r: AiModelRouter, ep_id: i64, in_tokens: i64, out_to
     if ep_id < 0 or ep_id >= cnt {
         return
     }
+    mut itok := in_tokens
+    mut otok := out_tokens
+    mut lat := latency_ms
+    if itok < 0 { itok = 0 }
+    if otok < 0 { otok = 0 }
+    if lat < 0 { lat = 0 }
+    if itok > 1000000000 { itok = 1000000000 }
+    if otok > 1000000000 { otok = 1000000000 }
+    if lat > 3600000 { lat = 3600000 }
     base := ep_id * 8
     old_lat := ibuf_get(r.endpoints, base + 5)
-    new_lat := (old_lat * 3 + latency_ms) / 4
+    new_lat := (old_lat * 3 + lat) / 4
     ibuf_set(r.endpoints, base + 5, new_lat)
     ibuf_set(r.endpoints, base + 6, 0) // reset circuit breaker
     ibuf_set(r.endpoints, base + 7, ibuf_get(r.endpoints, base + 7) + 1)
-    cost := ai_router_estimate_cost_micros(r, ep_id, in_tokens, out_tokens)
+    cost := ai_router_estimate_cost_micros(r, ep_id, itok, otok)
     ptr_write_i64(r.meta_ptr, 1, ptr_read_i64(r.meta_ptr, 1) + cost)
-    ptr_write_i64(r.meta_ptr, 2, ptr_read_i64(r.meta_ptr, 2) + in_tokens)
-    ptr_write_i64(r.meta_ptr, 3, ptr_read_i64(r.meta_ptr, 3) + out_tokens)
+    ptr_write_i64(r.meta_ptr, 2, ptr_read_i64(r.meta_ptr, 2) + itok)
+    ptr_write_i64(r.meta_ptr, 3, ptr_read_i64(r.meta_ptr, 3) + otok)
     }
 }
 
@@ -518,12 +552,16 @@ fn ai_server_format_sse_delta(req_id: str, model: str, delta_text: str) -> str {
     buf_push_str(b, "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"")
     json_push_escaped(b, delta_text)
     buf_push_str(b, "\"},\"finish_reason\":null}]}\n\n")
-    res := "" + buf_slice_str(b, 0, buf_len(b))
-    buf_free(move b)
-    return res
+    return buf_to_owned_str(move b)
 }
 
 fn ai_server_format_completion(req_id: str, model: str, content: str, in_tokens: i64, out_tokens: i64) -> str {
+    mut itok := in_tokens
+    mut otok := out_tokens
+    if itok < 0 { itok = 0 }
+    if otok < 0 { otok = 0 }
+    if itok > 4000000000000000000 { itok = 4000000000000000000 }
+    if otok > 4000000000000000000 { otok = 4000000000000000000 }
     cap := 512 + (str_len(req_id) + str_len(model) + str_len(content)) * 6
     b := buf_new(cap)
     buf_push_str(b, "{\n  \"id\": \"")
@@ -533,15 +571,13 @@ fn ai_server_format_completion(req_id: str, model: str, content: str, in_tokens:
     buf_push_str(b, "\",\n  \"choices\": [\n    {\n      \"index\": 0,\n      \"message\": {\n        \"role\": \"assistant\",\n        \"content\": \"")
     json_push_escaped(b, content)
     buf_push_str(b, "\"\n      },\n      \"finish_reason\": \"stop\"\n    }\n  ],\n  \"usage\": {\n    \"prompt_tokens\": ")
-    buf_append_i64(b, in_tokens)
+    buf_append_i64(b, itok)
     buf_push_str(b, ",\n    \"completion_tokens\": ")
-    buf_append_i64(b, out_tokens)
+    buf_append_i64(b, otok)
     buf_push_str(b, ",\n    \"total_tokens\": ")
-    buf_append_i64(b, in_tokens + out_tokens)
+    buf_append_i64(b, itok + otok)
     buf_push_str(b, "\n  }\n}")
-    res := "" + buf_slice_str(b, 0, buf_len(b))
-    buf_free(move b)
-    return res
+    return buf_to_owned_str(move b)
 }
 
 // Dispatches incoming HTTP requests according to OpenAI specification.
@@ -564,9 +600,7 @@ fn ai_server_dispatch_http(method: str, path: str, body: str, sse_out_buf: ByteB
         buf_append_i64(resp, str_len(json_models))
         buf_push_str(resp, "\r\nConnection: close\r\n\r\n")
         buf_push_str(resp, json_models)
-        r_str := "" + buf_slice_str(resp, 0, buf_len(resp))
-        buf_free(move resp)
-        return r_str
+        return buf_to_owned_str(move resp)
     }
 
     if str_eq(path, "/v1/chat/completions") or str_eq(path, "/chat/completions") {
@@ -598,9 +632,7 @@ fn ai_server_dispatch_http(method: str, path: str, body: str, sse_out_buf: ByteB
             buf_append_i64(resp, str_len(json_body))
             buf_push_str(resp, "\r\nConnection: close\r\n\r\n")
             buf_push_str(resp, json_body)
-            r_str := "" + buf_slice_str(resp, 0, buf_len(resp))
-            buf_free(move resp)
-            return r_str
+            return buf_to_owned_str(move resp)
         }
     }
 
@@ -694,43 +726,38 @@ fn ai_server_start(port: i64, max_conns: i64 = 0) -> i64 {
     client_addr := mem_alloc_aligned(64)
     addr_len_ptr := mem_alloc_aligned(16)
     recv_buf := mem_alloc_aligned(32768)
-    if client_addr == 0 or addr_len_ptr == 0 or recv_buf == 0 {
+    tmo_box := mem_alloc_aligned(16)
+    if client_addr == 0 or addr_len_ptr == 0 or recv_buf == 0 or tmo_box == 0 {
         if client_addr != 0 { mem_free_aligned(client_addr) }
         if addr_len_ptr != 0 { mem_free_aligned(addr_len_ptr) }
         if recv_buf != 0 { mem_free_aligned(recv_buf) }
+        if tmo_box != 0 { mem_free_aligned(tmo_box) }
         closesocket(s)
         WSACleanup()
         mem_free_aligned(addr)
         mem_free_aligned(wsa_data)
         return -6
     }
+    // Pre-initialize 15s SO_RCVTIMEO / SO_SNDTIMEO once outside the accept loop (CWE-400 Slowloris guard)
+    ptr_write_u8(tmo_box, 0, 15000 & 0xFF)
+    ptr_write_u8(tmo_box, 1, (15000 >> 8) & 0xFF)
+    ptr_write_u8(tmo_box, 2, 0)
+    ptr_write_u8(tmo_box, 3, 0)
 
     while c < max_conns {
         ptr_write_i64(addr_len_ptr, 0, 16)
         client_sock := accept(s, client_addr, addr_len_ptr)
         if client_sock >= 0 {
-            // CWE-400: enforce 15s SO_RCVTIMEO / SO_SNDTIMEO so a silent peer cannot Slowloris-lock the server
-            tmo_box := mem_alloc_aligned(16)
-            if tmo_box != 0 {
-                ptr_write_u8(tmo_box, 0, 15000 & 0xFF)
-                ptr_write_u8(tmo_box, 1, (15000 >> 8) & 0xFF)
-                ptr_write_u8(tmo_box, 2, 0)
-                ptr_write_u8(tmo_box, 3, 0)
-                _ := setsockopt(client_sock, 0xFFFF, 0x1006, tmo_box, 4) // SOL_SOCKET, SO_RCVTIMEO
-                _ := setsockopt(client_sock, 0xFFFF, 0x1005, tmo_box, 4) // SOL_SOCKET, SO_SNDTIMEO
-                mem_free_aligned(tmo_box)
-            }
+            _ := setsockopt(client_sock, 0xFFFF, 0x1006, tmo_box, 4) // SOL_SOCKET, SO_RCVTIMEO
+            _ := setsockopt(client_sock, 0xFFFF, 0x1005, tmo_box, 4) // SOL_SOCKET, SO_SNDTIMEO
             n_bytes := recv(client_sock, recv_buf, 32768, 0) as i64
             if n_bytes > 0 and n_bytes <= 32768 {
+                // AVX2 NUL scan + single mem_copy instead of byte-by-byte loop
+                has_nul := simd_find_byte(recv_buf, n_bytes, 0) >= 0
                 raw_req := buf_new(n_bytes + 8)
-                mut has_nul := false
-                mut bi := 0
-                while bi < n_bytes {
-                    rb := ptr_read_u8(recv_buf, bi)
-                    if rb == 0 { has_nul = true }
-                    buf_push(raw_req, rb)
-                    bi += 1
-                }
+                mem_copy((raw_req as i64) + 16, recv_buf, n_bytes)
+                ptr_write_u8((raw_req as i64) + 16, n_bytes, 0)
+                ptr_write_i64(raw_req as i64, 0, n_bytes)
                 req_str := buf_to_owned_str(move raw_req)
                 // Restrict request-line parsing strictly to the first CRLF line
                 line_end := str_find(req_str, "\r\n", 0)
@@ -749,43 +776,47 @@ fn ai_server_start(port: i64, max_conns: i64 = 0) -> i64 {
                 body_start := str_find(req_str, "\r\n\r\n", 0)
                 mut hdr_block := ""
                 mut body_str := ""
+                mut hdr_smuggle := false
                 if body_start >= 0 {
                     hdr_block = str_to_lower(str_slice(req_str, 0, body_start))
                     body_str = str_slice(req_str, body_start + 4, str_len(req_str))
+                    // CWE-444 HTTP request smuggling defense: block bare LF, Transfer-Encoding (even with space before `:`), and duplicate Content-Length
+                    mut hi := 0
+                    hlen := str_len(hdr_block)
+                    hp := c_str_ptr(hdr_block)
+                    while hi < hlen {
+                        if ptr_read_u8(hp, hi) == 10 and (hi == 0 or ptr_read_u8(hp, hi - 1) != 13) {
+                            hdr_smuggle = true
+                            break
+                        }
+                        hi += 1
+                    }
+                    if not hdr_smuggle {
+                        if str_find(hdr_block, "\r\ntransfer-encoding", 0) >= 0 {
+                            hdr_smuggle = true
+                        } else {
+                            cl1 := str_find(hdr_block, "\r\ncontent-length", 0)
+                            if cl1 >= 0 and str_find(hdr_block, "\r\ncontent-length", cl1 + 16) >= 0 {
+                                hdr_smuggle = true
+                            }
+                        }
+                    }
                 }
-                has_te := str_find(hdr_block, "transfer-encoding:", 0) >= 0
                 sse_chunks := buf_new(8192)
                 mut resp := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                if not has_nul and not has_te and str_len(meth) > 0 and str_len(req_path) > 0 and body_start >= 0 {
+                if not has_nul and not hdr_smuggle and str_len(meth) > 0 and str_len(req_path) > 0 and body_start >= 0 {
                     resp = ai_server_dispatch_http(meth, req_path, body_str, sse_chunks)
                 }
 
-                // Send HTTP header response completely
+                // Zero-copy send directly from `resp` and `sse_chunks` payloads (eliminates 2 heap allocs/req)
                 rlen := str_len(resp)
-                resp_buf := mem_alloc_aligned(rlen + 16)
-                if resp_buf != 0 {
-                    mut ri := 0
-                    while ri < rlen {
-                        ptr_write_u8(resp_buf, ri, str_byte(resp, ri))
-                        ri += 1
-                    }
-                    _ok1 := ai_server_send_all(client_sock, resp_buf, rlen)
-                    mem_free_aligned(resp_buf)
+                if rlen > 0 {
+                    _ok1 := ai_server_send_all(client_sock, c_str_ptr(resp), rlen)
                 }
 
-                // If SSE chunks were generated, send them completely
                 slen := buf_len(sse_chunks)
                 if slen > 0 {
-                    s_buf := mem_alloc_aligned(slen + 16)
-                    if s_buf != 0 {
-                        mut si := 0
-                        while si < slen {
-                            ptr_write_u8(s_buf, si, buf_get(sse_chunks, si))
-                            si += 1
-                        }
-                        _ok2 := ai_server_send_all(client_sock, s_buf, slen)
-                        mem_free_aligned(s_buf)
-                    }
+                    _ok2 := ai_server_send_all(client_sock, (sse_chunks as i64) + 16, slen)
                 }
                 buf_free(move sse_chunks)
             }
@@ -794,6 +825,7 @@ fn ai_server_start(port: i64, max_conns: i64 = 0) -> i64 {
         }
     }
 
+    mem_free_aligned(tmo_box)
     mem_free_aligned(recv_buf)
     mem_free_aligned(addr_len_ptr)
     mem_free_aligned(client_addr)

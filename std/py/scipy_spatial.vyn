@@ -55,15 +55,94 @@ fn sp_dist_rows(pa: i64, off_a: i64, pb: i64, off_b: i64, dim: i64, metric: i64)
 }
 
 fn sp_cdist(xa: MatF64, xb: MatF64, metric: i64 = 0) -> MatF64 {
-    if xa.rows <= 0 or xb.rows <= 0 or xa.cols <= 0 or xa.cols != xb.cols { return mat_zeros(1, 1) }
-    out := mat_zeros(xa.rows, xb.rows)
-    dim := xa.cols
+    na := xa.rows; nb := xb.rows; dim := xa.cols
+    if xa.ptr == 0 or xb.ptr == 0 or na <= 0 or nb <= 0 or dim <= 0 or dim != xb.cols or na > 65536 or nb > 65536 {
+        return mat_zeros(1, 1)
+    }
+    // Multi-core AVX2+FMA3 GEMM fast path (`XA @ XB^T`) for Euclidean, SqEuclidean, and Cosine!
+    if na <= 32768 and nb <= 32768 and na * nb >= 64 and (metric == SP_METRIC_EUCLIDEAN() or metric == SP_METRIC_SQEUCLIDEAN() or metric == SP_METRIC_COSINE()) {
+        xbt := mat_transpose(xb)
+        g := mat_mul(xa, xbt)
+        mat_free(move xbt)
+        if g.ptr != 0 {
+            na_buf := mat_zeros(1, na)
+            nb_buf := mat_zeros(1, nb)
+            if na_buf.ptr != 0 and nb_buf.ptr != 0 {
+                pg := g.ptr; pna := na_buf.ptr; pnb := nb_buf.ptr
+                mut i := 0
+                if metric == SP_METRIC_COSINE() {
+                    while i < na {
+                        s := sqrt_f64(la_dot_offset(xa.ptr, i * dim, xa.ptr, i * dim, dim))
+                        unsafe { ptr_write_f64(pna, i, if s > 0.0 { 1.0 / s } else { 0.0 }) }
+                        i += 1
+                    }
+                    mut j := 0
+                    while j < nb {
+                        s := sqrt_f64(la_dot_offset(xb.ptr, j * dim, xb.ptr, j * dim, dim))
+                        unsafe { ptr_write_f64(pnb, j, if s > 0.0 { 1.0 / s } else { 0.0 }) }
+                        j += 1
+                    }
+                    unsafe {
+                        i = 0
+                        while i < na {
+                            ia := ptr_read_f64(pna, i)
+                            row_i := i * nb
+                            j = 0
+                            while j < nb {
+                                ib := ptr_read_f64(pnb, j)
+                                if ia == 0.0 or ib == 0.0 {
+                                    ptr_write_f64(pg, row_i + j, 1.0)
+                                } else {
+                                    ptr_write_f64(pg, row_i + j, 1.0 - ptr_read_f64(pg, row_i + j) * ia * ib)
+                                }
+                                j += 1
+                            }
+                            i += 1
+                        }
+                    }
+                } else {
+                    while i < na {
+                        unsafe { ptr_write_f64(pna, i, la_dot_offset(xa.ptr, i * dim, xa.ptr, i * dim, dim)) }
+                        i += 1
+                    }
+                    mut j := 0
+                    while j < nb {
+                        unsafe { ptr_write_f64(pnb, j, la_dot_offset(xb.ptr, j * dim, xb.ptr, j * dim, dim)) }
+                        j += 1
+                    }
+                    want_sqrt := metric == SP_METRIC_EUCLIDEAN()
+                    unsafe {
+                        i = 0
+                        while i < na {
+                            a2 := ptr_read_f64(pna, i)
+                            row_i := i * nb
+                            j = 0
+                            while j < nb {
+                                mut sq := a2 + ptr_read_f64(pnb, j) - 2.0 * ptr_read_f64(pg, row_i + j)
+                                if sq < 0.0 { sq = 0.0 }
+                                ptr_write_f64(pg, row_i + j, if want_sqrt { sqrt_f64(sq) } else { sq })
+                                j += 1
+                            }
+                            i += 1
+                        }
+                    }
+                }
+                mat_free(move na_buf); mat_free(move nb_buf)
+                return g
+            }
+            mat_free(move na_buf); mat_free(move nb_buf); mat_free(move g)
+        }
+    }
+    out := mat_zeros(na, nb)
+    if out.ptr == 0 { return out }
+    po := out.ptr
     mut i := 0
-    while i < xa.rows {
+    while i < na {
+        row_i := i * nb
         mut j := 0
-        while j < xb.rows {
+        while j < nb {
             d := sp_dist_rows(xa.ptr, i * dim, xb.ptr, j * dim, dim, metric)
-            mat_set(out, i, j, d)
+            unsafe { ptr_write_f64(po, row_i + j, d) }
             j += 1
         }
         i += 1
@@ -282,50 +361,86 @@ fn _sp_kd_ball_rec(t: SpKdTree, nid: i64, q_ptr: i64, r2: f64, mut out: DynIntVe
 
 fn sp_kdtree_query_ball(t: SpKdTree, q_ptr: i64, radius: f64) -> DynIntVec {
     mut out := dvec_new(16)
-    if t.root >= 0 and t.dim > 0 and q_ptr != 0 and radius >= 0.0 { _sp_kd_ball_rec(t, t.root, q_ptr, radius * radius, mut out) }
+    if t.root >= 0 and t.dim > 0 and q_ptr != 0 and radius >= 0.0 and radius <= 1000000000000000.0 {
+        _sp_kd_ball_rec(t, t.root, q_ptr, radius * radius, mut out)
+    }
     return out
 }
 
 // ============================================================================
-// 3. Exact 2D Convex Hull (Andrew's Monotone Chain — CCW vertex indices)
+// 3. Exact 2D Convex Hull (Andrew's Monotone Chain — CCW vertex indices, O(N log N) heapsort)
 // ============================================================================
-fn _sp_cross2d(pts: MatF64, o: i64, a: i64, b: i64) -> f64 {
-    ox := mat_get(pts, o, 0); oy := mat_get(pts, o, 1)
-    ax := mat_get(pts, a, 0); ay := mat_get(pts, a, 1)
-    bx := mat_get(pts, b, 0); by := mat_get(pts, b, 1)
-    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+@inline
+fn _sp_cross2d_raw(p: i64, cols: i64, o: i64, a: i64, b: i64) -> f64 {
+    unsafe {
+        ox := ptr_read_f64(p, o * cols); oy := ptr_read_f64(p, o * cols + 1)
+        ax := ptr_read_f64(p, a * cols); ay := ptr_read_f64(p, a * cols + 1)
+        bx := ptr_read_f64(p, b * cols); by := ptr_read_f64(p, b * cols + 1)
+        return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+    }
+}
+
+@inline
+fn _sp_pt_gt(p: i64, cols: i64, ia: i64, ib: i64) -> bool {
+    unsafe {
+        ax := ptr_read_f64(p, ia * cols); bx := ptr_read_f64(p, ib * cols)
+        if ax != bx { return ax > bx }
+        return ptr_read_f64(p, ia * cols + 1) > ptr_read_f64(p, ib * cols + 1)
+    }
+}
+
+fn _sp_sift_down_2d(p_ord: i64, p_pts: i64, cols: i64, root_in: i64, end: i64) {
+    mut root := root_in
+    unsafe {
+        while root * 2 + 1 < end {
+            mut child := root * 2 + 1
+            if child + 1 < end and _sp_pt_gt(p_pts, cols, ptr_read_i64(p_ord, child + 1), ptr_read_i64(p_ord, child)) {
+                child += 1
+            }
+            if _sp_pt_gt(p_pts, cols, ptr_read_i64(p_ord, child), ptr_read_i64(p_ord, root)) {
+                tmp := ptr_read_i64(p_ord, root)
+                ptr_write_i64(p_ord, root, ptr_read_i64(p_ord, child))
+                ptr_write_i64(p_ord, child, tmp)
+                root = child
+            } else {
+                break
+            }
+        }
+    }
 }
 
 fn sp_convex_hull_2d(pts: MatF64) -> DynIntVec {
     n := pts.rows
-    if n <= 0 or pts.cols < 2 { return dvec_new(4) }
+    cols := pts.cols
+    if pts.ptr == 0 or n <= 0 or cols < 2 { return dvec_new(4) }
     mut ord := dvec_new(n + 2)
     mut i := 0
     while i < n { dvec_push(mut ord, i); i += 1 }
     if n <= 1 { return ord }
-    // Sort lexicographically by (x, y)
-    mut a := 1
-    while a < n {
-        key := dvec_get(ord, a, 0)
-        kx := mat_get(pts, key, 0); ky := mat_get(pts, key, 1)
-        mut b := a - 1
-        while b >= 0 {
-            bi := dvec_get(ord, b, 0)
-            bx := mat_get(pts, bi, 0); by := mat_get(pts, bi, 1)
-            if bx > kx or (bx == kx and by > ky) {
-                dvec_set(mut ord, b + 1, bi)
-                b -= 1
-            } else { break }
+    // Worst-case O(N log N) in-place heapsort lexicographically by (x, y) (immune to O(N^2) adversarial inputs)
+    p_ord := (ord.buf as i64) + 16
+    p_pts := pts.ptr
+    mut start := (n - 2) >> 1
+    while start >= 0 {
+        _sp_sift_down_2d(p_ord, p_pts, cols, start, n)
+        start -= 1
+    }
+    mut end := n - 1
+    while end > 0 {
+        unsafe {
+            tmp := ptr_read_i64(p_ord, 0)
+            ptr_write_i64(p_ord, 0, ptr_read_i64(p_ord, end))
+            ptr_write_i64(p_ord, end, tmp)
         }
-        dvec_set(mut ord, b + 1, key)
-        a += 1
+        _sp_sift_down_2d(p_ord, p_pts, cols, 0, end)
+        end -= 1
     }
     mut hull := dvec_new(n * 2 + 4)
     // Lower hull
     i = 0
     while i < n {
-        p := dvec_get(ord, i, 0)
-        while dvec_len(hull) >= 2 and _sp_cross2d(pts, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
+        p := unsafe { ptr_read_i64(p_ord, i) }
+        while dvec_len(hull) >= 2 and _sp_cross2d_raw(p_pts, cols, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
             _pop := dvec_pop(mut hull, 0)
         }
         dvec_push(mut hull, p)
@@ -335,8 +450,8 @@ fn sp_convex_hull_2d(pts: MatF64) -> DynIntVec {
     t_len := dvec_len(hull) + 1
     i = n - 2
     while i >= 0 {
-        p := dvec_get(ord, i, 0)
-        while dvec_len(hull) >= t_len and _sp_cross2d(pts, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
+        p := unsafe { ptr_read_i64(p_ord, i) }
+        while dvec_len(hull) >= t_len and _sp_cross2d_raw(p_pts, cols, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
             _pop := dvec_pop(mut hull, 0)
         }
         dvec_push(mut hull, p)
@@ -349,7 +464,7 @@ fn sp_convex_hull_2d(pts: MatF64) -> DynIntVec {
 
 fn sp_hull_area_2d(pts: MatF64, hull: DynIntVec) -> f64 {
     m := dvec_len(hull)
-    if m < 3 { return 0.0 }
+    if pts.ptr == 0 or pts.cols < 2 or m < 3 { return 0.0 }
     mut area2 := 0.0
     mut i := 0
     while i < m {

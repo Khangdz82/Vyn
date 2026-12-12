@@ -300,47 +300,70 @@ fn eino_transform(t: EinoTensor, pattern: str, reduce_op: i64, axis_hints: StrMa
         i = 0; while i < out.numel { unsafe { ptr_write_f64(out.ptr, i, 1.0) }; i += 1 }
     }
 
-    // 5. Iterate over full unified multi-index odometer
+    // 5. Fast contiguous reshape/split/merge path + raw-pointer odometer loop
     nu := dvec_len(u_sizes)
     mut coords := dvec_new(nu + 2)
     mut total_iters := 1
+    mut is_ident_copy := reduce_op < 0 and out.numel == t.numel and t.numel > 0 and nu == nl
     i = 0
-    while i < nu { dvec_push(mut coords, 0); total_iters = total_iters * dvec_get(u_sizes, i, 1); i += 1 }
-    mut in_off := 0
-    mut out_off := 0
-    mut iter := 0
-    while iter < total_iters {
-        val := unsafe { ptr_read_f64(t.ptr, in_off) }
-        if reduce_op == EINO_RED_SUM() or reduce_op == EINO_RED_MEAN() {
-            unsafe { ptr_write_f64(out.ptr, out_off, ptr_read_f64(out.ptr, out_off) + val) }
-        } else if reduce_op == EINO_RED_MAX() {
-            cur := unsafe { ptr_read_f64(out.ptr, out_off) }
-            if val > cur { unsafe { ptr_write_f64(out.ptr, out_off, val) } }
-        } else if reduce_op == EINO_RED_MIN() {
-            cur := unsafe { ptr_read_f64(out.ptr, out_off) }
-            if val < cur { unsafe { ptr_write_f64(out.ptr, out_off, val) } }
-        } else if reduce_op == EINO_RED_PROD() {
-            unsafe { ptr_write_f64(out.ptr, out_off, ptr_read_f64(out.ptr, out_off) * val) }
-        } else {
-            unsafe { ptr_write_f64(out.ptr, out_off, val) }
-        }
-        // Increment odometer from rightmost axis
-        mut ax := nu - 1
-        while ax >= 0 {
-            c := dvec_get(coords, ax, 0) + 1
-            lim := dvec_get(u_sizes, ax, 1)
-            if c < lim {
-                dvec_set(mut coords, ax, c)
-                in_off += dvec_get(u_in_st, ax, 0)
-                out_off += dvec_get(u_out_st, ax, 0)
-                break
+    while i < nu {
+        sz_i := dvec_get(u_sizes, i, 1)
+        dvec_push(mut coords, 0)
+        total_iters = total_iters * sz_i
+        if is_ident_copy {
+            if dvec_get(u_in_st, i, -1) != dvec_get(u_out_st, i, -2) or dvec_get(u_in_st, i, 0) <= 0 {
+                is_ident_copy = false
             }
-            in_off -= (lim - 1) * dvec_get(u_in_st, ax, 0)
-            out_off -= (lim - 1) * dvec_get(u_out_st, ax, 0)
-            dvec_set(mut coords, ax, 0)
-            ax -= 1
         }
-        iter += 1
+        i += 1
+    }
+    if is_ident_copy and total_iters == t.numel {
+        unsafe { mem_copy(out.ptr, t.ptr, t.numel * 8) }
+    } else {
+        mut in_off := 0
+        mut out_off := 0
+        mut iter := 0
+        p_sz := (u_sizes.buf as i64) + 16
+        p_is := (u_in_st.buf as i64) + 16
+        p_os := (u_out_st.buf as i64) + 16
+        p_co := (coords.buf as i64) + 16
+        pt := t.ptr
+        po := out.ptr
+        unsafe {
+            while iter < total_iters {
+                val := ptr_read_f64(pt, in_off)
+                if reduce_op == EINO_RED_SUM() or reduce_op == EINO_RED_MEAN() {
+                    ptr_write_f64(po, out_off, ptr_read_f64(po, out_off) + val)
+                } else if reduce_op == EINO_RED_MAX() {
+                    cur := ptr_read_f64(po, out_off)
+                    if val > cur { ptr_write_f64(po, out_off, val) }
+                } else if reduce_op == EINO_RED_MIN() {
+                    cur := ptr_read_f64(po, out_off)
+                    if val < cur { ptr_write_f64(po, out_off, val) }
+                } else if reduce_op == EINO_RED_PROD() {
+                    ptr_write_f64(po, out_off, ptr_read_f64(po, out_off) * val)
+                } else {
+                    ptr_write_f64(po, out_off, val)
+                }
+                // Increment odometer from rightmost axis
+                mut ax := nu - 1
+                while ax >= 0 {
+                    c := ptr_read_i64(p_co, ax) + 1
+                    lim := ptr_read_i64(p_sz, ax)
+                    if c < lim {
+                        ptr_write_i64(p_co, ax, c)
+                        in_off += ptr_read_i64(p_is, ax)
+                        out_off += ptr_read_i64(p_os, ax)
+                        break
+                    }
+                    in_off -= (lim - 1) * ptr_read_i64(p_is, ax)
+                    out_off -= (lim - 1) * ptr_read_i64(p_os, ax)
+                    ptr_write_i64(p_co, ax, 0)
+                    ax -= 1
+                }
+                iter += 1
+            }
+        }
     }
     if reduce_op == EINO_RED_MEAN() and red_count > 1 {
         inv := 1.0 / (red_count as f64)
@@ -367,7 +390,80 @@ fn eino_repeat(t: EinoTensor, pattern: str, axis_hints: StrMap) -> EinoTensor {
     return eino_transform(t, pattern, -1, axis_hints)
 }
 
+// Helper: AVX2+FMA3 batched GEMM slice kernel (`out[m,n] = A[m,k] @ B[k,n]` or `A[m,k] @ B[n,k]^T`)
+fn _eino_gemm_slice(pa: i64, pb: i64, po: i64, m: i64, k_dim: i64, n: i64, trans_b: bool, bt_tmp: i64) {
+    if not trans_b {
+        if sys_target_os() >= 1 and sys_target_os() <= 3 and m * k_dim >= 64 and n >= 4 {
+            unsafe { avx_gemm_f64(pa, pb, po, m, k_dim, n) }
+            return
+        }
+        unsafe {
+            mut i := 0
+            while i < m {
+                o1 := i * n
+                ia := i * k_dim
+                mut k := 0
+                while k < k_dim {
+                    aik := ptr_read_f64(pa, ia + k)
+                    if aik != 0.0 {
+                        o2 := k * n
+                        mut j := 0
+                        while j < n {
+                            ptr_write_f64(po, o1 + j, ptr_read_f64(po, o1 + j) + aik * ptr_read_f64(pb, o2 + j))
+                            j += 1
+                        }
+                    }
+                    k += 1
+                }
+                i += 1
+            }
+        }
+        return
+    }
+    if bt_tmp != 0 and sys_target_os() >= 1 and sys_target_os() <= 3 and m * k_dim >= 64 and n >= 4 {
+        // 16x16 L1-cache-blocked transpose B[n, k_dim] -> bt_tmp[k_dim, n]
+        unsafe {
+            mut r0 := 0
+            while r0 < n {
+                r1 := if r0 + 16 < n { r0 + 16 } else { n }
+                mut c0 := 0
+                while c0 < k_dim {
+                    c1 := if c0 + 16 < k_dim { c0 + 16 } else { k_dim }
+                    mut r := r0
+                    while r < r1 {
+                        roff := r * k_dim
+                        mut c := c0
+                        while c < c1 {
+                            ptr_write_f64(bt_tmp, c * n + r, ptr_read_f64(pb, roff + c))
+                            c += 1
+                        }
+                        r += 1
+                    }
+                    c0 += 16
+                }
+                r0 += 16
+            }
+            avx_gemm_f64(pa, bt_tmp, po, m, k_dim, n)
+        }
+        return
+    }
+    unsafe {
+        mut i := 0
+        while i < m {
+            ia := i * k_dim
+            o1 := i * n
+            mut j := 0
+            while j < n {
+                ptr_write_f64(po, o1 + j, la_dot_offset(pa, ia, pb, j * k_dim, k_dim))
+                j += 1
+            }
+            i += 1
+        }
+    }
+}
+
 // Exact general 2-operand Einstein summation: `eino_einsum("bij,bjk->bik", a, b)`
+// Accelerates 2D/Batched/MHA contractions (`ij,jk->ik`, `ij,kj->ik`, `bij,bjk->bik`, `bhid,bhjd->bhij`, `bhij,bhjd->bhid`) via AVX2+FMA3 GEMM.
 fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     if a.ptr == 0 or b.ptr == 0 { return _eino_empty() }
     arrow := str_find(subscripts, "->", 0)
@@ -378,7 +474,87 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     if comma < 0 { return _eino_empty() }
     sa := str_trim(str_slice(lhs, 0, comma))
     sb := str_trim(str_slice(lhs, comma + 1, str_len(lhs)))
-    if str_len(sa) != a.ndim or str_len(sb) != b.ndim { return _eino_empty() }
+    nd_a := str_len(sa)
+    nd_b := str_len(sb)
+    nd_r := str_len(rhs)
+    if nd_a != a.ndim or nd_b != b.ndim { return _eino_empty() }
+
+    // Fast path: generalized 2D / Batched / Multi-Head Attention GEMM (`...mk,...kn->...mn` or `...mk,...nk->...mn`)
+    if nd_a >= 2 and nd_b == nd_a and nd_r == nd_a {
+        nb := nd_a - 2
+        mut gemm_ok := true
+        mut bp := 0
+        while bp < nb {
+            ca := str_byte(sa, bp)
+            if ca != str_byte(sb, bp) or ca != str_byte(rhs, bp) { gemm_ok = false; break }
+            if ibuf_get(a.shape, bp) != ibuf_get(b.shape, bp) { gemm_ok = false; break }
+            mut bp2 := 0
+            while bp2 < bp {
+                if str_byte(sa, bp2) == ca { gemm_ok = false; break }
+                bp2 += 1
+            }
+            if not gemm_ok { break }
+            bp += 1
+        }
+        if gemm_ok {
+            ch_m := str_byte(sa, nb)
+            ch_k := str_byte(sa, nb + 1)
+            ch_r0 := str_byte(rhs, nb)
+            ch_r1 := str_byte(rhs, nb + 1)
+            ch_b0 := str_byte(sb, nb)
+            ch_b1 := str_byte(sb, nb + 1)
+            mut is_nn := (ch_r0 == ch_m and ch_b0 == ch_k and ch_b1 == ch_r1)
+            mut is_nt := (ch_r0 == ch_m and ch_b1 == ch_k and ch_b0 == ch_r1)
+            if (is_nn or is_nt) and ch_m != ch_k and ch_m != ch_r1 and ch_k != ch_r1 {
+                bp = 0
+                while bp < nb {
+                    bc := str_byte(sa, bp)
+                    if bc == ch_m or bc == ch_k or bc == ch_r1 { is_nn = false; is_nt = false; break }
+                    bp += 1
+                }
+            } else {
+                is_nn = false; is_nt = false
+            }
+            if is_nn or is_nt {
+                m_dim := ibuf_get(a.shape, nb)
+                k_dim := ibuf_get(a.shape, nb + 1)
+                k_b := if is_nn { ibuf_get(b.shape, nb) } else { ibuf_get(b.shape, nb + 1) }
+                n_dim := if is_nn { ibuf_get(b.shape, nb + 1) } else { ibuf_get(b.shape, nb) }
+                if k_dim == k_b and m_dim > 0 and k_dim > 0 and n_dim > 0 {
+                    mut out_sh := dvec_new(nd_a + 2)
+                    mut batch_cnt := 1
+                    bp = 0
+                    while bp < nb {
+                        bd := ibuf_get(a.shape, bp)
+                        dvec_push(mut out_sh, bd)
+                        batch_cnt = batch_cnt * bd
+                        bp += 1
+                    }
+                    dvec_push(mut out_sh, m_dim)
+                    dvec_push(mut out_sh, n_dim)
+                    out_fast := eino_new(out_sh)
+                    dvec_free(move out_sh)
+                    if out_fast.ptr == 0 { return out_fast }
+                    mut bt_tmp := 0
+                    if is_nt and sys_target_os() >= 1 and sys_target_os() <= 3 and m_dim * k_dim >= 64 and n_dim >= 4 {
+                        if k_dim <= 134217728 / n_dim {
+                            bt_tmp = unsafe { mem_alloc_aligned(k_dim * n_dim * 8 + 64) }
+                        }
+                    }
+                    a_stride_b := m_dim * k_dim * 8
+                    b_stride_b := k_dim * n_dim * 8
+                    o_stride_b := m_dim * n_dim * 8
+                    mut bi := 0
+                    while bi < batch_cnt {
+                        _eino_gemm_slice(a.ptr + bi * a_stride_b, b.ptr + bi * b_stride_b, out_fast.ptr + bi * o_stride_b, m_dim, k_dim, n_dim, is_nt, bt_tmp)
+                        bi += 1
+                    }
+                    if bt_tmp != 0 { unsafe { mem_free_aligned(bt_tmp) } }
+                    return out_fast
+                }
+            }
+        }
+    }
 
     // Map ASCII letter [0..127] -> size, stride_a, stride_b, stride_out
     mut ax_chars := dvec_new(16)
@@ -393,7 +569,7 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
 
     // Register A axes
     i = 0
-    while i < str_len(sa) {
+    while i < nd_a {
         c := str_byte(sa, i)
         if c < 0 or c >= 128 { bad = true; break }
         mut u := ibuf_get(char_to_u, c)
@@ -413,7 +589,7 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     }
     // Register B axes
     i = 0
-    while not bad and i < str_len(sb) {
+    while not bad and i < nd_b {
         c := str_byte(sb, i)
         if c < 0 or c >= 128 { bad = true; break }
         mut u := ibuf_get(char_to_u, c)
@@ -432,9 +608,9 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
         i += 1
     }
     // Build output tensor from RHS letters
-    mut out_shape := dvec_new(str_len(rhs) + 2)
+    mut out_shape := dvec_new(nd_r + 2)
     i = 0
-    while not bad and i < str_len(rhs) {
+    while not bad and i < nd_r {
         c := str_byte(rhs, i)
         if c < 0 or c >= 128 { bad = true; break }
         u := ibuf_get(char_to_u, c)
@@ -456,13 +632,13 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
         return out
     }
     i = 0
-    while i < str_len(rhs) {
+    while i < nd_r {
         u := ibuf_get(char_to_u, str_byte(rhs, i))
         dvec_set(mut ax_so, u, dvec_get(ax_so, u, 0) + ibuf_get(out.strides, i))
         i += 1
     }
 
-    // Odometer contraction loop over all unique indices
+    // Odometer contraction loop over all unique indices (raw-pointer hoisted)
     nu := dvec_len(ax_chars)
     mut coords := dvec_new(nu + 2)
     mut tot := 1
@@ -477,25 +653,33 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     }
     mut oa := 0; mut ob := 0; mut oo := 0
     mut it := 0
-    while it < tot {
-        prod := unsafe { ptr_read_f64(a.ptr, oa) } * unsafe { ptr_read_f64(b.ptr, ob) }
-        unsafe { ptr_write_f64(out.ptr, oo, ptr_read_f64(out.ptr, oo) + prod) }
-        mut ax := nu - 1
-        while ax >= 0 {
-            c := dvec_get(coords, ax, 0) + 1
-            lim := dvec_get(ax_sz, ax, 1)
-            if c < lim {
-                dvec_set(mut coords, ax, c)
-                oa += dvec_get(ax_sa, ax, 0); ob += dvec_get(ax_sb, ax, 0); oo += dvec_get(ax_so, ax, 0)
-                break
+    p_sz := (ax_sz.buf as i64) + 16
+    p_sa := (ax_sa.buf as i64) + 16
+    p_sb := (ax_sb.buf as i64) + 16
+    p_so := (ax_so.buf as i64) + 16
+    p_co := (coords.buf as i64) + 16
+    pa := a.ptr; pb := b.ptr; po := out.ptr
+    unsafe {
+        while it < tot {
+            prod := ptr_read_f64(pa, oa) * ptr_read_f64(pb, ob)
+            ptr_write_f64(po, oo, ptr_read_f64(po, oo) + prod)
+            mut ax := nu - 1
+            while ax >= 0 {
+                c := ptr_read_i64(p_co, ax) + 1
+                lim := ptr_read_i64(p_sz, ax)
+                if c < lim {
+                    ptr_write_i64(p_co, ax, c)
+                    oa += ptr_read_i64(p_sa, ax); ob += ptr_read_i64(p_sb, ax); oo += ptr_read_i64(p_so, ax)
+                    break
+                }
+                oa -= (lim - 1) * ptr_read_i64(p_sa, ax)
+                ob -= (lim - 1) * ptr_read_i64(p_sb, ax)
+                oo -= (lim - 1) * ptr_read_i64(p_so, ax)
+                ptr_write_i64(p_co, ax, 0)
+                ax -= 1
             }
-            oa -= (lim - 1) * dvec_get(ax_sa, ax, 0)
-            ob -= (lim - 1) * dvec_get(ax_sb, ax, 0)
-            oo -= (lim - 1) * dvec_get(ax_so, ax, 0)
-            dvec_set(mut coords, ax, 0)
-            ax -= 1
+            it += 1
         }
-        it += 1
     }
     dvec_free(move ax_chars); dvec_free(move ax_sz); dvec_free(move ax_sa)
     dvec_free(move ax_sb); dvec_free(move ax_so); buf_free(move char_to_u)
