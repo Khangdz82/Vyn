@@ -45,6 +45,19 @@ fn safetensors_parse_buffer(raw: ByteBuf) -> SafetensorsFile ! i64 {
     if header_len <= 0 or header_len > 104857600 or header_len > buf_len(raw) - 8 {
         return err(422) // Invalid header length or corrupted file
     }
+    // Reject embedded NUL bytes (AVX2 32 B/cycle) and non-JSON-object headers
+    hdr_ptr := (raw as i64) + 16 + 8
+    if simd_find_byte(hdr_ptr, header_len, 0) >= 0 {
+        return err(422)
+    }
+    mut hskip := 0
+    while hskip < header_len {
+        hb := ptr_read_u8(hdr_ptr, hskip) & 255
+        if hb == 32 or hb == 9 or hb == 10 or hb == 13 { hskip += 1 } else { break }
+    }
+    if hskip >= header_len or (ptr_read_u8(hdr_ptr, hskip) & 255) != 123 {
+        return err(422)
+    }
 
     // Extract owned JSON header string (never borrows caller's `raw` ByteBuf across free!)
     header_str := "" + buf_slice_str(raw, 8, 8 + header_len)
@@ -68,7 +81,7 @@ fn safetensors_parse_buffer(raw: ByteBuf) -> SafetensorsFile ! i64 {
     }
 }
 
-// Read tensor data offsets `[begin, end]` from SafeTensors JSON header
+// Read tensor data offsets `[begin, end]` from SafeTensors JSON header (boundary-safe, zero-alloc key match)
 fn safetensors_find_offsets(header_json: str, tensor_name: str) -> IntBuf ! i64 {
     // Locate tensor object: `"tensor_name": { ... "data_offsets": [begin, end] }`
     kpos := json_locate_key_val(header_json, tensor_name)
@@ -77,35 +90,73 @@ fn safetensors_find_offsets(header_json: str, tensor_name: str) -> IntBuf ! i64 
     }
 
     n := str_len(header_json)
-    // Search for "data_offsets" within tensor block
     do_key := "data_offsets"
     mut p := kpos
     mut found_do := false
-    while p < n {
-        c := str_byte(header_json, p)
-        if c == 125 { // '}' closes tensor block
-            break
+    unsafe {
+        hp := header_json as i64
+        dkp := do_key as i64
+        while p < n and ((ptr_read_u8(hp, p) & 255) == 32 or (ptr_read_u8(hp, p) & 255) == 9 or (ptr_read_u8(hp, p) & 255) == 10 or (ptr_read_u8(hp, p) & 255) == 13) {
+            p += 1
         }
-        if c == 34 { // '"'
-            if (p + 14) < n and str_eq(str_slice(header_json, p + 1, p + 13), do_key) {
-                found_do = true
-                p = p + 13
-                break
+        if p >= n or (ptr_read_u8(hp, p) & 255) != 123 { return err(422) }
+        p += 1 // enter tensor object `{`
+        mut obj_depth := 1
+        while p < n and obj_depth > 0 {
+            c := ptr_read_u8(hp, p) & 255
+            if c == 123 {
+                obj_depth += 1
+                p += 1
+            } else if c == 125 {
+                obj_depth -= 1
+                p += 1
+            } else if c == 34 {
+                // Zero-alloc check for exact `"data_offsets"` key at object depth 1 followed by `:`
+                if obj_depth == 1 and p + 14 < n and (ptr_read_u8(hp, p + 13) & 255) == 34 {
+                    mut eq := true
+                    mut j := 0
+                    while j < 12 {
+                        if ptr_read_u8(hp, p + 1 + j) != ptr_read_u8(dkp, j) {
+                            eq = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if eq {
+                        mut q := p + 14
+                        while q < n and ((ptr_read_u8(hp, q) & 255) == 32 or (ptr_read_u8(hp, q) & 255) == 9 or (ptr_read_u8(hp, q) & 255) == 10 or (ptr_read_u8(hp, q) & 255) == 13) {
+                            q += 1
+                        }
+                        if q < n and (ptr_read_u8(hp, q) & 255) == 58 { // ':' confirms JSON key
+                            found_do = true
+                            p = q + 1
+                            break
+                        }
+                    }
+                }
+                // Skip string literal cleanly (respecting `\"` escapes)
+                p += 1
+                while p < n {
+                    sc := ptr_read_u8(hp, p) & 255
+                    if sc == 92 { p += 2; continue }
+                    if sc == 34 { p += 1; break }
+                    p += 1
+                }
+            } else {
+                p += 1
             }
         }
-        p += 1
+        if not found_do {
+            return err(422)
+        }
+        // Advance only across whitespace to `[` (never bleed past `}` into next tensor!)
+        while p < n {
+            ws := ptr_read_u8(hp, p) & 255
+            if ws == 32 or ws == 9 or ws == 10 or ws == 13 { p += 1 } else { break }
+        }
+        if p >= n or (ptr_read_u8(hp, p) & 255) != 91 { return err(422) }
+        p += 1 // skip '['
     }
-
-    if not found_do {
-        return err(422)
-    }
-
-    // Advance to '['
-    while p < n and str_byte(header_json, p) != 91 {
-        p += 1
-    }
-    if p >= n { return err(400) }
-    p += 1 // skip '['
 
     // Parse begin offset (with overflow guard, CWE-190)
     mut begin_val := 0
@@ -183,7 +234,7 @@ fn safetensors_get_tensor(st: SafetensorsFile, name: str, rows: i64, cols: i64 =
         return err(422)
     }
 
-    arr := np_zeros(rows, cols)
+    arr := _np_alloc_uninit(rows, cols)
     if arr.data_ptr == 0 {
         buf_free(move offsets)
         return err(500)
@@ -228,7 +279,8 @@ fn safetensors_serialize(name: str, arr: NdArray) -> ByteBuf {
     // 1. Build JSON metadata header
     // e.g. {"weight":{"dtype":"F32","shape":[rows,cols],"data_offsets":[0,bytes]}}
     data_bytes := arr.size * 4
-    hb := buf_new(str_len(name) * 2 + 128)
+    // Worst-case JSON escape (`\u00XX`) is 6x byte length; prevent truncation on control chars
+    hb := buf_new(str_len(name) * 6 + 128)
     buf_push_str(hb, "{\"")
     json_push_escaped(hb, name)
     buf_push_str(hb, "\":{\"dtype\":\"F32\",\"shape\":[")
