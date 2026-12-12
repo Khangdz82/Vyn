@@ -41,6 +41,12 @@ const DW_MAX_CAP_RUNS: i64 = 256
 const DW_MAX_CAP_GLYPHS: i64 = 4096
 const DW_MAX_CAP_DECS: i64 = 128
 
+const DW_SHAPED_META_STRIDE: i64 = 10 // [tag, runs_off, runs_cnt, glyphs_off, glyphs_cnt, decs_off, decs_cnt, layout_ptr, res_off, res_cnt_and_epoch]
+const DW_SHAPED_MAX_RUNS: i64 = 1024
+const DW_SHAPED_MAX_GLYPHS: i64 = 8192
+const DW_SHAPED_MAX_DECS: i64 = 512
+const DW_SCRATCH_IMG_BYTES: i64 = 131072 // 128KB (handles up to 180x180 glyphs & 160x160 COLR emojis cleanly!)
+
 // Capture context layout in native memory (`ctx_mem`, 128 bytes header):
 //   +0  : scale_f32 (u32) | flags (u32)
 //   +8  : run_count (i64)
@@ -85,6 +91,18 @@ struct GpuiDWrite {
     mem_font_loader: i64 // IDWriteInMemoryFontFileLoader* (Windows 10+ Factory5)
     custom_font_col: i64 // IDWriteFontCollection1* from embedded memory fonts
     trim_sign_cache: i64 // reusable ellipsis sign per layout
+    // Flat Zero-COM Shaped-Run + Pre-Resolved GPU Sprite Cache (indexed by LineLayoutCache slot 0..511!)
+    sh_meta: IntBuf
+    sh_runs: i64
+    sh_glyphs: i64
+    sh_decs: i64
+    sh_res: i64         // DW_SHAPED_MAX_GLYPHS * 40B pre-resolved GPU glyph sprites (0 hash lookups on hit!)
+    sh_runs_used: i64
+    sh_glyphs_used: i64
+    sh_decs_used: i64
+    sh_res_used: i64
+    shaped_cache_hits: i64
+    shaped_cache_misses: i64
 }
 
 @no_alloc
@@ -147,17 +165,30 @@ fn _dw_bits_to_f64(bits32: i64) -> f64 {
     return if sign != 0 { 0.0 - v } else { v }
 }
 
+@inline
 fn _dw_write_f32_le(ptr: i64, off: i64, v: f64) {
-    ffi_write_u32_le(ptr, off, _dw_f32_bits(v))
+    unsafe { ptr_write_f32(ptr + off, 0, v) }
 }
 
+@inline
 fn _dw_read_f32_le(ptr: i64, off: i64) -> f64 {
-    return _dw_bits_to_f64(ffi_read_u32_le(ptr, off))
+    return unsafe { ptr_read_f32(ptr + off, 0) }
+}
+
+// Full-avalanche 64-bit SplitMix/FNV mixer (ensures high bits like `gid << 32` uniformly spread across low cache slots!)
+@no_alloc
+fn _dw_mix(h: i64, v: i64) -> i64 {
+    mut z := (h ^ v) *% 1099511628211
+    z = (z ^ ushr64(z, 31)) *% 7046029254386353131
+    return z ^ ushr64(z, 29)
 }
 
 @no_alloc
-fn _dw_mix(h: i64, v: i64) -> i64 {
-    return (h ^ v) *% 1099511628211
+fn _dw_glyph_slot(h1: i64, h2: i64) -> i64 {
+    a := h1 ^ ushr64(h1, 31)
+    b := (h2 ^ ushr64(h2, 29)) *% 7046029254386353131
+    z := a ^ b
+    return (z ^ ushr64(z, 27)) & DW_GLYPH_CACHE_MASK
 }
 
 fn _dw_write_guid(ptr: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64, b6: i64, b7: i64) {
@@ -448,6 +479,10 @@ fn gpui_dwrite_new() -> GpuiDWrite {
     i = 0
     ltot := DW_LINE_CACHE_CAP * DW_LINE_ENTRY_STRIDE
     while i < ltot { ibuf_push(lc, 0); i += 1 }
+    mut shm := ibuf_new(DW_LINE_CACHE_CAP * DW_SHAPED_META_STRIDE)
+    i = 0
+    shtot := DW_LINE_CACHE_CAP * DW_SHAPED_META_STRIDE
+    while i < shtot { ibuf_push(shm, 0); i += 1 }
     return GpuiDWrite(
         ok = false, has_color_emoji = false,
         dll_dw = 0, dll_ole = 0, f_disp_call = 0,
@@ -461,7 +496,10 @@ fn gpui_dwrite_new() -> GpuiDWrite {
         line_cache = lc, line_cache_cnt = 0, line_cache_tick = 1,
         line_cache_hits = 0, line_cache_misses = 0,
         mem_font_loader = 0, custom_font_col = 0,
-        trim_sign_cache = 0
+        trim_sign_cache = 0,
+        sh_meta = shm, sh_runs = 0, sh_glyphs = 0, sh_decs = 0, sh_res = 0,
+        sh_runs_used = 0, sh_glyphs_used = 0, sh_decs_used = 0, sh_res_used = 0,
+        shaped_cache_hits = 0, shaped_cache_misses = 0
     )
 }
 
@@ -475,17 +513,23 @@ fn gpui_dwrite_init(mut dw: GpuiDWrite) -> bool {
     if f_create == 0 or dw.f_disp_call == 0 { return false }
 
     dw.scratch = ffi_alloc(4096)
-    dw.rgb_buf = ffi_alloc(524288)
-    dw.rgba_buf = ffi_alloc(524288)
+    dw.rgb_buf = ffi_alloc(DW_SCRATCH_IMG_BYTES)
+    dw.rgba_buf = ffi_alloc(DW_SCRATCH_IMG_BYTES)
     dw.ctx_mem = ffi_alloc(128)
     dw.cap_runs = ffi_alloc(DW_MAX_CAP_RUNS * 64)
     dw.cap_glyphs = ffi_alloc(DW_MAX_CAP_GLYPHS * 32)
     dw.cap_decs = ffi_alloc(DW_MAX_CAP_DECS * 48)
+    dw.sh_runs = ffi_alloc(DW_SHAPED_MAX_RUNS * 64)
+    dw.sh_glyphs = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 32)
+    dw.sh_decs = ffi_alloc(DW_SHAPED_MAX_DECS * 48)
+    dw.sh_res = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 40)
     dw.face_reg = ffi_alloc(64 * 8)
     dw.face_reg_cnt = ffi_alloc(16)
     dw.renderer_vt = ffi_alloc(12 * 8)
     dw.renderer_obj = ffi_alloc(16)
-    if dw.scratch == 0 or dw.rgb_buf == 0 or dw.rgba_buf == 0 or dw.ctx_mem == 0 or dw.cap_runs == 0 or dw.cap_glyphs == 0 or dw.renderer_vt == 0 or dw.renderer_obj == 0 {
+    if dw.scratch == 0 or dw.rgb_buf == 0 or dw.rgba_buf == 0 or dw.ctx_mem == 0
+       or dw.cap_runs == 0 or dw.cap_glyphs == 0 or dw.sh_runs == 0 or dw.sh_glyphs == 0
+       or dw.sh_decs == 0 or dw.sh_res == 0 or dw.renderer_vt == 0 or dw.renderer_obj == 0 {
         return false
     }
 
@@ -569,6 +613,10 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
     ffi_free(dw.cap_runs)
     ffi_free(dw.cap_glyphs)
     ffi_free(dw.cap_decs)
+    ffi_free(dw.sh_runs)
+    ffi_free(dw.sh_glyphs)
+    ffi_free(dw.sh_decs)
+    ffi_free(dw.sh_res)
     ffi_free(dw.face_reg)
     ffi_free(dw.face_reg_cnt)
     ffi_free(dw.scratch)
@@ -578,6 +626,7 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
     if dw.dll_ole != 0 { ffi_close(dw.dll_ole) }
     buf_free(move dw.glyph_cache)
     buf_free(move dw.line_cache)
+    buf_free(move dw.sh_meta)
 }
 
 // ============================================================================
@@ -612,7 +661,7 @@ fn _dw_glyph_miss() -> GpuiGlyphHit {
 
 // Lookup cached glyph metrics -> `GpuiGlyphHit`
 fn _dw_glyph_cache_find(dw: GpuiDWrite, h1: i64, h2: i64) -> GpuiGlyphHit {
-    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & DW_GLYPH_CACHE_MASK
+    mut slot := _dw_glyph_slot(h1, h2)
     mut probe := 0
     while probe < 24 {
         base := slot * DW_GLYPH_ENTRY_STRIDE
@@ -624,6 +673,8 @@ fn _dw_glyph_cache_find(dw: GpuiDWrite, h1: i64, h2: i64) -> GpuiGlyphHit {
             gw := whp >> 16
             gh := whp & 65535
             fl := ibuf_get(dw.glyph_cache, base + 9)
+            // Direct hardware f32 read of cached UV coords (1 CPU instruction vs software bit-loop!)
+            raw_b := (dw.glyph_cache as i64) + 16 + base * 8
             return GpuiGlyphHit(
                 ok = true,
                 is_emoji = (fl & 1) != 0,
@@ -633,10 +684,10 @@ fn _dw_glyph_cache_find(dw: GpuiDWrite, h1: i64, h2: i64) -> GpuiGlyphHit {
                 top_off = (xyp & 65535) - 32768,
                 gw = gw,
                 gh = gh,
-                u0 = _dw_bits_to_f64(ibuf_get(dw.glyph_cache, base + 5)),
-                v0 = _dw_bits_to_f64(ibuf_get(dw.glyph_cache, base + 6)),
-                u1 = _dw_bits_to_f64(ibuf_get(dw.glyph_cache, base + 7)),
-                v1 = _dw_bits_to_f64(ibuf_get(dw.glyph_cache, base + 8))
+                u0 = unsafe { ptr_read_f32(raw_b + 40, 0) },
+                v0 = unsafe { ptr_read_f32(raw_b + 48, 0) },
+                u1 = unsafe { ptr_read_f32(raw_b + 56, 0) },
+                v1 = unsafe { ptr_read_f32(raw_b + 64, 0) }
             )
         }
         slot = (slot + 1) & DW_GLYPH_CACHE_MASK
@@ -652,7 +703,7 @@ fn _dw_glyph_cache_put(
     if dw.glyph_cache_cnt > (DW_GLYPH_CACHE_CAP * 3) / 4 {
         _dw_glyph_cache_clear(mut dw)
     }
-    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & DW_GLYPH_CACHE_MASK
+    mut slot := _dw_glyph_slot(h1, h2)
     mut probe := 0
     while probe < 32 {
         base := slot * DW_GLYPH_ENTRY_STRIDE
@@ -752,7 +803,7 @@ fn gpui_dwrite_rasterize_subpixel_glyph(
     rb := ffi_sext32(ffi_read_u32_le(rect_p, 12))
     gw := rr - rl
     gh := rb - rt
-    if gw <= 0 or gh <= 0 or gw > 512 or gh > 512 or gw * gh * 4 > 524288 {
+    if gw <= 0 or gh <= 0 or gw > 256 or gh > 256 or gw * gh * 4 > DW_SCRATCH_IMG_BYTES {
         _dw_release(an)
         _dw_glyph_cache_put(mut dw, h1, h2, false, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
         return GpuiGlyphHit(ok = true, is_emoji = false, is_empty = true, page = 0, left_off = 0, top_off = 0, gw = 0, gh = 0, u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0)
@@ -1147,6 +1198,22 @@ fn _dw_str_hash128(s: str, seed1: i64, seed2: i64) -> (i64, i64) {
     return (h1 ^ n, h2 ^ (n *% 1315423911))
 }
 
+fn gpui_dwrite_shaped_cache_reset(mut dw: GpuiDWrite) {
+    mut i := 0
+    while i < DW_LINE_CACHE_CAP {
+        sb := i * DW_SHAPED_META_STRIDE
+        ibuf_set(dw.sh_meta, sb, 0)
+        ibuf_set(dw.sh_meta, sb + 7, 0)
+        ibuf_set(dw.sh_meta, sb + 8, 0)
+        ibuf_set(dw.sh_meta, sb + 9, 0)
+        i += 1
+    }
+    dw.sh_runs_used = 0
+    dw.sh_glyphs_used = 0
+    dw.sh_decs_used = 0
+    dw.sh_res_used = 0
+}
+
 fn gpui_dwrite_line_cache_clear(mut dw: GpuiDWrite) {
     mut i := 0
     while i < DW_LINE_CACHE_CAP {
@@ -1160,15 +1227,16 @@ fn gpui_dwrite_line_cache_clear(mut dw: GpuiDWrite) {
         i += 1
     }
     dw.line_cache_cnt = 0
+    gpui_dwrite_shaped_cache_reset(mut dw)
 }
 
-// Get or create cached `IDWriteTextLayout*` (DO NOT release returned layout — owned by `dw.line_cache`!)
-// Returns `(layout_ptr, width, height, line_count)`.
-fn gpui_dwrite_get_cached_layout(
+// Get or create cached `IDWriteTextLayout*` AND its slot index `0..511` for Zero-COM Shaped-Run Cache!
+// Returns `(slot, layout_ptr, width, height, line_count)`.
+fn gpui_dwrite_get_cached_layout_slot(
     mut dw: GpuiDWrite, txt: str, family: str, font_size: f64, weight: i64, italic: bool,
     max_w: f64, max_h: f64, align: i64, vcenter: bool, single_line: bool, ellipsis: bool
-) -> (i64, f64, f64, i64) {
-    if not dw.ok or dw.factory == 0 or str_len(txt) == 0 { return (0, 0.0, 0.0, 0) }
+) -> (i64, i64, f64, f64, i64) {
+    if not dw.ok or dw.factory == 0 or str_len(txt) == 0 { return (-1, 0, 0.0, 0.0, 0) }
     fl := (weight & 1023) | ((if italic { 1 } else { 0 }) << 10) | ((align & 3) << 11)
         | ((if vcenter { 1 } else { 0 }) << 13) | ((if single_line { 1 } else { 0 }) << 14)
         | ((if ellipsis { 1 } else { 0 }) << 15)
@@ -1181,7 +1249,7 @@ fn gpui_dwrite_get_cached_layout(
     (h1, h2) := _dw_str_hash128(txt, fh1, fh2)
 
     dw.line_cache_tick += 1
-    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & DW_LINE_CACHE_MASK
+    mut slot := ((h1 ^ ushr64(h1, 31)) ^ ((h2 ^ ushr64(h2, 29)) *% 7046029254386353131)) & DW_LINE_CACHE_MASK
     mut oldest_slot := slot
     mut oldest_tick := 9223372036854775800
     mut free_slot := -1
@@ -1197,6 +1265,7 @@ fn gpui_dwrite_get_cached_layout(
             ibuf_set(dw.line_cache, b + 6, dw.line_cache_tick)
             dw.line_cache_hits += 1
             return (
+                slot,
                 lp,
                 _dw_bits_to_f64(ibuf_get(dw.line_cache, b + 3)),
                 _dw_bits_to_f64(ibuf_get(dw.line_cache, b + 4)),
@@ -1212,7 +1281,7 @@ fn gpui_dwrite_get_cached_layout(
     // Cache miss -> create layout once & measure via DirectWrite GetMetrics
     dw.line_cache_misses += 1
     lay := gpui_dwrite_create_layout(dw, txt, family, font_size, weight, italic, max_w, max_h, align, vcenter, single_line, ellipsis)
-    if lay == 0 { return (0, 0.0, 0.0, 0) };
+    if lay == 0 { return (-1, 0, 0.0, 0.0, 0) };
     (mw, mh, lc) := gpui_dwrite_measure_layout(dw, lay)
 
     dst := if free_slot >= 0 { free_slot } else { oldest_slot }
@@ -1227,7 +1296,64 @@ fn gpui_dwrite_get_cached_layout(
     ibuf_set(dw.line_cache, db + 5, lc)
     ibuf_set(dw.line_cache, db + 6, dw.line_cache_tick)
     ibuf_set(dw.line_cache, db + 7, fl)
-    return (lay, mw, mh, lc)
+    // Invalidate previous shaped-run cache entry for evicted slot!
+    sb := dst * DW_SHAPED_META_STRIDE
+    ibuf_set(dw.sh_meta, sb, 0)
+    ibuf_set(dw.sh_meta, sb + 7, 0)
+    return (dst, lay, mw, mh, lc)
+}
+
+// Get or create cached `IDWriteTextLayout*` (DO NOT release returned layout — owned by `dw.line_cache`!)
+// Returns `(layout_ptr, width, height, line_count)`.
+fn gpui_dwrite_get_cached_layout(
+    mut dw: GpuiDWrite, txt: str, family: str, font_size: f64, weight: i64, italic: bool,
+    max_w: f64, max_h: f64, align: i64, vcenter: bool, single_line: bool, ellipsis: bool
+) -> (i64, f64, f64, i64) {
+    (_slot, lp, mw, mh, lc) := gpui_dwrite_get_cached_layout_slot(
+        mut dw, txt, family, font_size, weight, italic, max_w, max_h, align, vcenter, single_line, ellipsis
+    )
+    return (lp, mw, mh, lc)
+}
+
+// Store captured `cap_runs`/`cap_glyphs`/`cap_decs` AND pre-resolved GPU glyph sprites for `slot`!
+fn gpui_dwrite_store_shaped_slot(
+    mut dw: GpuiDWrite, slot: i64, lay: i64, scale_q: i64, x_phase: i64,
+    rc: i64, gc: i64, dc: i64, has_emoji: bool, res_off: i64, res_cnt: i64, atlas_epoch: i64
+) {
+    if slot < 0 or slot >= DW_LINE_CACHE_CAP or lay == 0 or rc <= 0 or gc <= 0 { return }
+    if rc > DW_SHAPED_MAX_RUNS or gc > DW_SHAPED_MAX_GLYPHS or dc > DW_SHAPED_MAX_DECS { return }
+    if dw.sh_runs_used + rc > DW_SHAPED_MAX_RUNS or dw.sh_glyphs_used + gc > DW_SHAPED_MAX_GLYPHS or dw.sh_decs_used + dc > DW_SHAPED_MAX_DECS {
+        gpui_dwrite_shaped_cache_reset(mut dw)
+        // If arena reset happened, res_off is invalidated; mark resolved_ok = 0 safely!
+        sb_r := slot * DW_SHAPED_META_STRIDE
+        ibuf_set(dw.sh_meta, sb_r + 8, 0)
+        ibuf_set(dw.sh_meta, sb_r + 9, 0)
+        return
+    }
+    ro := dw.sh_runs_used
+    go := dw.sh_glyphs_used
+    do_i := dw.sh_decs_used
+    unsafe {
+        mem_copy(dw.sh_runs + ro * 64, dw.cap_runs, rc * 64)
+        mem_copy(dw.sh_glyphs + go * 32, dw.cap_glyphs, gc * 32)
+        if dc > 0 { mem_copy(dw.sh_decs + do_i * 48, dw.cap_decs, dc * 48) }
+    }
+    dw.sh_runs_used += rc
+    dw.sh_glyphs_used += gc
+    dw.sh_decs_used += dc
+    sb := slot * DW_SHAPED_META_STRIDE
+    has_res := res_off >= 0 and res_cnt >= 0
+    tag := (scale_q & 0xFFFF) | ((x_phase & 3) << 16) | (if has_emoji { 1 << 24 } else { 0 }) | (if has_res { 1 << 25 } else { 0 })
+    ibuf_set(dw.sh_meta, sb + 0, tag)
+    ibuf_set(dw.sh_meta, sb + 1, ro)
+    ibuf_set(dw.sh_meta, sb + 2, rc)
+    ibuf_set(dw.sh_meta, sb + 3, go)
+    ibuf_set(dw.sh_meta, sb + 4, gc)
+    ibuf_set(dw.sh_meta, sb + 5, do_i)
+    ibuf_set(dw.sh_meta, sb + 6, dc)
+    ibuf_set(dw.sh_meta, sb + 7, lay)
+    ibuf_set(dw.sh_meta, sb + 8, if has_res { res_off } else { 0 })
+    ibuf_set(dw.sh_meta, sb + 9, if has_res { (res_cnt & 0xFFFFFF) | ((atlas_epoch & 0xFFFFFFFF) << 24) } else { 0 })
 }
 
 // ============================================================================
