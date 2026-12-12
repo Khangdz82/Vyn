@@ -59,13 +59,15 @@ def find_vcvars64():
 
 
 def load_vcvars_env(vcvars_path):
-    """Capture Visual Studio x64 toolchain environment via argument-list invocation."""
+    """Capture Visual Studio x64 toolchain environment via private exclusive wrapper."""
     if not vcvars_path or not os.path.isfile(vcvars_path):
         return None
     bat = os.path.normpath(vcvars_path)
-    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"vyn_vcenv_{os.getpid()}.cmd")
-    try:
-        with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
+    if any(ch in bat for ch in '%"&|^!<>\r\n'):
+        return None
+    with tempfile.TemporaryDirectory(prefix="vyn_vcenv_") as tmpd:
+        tmp_wrapper = os.path.join(tmpd, "env.cmd")
+        with open(tmp_wrapper, "x", encoding="ascii", errors="strict") as wf:
             wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
         p = subprocess.run(
             ["cmd.exe", "/d", "/c", tmp_wrapper],
@@ -74,9 +76,6 @@ def load_vcvars_env(vcvars_path):
             text=True,
             timeout=30,
         )
-    finally:
-        if os.path.exists(tmp_wrapper):
-            os.remove(tmp_wrapper)
     if p.returncode != 0:
         return None
     env = {}

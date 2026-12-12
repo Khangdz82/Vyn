@@ -61,19 +61,30 @@ fn gchan_free(move ch: GoChan) {
 }
 
 fn gchan_close(ch: GoChan) {
-    if ch.meta != 0 { unsafe { atomic_store_rel_i64(ch.meta, 16, 1) } }
+    if ch.meta == 0 { return }
+    unsafe {
+        // Atomically set bit 62 (0x4000000000000000) directly inside `meta[0]` (`enq`) so concurrent
+        // `gchan_try_send` CAS on `meta[0]` CANNOT succeed after close (eliminates TOCTOU send-after-close!).
+        mut cur := atomic_load_i64(ch.meta, 0)
+        while (cur & 0x4000000000000000) == 0 {
+            prev := atomic_cas_i64(ch.meta, 0, cur, cur | 0x4000000000000000)
+            if prev == cur { break }
+            cur = prev
+        }
+        atomic_store_rel_i64(ch.meta, 16, 1)
+    }
 }
 
 fn gchan_is_closed(ch: GoChan) -> bool {
     if ch.meta == 0 { return true }
-    return unsafe { atomic_load_i64(ch.meta, 16) != 0 }
+    return unsafe { (atomic_load_i64(ch.meta, 0) & 0x4000000000000000) != 0 or atomic_load_i64(ch.meta, 16) != 0 }
 }
 
 @inline
 fn gchan_len(ch: GoChan) -> i64 {
     if ch.meta == 0 { return 0 }
     unsafe {
-        enq := atomic_load_i64(ch.meta, 0)
+        enq := atomic_load_i64(ch.meta, 0) & 0x3FFFFFFFFFFFFFFF
         deq := atomic_load_i64(ch.meta, 8)
         d := enq -% deq
         return if d < 0 { 0 } else { d }
@@ -90,7 +101,7 @@ fn gchan_try_send(ch: GoChan, val: i64) -> bool {
     unsafe {
         mut pos := atomic_load_i64(meta, 0)
         while true {
-            if atomic_load_i64(meta, 16) != 0 { return false }
+            if (pos & 0x4000000000000000) != 0 or atomic_load_i64(meta, 16) != 0 { return false }
             idx := pos & mask
             seq := atomic_load_i64(slots, idx * 2)
             diff := seq -% pos
@@ -139,8 +150,9 @@ fn _gchan_try_recv_res(ch: GoChan) -> _GChanRecvRes {
                 }
                 pos = prev
             } else if diff < 0 {
-                if atomic_load_i64(meta, 16) != 0 {
-                    enq := atomic_load_i64(meta, 0)
+                raw_enq := atomic_load_i64(meta, 0)
+                if (raw_enq & 0x4000000000000000) != 0 or atomic_load_i64(meta, 16) != 0 {
+                    enq := raw_enq & 0x3FFFFFFFFFFFFFFF
                     if (enq -% pos) <= 0 {
                         return _GChanRecvRes(status = -1, val = 0)
                     }
@@ -553,7 +565,7 @@ fn _go_worker_entry(arg_packed: i64) -> i64 {
                 }
                 _ := atomic_add_i64(st, 8, -1)
             } else {
-                if atomic_load_i64(st, 1) != 0 and atomic_load_i64(st, 8) <= 0 {
+                if atomic_load_i64(st, 1) != 0 and (atomic_load_i64(st, 8) & 0x3FFFFFFFFFFFFFFF) <= 0 {
                     break
                 }
                 if spins < 32768 {
@@ -639,14 +651,23 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
 unsafe fn go_spawn(sched: GoSched, fn_ptr: i64, arg: i64) -> bool {
     if sched.state == 0 or fn_ptr == 0 { return false }
     st := sched.state
-    if atomic_load_i64(st, 1) != 0 { return false }
+    // Atomically increment pending count ONLY if shutdown bit (bit 62) in `st[8]` is NOT set (eliminates UAF race!)
+    mut cur := atomic_load_i64(st, 8)
+    while true {
+        if (cur & 0x4000000000000000) != 0 or atomic_load_i64(st, 1) != 0 { return false }
+        prev := atomic_cas_i64(st, 8, cur, cur + 1)
+        if prev == cur { break }
+        cur = prev
+    }
     tptr := mem_alloc_raw(16)
-    if tptr == 0 { return false }
+    if tptr == 0 {
+        _ := atomic_add_i64(st, 8, -1)
+        return false
+    }
     ptr_write_i64(tptr, 0, fn_ptr)
     ptr_write_i64(tptr, 1, arg)
-    _ := atomic_add_i64(st, 8, 1)
     qch := GoChan(meta = ptr_read_i64(st, 25), slots = ptr_read_i64(st, 26), mask = ptr_read_i64(st, 27))
-    if atomic_load_i64(st, 1) != 0 or not gchan_send(qch, tptr) {
+    if not gchan_send(qch, tptr) {
         _ := atomic_add_i64(st, 8, -1)
         mem_free_aligned(tptr)
         return false
@@ -658,7 +679,7 @@ fn go_sched_wait_all(sched: GoSched) -> i64 {
     if sched.state == 0 { return 0 }
     unsafe {
         mut spins := 0
-        while atomic_load_i64(sched.state, 8) > 0 {
+        while (atomic_load_i64(sched.state, 8) & 0x3FFFFFFFFFFFFFFF) > 0 {
             if spins < 65536 { cpu_pause(); spins += 1 }
             else { sleep_ms(0); spins = 0 }
         }
@@ -672,9 +693,18 @@ fn go_sched_shutdown(move sched: GoSched) {
     if sched.state == 0 { buf_free(move sched.workers); return }
     unsafe {
         st := sched.state
+        // Set bit 62 in `st[8]` atomically BEFORE closing queue so no concurrent `go_spawn` can increment after drain!
+        mut cur := atomic_load_i64(st, 8)
+        while (cur & 0x4000000000000000) == 0 {
+            prev := atomic_cas_i64(st, 8, cur, cur | 0x4000000000000000)
+            if prev == cur { break }
+            cur = prev
+        }
         atomic_store_rel_i64(st, 1, 1)
         q_meta_cl := ptr_read_i64(st, 25)
-        if q_meta_cl != 0 { atomic_store_rel_i64(q_meta_cl, 16, 1) }
+        q_slots_cl := ptr_read_i64(st, 26)
+        q_mask_cl := ptr_read_i64(st, 27)
+        if q_meta_cl != 0 { gchan_close(GoChan(meta = q_meta_cl, slots = q_slots_cl, mask = q_mask_cl)) }
     }
     _ := go_sched_wait_all(sched)
     unsafe {

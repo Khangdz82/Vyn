@@ -6,6 +6,13 @@ self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.cache === "only-if-cached" && req.mode !== "same-origin") return;
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (reqUrl.origin !== self.location.origin) return;
   event.respondWith(
     fetch(req)
       .then((res) => {
@@ -19,6 +26,6 @@ self.addEventListener("fetch", (event) => {
           headers,
         });
       })
-      .catch(() => fetch(req))
+      .catch(() => Response.error())
   );
 });

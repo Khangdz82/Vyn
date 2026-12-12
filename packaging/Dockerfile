@@ -13,7 +13,7 @@ COPY bin/vync-linux-x64 /opt/vyn/bin/vync
 COPY std /opt/vyn/std
 COPY VYN_LLM_SPEC.md vyn_mcp.json LICENSE /opt/vyn/
 
-RUN chmod +x /opt/vyn/bin/vync && useradd -m -u 10001 vynuser
+RUN chmod +x /opt/vyn/bin/vync && useradd -m -u 10001 vynuser && mkdir -p /workspace && chown vynuser:vynuser /workspace
 USER vynuser
 WORKDIR /workspace
 

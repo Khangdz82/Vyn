@@ -8,6 +8,7 @@ use std::encoding
 use std::ds
 use std::fs
 use std::sys
+use std::ffi
 use std::aead
 
 // WAL Frame Op Codes
@@ -115,6 +116,12 @@ fn kv_open(path: str) -> KvStore ! i64 {
         return err(422)
     }
     mut off := 8
+    mut in_replay_tx := false
+    mut rep_cap := 64
+    mut rep_ops := ibuf_new(rep_cap)
+    mut rep_keys := svec_new(16, 256)
+    mut rep_vals := svec_new(16, 256)
+    mut rep_exps := ibuf_new(rep_cap)
     while off + 21 <= blen {
         op := buf_get(raw, off)
         exp_u := _kv_get_u64_le(raw, off + 1)
@@ -146,13 +153,53 @@ fn kv_open(path: str) -> KvStore ! i64 {
             // Corrupted tail frame detected via IEEE CRC-32: halt replay safely!
             break
         }
-        if op == 1 {
+        if op == 4 {
+            // TX_BEGIN: buffer ops until valid TX_COMMIT (op == 3) for strict crash atomicity!
+            in_replay_tx = true
+            ibuf_truncate(rep_ops, 0)
+            ibuf_truncate(rep_exps, 0)
+            svec_free(move rep_keys); svec_free(move rep_vals)
+            rep_keys = svec_new(16, 256); rep_vals = svec_new(16, 256)
+        } else if op == 3 {
+            // TX_COMMIT: atomically flush buffered transaction ops
+            if in_replay_tx {
+                rn := ibuf_len(rep_ops)
+                mut ri := 0
+                while ri < rn {
+                    rop := ibuf_get(rep_ops, ri)
+                    rk := svec_get(rep_keys, ri)
+                    if rop == 1 { _kv_apply_mem_put(mut db, rk, svec_get(rep_vals, ri), ibuf_get(rep_exps, ri)) }
+                    else if rop == 2 { _kv_apply_mem_del(mut db, rk) }
+                    ri += 1
+                }
+                in_replay_tx = false
+                ibuf_truncate(rep_ops, 0)
+                ibuf_truncate(rep_exps, 0)
+                svec_free(move rep_keys); svec_free(move rep_vals)
+                rep_keys = svec_new(16, 256); rep_vals = svec_new(16, 256)
+            }
+        } else if in_replay_tx {
+            if ibuf_len(rep_ops) >= rep_cap {
+                nc := rep_cap * 2
+                no := ibuf_new(nc); ne := ibuf_new(nc)
+                mut ci := 0
+                while ci < ibuf_len(rep_ops) { ibuf_push(no, ibuf_get(rep_ops, ci)); ibuf_push(ne, ibuf_get(rep_exps, ci)); ci += 1 }
+                buf_free(move rep_ops); buf_free(move rep_exps)
+                rep_ops = no; rep_exps = ne; rep_cap = nc
+            }
+            ibuf_push(rep_ops, op)
+            svec_push(mut rep_keys, key_s)
+            svec_push(mut rep_vals, val_s)
+            ibuf_push(rep_exps, exp_u)
+        } else if op == 1 {
             _kv_apply_mem_put(mut db, key_s, val_s, exp_u)
         } else if op == 2 {
             _kv_apply_mem_del(mut db, key_s)
         }
         off += 21 + kl + vl
     }
+    buf_free(move rep_ops); buf_free(move rep_exps)
+    svec_free(move rep_keys); svec_free(move rep_vals)
     buf_free(move raw)
     return ok(db)
 }
@@ -170,37 +217,98 @@ fn kv_close(move db: KvStore) {
 fn _kv_append_wal_disk(path: str, frames: ByteBuf) -> bool {
     if str_len(path) == 0 or str_eq(path, ":memory:") { return true }
     if not sys_fs_exists(path) { return false }
-    prev := fs_read_file(path) or return false
-    plen := buf_len(prev)
-    if plen < 8 {
-        buf_free(move prev)
-        return false
-    }
     flen := buf_len(frames)
-    mut merged := buf_new(plen + flen + 16)
-    unsafe {
-    mp := (merged as i64) + 16
-    mem_copy(mp, (prev as i64) + 16, plen)
-    mut mlen := plen
-    if flen > 0 {
-        mem_copy(mp + mlen, (frames as i64) + 16, flen)
-        mlen += flen
-    }
-    ptr_write_i64(merged as i64, 0, mlen)
-    }
-    buf_free(move prev)
-    // Crash-atomic WAL write via CSPRNG sibling temp file + atomic rename (fail closed if CSPRNG unavailable)
-    tok := secrets_token_hex(8) or ""
-    if str_len(tok) == 0 {
-        buf_free(move merged)
+    if flen <= 0 { return true }
+    // O(flen) append-only OS WAL write (replaces O(N^2) read-entire-file + rewrite-entire-file!)
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 != 0 {
+        f_cf := ffi_sym(k32, "CreateFileW")
+        f_wf := ffi_sym(k32, "WriteFile")
+        f_ch := ffi_sym(k32, "CloseHandle")
+        if f_cf != 0 and f_wf != 0 and f_ch != 0 {
+            wp := ffi_wstr(path)
+            if wp != 0 {
+                // FILE_APPEND_DATA (0x4), FILE_SHARE_READ|WRITE (3), OPEN_EXISTING (3), FILE_ATTRIBUTE_NORMAL (0x80)
+                hf := ffi_call7(f_cf, wp, 4, 3, 0, 3, 0x80, 0)
+                ffi_free(wp)
+                if hf != -1 and hf != 0 {
+                    nw_box := ffi_alloc(8)
+                    mut ok_w := nw_box != 0
+                    if ok_w {
+                        mut off := 0
+                        base := (frames as i64) + 16
+                        while off < flen {
+                            mut chunk := flen - off
+                            if chunk > 1073741824 { chunk = 1073741824 }
+                            rc := ffi_call5(f_wf, hf, base + off, chunk, nw_box, 0) & 0xFFFFFFFF
+                            got := ffi_read_u32_le(nw_box, 0)
+                            if rc == 0 or got <= 0 { ok_w = false; break }
+                            off += got
+                        }
+                        ffi_free(nw_box)
+                    }
+                    _ := ffi_call1(f_ch, hf)
+                    ffi_close(k32)
+                    return ok_w
+                }
+            }
+        }
+        ffi_close(k32)
         return false
     }
-    tmp_path := f"{path}.wal.{sys_pid()}.{tok}.tmp"
-    rc := fs_write_file(tmp_path, merged)
-    buf_free(move merged)
-    if rc < 0 { _ := sys_fs_remove(tmp_path); return false }
-    if fs_move_file(tmp_path, path) { return true }
-    _ := sys_fs_remove(tmp_path)
+    mut is_mac := false
+    mut lc := ffi_open_one("libc.so.6")
+    if lc == 0 {
+        lc = ffi_open_one("libSystem.B.dylib")
+        is_mac = lc != 0
+    }
+    if lc != 0 {
+        f_open := ffi_sym(lc, "open")
+        f_wr := ffi_sym(lc, "write")
+        f_cl := ffi_sym(lc, "close")
+        if f_open != 0 and f_wr != 0 and f_cl != 0 {
+            cp := ffi_cstr(path)
+            if cp != 0 {
+                oflags := if is_mac { 0x009 } else { 0x401 } // O_WRONLY | O_APPEND
+                fd := ffi_sext32(ffi_call3(f_open, cp, oflags, 420))
+                ffi_free(cp)
+                if fd >= 0 {
+                    mut ok_w := true
+                    mut off := 0
+                    base := (frames as i64) + 16
+                    while off < flen {
+                        n := ffi_call3(f_wr, fd, base + off, flen - off)
+                        if n <= 0 { ok_w = false; break }
+                        off += n
+                    }
+                    _ := ffi_call1(f_cl, fd)
+                    ffi_close(lc)
+                    return ok_w
+                }
+            }
+        }
+        ffi_close(lc)
+    }
+    // WASM32/WASI (os == 6): no OS FFI available, fall back to WASI read-append-write
+    if sys_target_os() == 6 {
+        existing := fs_read_file(path) or return false
+        elen := buf_len(existing)
+        merged := buf_new(elen + flen + 16)
+        if elen > 0 {
+            unsafe {
+                mem_copy((merged as i64) + 16, (existing as i64) + 16, elen)
+                ptr_write_i64(merged as i64, 0, elen)
+            }
+        }
+        buf_free(move existing)
+        unsafe {
+            mem_copy((merged as i64) + 16 + elen, (frames as i64) + 16, flen)
+            ptr_write_i64(merged as i64, 0, elen + flen)
+        }
+        wr := fs_write_file(path, merged) or -1
+        buf_free(move merged)
+        return wr == elen + flen
+    }
     return false
 }
 
@@ -236,13 +344,14 @@ fn kv_commit(mut db: KvStore) -> bool {
         return true
     }
     if str_len(db.path) > 0 and not str_eq(db.path, ":memory:") {
-        mut need := 32
+        mut need := 64
         mut s := 0
         while s < n {
             need += 24 + str_len(svec_get(db.tx_keys, s)) + str_len(svec_get(db.tx_vals, s))
             s += 1
         }
         frames := buf_new(need)
+        _kv_encode_frame(frames, 4, 0, "", "") // Atomic `TX_BEGIN` boundary marker
         mut j := 0
         while j < n {
             _kv_encode_frame(frames, ibuf_get(db.tx_ops, j), ibuf_get(db.tx_exps, j), svec_get(db.tx_keys, j), svec_get(db.tx_vals, j))
@@ -458,7 +567,13 @@ fn kv_compact(mut db: KvStore, now_unix: i64 = 0) -> bool {
         return false
     }
     buf_free(move compacted)
-    if fs_move_file(tmp_path, db.path) { return true }
+    if fs_move_file(tmp_path, db.path) {
+        // Deduplicate in-memory `key_log` so repeated overwrites/deletes do not grow memory unboundedly
+        dedup := kv_scan_prefix(db, "", now_unix)
+        svec_free(db.key_log)
+        db.key_log = dedup
+        return true
+    }
     _ := sys_fs_remove(tmp_path)
     return false
 }
