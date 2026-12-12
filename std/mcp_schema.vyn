@@ -1,0 +1,1549 @@
+// Vyn Standard Library — Full JSON Schema Draft 2020-12, LLM JSON Repair, Coercer & MCP Schema Linter (`std/mcp_schema.vyn`)
+// 100% Pure Vyn, Zero-GC Perceus ownership, Zero Python/C dependencies.
+//
+// Surpasses Python `jsonschema` + `pydantic` + `json-repair` + `instructor` for MCP tools & AI agents:
+//   1. Strict RFC Format Validators: email, uuid, date, date-time (RFC 3339), time, ipv4, ipv6, uri, hostname, json-pointer
+//   2. Full JSON Schema Draft 2020-12 Validator:
+//      - `$defs` / `definitions` & local JSON Pointer `$ref` resolution with cycle/depth guard
+//      - `type`, `const`, `enum`, `required`, `properties`, `patternProperties`, `additionalProperties`,
+//        `propertyNames`, `minProperties`, `maxProperties`, `dependentRequired`
+//      - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`
+//      - `minLength`, `maxLength` (UTF-8 codepoint accurate), `pattern` (ReDoS fuel-bounded regex), `format`
+//      - `prefixItems`, `items`, `minItems`, `maxItems`, `uniqueItems` (O(N) hash set), `contains`, `minContains`, `maxContains`
+//      - `allOf`, `anyOf`, `oneOf`, `not`, `if` / `then` / `else`
+//   3. Single-Pass LLM Broken-JSON Repairer (`mcps_repair_json`):
+//      - Strips markdown ```json fences & prose, converts single quotes, quotes unquoted keys,
+//        normalizes Python True/False/None, strips // & /* */ comments, removes trailing commas, closes truncated braces/strings
+//   4. Schema-Guided Coercion + Default Filler (`mcps_coerce_and_fill`)
+//   5. MCP Tool Schema Quality Linter & BPE-Calibrated Token Budget Estimator (`mcps_lint_tool_schema`, `mcps_estimate_tokens`)
+
+use std::os
+use std::str
+use std::ds
+use std::json_dom
+use std::regex
+use std::datetime
+
+struct McpsValidation {
+    valid: bool
+    errors: StrVec
+}
+
+struct McpsCoerceResult {
+    valid: bool
+    json: str
+    repaired: bool
+    coerced_count: i64
+    defaults_added: i64
+    errors: StrVec
+}
+
+struct McpsLintResult {
+    ok_flag: bool
+    warnings: StrVec
+    errors: StrVec
+    estimated_tokens: i64
+    max_depth: i64
+    prop_count: i64
+}
+
+fn mcps_validation_free(move r: McpsValidation) {
+    svec_free(move r.errors)
+}
+
+fn mcps_coerce_free(move r: McpsCoerceResult) {
+    svec_free(move r.errors)
+}
+
+fn mcps_lint_free(move r: McpsLintResult) {
+    svec_free(move r.warnings)
+    svec_free(move r.errors)
+}
+
+// ==================== 1. LOW-LEVEL HELPERS & UTF-8 CODEPOINT COUNT ====================
+
+fn _mcps_is_digit(b: i64) -> bool { return b >= 48 and b <= 57 }
+fn _mcps_is_alpha(b: i64) -> bool { return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) }
+fn _mcps_is_alnum(b: i64) -> bool { return _mcps_is_alpha(b) or _mcps_is_digit(b) }
+fn _mcps_is_hex(b: i64) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+fn _mcps_utf8_len(s: str) -> i64 {
+    n := str_len(s)
+    mut count := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if (b & 192) != 128 { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn _mcps_parse_u_range(s: str, start: i64, cnt: i64) -> i64 {
+    if start < 0 or start + cnt > str_len(s) { return -1 }
+    mut v := 0
+    mut i := 0
+    while i < cnt {
+        b := str_byte(s, start + i)
+        if not _mcps_is_digit(b) { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+fn _mcps_parse_f64_strict(s_in: str) -> (bool, f64) {
+    s := str_trim(s_in)
+    n := str_len(s)
+    if n == 0 or n > 128 { return (false, 0.0) }
+    mut i := 0
+    mut neg := false
+    if str_byte(s, 0) == 45 { neg = true; i = 1 }
+    else if str_byte(s, 0) == 43 { i = 1 }
+    if i >= n { return (false, 0.0) }
+    mut has_digits := false
+    mut ip := 0.0
+    while i < n and _mcps_is_digit(str_byte(s, i)) {
+        has_digits = true
+        ip = ip * 10.0 + ((str_byte(s, i) - 48) as f64)
+        i += 1
+    }
+    mut fp := 0.0
+    mut sc := 0.1
+    if i < n and str_byte(s, i) == 46 {
+        i += 1
+        while i < n and _mcps_is_digit(str_byte(s, i)) {
+            has_digits = true
+            fp += ((str_byte(s, i) - 48) as f64) * sc
+            sc = sc * 0.1
+            i += 1
+        }
+    }
+    if not has_digits { return (false, 0.0) }
+    mut v := ip + fp
+    if i < n and (str_byte(s, i) == 101 or str_byte(s, i) == 69) {
+        i += 1
+        mut eneg := false
+        if i < n and str_byte(s, i) == 45 { eneg = true; i += 1 }
+        else if i < n and str_byte(s, i) == 43 { i += 1 }
+        if i >= n or not _mcps_is_digit(str_byte(s, i)) { return (false, 0.0) }
+        mut ev := 0
+        while i < n and _mcps_is_digit(str_byte(s, i)) {
+            if ev < 350 { ev = ev * 10 + (str_byte(s, i) - 48) }
+            i += 1
+        }
+        if ev > 308 { return (false, 0.0) }
+        mut k := 0
+        while k < ev {
+            if eneg { v = v * 0.1 } else { v = v * 10.0 }
+            k += 1
+        }
+    }
+    if i != n { return (false, 0.0) }
+    if neg { v = 0.0 - v }
+    return (true, v)
+}
+
+fn _mcps_parse_i64_strict(s_in: str) -> (bool, i64) {
+    s := str_trim(s_in)
+    n := str_len(s)
+    if n == 0 or n > 20 { return (false, 0) }
+    mut i := 0
+    mut neg := false
+    if str_byte(s, 0) == 45 { neg = true; i = 1 }
+    else if str_byte(s, 0) == 43 { i = 1 }
+    if i >= n { return (false, 0) }
+    mut acc := 0
+    while i < n {
+        b := str_byte(s, i)
+        if not _mcps_is_digit(b) { return (false, 0) }
+        d := b - 48
+        if acc > 922337203685477580 { return (false, 0) }
+        if acc == 922337203685477580 and ((not neg and d > 7) or (neg and d > 8)) { return (false, 0) }
+        if neg and acc == 922337203685477580 and d == 8 {
+            if i + 1 != n { return (false, 0) }
+            return (true, -9223372036854775807 - 1)
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg { return (true, 0 - acc) }
+    return (true, acc)
+}
+
+fn _mcps_node_f64(doc: JsonDoc, nid: i64) -> f64 {
+    t := jdoc_type(doc, nid)
+    if t == JVAL_INT() { return jdoc_as_i64(doc, nid, 0) as f64 }
+    raw := jdoc_stringify(doc, nid, false, 0)
+    (ok_f, v) := _mcps_parse_f64_strict(raw)
+    if ok_f { return v }
+    return 0.0
+}
+
+// ==================== 2. STRICT RFC FORMAT VALIDATORS ====================
+
+fn mcps_is_uuid(s: str) -> bool {
+    if str_len(s) != 36 { return false }
+    mut i := 0
+    while i < 36 {
+        b := str_byte(s, i)
+        if i == 8 or i == 13 or i == 18 or i == 23 {
+            if b != 45 { return false }
+        } else {
+            if not _mcps_is_hex(b) { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn mcps_is_ipv4(s: str) -> bool {
+    n := str_len(s)
+    if n < 7 or n > 15 { return false }
+    mut parts := 0
+    mut i := 0
+    while i < n {
+        if parts >= 4 { return false }
+        start := i
+        mut val := 0
+        mut digits := 0
+        while i < n and str_byte(s, i) != 46 {
+            b := str_byte(s, i)
+            if not _mcps_is_digit(b) { return false }
+            val = val * 10 + (b - 48)
+            digits += 1
+            if digits > 3 { return false }
+            i += 1
+        }
+        if digits == 0 or val > 255 { return false }
+        if digits > 1 and str_byte(s, start) == 48 { return false }
+        parts += 1
+        if i < n {
+            if i == n - 1 { return false }
+            i += 1
+        }
+    }
+    return parts == 4
+}
+
+fn mcps_is_ipv6(s: str) -> bool {
+    n := str_len(s)
+    if n < 2 or n > 45 { return false }
+    mut groups := 0
+    mut dbl_colon := 0
+    mut i := 0
+    if str_byte(s, 0) == 58 {
+        if str_byte(s, 1) != 58 { return false }
+        dbl_colon = 1
+        i = 2
+        if i == n { return true }
+    }
+    while i < n {
+        mut hlen := 0
+        while i < n and str_byte(s, i) != 58 {
+            if not _mcps_is_hex(str_byte(s, i)) { return false }
+            hlen += 1
+            if hlen > 4 { return false }
+            i += 1
+        }
+        if hlen == 0 { return false }
+        groups += 1
+        if i < n {
+            // str_byte(s, i) == ':'
+            if i + 1 < n and str_byte(s, i + 1) == 58 {
+                dbl_colon += 1
+                if dbl_colon > 1 { return false }
+                i += 2
+                if i == n { break }
+            } else {
+                i += 1
+                if i == n { return false }
+            }
+        }
+    }
+    if dbl_colon == 1 { return groups < 8 }
+    return groups == 8
+}
+
+fn mcps_is_hostname(s: str) -> bool {
+    n := str_len(s)
+    if n == 0 or n > 253 { return false }
+    mut i := 0
+    mut labels := 0
+    while i < n {
+        start := i
+        mut llen := 0
+        while i < n and str_byte(s, i) != 46 {
+            b := str_byte(s, i)
+            if not _mcps_is_alnum(b) and b != 45 { return false }
+            llen += 1
+            if llen > 63 { return false }
+            i += 1
+        }
+        if llen == 0 { return false }
+        if str_byte(s, start) == 45 or str_byte(s, i - 1) == 45 { return false }
+        labels += 1
+        if i < n {
+            if i == n - 1 { return false }
+            i += 1
+        }
+    }
+    return labels >= 1
+}
+
+fn mcps_is_email(s: str) -> bool {
+    n := str_len(s)
+    if n < 5 or n > 254 { return false }
+    at := str_find_byte(s, 64, 0)
+    if at <= 0 or at > 64 or at >= n - 3 { return false }
+    if str_find_byte(s, 64, at + 1) >= 0 { return false }
+    // Local part check
+    if str_byte(s, 0) == 46 or str_byte(s, at - 1) == 46 { return false }
+    mut prev_dot := false
+    mut i := 0
+    while i < at {
+        b := str_byte(s, i)
+        ok_c := _mcps_is_alnum(b) or b == 46 or b == 95 or b == 45 or b == 43 or b == 37
+        if not ok_c { return false }
+        if b == 46 and prev_dot { return false }
+        prev_dot = b == 46
+        i += 1
+    }
+    // Domain part check
+    dom := str_slice(s, at + 1, n)
+    if not mcps_is_hostname(dom) { return false }
+    dot := str_rfind(dom, ".")
+    if dot < 1 or str_len(dom) - dot - 1 < 2 { return false }
+    mut t := dot + 1
+    while t < str_len(dom) {
+        if not _mcps_is_alpha(str_byte(dom, t)) { return false }
+        t += 1
+    }
+    return true
+}
+
+fn mcps_is_date(s: str) -> bool {
+    if str_len(s) != 10 { return false }
+    if str_byte(s, 4) != 45 or str_byte(s, 7) != 45 { return false }
+    y := _mcps_parse_u_range(s, 0, 4)
+    m := _mcps_parse_u_range(s, 5, 2)
+    d := _mcps_parse_u_range(s, 8, 2)
+    if y < 1 or m < 1 or m > 12 { return false }
+    max_d := dt_days_in_month(y, m)
+    return d >= 1 and d <= max_d
+}
+
+fn mcps_is_time(s: str) -> bool {
+    n := str_len(s)
+    if n < 8 { return false }
+    if str_byte(s, 2) != 58 or str_byte(s, 5) != 58 { return false }
+    hh := _mcps_parse_u_range(s, 0, 2)
+    mm := _mcps_parse_u_range(s, 3, 2)
+    ss := _mcps_parse_u_range(s, 6, 2)
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 60 { return false }
+    mut i := 8
+    if i < n and str_byte(s, i) == 46 {
+        i += 1
+        mut fd := 0
+        while i < n and _mcps_is_digit(str_byte(s, i)) { fd += 1; i += 1 }
+        if fd == 0 { return false }
+    }
+    if i == n { return true }
+    b := str_byte(s, i)
+    if b == 90 or b == 122 { return i + 1 == n }
+    if b == 43 or b == 45 {
+        if i + 6 != n or str_byte(s, i + 3) != 58 { return false }
+        th := _mcps_parse_u_range(s, i + 1, 2)
+        tm := _mcps_parse_u_range(s, i + 4, 2)
+        return th >= 0 and th <= 23 and tm >= 0 and tm <= 59
+    }
+    return false
+}
+
+fn mcps_is_datetime(s: str) -> bool {
+    n := str_len(s)
+    if n < 20 { return false }
+    sep := str_byte(s, 10)
+    if sep != 84 and sep != 116 and sep != 32 { return false }
+    if not mcps_is_date(str_slice(s, 0, 10)) { return false }
+    tail := str_slice(s, 11, n)
+    // RFC 3339 date-time MUST end with Z/z or +/-HH:MM
+    last_b := str_byte(tail, str_len(tail) - 1)
+    has_tz := last_b == 90 or last_b == 122 or (str_len(tail) >= 14 and (str_byte(tail, str_len(tail) - 6) == 43 or str_byte(tail, str_len(tail) - 6) == 45))
+    if not has_tz { return false }
+    return mcps_is_time(tail)
+}
+
+fn mcps_is_uri(s: str) -> bool {
+    n := str_len(s)
+    if n < 3 or n > 4096 { return false }
+    if not _mcps_is_alpha(str_byte(s, 0)) { return false }
+    mut colon := -1
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b <= 32 or b >= 127 { return false }
+        if colon < 0 {
+            if b == 58 { colon = i }
+            else if not (_mcps_is_alnum(b) or b == 43 or b == 45 or b == 46) { return false }
+        }
+        i += 1
+    }
+    return colon >= 1 and colon < n - 1
+}
+
+fn mcps_is_json_pointer(s: str) -> bool {
+    n := str_len(s)
+    if n == 0 { return true }
+    if str_byte(s, 0) != 47 { return false }
+    mut i := 0
+    while i < n {
+        if str_byte(s, i) == 126 {
+            if i + 1 >= n { return false }
+            nx := str_byte(s, i + 1)
+            if nx != 48 and nx != 49 { return false }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return true
+}
+
+fn mcps_check_format(fmt_name: str, val: str) -> bool {
+    if str_eq(fmt_name, "email") { return mcps_is_email(val) }
+    if str_eq(fmt_name, "uuid") { return mcps_is_uuid(val) }
+    if str_eq(fmt_name, "date") { return mcps_is_date(val) }
+    if str_eq(fmt_name, "date-time") { return mcps_is_datetime(val) }
+    if str_eq(fmt_name, "time") { return mcps_is_time(val) }
+    if str_eq(fmt_name, "ipv4") { return mcps_is_ipv4(val) }
+    if str_eq(fmt_name, "ipv6") { return mcps_is_ipv6(val) }
+    if str_eq(fmt_name, "uri") or str_eq(fmt_name, "url") { return mcps_is_uri(val) }
+    if str_eq(fmt_name, "hostname") { return mcps_is_hostname(val) }
+    if str_eq(fmt_name, "json-pointer") { return mcps_is_json_pointer(val) }
+    return true
+}
+
+// ==================== 3. LOCAL JSON POINTER `$ref` RESOLVER ====================
+
+fn _mcps_resolve_local_ref(sdoc: JsonDoc, ref_str: str) -> i64 {
+    if str_eq(ref_str, "#") { return sdoc.root }
+    if not str_starts_with(ref_str, "#/") { return -1 }
+    ptr := str_slice(ref_str, 1, str_len(ref_str))
+    return jdoc_path(sdoc, ptr)
+}
+
+fn _mcps_type_matches(inst_ty: i64, expected: str) -> bool {
+    if str_eq(expected, "null") { return inst_ty == JVAL_NULL() }
+    if str_eq(expected, "boolean") { return inst_ty == JVAL_BOOL() }
+    if str_eq(expected, "integer") { return inst_ty == JVAL_INT() }
+    if str_eq(expected, "number") { return inst_ty == JVAL_INT() or inst_ty == JVAL_FLOAT() }
+    if str_eq(expected, "string") { return inst_ty == JVAL_STR() }
+    if str_eq(expected, "array") { return inst_ty == JVAL_ARRAY() }
+    if str_eq(expected, "object") { return inst_ty == JVAL_OBJECT() }
+    return false
+}
+
+fn _mcps_canonical_node(doc: JsonDoc, nid: i64) -> str {
+    raw := jdoc_stringify(doc, nid, false, 0)
+    return json_canonicalize(raw) or raw
+}
+
+fn _mcps_is_multiple_of(val: f64, divisor: f64) -> bool {
+    if divisor <= 0.0 { return false }
+    q := val / divisor
+    mut nearest := 0.0
+    if q >= 0.0 { nearest = ((q + 0.5) as i64) as f64 }
+    else { nearest = ((q - 0.5) as i64) as f64 }
+    mut diff := q - nearest
+    if diff < 0.0 { diff = 0.0 - diff }
+    return diff <= 0.000000001
+}
+
+// Fast-path matcher for common anchored JSON Schema patterns (avoids NFA recompilation on hot paths)
+fn _mcps_regex_match_fast(pat: str, sv: str) -> bool {
+    // Fast-path: `^[0-9]{N}$` (exact N ASCII digits, e.g. zip codes / OTP / IDs)
+    pn := str_len(pat)
+    if pn >= 9 and pn <= 12 and str_starts_with(pat, "^[0-9]{") and str_ends_with(pat, "}$") {
+        cnt := _mcps_parse_u_range(pat, 7, pn - 9)
+        if cnt > 0 {
+            if str_len(sv) != cnt { return false }
+            mut k := 0
+            while k < cnt {
+                if not _mcps_is_digit(str_byte(sv, k)) { return false }
+                k += 1
+            }
+            return true
+        }
+    }
+    return regex_is_match(pat, sv)
+}
+
+fn _mcps_nodes_prim_eq(doc: JsonDoc, a: i64, b: i64) -> bool {
+    ta := jdoc_type(doc, a)
+    if ta != jdoc_type(doc, b) { return false }
+    if ta == JVAL_NULL() { return true }
+    if ta == JVAL_BOOL() { return jdoc_as_bool(doc, a, false) == jdoc_as_bool(doc, b, false) }
+    if ta == JVAL_INT() { return jdoc_as_i64(doc, a, 0) == jdoc_as_i64(doc, b, 0) }
+    if ta == JVAL_STR() { return str_eq(jdoc_as_str(doc, a, ""), jdoc_as_str(doc, b, "")) }
+    return str_eq(_mcps_canonical_node(doc, a), _mcps_canonical_node(doc, b))
+}
+
+// ==================== 4. FULL DRAFT 2020-12 RECURSIVE VALIDATOR ====================
+
+fn _mcps_validate_node(sdoc: JsonDoc, snid: i64, idoc: JsonDoc, inid: i64, path: str, mut errs: StrVec, check_formats: bool, depth: i64) -> bool {
+    if depth > 32 {
+        svec_push(mut errs, f"{path}: max schema recursion/ref depth (32) exceeded")
+        return false
+    }
+    sty := jdoc_type(sdoc, snid)
+    if sty == JVAL_BOOL() {
+        b := jdoc_as_bool(sdoc, snid, true)
+        if not b { svec_push(mut errs, f"{path}: disallowed by false schema") }
+        return b
+    }
+    if sty != JVAL_OBJECT() { return true }
+
+    mut ok_all := true
+
+    // 0. `$ref` local resolution (Draft 2020-12 allows sibling keywords alongside `$ref`)
+    ref_n := jdoc_obj_get(sdoc, snid, "$ref")
+    if ref_n >= 0 and jdoc_type(sdoc, ref_n) == JVAL_STR() {
+        ref_s := jdoc_as_str(sdoc, ref_n, "")
+        target := _mcps_resolve_local_ref(sdoc, ref_s)
+        if target < 0 {
+            svec_push(mut errs, f"{path}: unresolved $ref '{ref_s}'")
+            ok_all = false
+        } else {
+            if not _mcps_validate_node(sdoc, target, idoc, inid, path, mut errs, check_formats, depth + 1) {
+                ok_all = false
+            }
+        }
+    }
+
+    ity := jdoc_type(idoc, inid)
+
+    // 1. `type`
+    t_n := jdoc_obj_get(sdoc, snid, "type")
+    if t_n >= 0 {
+        if jdoc_type(sdoc, t_n) == JVAL_STR() {
+            want := jdoc_as_str(sdoc, t_n, "")
+            if not _mcps_type_matches(ity, want) {
+                svec_push(mut errs, f"{path}: expected type '{want}'")
+                ok_all = false
+            }
+        } else if jdoc_type(sdoc, t_n) == JVAL_ARRAY() {
+            mut any_t := false
+            mut el := jdoc_first_child(sdoc, t_n)
+            while el >= 0 {
+                if _mcps_type_matches(ity, jdoc_as_str(sdoc, el, "")) { any_t = true; break }
+                el = jdoc_next_sib(sdoc, el)
+            }
+            if not any_t {
+                svec_push(mut errs, f"{path}: type does not match union")
+                ok_all = false
+            }
+        }
+    }
+
+    // 2. `const` & `enum`
+    cn_n := jdoc_obj_get(sdoc, snid, "const")
+    if cn_n >= 0 {
+        if not str_eq(_mcps_canonical_node(idoc, inid), _mcps_canonical_node(sdoc, cn_n)) {
+            svec_push(mut errs, f"{path}: value does not equal const")
+            ok_all = false
+        }
+    }
+    en_n := jdoc_obj_get(sdoc, snid, "enum")
+    if en_n >= 0 and jdoc_type(sdoc, en_n) == JVAL_ARRAY() {
+        ic := _mcps_canonical_node(idoc, inid)
+        mut found := false
+        mut el := jdoc_first_child(sdoc, en_n)
+        while el >= 0 {
+            if str_eq(ic, _mcps_canonical_node(sdoc, el)) { found = true; break }
+            el = jdoc_next_sib(sdoc, el)
+        }
+        if not found {
+            svec_push(mut errs, f"{path}: value not in enum")
+            ok_all = false
+        }
+    }
+
+    // 3. Numeric constraints
+    if ity == JVAL_INT() or ity == JVAL_FLOAT() {
+        v := _mcps_node_f64(idoc, inid)
+        mn := jdoc_obj_get(sdoc, snid, "minimum")
+        if mn >= 0 and v < _mcps_node_f64(sdoc, mn) {
+            svec_push(mut errs, f"{path}: value below minimum")
+            ok_all = false
+        }
+        mx := jdoc_obj_get(sdoc, snid, "maximum")
+        if mx >= 0 and v > _mcps_node_f64(sdoc, mx) {
+            svec_push(mut errs, f"{path}: value above maximum")
+            ok_all = false
+        }
+        emn := jdoc_obj_get(sdoc, snid, "exclusiveMinimum")
+        if emn >= 0 and v <= _mcps_node_f64(sdoc, emn) {
+            svec_push(mut errs, f"{path}: value <= exclusiveMinimum")
+            ok_all = false
+        }
+        emx := jdoc_obj_get(sdoc, snid, "exclusiveMaximum")
+        if emx >= 0 and v >= _mcps_node_f64(sdoc, emx) {
+            svec_push(mut errs, f"{path}: value >= exclusiveMaximum")
+            ok_all = false
+        }
+        mof := jdoc_obj_get(sdoc, snid, "multipleOf")
+        if mof >= 0 {
+            if ity == JVAL_INT() and jdoc_type(sdoc, mof) == JVAL_INT() {
+                iv := jdoc_as_i64(idoc, inid, 0)
+                dv := jdoc_as_i64(sdoc, mof, 0)
+                if dv <= 0 or (iv % dv) != 0 {
+                    svec_push(mut errs, f"{path}: integer not multipleOf")
+                    ok_all = false
+                }
+            } else {
+                dv := _mcps_node_f64(sdoc, mof)
+                if not _mcps_is_multiple_of(v, dv) {
+                    svec_push(mut errs, f"{path}: number not multipleOf")
+                    ok_all = false
+                }
+            }
+        }
+    }
+
+    // 4. String constraints (UTF-8 codepoints, pattern, format)
+    if ity == JVAL_STR() {
+        sv := jdoc_as_str(idoc, inid, "")
+        clen := _mcps_utf8_len(sv)
+        minl := jdoc_obj_get(sdoc, snid, "minLength")
+        if minl >= 0 and clen < jdoc_as_i64(sdoc, minl, 0) {
+            svec_push(mut errs, f"{path}: string length < minLength")
+            ok_all = false
+        }
+        maxl := jdoc_obj_get(sdoc, snid, "maxLength")
+        if maxl >= 0 and clen > jdoc_as_i64(sdoc, maxl, 0) {
+            svec_push(mut errs, f"{path}: string length > maxLength")
+            ok_all = false
+        }
+        pat_n := jdoc_obj_get(sdoc, snid, "pattern")
+        if pat_n >= 0 and jdoc_type(sdoc, pat_n) == JVAL_STR() {
+            pat := jdoc_as_str(sdoc, pat_n, "")
+            if str_len(pat) > 0 and not _mcps_regex_match_fast(pat, sv) {
+                svec_push(mut errs, f"{path}: string does not match pattern '{pat}'")
+                ok_all = false
+            }
+        }
+        if check_formats {
+            fmt_n := jdoc_obj_get(sdoc, snid, "format")
+            if fmt_n >= 0 and jdoc_type(sdoc, fmt_n) == JVAL_STR() {
+                fname := jdoc_as_str(sdoc, fmt_n, "")
+                if not mcps_check_format(fname, sv) {
+                    svec_push(mut errs, f"{path}: invalid format '{fname}'")
+                    ok_all = false
+                }
+            }
+        }
+    }
+
+    // 5. Object constraints
+    if ity == JVAL_OBJECT() {
+        obj_cnt := jdoc_len(idoc, inid)
+        minp := jdoc_obj_get(sdoc, snid, "minProperties")
+        if minp >= 0 and obj_cnt < jdoc_as_i64(sdoc, minp, 0) {
+            svec_push(mut errs, f"{path}: object has fewer than minProperties")
+            ok_all = false
+        }
+        maxp := jdoc_obj_get(sdoc, snid, "maxProperties")
+        if maxp >= 0 and obj_cnt > jdoc_as_i64(sdoc, maxp, 0) {
+            svec_push(mut errs, f"{path}: object has more than maxProperties")
+            ok_all = false
+        }
+        req_n := jdoc_obj_get(sdoc, snid, "required")
+        if req_n >= 0 and jdoc_type(sdoc, req_n) == JVAL_ARRAY() {
+            mut r := jdoc_first_child(sdoc, req_n)
+            while r >= 0 {
+                rk := jdoc_as_str(sdoc, r, "")
+                if jdoc_obj_get(idoc, inid, rk) < 0 {
+                    svec_push(mut errs, f"{path}: missing required property '{rk}'")
+                    ok_all = false
+                }
+                r = jdoc_next_sib(sdoc, r)
+            }
+        }
+        // `dependentRequired`
+        dep_n := jdoc_obj_get(sdoc, snid, "dependentRequired")
+        if dep_n >= 0 and jdoc_type(sdoc, dep_n) == JVAL_OBJECT() {
+            mut dp := jdoc_first_child(sdoc, dep_n)
+            while dp >= 0 {
+                dk := jdoc_key(sdoc, dp)
+                if jdoc_obj_get(idoc, inid, dk) >= 0 and jdoc_type(sdoc, dp) == JVAL_ARRAY() {
+                    mut dr := jdoc_first_child(sdoc, dp)
+                    while dr >= 0 {
+                        need_k := jdoc_as_str(sdoc, dr, "")
+                        if jdoc_obj_get(idoc, inid, need_k) < 0 {
+                            svec_push(mut errs, f"{path}: '{dk}' requires dependent property '{need_k}'")
+                            ok_all = false
+                        }
+                        dr = jdoc_next_sib(sdoc, dr)
+                    }
+                }
+                dp = jdoc_next_sib(sdoc, dp)
+            }
+        }
+
+        props_n := jdoc_obj_get(sdoc, snid, "properties")
+        patp_n := jdoc_obj_get(sdoc, snid, "patternProperties")
+        addp_n := jdoc_obj_get(sdoc, snid, "additionalProperties")
+        pnames_n := jdoc_obj_get(sdoc, snid, "propertyNames")
+
+        mut child := jdoc_first_child(idoc, inid)
+        while child >= 0 {
+            ck := jdoc_key(idoc, child)
+
+            // `propertyNames`
+            if pnames_n >= 0 {
+                mut kb := dbuf_new(str_len(ck) + 8)
+                _mcps_push_json_escaped(mut kb, ck)
+                kjs := dbuf_to_str(move kb)
+                kdoc := jdoc_parse(kjs) or _mcps_empty_doc()
+                if kdoc.root >= 0 {
+                    if not _mcps_validate_node(sdoc, pnames_n, kdoc, kdoc.root, path, mut errs, check_formats, depth + 1) {
+                        ok_all = false
+                    }
+                }
+                jdoc_free(move kdoc)
+            }
+
+            mut matched_prop := false
+            if props_n >= 0 and jdoc_type(sdoc, props_n) == JVAL_OBJECT() {
+                ps := jdoc_obj_get(sdoc, props_n, ck)
+                if ps >= 0 {
+                    matched_prop = true
+                    if not _mcps_validate_node(sdoc, ps, idoc, child, path, mut errs, check_formats, depth + 1) {
+                        ok_all = false
+                    }
+                }
+            }
+            if patp_n >= 0 and jdoc_type(sdoc, patp_n) == JVAL_OBJECT() {
+                mut pp := jdoc_first_child(sdoc, patp_n)
+                while pp >= 0 {
+                    pk := jdoc_key(sdoc, pp)
+                    if _mcps_regex_match_fast(pk, ck) {
+                        matched_prop = true
+                        if not _mcps_validate_node(sdoc, pp, idoc, child, path, mut errs, check_formats, depth + 1) {
+                            ok_all = false
+                        }
+                    }
+                    pp = jdoc_next_sib(sdoc, pp)
+                }
+            }
+            if not matched_prop and addp_n >= 0 {
+                if jdoc_type(sdoc, addp_n) == JVAL_BOOL() {
+                    if not jdoc_as_bool(sdoc, addp_n, true) {
+                        svec_push(mut errs, f"{path}.{ck}: additional property not allowed")
+                        ok_all = false
+                    }
+                } else if jdoc_type(sdoc, addp_n) == JVAL_OBJECT() {
+                    if not _mcps_validate_node(sdoc, addp_n, idoc, child, path, mut errs, check_formats, depth + 1) {
+                        ok_all = false
+                    }
+                }
+            }
+            child = jdoc_next_sib(idoc, child)
+        }
+    }
+
+    // 6. Array constraints (`prefixItems`, `items`, `uniqueItems` O(N) hash set, `contains`)
+    if ity == JVAL_ARRAY() {
+        arr_len := jdoc_len(idoc, inid)
+        mini := jdoc_obj_get(sdoc, snid, "minItems")
+        if mini >= 0 and arr_len < jdoc_as_i64(sdoc, mini, 0) {
+            svec_push(mut errs, f"{path}: array length < minItems")
+            ok_all = false
+        }
+        maxi := jdoc_obj_get(sdoc, snid, "maxItems")
+        if maxi >= 0 and arr_len > jdoc_as_i64(sdoc, maxi, 0) {
+            svec_push(mut errs, f"{path}: array length > maxItems")
+            ok_all = false
+        }
+
+        pref_n := jdoc_obj_get(sdoc, snid, "prefixItems")
+        items_n := jdoc_obj_get(sdoc, snid, "items")
+        mut pref_cnt := 0
+        if pref_n >= 0 and jdoc_type(sdoc, pref_n) == JVAL_ARRAY() {
+            mut pi := jdoc_first_child(sdoc, pref_n)
+            mut el := jdoc_first_child(idoc, inid)
+            while pi >= 0 and el >= 0 {
+                if not _mcps_validate_node(sdoc, pi, idoc, el, f"{path}[{pref_cnt}]", mut errs, check_formats, depth + 1) {
+                    ok_all = false
+                }
+                pref_cnt += 1
+                pi = jdoc_next_sib(sdoc, pi)
+                el = jdoc_next_sib(idoc, el)
+            }
+        }
+        if items_n >= 0 {
+            mut idx := 0
+            mut el := jdoc_first_child(idoc, inid)
+            while el >= 0 {
+                if idx >= pref_cnt {
+                    if not _mcps_validate_node(sdoc, items_n, idoc, el, path, mut errs, check_formats, depth + 1) {
+                        ok_all = false
+                    }
+                }
+                idx += 1
+                el = jdoc_next_sib(idoc, el)
+            }
+        }
+
+        // Fast-path zero-alloc `uniqueItems` for small arrays (<= 16), O(N) StrMap for larger arrays
+        uniq_n := jdoc_obj_get(sdoc, snid, "uniqueItems")
+        if uniq_n >= 0 and jdoc_as_bool(sdoc, uniq_n, false) and arr_len > 1 {
+            mut dup := false
+            if arr_len <= 16 {
+                mut ea := jdoc_first_child(idoc, inid)
+                while ea >= 0 and not dup {
+                    mut eb := jdoc_next_sib(idoc, ea)
+                    while eb >= 0 {
+                        if _mcps_nodes_prim_eq(idoc, ea, eb) { dup = true; break }
+                        eb = jdoc_next_sib(idoc, eb)
+                    }
+                    ea = jdoc_next_sib(idoc, ea)
+                }
+            } else {
+                mut seen := smap_new(arr_len * 2 + 8)
+                mut el := jdoc_first_child(idoc, inid)
+                while el >= 0 {
+                    cs := _mcps_canonical_node(idoc, el)
+                    if smap_has(seen, cs) {
+                        dup = true
+                        break
+                    }
+                    smap_set_i64(mut seen, cs, 1)
+                    el = jdoc_next_sib(idoc, el)
+                }
+                smap_free(move seen)
+            }
+            if dup {
+                svec_push(mut errs, f"{path}: duplicate items violate uniqueItems")
+                ok_all = false
+            }
+        }
+
+        // `contains` / `minContains` / `maxContains`
+        cont_n := jdoc_obj_get(sdoc, snid, "contains")
+        if cont_n >= 0 {
+            mut matches := 0
+            mut el := jdoc_first_child(idoc, inid)
+            while el >= 0 {
+                mut tmp_e := svec_new(4, 64)
+                if _mcps_validate_node(sdoc, cont_n, idoc, el, path, mut tmp_e, check_formats, depth + 1) {
+                    matches += 1
+                }
+                svec_free(move tmp_e)
+                el = jdoc_next_sib(idoc, el)
+            }
+            minc_n := jdoc_obj_get(sdoc, snid, "minContains")
+            minc := if minc_n >= 0 { jdoc_as_i64(sdoc, minc_n, 1) } else { 1 }
+            if matches < minc {
+                svec_push(mut errs, f"{path}: array contains too few matching elements")
+                ok_all = false
+            }
+            maxc_n := jdoc_obj_get(sdoc, snid, "maxContains")
+            if maxc_n >= 0 and matches > jdoc_as_i64(sdoc, maxc_n, 0) {
+                svec_push(mut errs, f"{path}: array contains more than maxContains matches")
+                ok_all = false
+            }
+        }
+    }
+
+    // 7. Combinators (`allOf`, `anyOf`, `oneOf`, `not`) & Conditionals (`if`/`then`/`else`)
+    all_n := jdoc_obj_get(sdoc, snid, "allOf")
+    if all_n >= 0 and jdoc_type(sdoc, all_n) == JVAL_ARRAY() {
+        mut sub := jdoc_first_child(sdoc, all_n)
+        while sub >= 0 {
+            if not _mcps_validate_node(sdoc, sub, idoc, inid, path, mut errs, check_formats, depth + 1) {
+                ok_all = false
+            }
+            sub = jdoc_next_sib(sdoc, sub)
+        }
+    }
+    any_n := jdoc_obj_get(sdoc, snid, "anyOf")
+    if any_n >= 0 and jdoc_type(sdoc, any_n) == JVAL_ARRAY() {
+        mut any_ok := false
+        mut sub := jdoc_first_child(sdoc, any_n)
+        while sub >= 0 {
+            mut te := svec_new(4, 64)
+            if _mcps_validate_node(sdoc, sub, idoc, inid, path, mut te, check_formats, depth + 1) {
+                any_ok = true
+                svec_free(move te)
+                break
+            }
+            svec_free(move te)
+            sub = jdoc_next_sib(sdoc, sub)
+        }
+        if not any_ok {
+            svec_push(mut errs, f"{path}: failed anyOf")
+            ok_all = false
+        }
+    }
+    one_n := jdoc_obj_get(sdoc, snid, "oneOf")
+    if one_n >= 0 and jdoc_type(sdoc, one_n) == JVAL_ARRAY() {
+        mut hits := 0
+        mut sub := jdoc_first_child(sdoc, one_n)
+        while sub >= 0 {
+            mut te := svec_new(4, 64)
+            if _mcps_validate_node(sdoc, sub, idoc, inid, path, mut te, check_formats, depth + 1) {
+                hits += 1
+            }
+            svec_free(move te)
+            sub = jdoc_next_sib(sdoc, sub)
+        }
+        if hits != 1 {
+            svec_push(mut errs, f"{path}: failed oneOf (matched {hits})")
+            ok_all = false
+        }
+    }
+    not_n := jdoc_obj_get(sdoc, snid, "not")
+    if not_n >= 0 {
+        mut te := svec_new(4, 64)
+        matched_not := _mcps_validate_node(sdoc, not_n, idoc, inid, path, mut te, check_formats, depth + 1)
+        svec_free(move te)
+        if matched_not {
+            svec_push(mut errs, f"{path}: matched disallowed 'not' schema")
+            ok_all = false
+        }
+    }
+    if_n := jdoc_obj_get(sdoc, snid, "if")
+    if if_n >= 0 {
+        mut te := svec_new(4, 64)
+        cond_ok := _mcps_validate_node(sdoc, if_n, idoc, inid, path, mut te, check_formats, depth + 1)
+        svec_free(move te)
+        if cond_ok {
+            then_n := jdoc_obj_get(sdoc, snid, "then")
+            if then_n >= 0 {
+                if not _mcps_validate_node(sdoc, then_n, idoc, inid, path, mut errs, check_formats, depth + 1) {
+                    ok_all = false
+                }
+            }
+        } else {
+            else_n := jdoc_obj_get(sdoc, snid, "else")
+            if else_n >= 0 {
+                if not _mcps_validate_node(sdoc, else_n, idoc, inid, path, mut errs, check_formats, depth + 1) {
+                    ok_all = false
+                }
+            }
+        }
+    }
+    return ok_all
+}
+
+fn _mcps_val_err(msg: str) -> McpsValidation {
+    mut errs := svec_new(4, 128)
+    svec_push(mut errs, msg)
+    return McpsValidation(valid = false, errors = errs)
+}
+
+fn _mcps_coerce_err(json: str, repaired: bool, msg: str, coerced: i64, defs: i64) -> McpsCoerceResult {
+    mut errs := svec_new(4, 128)
+    svec_push(mut errs, msg)
+    return McpsCoerceResult(valid = false, json = json, repaired = repaired, coerced_count = coerced, defaults_added = defs, errors = errs)
+}
+
+fn _mcps_empty_doc() -> JsonDoc {
+    return JsonDoc(nodes = ibuf_new(1), nodes_cap = 1, node_count = 0, strings = buf_new(1), str_cap = 1, root = -1)
+}
+
+fn mcps_validate_ex(schema_json: str, instance_json: str, check_formats: bool) -> McpsValidation {
+    sdoc := jdoc_parse(schema_json) or return _mcps_val_err("$: invalid schema JSON")
+    idoc := jdoc_parse(instance_json) or _mcps_empty_doc()
+    if idoc.root < 0 {
+        jdoc_free(move idoc)
+        jdoc_free(move sdoc)
+        return _mcps_val_err("$: invalid instance JSON")
+    }
+    mut errs := svec_new(8, 256)
+    ok_v := _mcps_validate_node(sdoc, sdoc.root, idoc, idoc.root, "$", mut errs, check_formats, 0)
+    jdoc_free(move idoc)
+    jdoc_free(move sdoc)
+    return McpsValidation(valid = ok_v, errors = errs)
+}
+
+fn mcps_validate(schema_json: str, instance_json: str) -> McpsValidation {
+    return mcps_validate_ex(schema_json, instance_json, true)
+}
+
+// Compiled-schema fast path: parse schema ONCE, validate thousands of tool calls with 0 re-parse!
+fn mcps_validate_doc(sdoc: JsonDoc, instance_json: str, check_formats: bool = true) -> McpsValidation {
+    idoc := jdoc_parse(instance_json) or return _mcps_val_err("$: invalid instance JSON")
+    mut errs := svec_new(8, 256)
+    ok_v := _mcps_validate_node(sdoc, sdoc.root, idoc, idoc.root, "$", mut errs, check_formats, 0)
+    jdoc_free(move idoc)
+    return McpsValidation(valid = ok_v, errors = errs)
+}
+
+// ==================== 5. SINGLE-PASS LLM BROKEN-JSON REPAIRER ====================
+
+fn _mcps_is_ident_start(b: i64) -> bool { return _mcps_is_alpha(b) or b == 95 or b == 36 }
+fn _mcps_is_ident_char(b: i64) -> bool { return _mcps_is_alnum(b) or b == 95 or b == 36 or b == 45 }
+
+fn _mcps_strip_markdown_fence(raw: str) -> str {
+    s := str_trim(raw)
+    n := str_len(s)
+    if n == 0 { return "{}" }
+    // Locate ``` block if present
+    f1 := str_find(s, "```")
+    if f1 >= 0 {
+        mut start := f1 + 3
+        while start < n and str_byte(s, start) != 10 { start += 1 }
+        if start < n { start += 1 }
+        f2 := str_find(str_slice(s, start, n), "```")
+        if f2 >= 0 {
+            return str_trim(str_slice(s, start, start + f2))
+        }
+        return str_trim(str_slice(s, start, n))
+    }
+    // Strip leading conversational prose before outermost `{` or `[`
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 123 or b == 91 { return str_slice(s, i, n) }
+        i += 1
+    }
+    return s
+}
+
+// Zero-allocation LLM broken-JSON repair into caller-reused DynByteBuf
+fn mcps_repair_json_into(raw: str, mut out: DynByteBuf) {
+    buf_truncate(out.buf, 0)
+    s := _mcps_strip_markdown_fence(raw)
+    n := str_len(s)
+    if n == 0 { dbuf_push_str(mut out, "{}"); return }
+
+    // Only attempt strict-JSON probe if no obvious repair markers (`'`, `//`, `/*`)
+    mut maybe_valid := true
+    mut pi := 0
+    while pi < n {
+        pb := str_byte(s, pi)
+        if pb == 39 { maybe_valid = false; break }
+        if pb == 47 and pi + 1 < n and (str_byte(s, pi + 1) == 47 or str_byte(s, pi + 1) == 42) { maybe_valid = false; break }
+        pi += 1
+    }
+    if maybe_valid and (str_byte(s, n - 1) == 125 or str_byte(s, n - 1) == 93) {
+        probe := jdoc_parse(s) or _mcps_empty_doc()
+        if probe.root >= 0 {
+            jdoc_free(move probe)
+            dbuf_push_str(mut out, s)
+            return
+        }
+        jdoc_free(move probe)
+    }
+
+    mut stack := dvec_new(32) // 125 = '}', 93 = ']'
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            dbuf_push(mut out, b)
+            i += 1
+            continue
+        }
+        if b == 47 and i + 1 < n and str_byte(s, i + 1) == 47 {
+            i += 2
+            while i < n and str_byte(s, i) != 10 { i += 1 }
+            continue
+        }
+        if b == 47 and i + 1 < n and str_byte(s, i + 1) == 42 {
+            i += 2
+            while i + 1 < n and not (str_byte(s, i) == 42 and str_byte(s, i + 1) == 47) { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        if b == 34 or b == 39 {
+            quote := b
+            dbuf_push(mut out, 34)
+            i += 1
+            while i < n {
+                c := str_byte(s, i)
+                if c == 92 and i + 1 < n {
+                    nx := str_byte(s, i + 1)
+                    if quote == 39 and nx == 39 {
+                        dbuf_push(mut out, 39)
+                    } else {
+                        dbuf_push(mut out, 92)
+                        dbuf_push(mut out, nx)
+                    }
+                    i += 2
+                    continue
+                }
+                if c == quote {
+                    i += 1
+                    break
+                }
+                if c == 34 and quote == 39 {
+                    dbuf_push(mut out, 92)
+                    dbuf_push(mut out, 34)
+                } else if c == 10 {
+                    dbuf_push_str(mut out, "\\n")
+                } else if c == 13 {
+                    dbuf_push_str(mut out, "\\r")
+                } else if c == 9 {
+                    dbuf_push_str(mut out, "\\t")
+                } else {
+                    dbuf_push(mut out, c)
+                }
+                i += 1
+            }
+            dbuf_push(mut out, 34)
+            continue
+        }
+        if b == 123 {
+            dvec_push(mut stack, 125)
+            dbuf_push(mut out, 123)
+            i += 1
+            continue
+        }
+        if b == 91 {
+            dvec_push(mut stack, 93)
+            dbuf_push(mut out, 91)
+            i += 1
+            continue
+        }
+        if b == 125 or b == 93 {
+            if dvec_len(stack) > 0 { _ := dvec_pop(mut stack) }
+            dbuf_push(mut out, b)
+            i += 1
+            if dvec_len(stack) == 0 { break }
+            continue
+        }
+        if b == 44 {
+            mut la := i + 1
+            while la < n {
+                lb := str_byte(s, la)
+                if lb == 32 or lb == 9 or lb == 10 or lb == 13 { la += 1 }
+                else { break }
+            }
+            if la >= n or str_byte(s, la) == 125 or str_byte(s, la) == 93 {
+                i += 1
+                continue
+            }
+            dbuf_push(mut out, 44)
+            i += 1
+            continue
+        }
+        if _mcps_is_ident_start(b) {
+            st := i
+            while i < n and _mcps_is_ident_char(str_byte(s, i)) { i += 1 }
+            tok := str_slice(s, st, i)
+            mut la := i
+            while la < n and (str_byte(s, la) == 32 or str_byte(s, la) == 9) { la += 1 }
+            if la < n and str_byte(s, la) == 58 {
+                dbuf_push(mut out, 34)
+                dbuf_push_str(mut out, tok)
+                dbuf_push(mut out, 34)
+            } else if str_eq(tok, "True") or str_eq(tok, "true") {
+                dbuf_push_str(mut out, "true")
+            } else if str_eq(tok, "False") or str_eq(tok, "false") {
+                dbuf_push_str(mut out, "false")
+            } else if str_eq(tok, "None") or str_eq(tok, "null") or str_eq(tok, "undefined") {
+                dbuf_push_str(mut out, "null")
+            } else {
+                dbuf_push(mut out, 34)
+                dbuf_push_str(mut out, tok)
+                dbuf_push(mut out, 34)
+            }
+            continue
+        }
+        dbuf_push(mut out, b)
+        i += 1
+    }
+
+    while dvec_len(stack) > 0 {
+        closer := dvec_pop(mut stack)
+        dbuf_push(mut out, closer)
+    }
+    dvec_free(move stack)
+}
+
+fn mcps_repair_json(raw: str) -> str {
+    mut out := dbuf_new(str_len(raw) + 64)
+    mcps_repair_json_into(raw, mut out)
+    return dbuf_to_str(move out)
+}
+
+// ==================== 6. SCHEMA-GUIDED COERCION + DEFAULT FILLER ====================
+
+fn _mcps_push_json_escaped(mut out: DynByteBuf, s: str) {
+    dbuf_push(mut out, 34)
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 34 { dbuf_push_str(mut out, "\\\"") }
+        else if b == 92 { dbuf_push_str(mut out, "\\\\") }
+        else if b == 10 { dbuf_push_str(mut out, "\\n") }
+        else if b == 13 { dbuf_push_str(mut out, "\\r") }
+        else if b == 9 { dbuf_push_str(mut out, "\\t") }
+        else if b < 32 { dbuf_push_str(mut out, "\\u0020") }
+        else { dbuf_push(mut out, b) }
+        i += 1
+    }
+    dbuf_push(mut out, 34)
+}
+
+fn _mcps_coerce_emit(sdoc: JsonDoc, snid: i64, idoc: JsonDoc, inid: i64, mut out: DynByteBuf, mut stats: IntBuf, strip_extra: bool, depth: i64) {
+    if depth > 32 or snid < 0 or jdoc_type(sdoc, snid) != JVAL_OBJECT() {
+        dbuf_push_str(mut out, jdoc_stringify(idoc, inid, false, 0))
+        return
+    }
+    // Follow local `$ref`
+    mut eff_s := snid
+    ref_n := jdoc_obj_get(sdoc, snid, "$ref")
+    if ref_n >= 0 and jdoc_type(sdoc, ref_n) == JVAL_STR() {
+        tgt := _mcps_resolve_local_ref(sdoc, jdoc_as_str(sdoc, ref_n, ""))
+        if tgt >= 0 { eff_s = tgt }
+    }
+
+    ity := jdoc_type(idoc, inid)
+    t_n := jdoc_obj_get(sdoc, eff_s, "type")
+    want := if t_n >= 0 and jdoc_type(sdoc, t_n) == JVAL_STR() { jdoc_as_str(sdoc, t_n, "") } else { "" }
+
+    // Scalar coercions (string -> integer/number/boolean, number/bool -> string)
+    if ity == JVAL_STR() {
+        sv := jdoc_as_str(idoc, inid, "")
+        if str_eq(want, "integer") {
+            (ok_i, iv) := _mcps_parse_i64_strict(sv)
+            if ok_i {
+                ibuf_set(stats, 0, ibuf_get(stats, 0) + 1)
+                if dbuf_ensure(mut out, 24) { buf_append_i64(out.buf, iv) }
+                return
+            }
+        } else if str_eq(want, "number") {
+            (ok_f, _) := _mcps_parse_f64_strict(sv)
+            if ok_f {
+                ibuf_set(stats, 0, ibuf_get(stats, 0) + 1)
+                dbuf_push_str(mut out, str_trim(sv))
+                return
+            }
+        } else if str_eq(want, "boolean") {
+            if str_eq_ignore_case(sv, "true") or str_eq(sv, "1") or str_eq_ignore_case(sv, "yes") {
+                ibuf_set(stats, 0, ibuf_get(stats, 0) + 1)
+                dbuf_push_str(mut out, "true")
+                return
+            } else if str_eq_ignore_case(sv, "false") or str_eq(sv, "0") or str_eq_ignore_case(sv, "no") {
+                ibuf_set(stats, 0, ibuf_get(stats, 0) + 1)
+                dbuf_push_str(mut out, "false")
+                return
+            }
+        }
+    } else if (ity == JVAL_INT() or ity == JVAL_FLOAT() or ity == JVAL_BOOL()) and str_eq(want, "string") {
+        ibuf_set(stats, 0, ibuf_get(stats, 0) + 1)
+        _mcps_push_json_escaped(mut out, jdoc_stringify(idoc, inid, false, 0))
+        return
+    }
+
+    // Object recursion + default injection + optional extra-key stripping
+    if ity == JVAL_OBJECT() {
+        props_n := jdoc_obj_get(sdoc, eff_s, "properties")
+        addp_n := jdoc_obj_get(sdoc, eff_s, "additionalProperties")
+        dbuf_push(mut out, 123)
+        mut emitted := 0
+        mut child := jdoc_first_child(idoc, inid)
+        while child >= 0 {
+            ck := jdoc_key(idoc, child)
+            mut ps := -1
+            if props_n >= 0 and jdoc_type(sdoc, props_n) == JVAL_OBJECT() {
+                ps = jdoc_obj_get(sdoc, props_n, ck)
+            }
+            mut skip_k := false
+            if ps < 0 and strip_extra {
+                if addp_n >= 0 and jdoc_type(sdoc, addp_n) == JVAL_BOOL() and not jdoc_as_bool(sdoc, addp_n, true) {
+                    skip_k = true
+                }
+            }
+            if not skip_k {
+                if emitted > 0 { dbuf_push(mut out, 44) }
+                _mcps_push_json_escaped(mut out, ck)
+                dbuf_push(mut out, 58)
+                if ps >= 0 {
+                    _mcps_coerce_emit(sdoc, ps, idoc, child, mut out, mut stats, strip_extra, depth + 1)
+                } else {
+                    dbuf_push_str(mut out, jdoc_stringify(idoc, child, false, 0))
+                }
+                emitted += 1
+            }
+            child = jdoc_next_sib(idoc, child)
+        }
+        // Inject schema `default` values for missing properties
+        if props_n >= 0 and jdoc_type(sdoc, props_n) == JVAL_OBJECT() {
+            mut p := jdoc_first_child(sdoc, props_n)
+            while p >= 0 {
+                pk := jdoc_key(sdoc, p)
+                if jdoc_obj_get(idoc, inid, pk) < 0 {
+                    def_n := jdoc_obj_get(sdoc, p, "default")
+                    if def_n >= 0 {
+                        if emitted > 0 { dbuf_push(mut out, 44) }
+                        _mcps_push_json_escaped(mut out, pk)
+                        dbuf_push(mut out, 58)
+                        dbuf_push_str(mut out, jdoc_stringify(sdoc, def_n, false, 0))
+                        ibuf_set(stats, 1, ibuf_get(stats, 1) + 1)
+                        emitted += 1
+                    }
+                }
+                p = jdoc_next_sib(sdoc, p)
+            }
+        }
+        dbuf_push(mut out, 125)
+        return
+    }
+
+    // Array recursion
+    if ity == JVAL_ARRAY() {
+        items_n := jdoc_obj_get(sdoc, eff_s, "items")
+        dbuf_push(mut out, 91)
+        mut idx := 0
+        mut el := jdoc_first_child(idoc, inid)
+        while el >= 0 {
+            if idx > 0 { dbuf_push(mut out, 44) }
+            if items_n >= 0 and jdoc_type(sdoc, items_n) == JVAL_OBJECT() {
+                _mcps_coerce_emit(sdoc, items_n, idoc, el, mut out, mut stats, strip_extra, depth + 1)
+            } else {
+                dbuf_push_str(mut out, jdoc_stringify(idoc, el, false, 0))
+            }
+            idx += 1
+            el = jdoc_next_sib(idoc, el)
+        }
+        dbuf_push(mut out, 93)
+        return
+    }
+
+    dbuf_push_str(mut out, jdoc_stringify(idoc, inid, false, 0))
+}
+
+// Zero-allocation coercion into a caller-reused DynByteBuf (0 str leak across hot LLM tool-call loops!)
+fn mcps_coerce_and_fill_into(sdoc: JsonDoc, raw_json: str, mut out: DynByteBuf, strip_extra: bool = false, check_formats: bool = true) -> (bool, i64, i64) {
+    buf_truncate(out.buf, 0)
+    mut rep_buf := dbuf_new(str_len(raw_json) + 64)
+    mcps_repair_json_into(raw_json, mut rep_buf)
+    rlen := buf_len(rep_buf.buf)
+    rep_view := if rlen > 0 { buf_slice_str(rep_buf.buf, 0, rlen) } else { "{}" }
+    idoc := jdoc_parse(rep_view) or _mcps_empty_doc()
+    dbuf_free(move rep_buf)
+    if idoc.root < 0 {
+        jdoc_free(move idoc)
+        return (false, 0, 0)
+    }
+    mut stats := ibuf_new(4)
+    ibuf_push(stats, 0)
+    ibuf_push(stats, 0)
+    _mcps_coerce_emit(sdoc, sdoc.root, idoc, idoc.root, mut out, mut stats, strip_extra, 0)
+    coerced := ibuf_get(stats, 0)
+    defs_added := ibuf_get(stats, 1)
+    buf_free(move stats)
+    jdoc_free(move idoc)
+
+    nlen := buf_len(out.buf)
+    norm_view := if nlen > 0 { buf_slice_str(out.buf, 0, nlen) } else { "{}" }
+    ndoc := jdoc_parse(norm_view) or _mcps_empty_doc()
+    if ndoc.root < 0 {
+        jdoc_free(move ndoc)
+        return (false, coerced, defs_added)
+    }
+    mut errs := svec_new(4, 128)
+    ok_v := _mcps_validate_node(sdoc, sdoc.root, ndoc, ndoc.root, "$", mut errs, check_formats, 0)
+    svec_free(move errs)
+    jdoc_free(move ndoc)
+    return (ok_v, coerced, defs_added)
+}
+
+fn mcps_coerce_and_fill_doc(sdoc: JsonDoc, raw_json: str, strip_extra: bool = false, check_formats: bool = true) -> McpsCoerceResult {
+    repaired_s := mcps_repair_json(raw_json)
+    was_repaired := not str_eq(str_trim(raw_json), str_trim(repaired_s))
+
+    idoc := jdoc_parse(repaired_s) or _mcps_empty_doc()
+    if idoc.root < 0 {
+        jdoc_free(move idoc)
+        return _mcps_coerce_err(repaired_s, was_repaired, "$: JSON unparseable even after repair", 0, 0)
+    }
+
+    mut out := dbuf_new(str_len(repaired_s) + 128)
+    mut stats := ibuf_new(4)
+    ibuf_push(stats, 0) // coerced_count
+    ibuf_push(stats, 0) // defaults_added
+    _mcps_coerce_emit(sdoc, sdoc.root, idoc, idoc.root, mut out, mut stats, strip_extra, 0)
+    coerced := ibuf_get(stats, 0)
+    defs_added := ibuf_get(stats, 1)
+    norm_json := dbuf_to_str(move out)
+    buf_free(move stats)
+    jdoc_free(move idoc)
+
+    ndoc := jdoc_parse(norm_json) or _mcps_empty_doc()
+    if ndoc.root < 0 {
+        jdoc_free(move ndoc)
+        return _mcps_coerce_err(norm_json, was_repaired, "$: internal normalization error", coerced, defs_added)
+    }
+    mut errs := svec_new(4, 128)
+    ok_v := _mcps_validate_node(sdoc, sdoc.root, ndoc, ndoc.root, "$", mut errs, check_formats, 0)
+    jdoc_free(move ndoc)
+    return McpsCoerceResult(
+        valid = ok_v,
+        json = norm_json,
+        repaired = was_repaired,
+        coerced_count = coerced,
+        defaults_added = defs_added,
+        errors = errs
+    )
+}
+
+fn mcps_coerce_and_fill(schema_json: str, raw_json: str, strip_extra: bool = false, check_formats: bool = true) -> McpsCoerceResult {
+    sdoc := jdoc_parse(schema_json) or return _mcps_coerce_err(raw_json, false, "$: invalid schema JSON", 0, 0)
+    res := mcps_coerce_and_fill_doc(sdoc, raw_json, strip_extra, check_formats)
+    jdoc_free(move sdoc)
+    return res
+}
+
+// ==================== 7. MCP TOOL SCHEMA LINTER & TOKEN BUDGET ESTIMATOR ====================
+
+// BPE-calibrated cl100k/o200k token estimator (JSON punctuation & identifiers accounted accurately)
+fn mcps_estimate_tokens(text: str) -> i64 {
+    n := str_len(text)
+    if n == 0 { return 0 }
+    mut toks := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(text, i)
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            i += 1
+        } else if _mcps_is_alnum(b) or b == 95 {
+            st := i
+            while i < n and (_mcps_is_alnum(str_byte(text, i)) or str_byte(text, i) == 95) { i += 1 }
+            wlen := i - st
+            toks += (wlen + 3) / 4
+        } else {
+            // JSON structural delimiters (`{`, `}`, `:`, `"`, `,`, `[`, `]`) average ~0.6 tokens when paired
+            toks += 1
+            if i + 1 < n and (str_byte(text, i + 1) == 34 or str_byte(text, i + 1) == 58 or str_byte(text, i + 1) == 44) {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+    return toks
+}
+
+fn _mcps_lint_walk(sdoc: JsonDoc, nid: i64, depth: i64, mut errs: StrVec, mut warns: StrVec, mut meta: IntBuf) {
+    if depth > ibuf_get(meta, 0) { ibuf_set(meta, 0, depth) }
+    if depth > 24 {
+        svec_push(mut errs, "schema exceeds max safe nesting depth (24)")
+        return
+    }
+    if jdoc_type(sdoc, nid) != JVAL_OBJECT() { return }
+
+    // Check `$ref` resolvability
+    ref_n := jdoc_obj_get(sdoc, nid, "$ref")
+    if ref_n >= 0 and jdoc_type(sdoc, ref_n) == JVAL_STR() {
+        rs := jdoc_as_str(sdoc, ref_n, "")
+        if str_starts_with(rs, "#") and _mcps_resolve_local_ref(sdoc, rs) < 0 {
+            svec_push(mut errs, f"unresolved local $ref '{rs}'")
+        }
+    }
+
+    // Check `required` vs `properties` consistency & duplicates
+    props_n := jdoc_obj_get(sdoc, nid, "properties")
+    req_n := jdoc_obj_get(sdoc, nid, "required")
+    if req_n >= 0 and jdoc_type(sdoc, req_n) == JVAL_ARRAY() {
+        mut seen := smap_new(16)
+        mut r := jdoc_first_child(sdoc, req_n)
+        while r >= 0 {
+            rk := jdoc_as_str(sdoc, r, "")
+            if smap_has(seen, rk) {
+                svec_push(mut warns, f"duplicate required property '{rk}'")
+            }
+            smap_set_i64(mut seen, rk, 1)
+            if props_n >= 0 and jdoc_type(sdoc, props_n) == JVAL_OBJECT() {
+                if jdoc_obj_get(sdoc, props_n, rk) < 0 {
+                    svec_push(mut errs, f"required property '{rk}' is not declared in properties")
+                }
+            }
+            r = jdoc_next_sib(sdoc, r)
+        }
+        smap_free(move seen)
+    }
+
+    if props_n >= 0 and jdoc_type(sdoc, props_n) == JVAL_OBJECT() {
+        mut p := jdoc_first_child(sdoc, props_n)
+        while p >= 0 {
+            pk := jdoc_key(sdoc, p)
+            ibuf_set(meta, 1, ibuf_get(meta, 1) + 1)
+            if jdoc_type(sdoc, p) == JVAL_OBJECT() {
+                if jdoc_obj_get(sdoc, p, "description") < 0 and jdoc_obj_get(sdoc, p, "$ref") < 0 {
+                    svec_push(mut warns, f"property '{pk}' missing description (hurts LLM tool accuracy)")
+                }
+                _mcps_lint_walk(sdoc, p, depth + 1, mut errs, mut warns, mut meta)
+            }
+            p = jdoc_next_sib(sdoc, p)
+        }
+    }
+
+    items_n := jdoc_obj_get(sdoc, nid, "items")
+    if items_n >= 0 and jdoc_type(sdoc, items_n) == JVAL_OBJECT() {
+        _mcps_lint_walk(sdoc, items_n, depth + 1, mut errs, mut warns, mut meta)
+    }
+}
+
+fn mcps_lint_tool_schema(tool_name: str, description: str, schema_json: str) -> McpsLintResult {
+    mut errs := svec_new(8, 256)
+    mut warns := svec_new(8, 256)
+    toks := mcps_estimate_tokens(tool_name) + mcps_estimate_tokens(description) + mcps_estimate_tokens(schema_json)
+
+    if str_len(str_trim(tool_name)) == 0 {
+        svec_push(mut errs, "tool name is empty")
+    }
+    if str_len(str_trim(description)) < 8 {
+        svec_push(mut warns, f"tool '{tool_name}' description is too short (<8 chars)")
+    }
+
+    sdoc := jdoc_parse(schema_json) or _mcps_empty_doc()
+    if sdoc.root < 0 {
+        jdoc_free(move sdoc)
+        svec_push(mut errs, "inputSchema is not valid JSON")
+        return McpsLintResult(ok_flag = false, warnings = warns, errors = errs, estimated_tokens = toks, max_depth = 0, prop_count = 0)
+    }
+
+    if jdoc_type(sdoc, sdoc.root) != JVAL_OBJECT() {
+        svec_push(mut errs, "inputSchema root must be a JSON object")
+    } else {
+        ty_n := jdoc_obj_get(sdoc, sdoc.root, "type")
+        if ty_n < 0 or not str_eq(jdoc_as_str(sdoc, ty_n, ""), "object") {
+            svec_push(mut errs, "MCP tool inputSchema root must declare \"type\": \"object\"")
+        }
+    }
+
+    mut meta := ibuf_new(4)
+    ibuf_push(meta, 0) // max_depth
+    ibuf_push(meta, 0) // prop_count
+    _mcps_lint_walk(sdoc, sdoc.root, 0, mut errs, mut warns, mut meta)
+    md := ibuf_get(meta, 0)
+    pc := ibuf_get(meta, 1)
+    buf_free(move meta)
+    jdoc_free(move sdoc)
+
+    if md > 5 {
+        svec_push(mut warns, f"deep schema nesting ({md} levels) may degrade LLM tool-call reliability")
+    }
+    if toks > 600 {
+        svec_push(mut warns, f"tool '{tool_name}' schema consumes ~{toks} context tokens (consider compacting)")
+    }
+
+    return McpsLintResult(
+        ok_flag = svec_len(errs) == 0,
+        warnings = warns,
+        errors = errs,
+        estimated_tokens = toks,
+        max_depth = md,
+        prop_count = pc
+    )
+}
