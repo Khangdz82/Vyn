@@ -273,6 +273,24 @@ def py_bench_8_structlog():
     return (time.perf_counter() - t0) * 1000.0, total_b
 
 
+def py_bench_9_str_arena():
+    t0, tot = time.perf_counter(), 0
+    for i in range(100000):
+        s1 = f"tool_call_{i}"
+        s2 = json.dumps(s1)
+        tot += len(s2)
+    return (time.perf_counter() - t0) * 1000.0, tot
+
+
+def py_bench_10_mcp_codegen():
+    t0, ok_c = time.perf_counter(), 0
+    for _ in range(1000):
+        sc = json.dumps(PyItem.model_json_schema())
+        if "$defs" in sc:
+            ok_c += 1
+    return (time.perf_counter() - t0) * 1000.0, ok_c
+
+
 def _measure_cmd_ms(cmd: list[str], runs: int) -> float:
     vals = []
     for _ in range(runs):
@@ -337,6 +355,8 @@ def main():
         ("faker20k_shrink500", "Faker (20K User JSONs) + Hypothesis Shrinking (500 runs)", py_bench_6_faker_shrink),
         ("cron_next_50k", "Cron Next-Occurrence Schedule Jump (50K jumps)", py_bench_7_cron),
         ("structlog_pii_50k", "PII-Redacting Structured JSONL Logger (50K lines)", py_bench_8_structlog),
+        ("str_arena_100k", "Scoped Ephemeral String Alloc+Escape (100K ops)", py_bench_9_str_arena),
+        ("mcp_codegen_1k", "Auto-Derive JSON Schema ($defs) from Model/Tool (1K)", py_bench_10_mcp_codegen),
     ]
     print(f"\n=== Vyn -O3 vs Python {sys.version.split()[0]} (MCP Tools & Testing Ecosystem) ===")
     print(f"Vyn Build: {build_ms:.1f} ms | Binary: {bin_b:,} B ({bin_b/1024:.1f} KB) | Cold Start: {vyn_cold:.1f} ms vs Py import {py_imp:.1f} ms ({py_imp/max(vyn_cold,0.1):.1f}x) / pytest {pytest_c:.1f} ms ({pytest_c/max(vyn_cold,0.1):.1f}x)")

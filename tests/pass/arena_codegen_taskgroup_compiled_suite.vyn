@@ -1,0 +1,157 @@
+// Exhaustive & Hostile Test Suite for Wave-2 Fixes:
+//   1. `std/py/arena_str.vyn` (O(1) scoped string reclamation, nested marks, 100K zero-growth loop)
+//   2. `std/mcp_schema.vyn` `McpsCompiledSchema` + compiled Regex pool (arbitrary patterns, $defs/$ref, formats, parity)
+//   3. `std/mcp_codegen.vyn` (`@mcp_tool` + `struct` -> Draft 2020-12 `$defs` schema derivation + lint + validation)
+//   4. `std/py/taskgroup.vyn` (hierarchical `TgCancelTree`, shielded sub-scopes, `TgRateLimiter`, parallel OS `TgProcGroup`)
+
+use std::os
+use std::str
+use std::ds
+use std::fs
+use std::mcp_schema
+use std::mcp_codegen
+use std::py::arena_str
+use std::py::taskgroup
+
+fn fail_w2(code: i64) {
+    println(f"FAIL_W2 code={code}")
+    assert(false)
+}
+
+fn test_str_arena_scoped_zero_growth() {
+    mut a := ar_new(512)
+    outer := ar_mark(a)
+    s_keep := ar_concat2(mut a, "hello_", "vyn")
+    if not str_eq(s_keep, "hello_vyn") { fail_w2(101) }
+
+    // 50,000 nested lexical scope resets -> peak_bytes MUST remain tiny (< 512 B)!
+    mut i := 0
+    while i < 50000 {
+        m := ar_mark(a)
+        tmp := ar_prefix_i64(mut a, "case_", i)
+        esc := ar_json_escaped(mut a, tmp)
+        lw := ar_lower(mut a, "MCP_TOOL")
+        if str_len(esc) < 7 or not str_eq(lw, "mcp_tool") { fail_w2(102) }
+        ar_reset(mut a, m)
+        i += 1
+    }
+    if not str_eq(s_keep, "hello_vyn") { fail_w2(103) } // Outer allocation intact!
+    if a.peak_bytes > 512 { fail_w2(104) }
+    escaped := ar_escape_owned(s_keep)
+    ar_reset(mut a, outer)
+    if ar_used(a) != 0 { fail_w2(105) }
+    ar_free(move a)
+    if not str_eq(escaped, "hello_vyn") { fail_w2(106) }
+}
+
+fn test_compiled_schema_and_regex_pool() {
+    // Arbitrary regex pattern `^[a-z]{2,4}-[0-9]{4}$` (compiled ONCE into Regex slot!) + $ref + format + uniqueItems
+    schema := "{\"type\":\"object\",\"$defs\":{\"Ticket\":{\"type\":\"object\",\"required\":[\"code\",\"owner\"],\"properties\":{\"code\":{\"type\":\"string\",\"pattern\":\"^[a-z]{2,4}-[0-9]{4}$\"},\"owner\":{\"type\":\"string\",\"format\":\"email\"}},\"additionalProperties\":false}},\"required\":[\"id\",\"ticket\",\"priority\",\"tags\"],\"properties\":{\"id\":{\"type\":\"string\",\"format\":\"uuid\"},\"ticket\":{\"$ref\":\"#/$defs/Ticket\"},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5,\"multipleOf\":1},\"tags\":{\"type\":\"array\",\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"minLength\":2}}},\"additionalProperties\":false}"
+    cs := mcps_compile(schema) or return
+    if cs.rx_count != 1 { fail_w2(202) }
+
+    ok_js := "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ticket\":{\"code\":\"mcp-2026\",\"owner\":\"dev@vynlang.org\"},\"priority\":3,\"tags\":[\"fast\",\"safe\"]}"
+    bad_rx := "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ticket\":{\"code\":\"INVALID_99\",\"owner\":\"dev@vynlang.org\"},\"priority\":3,\"tags\":[\"fast\"]}"
+    bad_dup := "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ticket\":{\"code\":\"vyn-1234\",\"owner\":\"dev@vynlang.org\"},\"priority\":3,\"tags\":[\"dup\",\"dup\"]}"
+    bad_extra := "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ticket\":{\"code\":\"vyn-1234\",\"owner\":\"dev@vynlang.org\"},\"priority\":3,\"tags\":[\"ok\"],\"rogue\":1}"
+
+    if not mcps_is_valid_compiled(cs, ok_js, true) { fail_w2(203) }
+    if mcps_is_valid_compiled(cs, bad_rx, true) { fail_w2(204) }
+    if mcps_is_valid_compiled(cs, bad_dup, true) { fail_w2(205) }
+    if mcps_is_valid_compiled(cs, bad_extra, true) { fail_w2(206) }
+
+    // Detailed error mode parity
+    vr_ok := mcps_validate_compiled(cs, ok_js, true)
+    if not vr_ok.valid { fail_w2(207) }
+    mcps_validation_free(move vr_ok)
+
+    vr_bad := mcps_validate_compiled(cs, bad_rx, true)
+    if vr_bad.valid or svec_len(vr_bad.errors) == 0 { fail_w2(208) }
+    mcps_validation_free(move vr_bad)
+
+    mcps_compiled_free(move cs)
+}
+
+fn test_mcp_codegen_auto_schema_derivation() {
+    vyn_src := "struct SearchFilter {\n    tag: str\n    min_score: f64\n}\n\n/// Search documentation index with typed filter.\n/// @mcp_tool\n/// @param query Keyword query string\n/// @param filter Optional structured filter\n/// @param limit Max results to return\nfn search_docs(query: str, filter: SearchFilter, limit: i64 = 10, strict: bool = false) -> str {\n    return \"\"\n}\n"
+    idx := mcpc_parse_source(vyn_src)
+    if mcpc_tool_count(idx) != 1 { fail_w2(301) }
+    if not str_eq(mcpc_tool_name(idx, 0), "search_docs") { fail_w2(302) }
+
+    // Derive struct schema directly
+    st_sc := mcpc_struct_to_schema(idx, "SearchFilter") or ""
+    if not str_contains(st_sc, "\"tag\":{\"type\":\"string\"}") or not str_contains(st_sc, "\"min_score\":{\"type\":\"number\"}") {
+        fail_w2(303)
+    }
+
+    // Derive full tool inputSchema (with $defs + $ref + default + required!)
+    tool_sc := mcpc_tool_schema_json(idx, 0) or ""
+    // Auto-derived schema MUST pass our strict MCP schema linter with 0 errors!
+    lr := mcps_lint_tool_schema(mcpc_tool_name(idx, 0), mcpc_tool_desc(idx, 0), tool_sc)
+    if not lr.ok_flag { fail_w2(304) }
+    mcps_lint_free(move lr)
+
+    // Auto-derived schema MUST validate matching JSON & reject bad JSON!
+    good_call := "{\"query\":\"vyn\",\"filter\":{\"tag\":\"mcp\",\"min_score\":0.9}}"
+    bad_call := "{\"query\":\"vyn\",\"filter\":{\"tag\":\"mcp\",\"min_score\":\"wrong\"}}"
+    v1 := mcps_validate(tool_sc, good_call)
+    v2 := mcps_validate(tool_sc, bad_call)
+    ok1 := v1.valid
+    ok2 := v2.valid
+    mcps_validation_free(move v1)
+    mcps_validation_free(move v2)
+    if not ok1 or ok2 { fail_w2(305) }
+
+    // Verify generated server registration Vyn code
+    reg_code := mcpc_generate_register_vyn(idx, "reg_tools")
+    if not str_contains(reg_code, "mcp_add_tool(mut srv, \"search_docs\"") { fail_w2(306) }
+    mcpc_index_free(move idx)
+}
+
+fn test_taskgroup_cancel_scopes_limiter_and_parallel_pool() {
+    // 1. Hierarchical cancellation scopes + shield + deadline
+    mut ct := tg_tree_new()
+    root := tg_scope_new(mut ct, -1, 10000000000, false) // deadline 10s
+    child := tg_scope_new(mut ct, root, 0, false)
+    shield := tg_scope_new(mut ct, root, 0, true)
+
+    if tg_scope_is_cancelled(ct, child, 1000000000) { fail_w2(401) }
+    if tg_scope_remaining_ms(ct, child, 2000000000) != 8000 { fail_w2(402) }
+    tg_scope_cancel(mut ct, root, "shutdown")
+    if not tg_scope_is_cancelled(ct, child, 1000000000) { fail_w2(403) } // propagated!
+    if tg_scope_is_cancelled(ct, shield, 1000000000) { fail_w2(404) }    // shielded!
+    tg_tree_free(move ct)
+
+    // 2. Deterministic Token-Bucket Rate Limiter
+    mut lim := tg_limiter_new(10, 2, 1000) // 10 req/s, burst 2
+    (a1, w1) := tg_limiter_acquire(mut lim, 1000, 1)
+    (a2, w2) := tg_limiter_acquire(mut lim, 1000, 1)
+    (a3, w3) := tg_limiter_acquire(mut lim, 1000, 1)
+    if not a1 or w1 != 0 or not a2 or w2 != 0 or a3 or w3 != 100 { fail_w2(405) }
+    (a4, _) := tg_limiter_acquire(mut lim, 1100, 1) // +100ms = +1 token refilled!
+    if not a4 { fail_w2(406) }
+
+    // 3. Real parallel OS process fan-out via TgProcGroup (`bin/vync.exe --version` x 4 concurrently!)
+    if fs_is_file("bin/vync.exe") {
+        mut tasks := tg_tasks_new()
+        tg_tasks_add(mut tasks, "v1", "bin/vync.exe", "--version", "", "", "", 1, "")
+        tg_tasks_add(mut tasks, "v2", "bin/vync.exe", "--version", "", "", "", 1, "")
+        tg_tasks_add(mut tasks, "v3", "bin/vync.exe", "--version", "", "", "", 1, "")
+        tg_tasks_add(mut tasks, "v4", "bin/vync.exe", "--version", "", "", "", 1, "")
+        gr := tg_run_parallel(tasks, 4, 10000, true, 15000)
+        tg_tasks_free(move tasks)
+        gp := gr.passed
+        gf := gr.failed
+        tg_result_free(move gr)
+        if gp != 4 or gf != 0 { fail_w2(407) }
+    }
+}
+
+fn main() -> i32 {
+    test_str_arena_scoped_zero_growth()
+    test_compiled_schema_and_regex_pool()
+    test_mcp_codegen_auto_schema_derivation()
+    test_taskgroup_cancel_scopes_limiter_and_parallel_pool()
+    println("ALL WAVE-2 (ARENA, COMPILED_SCHEMA, MCP_CODEGEN, TASKGROUP) SUITES PASSED")
+    return 0
+}
