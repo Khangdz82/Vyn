@@ -1174,6 +1174,140 @@ fn mcp_compute_arena_caps(fpath: str, code_str: str, has_inline: bool, full_fall
     ibuf_push(caps, fm_c)
 }
 
+// Unified MCP static analysis handler (`mode`: 0=vyn_ast, 1=vyn_sym, 2=vyn_leak_check, 3=vyn_security_audit).
+fn mcp_handle_analysis_tool(mode: i64, raw_id: str, line: str, args_str: str, scratch: ByteBuf) {
+    code_str := mcp_json_get_str(line, "code", scratch)
+    mut fpath := mcp_json_get_str(line, "path", scratch)
+    has_inline := str_len(code_str) > 0
+    if has_inline {
+        fpath = "inline.vyn"
+    } else if str_len(fpath) == 0 {
+        fpath = "main.vyn"
+    }
+    if not has_inline and not mcp_is_safe_ax_path(fpath) {
+        mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe path")
+        return
+    }
+    if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
+        mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
+        return
+    }
+    mcaps := ibuf_new(8); mcp_compute_arena_caps(fpath, code_str, has_inline, false, mcaps)
+    pool := buf_new(ibuf_get(mcaps, 0))
+    nodes := ibuf_new(ibuf_get(mcaps, 1))
+    extra := ibuf_new(ibuf_get(mcaps, 2))
+    sym_cap := if mode == 0 { 16 } else { ibuf_get(mcaps, 3) }
+    sym := ibuf_new(sym_cap)
+    fmeta := ibuf_new(1024)
+    sarena := buf_new(ibuf_get(mcaps, 4))
+    buf_free(move mcaps)
+    eout := ibuf_new(8)
+    ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
+    if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true, code_str) {
+        jerr := buf_new(65536)
+        diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
+        mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
+        buf_free(move jerr)
+    } else if mode == 0 {
+        ast_rep := buf_new(32768)
+        mcp_dump_ast_tree(pool, nodes, extra, ast_rep)
+        mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(ast_rep, 0, buf_len(ast_rep)))
+        buf_free(move ast_rep)
+    } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) or (mode == 3 and not bt_attest_verify_module(pool, nodes, extra, sym)) {
+        jerr := buf_new(65536)
+        diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(sym, 2), ibuf_get(sym, 1), 0, jerr)
+        mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
+        buf_free(move jerr)
+    } else if mode == 1 {
+        sym_rep := buf_new(65536)
+        mcp_dump_symbols(pool, sym, sym_rep)
+        mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(sym_rep, 0, buf_len(sym_rep)))
+        buf_free(move sym_rep)
+    } else if mode == 2 {
+        f_base := ibuf_get(sym, 7)
+        f_cnt := ibuf_get(sym, 8)
+        mut no_alloc_cnt := 0
+        mut fi := 0
+        while fi < f_cnt {
+            if (ibuf_get(sym, f_base + fi * 10 + 9) & fnflag_no_alloc()) != 0 { no_alloc_cnt += 1 }
+            fi += 1
+        }
+        tot_nodes := ibuf_len(nodes) / 8
+        mut move_cnt := 0
+        mut ni := 2
+        while ni < tot_nodes {
+            if ast_kind(nodes, ni) == nk_move_ident() { move_cnt += 1 }
+            ni += 1
+        }
+        rep := buf_new(str_len(fpath) + 1024)
+        buf_push_str(rep, "=== Vyn Perceus 0-GC Static Leak & Memory Verification ===\n")
+        buf_push_str(rep, f"Target: {fpath}\n")
+        buf_push_str(rep, "Status: STATICALLY VERIFIED (Zero Leaks Proven; untrusted code not executed)\n\n")
+        buf_push_str(rep, "Perceus 0-GC Invariants:\n")
+        buf_push_str(rep, f"  - Analyzed Functions: {f_cnt} (Deterministic RC drop insertion verified)\n")
+        buf_push_str(rep, f"  - @no_alloc Invariants: {no_alloc_cnt} verified (0 heap allocations allowed)\n")
+        buf_push_str(rep, f"  - FBIP In-Place Reuses: {move_cnt} destructive moves verified (0 duplicate frees)\n")
+        buf_push_str(rep, "  - Reference Cycles: IMPOSSIBLE (Perceus DAG ownership guarantees acyclic heap)\n")
+        mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
+        buf_free(move rep)
+    } else {
+        f_base := ibuf_get(sym, 7)
+        f_cnt := ibuf_get(sym, 8)
+        mut shield_cnt := 0
+        mut unsafe_fn_cnt := 0
+        mut extern_fn_cnt := 0
+        mut fi := 0
+        while fi < f_cnt {
+            flags := ibuf_get(sym, f_base + fi * 10 + 9)
+            if (flags & fnflag_shield()) != 0 { shield_cnt += 1 }
+            if (flags & fnflag_unsafe()) != 0 { unsafe_fn_cnt += 1 }
+            if (flags & fnflag_extern()) != 0 { extern_fn_cnt += 1 }
+            fi += 1
+        }
+        tot_nodes := ibuf_len(nodes) / 8
+        mut taint_types := 0
+        mut unsafe_blk_cnt := 0
+        mut ni := 2
+        while ni < tot_nodes {
+            nk_i := ast_kind(nodes, ni)
+            if nk_i == nk_ty_tainted() { taint_types += 1 }
+            if nk_i == nk_unsafe_block() { unsafe_blk_cnt += 1 }
+            ni += 1
+        }
+        caps_mask := bt_attest_extract_caps(pool, nodes, extra, sym)
+        total_unsafe := unsafe_fn_cnt + unsafe_blk_cnt + extern_fn_cnt
+        rep := buf_new(str_len(fpath) + 1536)
+        buf_push_str(rep, "=== Vyn Cybersecurity Static Audit Report ===\n")
+        buf_push_str(rep, f"Target: {fpath}\n")
+        if total_unsafe == 0 and caps_mask == 0 and shield_cnt > 0 {
+            buf_push_str(rep, "Security Rating: A+ (Pure Safe + Hardened)\n\n")
+        } else if total_unsafe == 0 and (caps_mask & 12) == 0 {
+            buf_push_str(rep, "Security Rating: A (Verified Safe Type & Memory Safety)\n\n")
+        } else {
+            buf_push_str(rep, f"Security Rating: REVIEW (Privileged surface detected: caps_mask={caps_mask}, unsafe_sites={total_unsafe})\n\n")
+        }
+        buf_push_str(rep, "[PASS] Static Compiler Gates:\n")
+        buf_push_str(rep, f"  - Tainted Type Annotations (tainted[T]): {taint_types}\n")
+        buf_push_str(rep, "  - Compile-Time Taint Barrier (E0502): ACTIVE\n")
+        buf_push_str(rep, "  - Unsafe Boundary Enforcement (E0503): ACTIVE\n\n")
+        buf_push_str(rep, "[AUDIT] Capability & Privilege Surface:\n")
+        buf_push_str(rep, f"  - Extracted Capability Mask (fs=1, net=2, exec=4, ffi=8): {caps_mask}\n")
+        buf_push_str(rep, f"  - Unsafe Functions / Blocks / Externs: {unsafe_fn_cnt} / {unsafe_blk_cnt} / {extern_fn_cnt}\n\n")
+        buf_push_str(rep, "[INFO] Memory & Anti-Tamper:\n")
+        buf_push_str(rep, f"  - @shield Protected Functions: {shield_cnt} / {f_cnt}\n")
+        buf_push_str(rep, "  - Perceus 0-GC Ownership Check: PASSED\n")
+        mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
+        buf_free(move rep)
+    }
+    buf_free(move eout)
+    buf_free(move sarena)
+    buf_free(move fmeta)
+    buf_free(move sym)
+    buf_free(move extra)
+    buf_free(move nodes)
+    buf_free(move pool)
+}
+
 fn run_mcp_server_stdio() -> i32 {
     line_buf := buf_new(65536)
     self_buf := buf_new(512)
@@ -1403,94 +1537,9 @@ fn run_mcp_server_stdio() -> i32 {
                             }
                         }
                     } else if tname == "vyn_ast" {
-                        code_str := mcp_json_get_str(line, "code", scratch)
-                        mut fpath := mcp_json_get_str(line, "path", scratch)
-                        has_inline := str_len(code_str) > 0
-                        if has_inline {
-                            fpath = "inline.vyn"
-                        } else if str_len(fpath) == 0 {
-                            fpath = "main.vyn"
-                        }
-                        if not has_inline and not mcp_is_safe_ax_path(fpath) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe path")
-                        } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
-                        } else {
-                            mcaps := ibuf_new(8); mcp_compute_arena_caps(fpath, code_str, has_inline, false, mcaps)
-                            pool := buf_new(ibuf_get(mcaps, 0))
-                            nodes := ibuf_new(ibuf_get(mcaps, 1))
-                            extra := ibuf_new(ibuf_get(mcaps, 2))
-                            fmeta := ibuf_new(1024)
-                            sarena := buf_new(ibuf_get(mcaps, 4))
-                            buf_free(move mcaps)
-                            eout := ibuf_new(8)
-                            ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
-                            if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true, code_str) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else {
-                                ast_rep := buf_new(32768)
-                                mcp_dump_ast_tree(pool, nodes, extra, ast_rep)
-                                mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(ast_rep, 0, buf_len(ast_rep)))
-                                buf_free(move ast_rep)
-                            }
-                            buf_free(move eout)
-                            buf_free(move sarena)
-                            buf_free(move fmeta)
-                            buf_free(move extra)
-                            buf_free(move nodes)
-                            buf_free(move pool)
-                        }
+                        mcp_handle_analysis_tool(0, raw_id, line, args_str, scratch)
                     } else if tname == "vyn_sym" {
-                        code_str := mcp_json_get_str(line, "code", scratch)
-                        mut fpath := mcp_json_get_str(line, "path", scratch)
-                        has_inline := str_len(code_str) > 0
-                        if has_inline {
-                            fpath = "inline.vyn"
-                        } else if str_len(fpath) == 0 {
-                            fpath = "main.vyn"
-                        }
-                        if not has_inline and not mcp_is_safe_ax_path(fpath) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe path")
-                        } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
-                        } else {
-                            mcaps := ibuf_new(8); mcp_compute_arena_caps(fpath, code_str, has_inline, false, mcaps)
-                            pool := buf_new(ibuf_get(mcaps, 0))
-                            nodes := ibuf_new(ibuf_get(mcaps, 1))
-                            extra := ibuf_new(ibuf_get(mcaps, 2))
-                            sym := ibuf_new(ibuf_get(mcaps, 3))
-                            fmeta := ibuf_new(1024)
-                            sarena := buf_new(ibuf_get(mcaps, 4))
-                            buf_free(move mcaps)
-                            eout := ibuf_new(8)
-                            ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
-                            if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true, code_str) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(sym, 2), ibuf_get(sym, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else {
-                                sym_rep := buf_new(65536)
-                                mcp_dump_symbols(pool, sym, sym_rep)
-                                mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(sym_rep, 0, buf_len(sym_rep)))
-                                buf_free(move sym_rep)
-                            }
-                            buf_free(move eout)
-                            buf_free(move sarena)
-                            buf_free(move fmeta)
-                            buf_free(move sym)
-                            buf_free(move extra)
-                            buf_free(move nodes)
-                            buf_free(move pool)
-                        }
+                        mcp_handle_analysis_tool(1, raw_id, line, args_str, scratch)
                     } else if tname == "vyn_asm" {
                         fpath := mcp_json_get_str(line, "path", scratch)
                         tstr := mcp_json_get_str(line, "target", scratch)
@@ -1647,172 +1696,9 @@ fn run_mcp_server_stdio() -> i32 {
                         mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
                         buf_free(move rep)
                     } else if tname == "vyn_leak_check" {
-                        code_str := mcp_json_get_str(line, "code", scratch)
-                        mut fpath := mcp_json_get_str(line, "path", scratch)
-                        has_inline := str_len(code_str) > 0
-                        if has_inline {
-                            fpath = "inline.vyn"
-                        } else if str_len(fpath) == 0 {
-                            fpath = "main.vyn"
-                        }
-                        if not has_inline and not mcp_is_safe_ax_path(fpath) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe path")
-                        } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
-                        } else {
-                            mcaps := ibuf_new(8); mcp_compute_arena_caps(fpath, code_str, has_inline, false, mcaps)
-                            pool := buf_new(ibuf_get(mcaps, 0))
-                            nodes := ibuf_new(ibuf_get(mcaps, 1))
-                            extra := ibuf_new(ibuf_get(mcaps, 2))
-                            sym := ibuf_new(ibuf_get(mcaps, 3))
-                            fmeta := ibuf_new(1024)
-                            sarena := buf_new(ibuf_get(mcaps, 4))
-                            buf_free(move mcaps)
-                            eout := ibuf_new(8)
-                            ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
-                            if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true, code_str) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(sym, 2), ibuf_get(sym, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else {
-                                f_base := ibuf_get(sym, 7)
-                                f_cnt := ibuf_get(sym, 8)
-                                mut no_alloc_cnt := 0
-                                mut fi := 0
-                                while fi < f_cnt {
-                                    fo := f_base + fi * 10
-                                    flags := ibuf_get(sym, fo + 9)
-                                    if (flags & fnflag_no_alloc()) != 0 { no_alloc_cnt += 1 }
-                                    fi += 1
-                                }
-                                tot_nodes := ibuf_len(nodes) / 8
-                                mut move_cnt := 0
-                                mut ni := 2
-                                while ni < tot_nodes {
-                                    if ast_kind(nodes, ni) == nk_move_ident() { move_cnt += 1 }
-                                    ni += 1
-                                }
-
-                                // Static Perceus 0-GC verification only (never execute untrusted target files during static leak check — CWE-78)
-                                rep := buf_new(str_len(fpath) + 1024)
-                                buf_push_str(rep, "=== Vyn Perceus 0-GC Static Leak & Memory Verification ===\n")
-                                buf_push_str(rep, f"Target: {fpath}\n")
-                                buf_push_str(rep, "Status: STATICALLY VERIFIED (Zero Leaks Proven; untrusted code not executed)\n\n")
-                                buf_push_str(rep, "Perceus 0-GC Invariants:\n")
-                                buf_push_str(rep, f"  - Analyzed Functions: {f_cnt} (Deterministic RC drop insertion verified)\n")
-                                buf_push_str(rep, f"  - @no_alloc Invariants: {no_alloc_cnt} verified (0 heap allocations allowed)\n")
-                                buf_push_str(rep, f"  - FBIP In-Place Reuses: {move_cnt} destructive moves verified (0 duplicate frees)\n")
-                                buf_push_str(rep, "  - Reference Cycles: IMPOSSIBLE (Perceus DAG ownership guarantees acyclic heap)\n")
-                                mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
-                                buf_free(move rep)
-                            }
-                            buf_free(move eout)
-                            buf_free(move sarena)
-                            buf_free(move fmeta)
-                            buf_free(move sym)
-                            buf_free(move extra)
-                            buf_free(move nodes)
-                            buf_free(move pool)
-                        }
+                        mcp_handle_analysis_tool(2, raw_id, line, args_str, scratch)
                     } else if tname == "vyn_security_audit" {
-                        code_str := mcp_json_get_str(line, "code", scratch)
-                        mut fpath := mcp_json_get_str(line, "path", scratch)
-                        has_inline := str_len(code_str) > 0
-                        if has_inline {
-                            fpath = "inline.vyn"
-                        } else if str_len(fpath) == 0 {
-                            fpath = "main.vyn"
-                        }
-                        if not has_inline and not mcp_is_safe_ax_path(fpath) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe path")
-                        } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
-                            mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
-                        } else {
-                            mcaps := ibuf_new(8); mcp_compute_arena_caps(fpath, code_str, has_inline, false, mcaps)
-                            pool := buf_new(ibuf_get(mcaps, 0))
-                            nodes := ibuf_new(ibuf_get(mcaps, 1))
-                            extra := ibuf_new(ibuf_get(mcaps, 2))
-                            sym := ibuf_new(ibuf_get(mcaps, 3))
-                            fmeta := ibuf_new(1024)
-                            sarena := buf_new(ibuf_get(mcaps, 4))
-                            buf_free(move mcaps)
-                            eout := ibuf_new(8)
-                            ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
-                            if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true, code_str) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) or not bt_attest_verify_module(pool, nodes, extra, sym) {
-                                jerr := buf_new(65536)
-                                diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(sym, 2), ibuf_get(sym, 1), 0, jerr)
-                                mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
-                                buf_free(move jerr)
-                            } else {
-                                f_base := ibuf_get(sym, 7)
-                                f_cnt := ibuf_get(sym, 8)
-                                mut shield_cnt := 0
-                                mut unsafe_fn_cnt := 0
-                                mut extern_fn_cnt := 0
-                                mut fi := 0
-                                while fi < f_cnt {
-                                    fo := f_base + fi * 10
-                                    flags := ibuf_get(sym, fo + 9)
-                                    if (flags & fnflag_shield()) != 0 { shield_cnt += 1 }
-                                    if (flags & fnflag_unsafe()) != 0 { unsafe_fn_cnt += 1 }
-                                    if (flags & fnflag_extern()) != 0 { extern_fn_cnt += 1 }
-                                    fi += 1
-                                }
-                                tot_nodes := ibuf_len(nodes) / 8
-                                mut taint_types := 0
-                                mut unsafe_blk_cnt := 0
-                                mut ni := 2
-                                while ni < tot_nodes {
-                                    nk_i := ast_kind(nodes, ni)
-                                    if nk_i == nk_ty_tainted() { taint_types += 1 }
-                                    if nk_i == nk_unsafe_block() { unsafe_blk_cnt += 1 }
-                                    ni += 1
-                                }
-                                caps_mask := bt_attest_extract_caps(pool, nodes, extra, sym)
-                                total_unsafe := unsafe_fn_cnt + unsafe_blk_cnt + extern_fn_cnt
-
-                                rep := buf_new(str_len(fpath) + 1536)
-                                buf_push_str(rep, "=== Vyn Cybersecurity Static Audit Report ===\n")
-                                buf_push_str(rep, f"Target: {fpath}\n")
-                                if total_unsafe == 0 and caps_mask == 0 and shield_cnt > 0 {
-                                    buf_push_str(rep, "Security Rating: A+ (Pure Safe + Hardened)\n\n")
-                                } else if total_unsafe == 0 and (caps_mask & 12) == 0 {
-                                    buf_push_str(rep, "Security Rating: A (Verified Safe Type & Memory Safety)\n\n")
-                                } else {
-                                    buf_push_str(rep, f"Security Rating: REVIEW (Privileged surface detected: caps_mask={caps_mask}, unsafe_sites={total_unsafe})\n\n")
-                                }
-                                buf_push_str(rep, "[PASS] Static Compiler Gates:\n")
-                                buf_push_str(rep, f"  - Tainted Type Annotations (tainted[T]): {taint_types}\n")
-                                buf_push_str(rep, "  - Compile-Time Taint Barrier (E0502): ACTIVE\n")
-                                buf_push_str(rep, "  - Unsafe Boundary Enforcement (E0503): ACTIVE\n\n")
-                                buf_push_str(rep, "[AUDIT] Capability & Privilege Surface:\n")
-                                buf_push_str(rep, f"  - Extracted Capability Mask (fs=1, net=2, exec=4, ffi=8): {caps_mask}\n")
-                                buf_push_str(rep, f"  - Unsafe Functions / Blocks / Externs: {unsafe_fn_cnt} / {unsafe_blk_cnt} / {extern_fn_cnt}\n\n")
-                                buf_push_str(rep, "[INFO] Memory & Anti-Tamper:\n")
-                                buf_push_str(rep, f"  - @shield Protected Functions: {shield_cnt} / {f_cnt}\n")
-                                buf_push_str(rep, "  - Perceus 0-GC Ownership Check: PASSED\n")
-                                mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
-                                buf_free(move rep)
-                            }
-                            buf_free(move eout)
-                            buf_free(move sarena)
-                            buf_free(move fmeta)
-                            buf_free(move sym)
-                            buf_free(move extra)
-                            buf_free(move nodes)
-                            buf_free(move pool)
-                        }
+                        mcp_handle_analysis_tool(3, raw_id, line, args_str, scratch)
                     } else if tname == "vyn_cimport_inspect" {
                         hdr_code := mcp_json_get_str(line, "header_code", scratch)
                         mut fpath := mcp_json_get_str(line, "path", scratch)
@@ -3073,6 +2959,9 @@ fn main() -> i32 {
     if cmd == "build" {
         update_vyn_lockfile(in_path, ibuf_get(err_out, 2))
     }
+    buf_free(move patch_specs)
+    buf_free(move spec_pool)
+    buf_free(move err_out)
 
     if cmd == "check" or cmd == "audit" {
         elapsed_us := (clock_ns() - t0) / 1000
@@ -3259,6 +3148,7 @@ fn main() -> i32 {
     }
     bin_out := buf_new(bout_cap)
     f_cnt := compile_for_target_v7(pool, nodes, extra, sym, target_id, is_shared, test_mode, force_shield, simd_override, static_libs, bin_out, is_dce, is_gui, opt_level, wasm_threads, wasm_relaxed, eff_wasm_names, wasm_tail_calls)
+    buf_free(move static_libs)
     t_cg_total_us := (clock_ns() - t_cg0) / 1000
 
     // Automatic SPIR-V 1.6 + Metal MSL + WebGPU WGSL validation gates!
@@ -3321,6 +3211,7 @@ fn main() -> i32 {
     if emit_size_report {
         print_size_report_v2(pool, nodes, sym, bin_out, written, target_id)
     }
+    buf_free(move bin_out)
 
     if show_timings {
         total_us := (clock_ns() - t0) / 1000
@@ -3482,6 +3373,10 @@ fn main() -> i32 {
         println(f"[VYNC SPANS] Emitted `{sp_path}` ({sw} bytes)")
     }
     buf_free(move emitted_spans_json)
+    buf_free(move nodes)
+    buf_free(move extra)
+    buf_free(move files_meta)
+    buf_free(move sym)
 
     if cmd == "run" or cmd == "test" {
         if not mcp_is_safe_cmd_line(out_path) or repl_str_contains(out_path, "\"") {
@@ -3566,6 +3461,7 @@ fn main() -> i32 {
         if is_temp_run_out {
             ax_remove_file(out_path)
         }
+        buf_free(move path_buf)
         if rc != 0 {
             return 1
         }
@@ -3574,6 +3470,7 @@ fn main() -> i32 {
 
     elapsed_ms := (clock_ns() - t0) / 1000000
     println(f"[VYNC v1.2.5] Built `{out_path}` ({written} bytes, {f_cnt} units, target={target_display_name(target_id)}) in {elapsed_ms} ms")
+    buf_free(move path_buf)
     if root_cap.token_id == 0 {
         return 1
     }
