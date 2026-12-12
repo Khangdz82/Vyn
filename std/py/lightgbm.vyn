@@ -70,9 +70,11 @@ fn _lgb_push_node(mut m: LgbModel, f: i64, l: i64, r: i64, val: f64) -> i64 {
     return id
 }
 
-// Compute best histogram split for a leaf's row slice [start, end) using pre-binned uint8/i64 bin table
+// Compute best histogram split for a leaf's row slice [start, end) using column-major `bins[f * n_rows + r]`!
+// Contiguous feature columns + raw pointers eliminate L1 cache misses and per-element bounds checks!
 fn _lgb_find_best_split_binned(
     bins: IntBuf,
+    n_rows: i64,
     n_feats: i64,
     n_bins: i64,
     row_perm: IntBuf,
@@ -86,13 +88,17 @@ fn _lgb_find_best_split_binned(
     hist_h: i64,
     hist_c: IntBuf
 ) -> (f64, i64, i64) {
+    unsafe {
+    bp := (bins as i64) + 16
+    rp := (row_perm as i64) + 16
+    hcp := (hist_c as i64) + 16
     mut g_tot := 0.0
     mut h_tot := 0.0
     mut i := start
     while i < end {
-        r := ibuf_get(row_perm, i)
-        g_tot += unsafe { ptr_read_f64(g_ptr, r) }
-        h_tot += unsafe { ptr_read_f64(h_ptr, r) }
+        r := ptr_read_i64(rp, i)
+        g_tot += ptr_read_f64(g_ptr, r)
+        h_tot += ptr_read_f64(h_ptr, r)
         i += 1
     }
     if h_tot + reg_lambda <= 0.0 { return (0.0, -1, -1) }
@@ -100,32 +106,31 @@ fn _lgb_find_best_split_binned(
     mut best_gain := 0.0
     mut best_f := -1
     mut best_b := -1
+    cnt_tot := end - start
 
     mut f := 0
     while f < n_feats {
-        unsafe { mem_set(hist_g, 0, n_bins * 8); mem_set(hist_h, 0, n_bins * 8) }
-        mut b := 0
-        while b < n_bins { ibuf_set(hist_c, b, 0); b += 1 }
+        mem_set(hist_g, 0, n_bins * 8)
+        mem_set(hist_h, 0, n_bins * 8)
+        mem_set(hcp, 0, n_bins * 8)
+        f_off := f * n_rows
         i = start
         while i < end {
-            r := ibuf_get(row_perm, i)
-            bv := ibuf_get(bins, r * n_feats + f)
-            unsafe {
-                ptr_write_f64(hist_g, bv, ptr_read_f64(hist_g, bv) + ptr_read_f64(g_ptr, r))
-                ptr_write_f64(hist_h, bv, ptr_read_f64(hist_h, bv) + ptr_read_f64(h_ptr, r))
-            }
-            ibuf_set(hist_c, bv, ibuf_get(hist_c, bv) + 1)
+            r := ptr_read_i64(rp, i)
+            bv := ptr_read_i64(bp, f_off + r)
+            ptr_write_f64(hist_g, bv, ptr_read_f64(hist_g, bv) + ptr_read_f64(g_ptr, r))
+            ptr_write_f64(hist_h, bv, ptr_read_f64(hist_h, bv) + ptr_read_f64(h_ptr, r))
+            ptr_write_i64(hcp, bv, ptr_read_i64(hcp, bv) + 1)
             i += 1
         }
         mut gl := 0.0
         mut hl := 0.0
         mut cl := 0
-        cnt_tot := end - start
-        b = 0
+        mut b := 0
         while b < n_bins - 1 {
-            gl += unsafe { ptr_read_f64(hist_g, b) }
-            hl += unsafe { ptr_read_f64(hist_h, b) }
-            cl += ibuf_get(hist_c, b)
+            gl += ptr_read_f64(hist_g, b)
+            hl += ptr_read_f64(hist_h, b)
+            cl += ptr_read_i64(hcp, b)
             cr := cnt_tot - cl
             if cl >= min_data_in_leaf and cr >= min_data_in_leaf {
                 gr := g_tot - gl
@@ -144,21 +149,28 @@ fn _lgb_find_best_split_binned(
         f += 1
     }
     return (best_gain, best_f, best_b)
+    }
 }
 
 fn _lgb_eval_tree_row(m: LgbModel, root: i64, x: MatF64, row: i64) -> f64 {
-    if m.vals_ptr == 0 { return 0.0 }
+    if m.vals_ptr == 0 or x.ptr == 0 { return 0.0 }
     nn := dvec_len(m.feat_idx)
-    mut cur := root
-    mut steps := 0
-    while cur >= 0 and cur < nn and steps < 1024 {
-        steps += 1
-        f := dvec_get(m.feat_idx, cur, -1)
-        if f < 0 { return unsafe { ptr_read_f64(m.vals_ptr, cur) } }
-        if f >= x.cols { return 0.0 }
-        th := unsafe { ptr_read_f64(m.vals_ptr, cur) }
-        if mat_get(x, row, f) <= th { cur = dvec_get(m.left_ch, cur, -1) }
-        else { cur = dvec_get(m.right_ch, cur, -1) }
+    row_off := row * x.cols
+    unsafe {
+        fi_p := (m.feat_idx.buf as i64) + 16
+        lc_p := (m.left_ch.buf as i64) + 16
+        rc_p := (m.right_ch.buf as i64) + 16
+        mut cur := root
+        mut steps := 0
+        while cur >= 0 and cur < nn and steps < 1024 {
+            steps += 1
+            f := ptr_read_i64(fi_p, cur)
+            if f < 0 { return ptr_read_f64(m.vals_ptr, cur) }
+            if f >= x.cols { return 0.0 }
+            th := ptr_read_f64(m.vals_ptr, cur)
+            if ptr_read_f64(x.ptr, row_off + f) <= th { cur = ptr_read_i64(lc_p, cur) }
+            else { cur = ptr_read_i64(rc_p, cur) }
+        }
     }
     return 0.0
 }
@@ -176,14 +188,14 @@ fn lgb_fit(
 ) -> LgbModel {
     n := x.rows
     d := x.cols
-    if n <= 0 or d <= 0 or y.rows * y.cols < n or x.ptr == 0 or y.ptr == 0 {
+    if n <= 0 or d <= 0 or n > 134217728 / d or y.rows * y.cols < n or x.ptr == 0 or y.ptr == 0 {
         return _lgb_empty(objective, if d > 0 { d } else { 0 }, 0.0, lr)
     }
-    n_estimators := if n_estimators_in < 0 { 0 } else { n_estimators_in }
-    num_leaves := if num_leaves_in < 2 { 2 } else { num_leaves_in }
+    n_estimators := if n_estimators_in < 0 { 0 } else if n_estimators_in > 10000 { 10000 } else { n_estimators_in }
+    num_leaves := if num_leaves_in < 2 { 2 } else if num_leaves_in > 4096 { 4096 } else { num_leaves_in }
     max_bins := if max_bins_in < 2 { 2 } else if max_bins_in > 4096 { 4096 } else { max_bins_in }
     min_data_in_leaf := if min_data_in_leaf_in < 1 { 1 } else { min_data_in_leaf_in }
-    reg_lambda := if reg_lambda_in < 0.0 { 0.0 } else { reg_lambda_in }
+    reg_lambda := if not (reg_lambda_in >= 0.0) { 0.0 } else { reg_lambda_in }
     mut y_mean := 0.0
     mut i := 0
     while i < n { y_mean += unsafe { ptr_read_f64(y.ptr, i) }; i += 1 }
@@ -196,35 +208,53 @@ fn lgb_fit(
         base = num_ln(p / (1.0 - p))
     }
 
-    // Pre-bin entire feature matrix ONCE (exact LightGBM Dataset binning!)
+    // Pre-bin entire feature matrix ONCE in column-major layout `bins[f * n + r]` (NaN-safe + L1-cache-contiguous!)
     f_mins := mat_zeros(1, d)
     f_scales := mat_zeros(1, d)
     bins := ibuf_new(n * d + 4)
-    i = 0
-    while i < n * d { ibuf_push(bins, 0); i += 1 }
-    mut f := 0
-    while f < d {
-        mut mn := mat_get(x, 0, f)
-        mut mx := mn
-        i = 1
-        while i < n {
-            v := mat_get(x, i, f)
-            if v < mn { mn = v }
-            if v > mx { mx = v }
-            i += 1
+    unsafe {
+        dbl_max := f64_from_bits(0x7FEFFFFFFFFFFFFF)
+        neg_dbl_max := 0.0 - dbl_max
+        bp := (bins as i64) + 16
+        ptr_write_i64(bins as i64, 0, n * d)
+        mut f := 0
+        while f < d {
+            mut mn := 0.0
+            mut mx := 0.0
+            mut has_fin := false
+            i = 0
+            while i < n {
+                v := ptr_read_f64(x.ptr, i * d + f)
+                if v >= neg_dbl_max and v <= dbl_max {
+                    if not has_fin { mn = v; mx = v; has_fin = true }
+                    else {
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                    }
+                }
+                i += 1
+            }
+            ptr_write_f64(f_mins.ptr, f, mn)
+            sc := if mx - mn > 0.000000000001 { ((max_bins - 1) as f64) / (mx - mn) } else { 0.0 }
+            ptr_write_f64(f_scales.ptr, f, sc)
+            f_off := f * n
+            i = 0
+            while i < n {
+                v := ptr_read_f64(x.ptr, i * d + f)
+                mut bv := 0
+                if v >= neg_dbl_max and v <= dbl_max {
+                    scaled := (v - mn) * sc
+                    if scaled >= -1000000.0 and scaled <= 1000000.0 {
+                        bv = scaled as i64
+                        if bv < 0 { bv = 0 }
+                        if bv >= max_bins { bv = max_bins - 1 }
+                    }
+                }
+                ptr_write_i64(bp, f_off + i, bv)
+                i += 1
+            }
+            f += 1
         }
-        unsafe { ptr_write_f64(f_mins.ptr, f, mn) }
-        sc := if mx - mn > 0.000000000001 { ((max_bins - 1) as f64) / (mx - mn) } else { 0.0 }
-        unsafe { ptr_write_f64(f_scales.ptr, f, sc) }
-        i = 0
-        while i < n {
-            mut bv := ((mat_get(x, i, f) - mn) * sc) as i64
-            if bv < 0 { bv = 0 }
-            if bv >= max_bins { bv = max_bins - 1 }
-            ibuf_set(bins, i * d + f, bv)
-            i += 1
-        }
-        f += 1
     }
 
     init_cap := n_estimators * (num_leaves * 2 + 2) + 64
@@ -305,7 +335,7 @@ fn lgb_fit(
         if root_id < 0 { break }
         ibuf_truncate(cand_nid, 0); ibuf_truncate(cand_s, 0); ibuf_truncate(cand_e, 0)
         ibuf_truncate(cand_f, 0); ibuf_truncate(cand_b, 0)
-        (g0, f0, b0) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, 0, n, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+        (g0, f0, b0) := _lgb_find_best_split_binned(bins, n, d, max_bins, row_perm, 0, n, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
         if f0 >= 0 and g0 > 0.0 {
             ibuf_push(cand_nid, root_id); ibuf_push(cand_s, 0); ibuf_push(cand_e, n)
             ibuf_push(cand_f, f0); ibuf_push(cand_b, b0)
@@ -334,18 +364,23 @@ fn lgb_fit(
             // Disable consumed candidate
             unsafe { ptr_write_f64(cand_gain, best_c, -1.0) }
 
-            // Partition row_perm[s..e) in-place by bin <= sb
+            // Partition row_perm[s..e) in-place by column-major bin[sf * n + r] <= sb
             mut mid := s
-            mut k := s
-            while k < e {
-                r := ibuf_get(row_perm, k)
-                if ibuf_get(bins, r * d + sf) <= sb {
-                    tmp := ibuf_get(row_perm, mid)
-                    ibuf_set(row_perm, mid, r)
-                    ibuf_set(row_perm, k, tmp)
-                    mid += 1
+            sf_off := sf * n
+            unsafe {
+                bp := (bins as i64) + 16
+                rp := (row_perm as i64) + 16
+                mut k := s
+                while k < e {
+                    r := ptr_read_i64(rp, k)
+                    if ptr_read_i64(bp, sf_off + r) <= sb {
+                        tmp := ptr_read_i64(rp, mid)
+                        ptr_write_i64(rp, mid, r)
+                        ptr_write_i64(rp, k, tmp)
+                        mid += 1
+                    }
+                    k += 1
                 }
-                k += 1
             }
             if mid <= s or mid >= e { continue }
 
@@ -354,7 +389,7 @@ fn lgb_fit(
             th := unsafe { ptr_read_f64(f_mins.ptr, sf) } + (if sc > 0.0 { ((sb as f64) + 0.999999) / sc } else { 0.0 })
             // Compute left & right leaf weights
             mut gl := 0.0; mut hl := 0.0
-            k = s
+            mut k := s
             while k < mid {
                 r := ibuf_get(row_perm, k)
                 gl += unsafe { ptr_read_f64(grads, r) }; hl += unsafe { ptr_read_f64(hess, r) }
@@ -380,7 +415,7 @@ fn lgb_fit(
 
             // Enqueue both new leaves if they can split further
             if (mid - s) >= 2 * min_data_in_leaf and ibuf_len(cand_nid) < max_cand {
-                (lg1, lf1, lb1) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, s, mid, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+                (lg1, lf1, lb1) := _lgb_find_best_split_binned(bins, n, d, max_bins, row_perm, s, mid, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
                 if lf1 >= 0 and lg1 > 0.0 {
                     idx := ibuf_len(cand_nid)
                     ibuf_push(cand_nid, lc); ibuf_push(cand_s, s); ibuf_push(cand_e, mid)
@@ -389,7 +424,7 @@ fn lgb_fit(
                 }
             }
             if (e - mid) >= 2 * min_data_in_leaf and ibuf_len(cand_nid) < max_cand {
-                (rg1, rf1, rb1) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, mid, e, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+                (rg1, rf1, rb1) := _lgb_find_best_split_binned(bins, n, d, max_bins, row_perm, mid, e, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
                 if rf1 >= 0 and rg1 > 0.0 {
                     idx := ibuf_len(cand_nid)
                     ibuf_push(cand_nid, rc); ibuf_push(cand_s, mid); ibuf_push(cand_e, e)
@@ -422,7 +457,7 @@ fn lgb_fit(
 
 fn lgb_predict(m: LgbModel, x: MatF64) -> MatF64 {
     n := x.rows
-    if n <= 0 or x.cols < m.n_features or m.vals_ptr == 0 {
+    if n <= 0 or x.ptr == 0 or x.cols < m.n_features or m.vals_ptr == 0 {
         return mat_zeros(if n > 0 { n } else { 1 }, 1)
     }
     out := mat_zeros(n, 1)
