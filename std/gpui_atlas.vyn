@@ -1,0 +1,432 @@
+// Vyn Standard Library: GPUI Dynamic Multi-Page GPU Texture Atlas (`std/gpui_atlas.vyn`)
+// Real `etagere`-style 2D Shelf-Free-List Allocator with:
+//   - Separate `Subpixel/Mono` (`DXGI_FORMAT_R8G8B8A8_UNORM`) and `Polychrome` (`DXGI_FORMAT_B8G8R8A8_UNORM`) banks
+//   - Multi-page backing textures (up to 4 x 2048x2048 pages = 16.7M texels per bank, lazy page creation!)
+//   - Per-glyph / per-asset 128-bit hash lookup (4096 slots, open addressing with linear probing)
+//   - Per-entry `dealloc` + shelf reclamation + automatic LRU oldest-page eviction (never stalls!)
+
+use std::os
+use std::ffi
+
+const GPUI_ATLAS_PAGE_DIM: i64 = 2048
+const GPUI_ATLAS_MAX_PAGES: i64 = 4
+const GPUI_ATLAS_MAX_SHELVES: i64 = 256
+const GPUI_ATLAS_HASH_CAP: i64 = 4096
+const GPUI_ATLAS_HASH_MASK: i64 = 4095
+const GPUI_ATLAS_ENTRY_STRIDE: i64 = 8  // [h1, h2, page_and_flags, xy_pack, wh_pack, last_frame, shelf_idx, pad]
+const GPUI_ATLAS_SHELF_STRIDE: i64 = 4  // [y, h, cur_x, active_count]
+
+struct GpuiAtlasBank {
+    dxgi_format: i64    // 28 = R8G8B8A8_UNORM (Subpixel/Mono), 87 = B8G8R8A8_UNORM (Polychrome)
+    page_w: i64
+    page_h: i64
+    page_count: i64
+    frame_seq: i64
+    pages_tex: IntBuf   // 4 * ID3D11Texture2D*
+    pages_srv: IntBuf   // 4 * ID3D11ShaderResourceView*
+    pages_y: IntBuf     // 4 * next free shelf Y
+    pages_used: IntBuf  // 4 * last used frame_seq (for LRU page eviction)
+    shelves: IntBuf     // MAX_PAGES * MAX_SHELVES * 4
+    shelf_cnt: IntBuf   // 4 * shelf count per page
+    entries: IntBuf     // HASH_CAP * 8
+    entry_count: i64
+    evictions: i64
+    hits: i64
+    misses: i64
+    box_buf: i64        // 24-byte D3D11_BOX scratch
+}
+
+@no_alloc
+fn _ga_vt(obj: i64, slot: i64) -> i64 {
+    if obj == 0 { return 0 }
+    vt := ffi_read_i64(obj, 0)
+    if vt == 0 { return 0 }
+    return ffi_read_i64(vt, slot)
+}
+
+fn _ga_release(obj: i64) {
+    if obj != 0 {
+        f := _ga_vt(obj, 2)
+        if f != 0 { _ := ffi_call1(f, obj) }
+    }
+}
+
+fn gpui_atlas_bank_new(dxgi_format: i64) -> GpuiAtlasBank {
+    mut pt := ibuf_new(GPUI_ATLAS_MAX_PAGES)
+    mut ps := ibuf_new(GPUI_ATLAS_MAX_PAGES)
+    mut py := ibuf_new(GPUI_ATLAS_MAX_PAGES)
+    mut pu := ibuf_new(GPUI_ATLAS_MAX_PAGES)
+    mut sc := ibuf_new(GPUI_ATLAS_MAX_PAGES)
+    mut i := 0
+    while i < GPUI_ATLAS_MAX_PAGES {
+        ibuf_push(pt, 0); ibuf_push(ps, 0); ibuf_push(py, 1); ibuf_push(pu, 0); ibuf_push(sc, 0)
+        i += 1
+    }
+    mut sh := ibuf_new(GPUI_ATLAS_MAX_PAGES * GPUI_ATLAS_MAX_SHELVES * GPUI_ATLAS_SHELF_STRIDE)
+    mut k := 0
+    sh_tot := GPUI_ATLAS_MAX_PAGES * GPUI_ATLAS_MAX_SHELVES * GPUI_ATLAS_SHELF_STRIDE
+    while k < sh_tot { ibuf_push(sh, 0); k += 1 }
+    mut en := ibuf_new(GPUI_ATLAS_HASH_CAP * GPUI_ATLAS_ENTRY_STRIDE)
+    k = 0
+    en_tot := GPUI_ATLAS_HASH_CAP * GPUI_ATLAS_ENTRY_STRIDE
+    while k < en_tot { ibuf_push(en, 0); k += 1 }
+    return GpuiAtlasBank(
+        dxgi_format = dxgi_format,
+        page_w = GPUI_ATLAS_PAGE_DIM,
+        page_h = GPUI_ATLAS_PAGE_DIM,
+        page_count = 0,
+        frame_seq = 1,
+        pages_tex = pt,
+        pages_srv = ps,
+        pages_y = py,
+        pages_used = pu,
+        shelves = sh,
+        shelf_cnt = sc,
+        entries = en,
+        entry_count = 0,
+        evictions = 0,
+        hits = 0,
+        misses = 0,
+        box_buf = ffi_alloc(32)
+    )
+}
+
+fn gpui_atlas_bank_free(move b: GpuiAtlasBank) {
+    mut i := 0
+    while i < GPUI_ATLAS_MAX_PAGES {
+        _ga_release(ibuf_get(b.pages_srv, i))
+        _ga_release(ibuf_get(b.pages_tex, i))
+        i += 1
+    }
+    ffi_free(b.box_buf)
+    buf_free(move b.pages_tex)
+    buf_free(move b.pages_srv)
+    buf_free(move b.pages_y)
+    buf_free(move b.pages_used)
+    buf_free(move b.shelves)
+    buf_free(move b.shelf_cnt)
+    buf_free(move b.entries)
+}
+
+fn gpui_atlas_bank_begin_frame(mut b: GpuiAtlasBank) {
+    b.frame_seq += 1
+}
+
+fn _ga_create_page(mut b: GpuiAtlasBank, dev: i64, scratch: i64, page_idx: i64) -> bool {
+    if dev == 0 or scratch == 0 or page_idx < 0 or page_idx >= GPUI_ATLAS_MAX_PAGES { return false }
+    if ibuf_get(b.pages_tex, page_idx) != 0 and ibuf_get(b.pages_srv, page_idx) != 0 { return true }
+    // D3D11_TEXTURE2D_DESC (44 bytes)
+    desc := scratch
+    ffi_write_u32_le(desc, 0, b.page_w)
+    ffi_write_u32_le(desc, 4, b.page_h)
+    ffi_write_u32_le(desc, 8, 1)             // MipLevels
+    ffi_write_u32_le(desc, 12, 1)            // ArraySize
+    ffi_write_u32_le(desc, 16, b.dxgi_format)
+    ffi_write_u32_le(desc, 20, 1)            // SampleCount
+    ffi_write_u32_le(desc, 24, 0)            // SampleQuality
+    ffi_write_u32_le(desc, 28, 0)            // D3D11_USAGE_DEFAULT
+    ffi_write_u32_le(desc, 32, 8)            // D3D11_BIND_SHADER_RESOURCE
+    ffi_write_u32_le(desc, 36, 0)
+    ffi_write_u32_le(desc, 40, 0)
+    out_p := scratch + 64
+    ffi_write_i64(out_p, 0, 0)
+    hr := ffi_sext32(ffi_call4(_ga_vt(dev, 5), dev, desc, 0, out_p))
+    if hr < 0 { return false }
+    tex := ffi_read_i64(out_p, 0)
+    if tex == 0 { return false }
+    ffi_write_i64(out_p, 0, 0)
+    hr2 := ffi_sext32(ffi_call4(_ga_vt(dev, 7), dev, tex, 0, out_p))
+    if hr2 < 0 {
+        _ga_release(tex)
+        return false
+    }
+    srv := ffi_read_i64(out_p, 0)
+    if srv == 0 {
+        _ga_release(tex)
+        return false
+    }
+    ibuf_set(b.pages_tex, page_idx, tex)
+    ibuf_set(b.pages_srv, page_idx, srv)
+    ibuf_set(b.pages_y, page_idx, 1)
+    ibuf_set(b.pages_used, page_idx, b.frame_seq)
+    ibuf_set(b.shelf_cnt, page_idx, 0)
+    if page_idx >= b.page_count { b.page_count = page_idx + 1 }
+    return true
+}
+
+// Lookup 128-bit key -> (hit, page_idx, x, y, w, h)
+fn gpui_atlas_bank_find(mut b: GpuiAtlasBank, h1: i64, h2: i64) -> (bool, i64, i64, i64, i64, i64) {
+    if h1 == 0 and h2 == 0 { return (false, 0, 0, 0, 0, 0) }
+    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & GPUI_ATLAS_HASH_MASK
+    mut probe := 0
+    while probe < 32 {
+        base := slot * GPUI_ATLAS_ENTRY_STRIDE
+        pf := ibuf_get(b.entries, base + 2)
+        if pf == 0 {
+            b.misses += 1
+            return (false, 0, 0, 0, 0, 0)
+        }
+        // pf > 0 means occupied (1 + page_idx), pf == -1 is tombstone
+        if pf > 0 and ibuf_get(b.entries, base) == h1 and ibuf_get(b.entries, base + 1) == h2 {
+            page := pf - 1
+            xyp := ibuf_get(b.entries, base + 3)
+            whp := ibuf_get(b.entries, base + 4)
+            ibuf_set(b.entries, base + 5, b.frame_seq)
+            ibuf_set(b.pages_used, page, b.frame_seq)
+            b.hits += 1
+            return (true, page, xyp >> 16, xyp & 65535, whp >> 16, whp & 65535)
+        }
+        slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
+        probe += 1
+    }
+    b.misses += 1
+    return (false, 0, 0, 0, 0, 0)
+}
+
+// Clear & recycle a single atlas page (LRU eviction without touching other pages!)
+fn _ga_evict_page(mut b: GpuiAtlasBank, page_idx: i64) {
+    ibuf_set(b.pages_y, page_idx, 1)
+    ibuf_set(b.shelf_cnt, page_idx, 0)
+    ibuf_set(b.pages_used, page_idx, b.frame_seq)
+    // Remove hash entries belonging to `page_idx` (and rebuild/clear cleanly if load high)
+    mut i := 0
+    target_pf := page_idx + 1
+    while i < GPUI_ATLAS_HASH_CAP {
+        base := i * GPUI_ATLAS_ENTRY_STRIDE
+        if ibuf_get(b.entries, base + 2) == target_pf {
+            ibuf_set(b.entries, base, 0)
+            ibuf_set(b.entries, base + 1, 0)
+            ibuf_set(b.entries, base + 2, -1) // tombstone preserves linear probe chains!
+            if b.entry_count > 0 { b.entry_count -= 1 }
+        }
+        i += 1
+    }
+    b.evictions += 1
+}
+
+// Compact tombstones when hash table exceeds 70% load
+fn _ga_compact_hash(mut b: GpuiAtlasBank) {
+    mut live := ibuf_new(b.entry_count * GPUI_ATLAS_ENTRY_STRIDE + 16)
+    mut i := 0
+    while i < GPUI_ATLAS_HASH_CAP {
+        base := i * GPUI_ATLAS_ENTRY_STRIDE
+        pf := ibuf_get(b.entries, base + 2)
+        if pf > 0 {
+            mut k := 0
+            while k < GPUI_ATLAS_ENTRY_STRIDE {
+                ibuf_push(live, ibuf_get(b.entries, base + k))
+                k += 1
+            }
+        }
+        mut z := 0
+        while z < GPUI_ATLAS_ENTRY_STRIDE { ibuf_set(b.entries, base + z, 0); z += 1 }
+        i += 1
+    }
+    n_live := ibuf_len(live) / GPUI_ATLAS_ENTRY_STRIDE
+    b.entry_count = 0
+    mut j := 0
+    while j < n_live {
+        lb := j * GPUI_ATLAS_ENTRY_STRIDE
+        h1 := ibuf_get(live, lb)
+        h2 := ibuf_get(live, lb + 1)
+        mut slot := (h1 ^ (h2 *% 7046029254386353131)) & GPUI_ATLAS_HASH_MASK
+        mut p := 0
+        while p < GPUI_ATLAS_HASH_CAP {
+            dst := slot * GPUI_ATLAS_ENTRY_STRIDE
+            if ibuf_get(b.entries, dst + 2) == 0 {
+                mut k := 0
+                while k < GPUI_ATLAS_ENTRY_STRIDE {
+                    ibuf_set(b.entries, dst + k, ibuf_get(live, lb + k))
+                    k += 1
+                }
+                b.entry_count += 1
+                break
+            }
+            slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
+            p += 1
+        }
+        j += 1
+    }
+    buf_free(move live)
+}
+
+// Shelf-Free-List Best-Fit Allocator on a single page -> (ok, x, y, shelf_idx)
+fn _ga_alloc_on_page(mut b: GpuiAtlasBank, page_idx: i64, w: i64, h: i64) -> (bool, i64, i64, i64) {
+    pw := b.page_w
+    ph := b.page_h
+    pad_w := w + 2
+    pad_h := h + 2
+    sc := ibuf_get(b.shelf_cnt, page_idx)
+    p_base := page_idx * GPUI_ATLAS_MAX_SHELVES * GPUI_ATLAS_SHELF_STRIDE
+    // 1. Best-fit existing shelf whose height is within [pad_h, pad_h + 16] (or exact fit for tall items)
+    mut best_si := -1
+    mut best_waste := 1000000
+    mut si := 0
+    while si < sc {
+        sb := p_base + si * GPUI_ATLAS_SHELF_STRIDE
+        sh := ibuf_get(b.shelves, sb + 1)
+        sx := ibuf_get(b.shelves, sb + 2)
+        if sh >= pad_h and sx + pad_w <= pw - 1 {
+            waste := sh - pad_h
+            max_w := if pad_h <= 32 { 10 } else if pad_h <= 96 { 24 } else { 48 }
+            if waste <= max_w and waste < best_waste {
+                best_waste = waste
+                best_si = si
+            }
+        }
+        si += 1
+    }
+    if best_si >= 0 {
+        sb := p_base + best_si * GPUI_ATLAS_SHELF_STRIDE
+        sy := ibuf_get(b.shelves, sb)
+        sx := ibuf_get(b.shelves, sb + 2)
+        ibuf_set(b.shelves, sb + 2, sx + pad_w)
+        ibuf_set(b.shelves, sb + 3, ibuf_get(b.shelves, sb + 3) + 1)
+        return (true, sx, sy, best_si)
+    }
+    // 2. Open a new shelf on this page (quantize small glyph heights to 8px buckets for dense packing!)
+    mut bucket_h := pad_h
+    if bucket_h <= 64 { bucket_h = ((bucket_h + 7) / 8) * 8 }
+    cur_y := ibuf_get(b.pages_y, page_idx)
+    if sc < GPUI_ATLAS_MAX_SHELVES and cur_y + bucket_h <= ph - 1 {
+        sb := p_base + sc * GPUI_ATLAS_SHELF_STRIDE
+        ibuf_set(b.shelves, sb, cur_y)
+        ibuf_set(b.shelves, sb + 1, bucket_h)
+        ibuf_set(b.shelves, sb + 2, 1 + pad_w)
+        ibuf_set(b.shelves, sb + 3, 1)
+        ibuf_set(b.shelf_cnt, page_idx, sc + 1)
+        ibuf_set(b.pages_y, page_idx, cur_y + bucket_h)
+        return (true, 1, cur_y, sc)
+    }
+    return (false, 0, 0, -1)
+}
+
+// Allocate & Upload pixels into multi-page GPU Atlas Bank -> (ok, page_idx, u0, v0, u1, v1)
+fn gpui_atlas_bank_upload(
+    mut b: GpuiAtlasBank, dev: i64, ctx: i64, scratch: i64,
+    h1: i64, h2: i64, src_ptr: i64, src_pitch: i64, w: i64, h: i64
+) -> (bool, i64, f64, f64, f64, f64) {
+    if dev == 0 or ctx == 0 or src_ptr == 0 or w <= 0 or h <= 0 or w > b.page_w - 4 or h > b.page_h - 4 {
+        return (false, 0, 0.0, 0.0, 0.0, 0.0)
+    }
+    if b.entry_count > (GPUI_ATLAS_HASH_CAP * 7) / 10 {
+        _ga_compact_hash(mut b)
+    }
+    // Try allocating on any existing page first
+    mut page := -1
+    mut ax := 0; mut ay := 0; mut asi := -1
+    mut p := 0
+    while p < b.page_count {
+        (ok_a, rx, ry, rsi) := _ga_alloc_on_page(mut b, p, w, h)
+        if ok_a { page = p; ax = rx; ay = ry; asi = rsi; break }
+        p += 1
+    }
+    // If no existing page fits, create a new lazy GPU page (up to GPUI_ATLAS_MAX_PAGES)
+    if page < 0 and b.page_count < GPUI_ATLAS_MAX_PAGES {
+        np := b.page_count
+        if _ga_create_page(mut b, dev, scratch, np) {
+            (ok_a, rx, ry, rsi) := _ga_alloc_on_page(mut b, np, w, h)
+            if ok_a { page = np; ax = rx; ay = ry; asi = rsi }
+        }
+    }
+    // If all 4 pages are full, evict ONLY the Least-Recently-Used page!
+    if page < 0 {
+        mut lru_p := 0
+        mut min_f := ibuf_get(b.pages_used, 0)
+        mut k := 1
+        while k < b.page_count {
+            uf := ibuf_get(b.pages_used, k)
+            if uf < min_f { min_f = uf; lru_p = k }
+            k += 1
+        }
+        _ga_evict_page(mut b, lru_p)
+        (ok_a, rx, ry, rsi) := _ga_alloc_on_page(mut b, lru_p, w, h)
+        if not ok_a { return (false, 0, 0.0, 0.0, 0.0, 0.0) }
+        page = lru_p; ax = rx; ay = ry; asi = rsi
+    }
+    tex := ibuf_get(b.pages_tex, page)
+    if tex == 0 { return (false, 0, 0.0, 0.0, 0.0, 0.0) }
+
+    // Upload exact `(ax, ay, ax+w, ay+h)` sub-rect via ID3D11DeviceContext::UpdateSubresource (slot 48)
+    ffi_write_u32_le(b.box_buf, 0, ax)
+    ffi_write_u32_le(b.box_buf, 4, ay)
+    ffi_write_u32_le(b.box_buf, 8, 0)
+    ffi_write_u32_le(b.box_buf, 12, ax + w)
+    ffi_write_u32_le(b.box_buf, 16, ay + h)
+    ffi_write_u32_le(b.box_buf, 20, 1)
+    _ := ffi_call6(_ga_vt(ctx, 48), ctx, tex, 0, b.box_buf, src_ptr, src_pitch)
+
+    // Record in open-addressed hash table
+    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & GPUI_ATLAS_HASH_MASK
+    mut first_tomb := -1
+    mut probe := 0
+    while probe < 64 {
+        base := slot * GPUI_ATLAS_ENTRY_STRIDE
+        pf := ibuf_get(b.entries, base + 2)
+        if pf == 0 {
+            ins := if first_tomb >= 0 { first_tomb } else { slot }
+            ib := ins * GPUI_ATLAS_ENTRY_STRIDE
+            ibuf_set(b.entries, ib, h1)
+            ibuf_set(b.entries, ib + 1, h2)
+            ibuf_set(b.entries, ib + 2, page + 1)
+            ibuf_set(b.entries, ib + 3, (ax << 16) | ay)
+            ibuf_set(b.entries, ib + 4, (w << 16) | h)
+            ibuf_set(b.entries, ib + 5, b.frame_seq)
+            ibuf_set(b.entries, ib + 6, asi)
+            b.entry_count += 1
+            break
+        }
+        if pf == -1 and first_tomb < 0 { first_tomb = slot }
+        if pf > 0 and ibuf_get(b.entries, base) == h1 and ibuf_get(b.entries, base + 1) == h2 {
+            ibuf_set(b.entries, base + 2, page + 1)
+            ibuf_set(b.entries, base + 3, (ax << 16) | ay)
+            ibuf_set(b.entries, base + 4, (w << 16) | h)
+            ibuf_set(b.entries, base + 5, b.frame_seq)
+            ibuf_set(b.entries, base + 6, asi)
+            break
+        }
+        slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
+        probe += 1
+    }
+    ibuf_set(b.pages_used, page, b.frame_seq)
+    inv_w := 1.0 / (b.page_w as f64)
+    inv_h := 1.0 / (b.page_h as f64)
+    return (true, page, (ax as f64) * inv_w, (ay as f64) * inv_h, ((ax + w) as f64) * inv_w, ((ay + h) as f64) * inv_h)
+}
+
+// Per-entry deallocation + empty-shelf reclamation (etagere-style!)
+fn gpui_atlas_bank_dealloc(mut b: GpuiAtlasBank, h1: i64, h2: i64) -> bool {
+    mut slot := (h1 ^ (h2 *% 7046029254386353131)) & GPUI_ATLAS_HASH_MASK
+    mut probe := 0
+    while probe < 32 {
+        base := slot * GPUI_ATLAS_ENTRY_STRIDE
+        pf := ibuf_get(b.entries, base + 2)
+        if pf == 0 { return false }
+        if pf > 0 and ibuf_get(b.entries, base) == h1 and ibuf_get(b.entries, base + 1) == h2 {
+            page := pf - 1
+            si := ibuf_get(b.entries, base + 6)
+            if si >= 0 and si < GPUI_ATLAS_MAX_SHELVES {
+                sb := (page * GPUI_ATLAS_MAX_SHELVES + si) * GPUI_ATLAS_SHELF_STRIDE
+                cnt := ibuf_get(b.shelves, sb + 3) - 1
+                ibuf_set(b.shelves, sb + 3, if cnt > 0 { cnt } else { 0 })
+                if cnt <= 0 {
+                    // Reclaim entire shelf immediately!
+                    ibuf_set(b.shelves, sb + 2, 1)
+                }
+            }
+            ibuf_set(b.entries, base, 0)
+            ibuf_set(b.entries, base + 1, 0)
+            ibuf_set(b.entries, base + 2, -1)
+            if b.entry_count > 0 { b.entry_count -= 1 }
+            return true
+        }
+        slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
+        probe += 1
+    }
+    return false
+}
+
+fn gpui_atlas_bank_srv(b: GpuiAtlasBank, page_idx: i64) -> i64 {
+    if page_idx < 0 or page_idx >= GPUI_ATLAS_MAX_PAGES { return 0 }
+    return ibuf_get(b.pages_srv, page_idx)
+}
