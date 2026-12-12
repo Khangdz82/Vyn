@@ -1,0 +1,1416 @@
+// Vyn Python Ecosystem — RFC 6902 Atomic JSON Patch, RFC 7396 Merge Patch & DeepDiff (`std/py/jsonpatch.vyn`)
+// 100% Pure Vyn, Zero-GC Perceus ownership, Zero Python/C dependencies.
+//
+// Replaces Python `jsonpatch` + `jsonpointer` + `deepdiff`:
+//   1. Mutable Arena JSON Tree (`JpTree`) with O(1) structural mutation & deep subtree cloning
+//   2. Exact RFC 6901 JSON Pointer escaping/unescaping (`~0`/`~1`) & strict index validation
+//   3. Full RFC 6902 Atomic JSON Patch (`add`, `remove`, `replace`, `move` w/ cycle guard, `copy`, `test`)
+//   4. Full RFC 7396 JSON Merge Patch (`jp_merge_patch`)
+//   5. Structural JSON Diff (`jp_diff` emitting round-trip RFC 6902 patches + `jp_deep_diff` w/ float tolerance)
+
+use std::os
+use std::str
+use std::ds
+use std::json_dom
+
+struct JpTree {
+    types: DynIntVec
+    ivals: DynIntVec
+    first_c: DynIntVec
+    last_c: DynIntVec
+    prev_s: DynIntVec
+    next_s: DynIntVec
+    key_idx: DynIntVec
+    strings: StrVec
+    root_map: StrMap
+    use_root_map: bool
+    root: i64
+}
+
+struct JpPatchResult {
+    ok_flag: bool
+    json: str
+    failed_op: i64
+    error: str
+}
+
+struct JpDiffResult {
+    equal: bool
+    changes: StrVec
+    patch_json: str
+}
+
+fn jp_tree_new_cap(node_cap: i64, str_bytes: i64) -> JpTree {
+    nc := if node_cap < 16 { 16 } else { node_cap }
+    sb := if str_bytes < 256 { 256 } else { str_bytes }
+    return JpTree(
+        types = dvec_new(nc),
+        ivals = dvec_new(nc),
+        first_c = dvec_new(nc),
+        last_c = dvec_new(nc),
+        prev_s = dvec_new(nc),
+        next_s = dvec_new(nc),
+        key_idx = dvec_new(nc),
+        strings = svec_new(nc, sb),
+        root_map = smap_new(8),
+        use_root_map = false,
+        root = -1
+    )
+}
+
+fn jp_tree_new() -> JpTree {
+    return jp_tree_new_cap(16, 256)
+}
+
+fn jp_tree_free(move t: JpTree) {
+    dvec_free(move t.types)
+    dvec_free(move t.ivals)
+    dvec_free(move t.first_c)
+    dvec_free(move t.last_c)
+    dvec_free(move t.prev_s)
+    dvec_free(move t.next_s)
+    dvec_free(move t.key_idx)
+    svec_free(move t.strings)
+    smap_free(move t.root_map)
+}
+
+fn jp_diff_result_free(move r: JpDiffResult) {
+    svec_free(move r.changes)
+}
+
+// ==================== 1. RFC 6901 JSON POINTER HELPERS ====================
+
+fn jp_ptr_escape(token: str) -> str {
+    n := str_len(token)
+    mut need := false
+    mut i := 0
+    while i < n {
+        b := str_byte(token, i)
+        if b == 126 or b == 47 { need = true; break }
+        i += 1
+    }
+    if not need { return token }
+    mut out := dbuf_new(n + 8)
+    i = 0
+    while i < n {
+        b := str_byte(token, i)
+        if b == 126 { dbuf_push_str(mut out, "~0") }
+        else if b == 47 { dbuf_push_str(mut out, "~1") }
+        else { dbuf_push(mut out, b) }
+        i += 1
+    }
+    return dbuf_to_str(move out)
+}
+
+fn jp_ptr_unescape(token: str) -> (bool, str) {
+    n := str_len(token)
+    if str_find_byte(token, 126, 0) < 0 { return (true, token) }
+    mut out := dbuf_new(n + 8)
+    mut i := 0
+    while i < n {
+        b := str_byte(token, i)
+        if b == 126 {
+            if i + 1 >= n { dbuf_free(move out); return (false, "") }
+            nx := str_byte(token, i + 1)
+            if nx == 48 { dbuf_push(mut out, 126) }
+            else if nx == 49 { dbuf_push(mut out, 47) }
+            else { dbuf_free(move out); return (false, "") }
+            i += 2
+        } else {
+            dbuf_push(mut out, b)
+            i += 1
+        }
+    }
+    return (true, dbuf_to_str(move out))
+}
+
+fn _jp_split_pointer(ptr: str) -> (bool, StrVec) {
+    mut segs := svec_new(8, 128)
+    n := str_len(ptr)
+    if n == 0 { return (true, segs) }
+    if str_byte(ptr, 0) != 47 { return (false, segs) }
+    mut p := 1
+    while p <= n {
+        mut sl := str_find_byte(ptr, 47, p)
+        if sl < 0 { sl = n }
+        raw := str_slice(ptr, p, sl)
+        (ok_u, dec) := jp_ptr_unescape(raw)
+        if not ok_u { return (false, segs) }
+        svec_push(mut segs, dec)
+        if sl == n { break }
+        p = sl + 1
+    }
+    return (true, segs)
+}
+
+fn _jp_parse_array_index(tok: str) -> i64 {
+    n := str_len(tok)
+    if n == 0 or n > 12 { return -1 }
+    if n > 1 and str_byte(tok, 0) == 48 { return -1 } // RFC 6901 forbids leading zero
+    mut v := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(tok, i)
+        if b < 48 or b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+// ==================== 2. MUTABLE ARENA OPERATIONS ====================
+
+fn _jp_add_str(mut t: JpTree, s: str) -> i64 {
+    idx := svec_len(t.strings)
+    svec_push(mut t.strings, s)
+    return idx
+}
+
+fn _jp_alloc(mut t: JpTree, ty: i64, iv: i64, kidx: i64) -> i64 {
+    id := dvec_len(t.types)
+    dvec_push(mut t.types, ty)
+    dvec_push(mut t.ivals, iv)
+    dvec_push(mut t.first_c, -1)
+    dvec_push(mut t.last_c, -1)
+    dvec_push(mut t.prev_s, -1)
+    dvec_push(mut t.next_s, -1)
+    dvec_push(mut t.key_idx, kidx)
+    return id
+}
+
+fn _jp_append_child(mut t: JpTree, parent: i64, child: i64) {
+    dvec_set(mut t.next_s, child, -1)
+    lc := dvec_get(t.last_c, parent)
+    if lc < 0 {
+        dvec_set(mut t.prev_s, child, -1)
+        dvec_set(mut t.first_c, parent, child)
+        dvec_set(mut t.last_c, parent, child)
+        return
+    }
+    dvec_set(mut t.prev_s, child, lc)
+    dvec_set(mut t.next_s, lc, child)
+    dvec_set(mut t.last_c, parent, child)
+}
+
+fn _jp_import_jdoc_node(mut t: JpTree, doc: JsonDoc, nid: i64, kidx: i64, depth: i64) -> i64 {
+    if depth > 64 { return _jp_alloc(mut t, JVAL_NULL(), 0, kidx) }
+    ty := jdoc_type(doc, nid)
+    if ty == JVAL_NULL() {
+        return _jp_alloc(mut t, JVAL_NULL(), 0, kidx)
+    }
+    if ty == JVAL_BOOL() {
+        bv := if jdoc_as_bool(doc, nid, false) { 1 } else { 0 }
+        return _jp_alloc(mut t, JVAL_BOOL(), bv, kidx)
+    }
+    if ty == JVAL_INT() {
+        return _jp_alloc(mut t, JVAL_INT(), jdoc_as_i64(doc, nid, 0), kidx)
+    }
+    if ty == JVAL_FLOAT() {
+        si := _jp_add_str(mut t, jdoc_stringify(doc, nid, false, 0))
+        return _jp_alloc(mut t, JVAL_FLOAT(), si, kidx)
+    }
+    if ty == JVAL_STR() {
+        si := _jp_add_str(mut t, jdoc_as_str(doc, nid, ""))
+        return _jp_alloc(mut t, JVAL_STR(), si, kidx)
+    }
+    if ty == JVAL_ARRAY() {
+        id := _jp_alloc(mut t, JVAL_ARRAY(), 0, kidx)
+        mut c := jdoc_first_child(doc, nid)
+        mut tail := -1
+        while c >= 0 {
+            cid := _jp_import_jdoc_node(mut t, doc, c, -1, depth + 1)
+            dvec_set(mut t.prev_s, cid, tail)
+            if tail < 0 { dvec_set(mut t.first_c, id, cid) }
+            else { dvec_set(mut t.next_s, tail, cid) }
+            tail = cid
+            c = jdoc_next_sib(doc, c)
+        }
+        dvec_set(mut t.last_c, id, tail)
+        return id
+    }
+    // JVAL_OBJECT
+    id := _jp_alloc(mut t, JVAL_OBJECT(), 0, kidx)
+    mut c := jdoc_first_child(doc, nid)
+    mut tail := -1
+    while c >= 0 {
+        ck := _jp_add_str(mut t, jdoc_key(doc, c))
+        cid := _jp_import_jdoc_node(mut t, doc, c, ck, depth + 1)
+        dvec_set(mut t.prev_s, cid, tail)
+        if tail < 0 { dvec_set(mut t.first_c, id, cid) }
+        else { dvec_set(mut t.next_s, tail, cid) }
+        tail = cid
+        c = jdoc_next_sib(doc, c)
+    }
+    dvec_set(mut t.last_c, id, tail)
+    return id
+}
+
+fn jp_tree_from_json(json_str: str) -> JpTree ! i64 {
+    doc := jdoc_parse(json_str) or return err(400)
+    mut t := jp_tree_new_cap(doc.node_count + 16, str_len(json_str) + 64)
+    t.root = _jp_import_jdoc_node(mut t, doc, doc.root, -1, 0)
+    // Index root object keys in O(1) StrMap when large (> 12 keys) to eliminate O(N^2) patch ops!
+    if jdoc_type(doc, doc.root) == JVAL_OBJECT() and jdoc_len(doc, doc.root) > 12 {
+        smap_free(move t.root_map)
+        t.root_map = smap_new(jdoc_len(doc, doc.root) * 2 + 8)
+        t.use_root_map = true
+        mut ch := dvec_get(t.first_c, t.root)
+        while ch >= 0 {
+            smap_set_i64(mut t.root_map, svec_get(t.strings, dvec_get(t.key_idx, ch)), ch)
+            ch = dvec_get(t.next_s, ch)
+        }
+    }
+    jdoc_free(move doc)
+    return ok(t)
+}
+
+fn _jp_clone_node(mut t: JpTree, src: i64, new_kidx: i64, depth: i64) -> i64 {
+    if depth > 64 { return _jp_alloc(mut t, JVAL_NULL(), 0, new_kidx) }
+    ty := dvec_get(t.types, src)
+    iv := dvec_get(t.ivals, src)
+    id := _jp_alloc(mut t, ty, iv, new_kidx)
+    if ty == JVAL_ARRAY() or ty == JVAL_OBJECT() {
+        mut c := dvec_get(t.first_c, src)
+        mut tail := -1
+        while c >= 0 {
+            ck := dvec_get(t.key_idx, c)
+            cid := _jp_clone_node(mut t, c, ck, depth + 1)
+            dvec_set(mut t.prev_s, cid, tail)
+            if tail < 0 { dvec_set(mut t.first_c, id, cid) }
+            else { dvec_set(mut t.next_s, tail, cid) }
+            tail = cid
+            c = dvec_get(t.next_s, c)
+        }
+        dvec_set(mut t.last_c, id, tail)
+    }
+    return id
+}
+
+fn _jp_push_json_str(mut out: DynByteBuf, s: str) {
+    dbuf_push(mut out, 34)
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 34 { dbuf_push_str(mut out, "\\\"") }
+        else if b == 92 { dbuf_push_str(mut out, "\\\\") }
+        else if b == 8 { dbuf_push_str(mut out, "\\b") }
+        else if b == 12 { dbuf_push_str(mut out, "\\f") }
+        else if b == 10 { dbuf_push_str(mut out, "\\n") }
+        else if b == 13 { dbuf_push_str(mut out, "\\r") }
+        else if b == 9 { dbuf_push_str(mut out, "\\t") }
+        else if b < 32 {
+            hex := "0123456789abcdef"
+            dbuf_push_str(mut out, "\\u00")
+            dbuf_push(mut out, str_byte(hex, (b >> 4) & 15))
+            dbuf_push(mut out, str_byte(hex, b & 15))
+        } else {
+            dbuf_push(mut out, b)
+        }
+        i += 1
+    }
+    dbuf_push(mut out, 34)
+}
+
+fn _jp_push_i64(mut out: DynByteBuf, v: i64) {
+    if not dbuf_ensure(mut out, 24) { return }
+    buf_append_i64(out.buf, v)
+}
+
+fn _jp_emit_node(t: JpTree, nid: i64, mut out: DynByteBuf, depth: i64) {
+    if nid < 0 or depth > 64 { dbuf_push_str(mut out, "null"); return }
+    ty := dvec_get(t.types, nid)
+    if ty == JVAL_NULL() { dbuf_push_str(mut out, "null"); return }
+    if ty == JVAL_BOOL() {
+        if dvec_get(t.ivals, nid) != 0 { dbuf_push_str(mut out, "true") }
+        else { dbuf_push_str(mut out, "false") }
+        return
+    }
+    if ty == JVAL_INT() {
+        _jp_push_i64(mut out, dvec_get(t.ivals, nid))
+        return
+    }
+    if ty == JVAL_FLOAT() {
+        dbuf_push_str(mut out, svec_get(t.strings, dvec_get(t.ivals, nid)))
+        return
+    }
+    if ty == JVAL_STR() {
+        _jp_push_json_str(mut out, svec_get(t.strings, dvec_get(t.ivals, nid)))
+        return
+    }
+    if ty == JVAL_ARRAY() {
+        dbuf_push(mut out, 91)
+        mut c := dvec_get(t.first_c, nid)
+        mut idx := 0
+        while c >= 0 {
+            if idx > 0 { dbuf_push(mut out, 44) }
+            _jp_emit_node(t, c, mut out, depth + 1)
+            idx += 1
+            c = dvec_get(t.next_s, c)
+        }
+        dbuf_push(mut out, 93)
+        return
+    }
+    // JVAL_OBJECT
+    dbuf_push(mut out, 123)
+    mut c := dvec_get(t.first_c, nid)
+    mut idx := 0
+    while c >= 0 {
+        if idx > 0 { dbuf_push(mut out, 44) }
+        _jp_push_json_str(mut out, svec_get(t.strings, dvec_get(t.key_idx, c)))
+        dbuf_push(mut out, 58)
+        _jp_emit_node(t, c, mut out, depth + 1)
+        idx += 1
+        c = dvec_get(t.next_s, c)
+    }
+    dbuf_push(mut out, 125)
+}
+
+fn jp_tree_to_json(t: JpTree, nid: i64) -> str {
+    mut out := dbuf_new(256)
+    _jp_emit_node(t, nid, mut out, 0)
+    return dbuf_to_str(move out)
+}
+
+fn _jp_obj_find(t: JpTree, obj_id: i64, key: str) -> (i64, i64) {
+    if t.use_root_map and obj_id == t.root {
+        cur := smap_get_i64(t.root_map, key, -1)
+        if cur < 0 { return (-1, -1) }
+        return (dvec_get(t.prev_s, cur), cur)
+    }
+    mut prev := -1
+    mut cur := dvec_get(t.first_c, obj_id)
+    while cur >= 0 {
+        if str_eq(svec_get(t.strings, dvec_get(t.key_idx, cur)), key) {
+            return (prev, cur)
+        }
+        prev = cur
+        cur = dvec_get(t.next_s, cur)
+    }
+    return (-1, -1)
+}
+
+fn _jp_arr_len(t: JpTree, arr_id: i64) -> i64 {
+    mut n := 0
+    mut cur := dvec_get(t.first_c, arr_id)
+    while cur >= 0 { n += 1; cur = dvec_get(t.next_s, cur) }
+    return n
+}
+
+fn _jp_arr_find(t: JpTree, arr_id: i64, idx: i64) -> (i64, i64) {
+    if idx < 0 { return (-1, -1) }
+    mut prev := -1
+    mut cur := dvec_get(t.first_c, arr_id)
+    mut i := 0
+    while cur >= 0 {
+        if i == idx { return (prev, cur) }
+        prev = cur
+        cur = dvec_get(t.next_s, cur)
+        i += 1
+    }
+    return (-1, -1)
+}
+
+fn _jp_navigate(t: JpTree, segs: StrVec, count: i64) -> i64 {
+    mut cur := t.root
+    mut i := 0
+    while i < count {
+        if cur < 0 { return -1 }
+        ty := dvec_get(t.types, cur)
+        seg := svec_get(segs, i)
+        if ty == JVAL_OBJECT() {
+            (_, child) := _jp_obj_find(t, cur, seg)
+            cur = child
+        } else if ty == JVAL_ARRAY() {
+            ai := _jp_parse_array_index(seg)
+            if ai < 0 { return -1 }
+            (_, child) := _jp_arr_find(t, cur, ai)
+            cur = child
+        } else {
+            return -1
+        }
+        i += 1
+    }
+    return cur
+}
+
+// ==================== 3. RFC 6902 OPERATIONS (ADD / REMOVE / REPLACE / MOVE / COPY / TEST) ====================
+
+fn _jp_op_add(mut t: JpTree, segs: StrVec, val_node: i64) -> bool {
+    n := svec_len(segs)
+    if n == 0 {
+        dvec_set(mut t.key_idx, val_node, -1)
+        dvec_set(mut t.prev_s, val_node, -1)
+        dvec_set(mut t.next_s, val_node, -1)
+        t.use_root_map = false
+        t.root = val_node
+        return true
+    }
+    parent := _jp_navigate(t, segs, n - 1)
+    if parent < 0 { return false }
+    last := svec_get(segs, n - 1)
+    pty := dvec_get(t.types, parent)
+    if pty == JVAL_OBJECT() {
+        (prev, existing) := _jp_obj_find(t, parent, last)
+        if existing >= 0 {
+            nx := dvec_get(t.next_s, existing)
+            dvec_set(mut t.key_idx, val_node, dvec_get(t.key_idx, existing))
+            dvec_set(mut t.prev_s, val_node, prev)
+            dvec_set(mut t.next_s, val_node, nx)
+            if prev < 0 { dvec_set(mut t.first_c, parent, val_node) }
+            else { dvec_set(mut t.next_s, prev, val_node) }
+            if nx < 0 { dvec_set(mut t.last_c, parent, val_node) }
+            else { dvec_set(mut t.prev_s, nx, val_node) }
+            if t.use_root_map and parent == t.root { smap_set_i64(mut t.root_map, last, val_node) }
+            return true
+        }
+        ki := _jp_add_str(mut t, last)
+        dvec_set(mut t.key_idx, val_node, ki)
+        _jp_append_child(mut t, parent, val_node)
+        if t.use_root_map and parent == t.root { smap_set_i64(mut t.root_map, last, val_node) }
+        return true
+    }
+    if pty == JVAL_ARRAY() {
+        dvec_set(mut t.key_idx, val_node, -1)
+        if str_eq(last, "-") {
+            _jp_append_child(mut t, parent, val_node)
+            return true
+        }
+        ai := _jp_parse_array_index(last)
+        alen := _jp_arr_len(t, parent)
+        if ai < 0 or ai > alen { return false }
+        if ai == alen {
+            _jp_append_child(mut t, parent, val_node)
+            return true
+        }
+        (prev, cur) := _jp_arr_find(t, parent, ai)
+        dvec_set(mut t.prev_s, val_node, prev)
+        dvec_set(mut t.next_s, val_node, cur)
+        if cur >= 0 { dvec_set(mut t.prev_s, cur, val_node) }
+        if prev < 0 { dvec_set(mut t.first_c, parent, val_node) }
+        else { dvec_set(mut t.next_s, prev, val_node) }
+        return true
+    }
+    return false
+}
+
+fn _jp_op_remove(mut t: JpTree, segs: StrVec) -> (bool, i64) {
+    n := svec_len(segs)
+    if n == 0 { return (false, -1) }
+    parent := _jp_navigate(t, segs, n - 1)
+    if parent < 0 { return (false, -1) }
+    last := svec_get(segs, n - 1)
+    pty := dvec_get(t.types, parent)
+    if pty == JVAL_OBJECT() {
+        (prev, existing) := _jp_obj_find(t, parent, last)
+        if existing < 0 { return (false, -1) }
+        nx := dvec_get(t.next_s, existing)
+        if prev < 0 { dvec_set(mut t.first_c, parent, nx) }
+        else { dvec_set(mut t.next_s, prev, nx) }
+        if nx < 0 { dvec_set(mut t.last_c, parent, prev) }
+        else { dvec_set(mut t.prev_s, nx, prev) }
+        dvec_set(mut t.prev_s, existing, -1)
+        dvec_set(mut t.next_s, existing, -1)
+        if t.use_root_map and parent == t.root { _ := smap_remove(mut t.root_map, last) }
+        return (true, existing)
+    }
+    if pty == JVAL_ARRAY() {
+        ai := _jp_parse_array_index(last)
+        if ai < 0 { return (false, -1) }
+        (prev, existing) := _jp_arr_find(t, parent, ai)
+        if existing < 0 { return (false, -1) }
+        nx := dvec_get(t.next_s, existing)
+        if prev < 0 { dvec_set(mut t.first_c, parent, nx) }
+        else { dvec_set(mut t.next_s, prev, nx) }
+        if nx < 0 { dvec_set(mut t.last_c, parent, prev) }
+        else { dvec_set(mut t.prev_s, nx, prev) }
+        dvec_set(mut t.prev_s, existing, -1)
+        dvec_set(mut t.next_s, existing, -1)
+        return (true, existing)
+    }
+    return (false, -1)
+}
+
+fn _jp_op_replace(mut t: JpTree, segs: StrVec, val_node: i64) -> bool {
+    n := svec_len(segs)
+    if n == 0 {
+        dvec_set(mut t.key_idx, val_node, -1)
+        dvec_set(mut t.prev_s, val_node, -1)
+        dvec_set(mut t.next_s, val_node, -1)
+        t.use_root_map = false
+        t.root = val_node
+        return true
+    }
+    parent := _jp_navigate(t, segs, n - 1)
+    if parent < 0 { return false }
+    last := svec_get(segs, n - 1)
+    pty := dvec_get(t.types, parent)
+    if pty == JVAL_OBJECT() {
+        (prev, existing) := _jp_obj_find(t, parent, last)
+        if existing < 0 { return false }
+        nx := dvec_get(t.next_s, existing)
+        dvec_set(mut t.key_idx, val_node, dvec_get(t.key_idx, existing))
+        dvec_set(mut t.prev_s, val_node, prev)
+        dvec_set(mut t.next_s, val_node, nx)
+        if prev < 0 { dvec_set(mut t.first_c, parent, val_node) }
+        else { dvec_set(mut t.next_s, prev, val_node) }
+        if nx < 0 { dvec_set(mut t.last_c, parent, val_node) }
+        else { dvec_set(mut t.prev_s, nx, val_node) }
+        if t.use_root_map and parent == t.root { smap_set_i64(mut t.root_map, last, val_node) }
+        return true
+    }
+    if pty == JVAL_ARRAY() {
+        ai := _jp_parse_array_index(last)
+        if ai < 0 { return false }
+        (prev, existing) := _jp_arr_find(t, parent, ai)
+        if existing < 0 { return false }
+        nx := dvec_get(t.next_s, existing)
+        dvec_set(mut t.key_idx, val_node, -1)
+        dvec_set(mut t.prev_s, val_node, prev)
+        dvec_set(mut t.next_s, val_node, nx)
+        if prev < 0 { dvec_set(mut t.first_c, parent, val_node) }
+        else { dvec_set(mut t.next_s, prev, val_node) }
+        if nx < 0 { dvec_set(mut t.last_c, parent, val_node) }
+        else { dvec_set(mut t.prev_s, nx, val_node) }
+        return true
+    }
+    return false
+}
+
+fn _jp_is_proper_prefix(from_ptr: str, to_ptr: str) -> bool {
+    fl := str_len(from_ptr)
+    tl := str_len(to_ptr)
+    if fl == 0 { return tl > 0 }
+    if tl <= fl { return false }
+    return str_starts_with(to_ptr, from_ptr) and str_byte(to_ptr, fl) == 47
+}
+
+fn _jp_fail_res(orig: str, idx: i64, msg: str) -> JpPatchResult {
+    return JpPatchResult(ok_flag = false, json = orig, failed_op = idx, error = msg)
+}
+
+fn _jp_emit_jdoc_node(doc: JsonDoc, nid: i64, mut out: DynByteBuf) {
+    ty := jdoc_type(doc, nid)
+    if ty == JVAL_NULL() { dbuf_push_str(mut out, "null"); return }
+    if ty == JVAL_BOOL() {
+        if jdoc_as_bool(doc, nid, false) { dbuf_push_str(mut out, "true") }
+        else { dbuf_push_str(mut out, "false") }
+        return
+    }
+    if ty == JVAL_INT() { _jp_push_i64(mut out, jdoc_as_i64(doc, nid, 0)); return }
+    if ty == JVAL_STR() { _jp_push_json_str(mut out, jdoc_as_str(doc, nid, "")); return }
+    dbuf_push_str(mut out, jdoc_stringify(doc, nid, false, 0))
+}
+
+// Fast-path O(N + P) streaming apply when target is a root object and all patch ops are flat `/key` add/replace/remove!
+// Avoids constructing JpTree and hashing all N unchanged keys when N is large.
+fn _jp_try_flat_apply_into(doc_json: str, pdoc: JsonDoc, mut out: DynByteBuf) -> (bool, bool, i64, str) {
+    // Check if every op in pdoc is a simple single-segment `/key` (no nested `/`, no `~`) add/replace/remove
+    mut op_cnt := 0
+    mut op_n := jdoc_first_child(pdoc, pdoc.root)
+    while op_n >= 0 {
+        if jdoc_type(pdoc, op_n) != JVAL_OBJECT() { return (false, false, 0, "") }
+        op_k := jdoc_obj_get(pdoc, op_n, "op")
+        path_k := jdoc_obj_get(pdoc, op_n, "path")
+        if op_k < 0 or path_k < 0 or jdoc_type(pdoc, op_k) != JVAL_STR() or jdoc_type(pdoc, path_k) != JVAL_STR() {
+            return (false, false, 0, "")
+        }
+        op := jdoc_as_str(pdoc, op_k, "")
+        if not str_eq(op, "add") and not str_eq(op, "replace") and not str_eq(op, "remove") {
+            return (false, false, 0, "")
+        }
+        path := jdoc_as_str(pdoc, path_k, "")
+        pl := str_len(path)
+        if pl < 2 or str_byte(path, 0) != 47 { return (false, false, 0, "") }
+        if str_find_byte(path, 47, 1) >= 0 or str_find_byte(path, 126, 1) >= 0 { return (false, false, 0, "") }
+        op_cnt += 1
+        op_n = jdoc_next_sib(pdoc, op_n)
+    }
+    if op_cnt == 0 { return (false, false, 0, "") }
+
+    adoc := jdoc_parse(doc_json) or _jp_empty_jdoc()
+    if adoc.root < 0 or jdoc_type(adoc, adoc.root) != JVAL_OBJECT() {
+        jdoc_free(move adoc)
+        return (false, false, 0, "")
+    }
+    // Only use streaming fast-path when target object has enough keys to benefit (> 16 keys)
+    if jdoc_len(adoc, adoc.root) <= 16 {
+        jdoc_free(move adoc)
+        return (false, false, 0, "")
+    }
+
+    // Build small O(P) override table: state per touched key -> -2=removed, >=0=pdoc value node id
+    // Also track required-existing keys for strict RFC 6902 `replace`/`remove` error semantics!
+    mut ov_map := smap_new(op_cnt * 2 + 8)
+    mut add_keys := svec_new(op_cnt + 4, 256)
+    mut add_vals := dvec_new(op_cnt + 4)
+    mut req_keys := svec_new(op_cnt + 4, 256)
+    mut req_idx := dvec_new(op_cnt + 4)
+    mut idx := 0
+    op_n = jdoc_first_child(pdoc, pdoc.root)
+    while op_n >= 0 {
+        op := jdoc_as_str(pdoc, jdoc_obj_get(pdoc, op_n, "op"), "")
+        path := jdoc_as_str(pdoc, jdoc_obj_get(pdoc, op_n, "path"), "")
+        k := str_slice(path, 1, str_len(path))
+        prev_st := smap_get_i64(ov_map, k, -1)
+        if str_eq(op, "remove") {
+            if prev_st == -2 {
+                smap_free(move ov_map); svec_free(move add_keys); dvec_free(move add_vals); svec_free(move req_keys); dvec_free(move req_idx); jdoc_free(move adoc)
+                return (true, false, idx, f"remove target not found at '{path}'")
+            }
+            if prev_st == -1 { svec_push(mut req_keys, k); dvec_push(mut req_idx, idx) }
+            smap_set_i64(mut ov_map, k, -2)
+        } else if str_eq(op, "replace") {
+            vn := jdoc_obj_get(pdoc, op_n, "value")
+            if vn < 0 or prev_st == -2 {
+                smap_free(move ov_map); svec_free(move add_keys); dvec_free(move add_vals); svec_free(move req_keys); dvec_free(move req_idx); jdoc_free(move adoc)
+                return (true, false, idx, f"replace failed at '{path}'")
+            }
+            if prev_st == -1 { svec_push(mut req_keys, k); dvec_push(mut req_idx, idx) }
+            smap_set_i64(mut ov_map, k, vn)
+        } else {
+            // add
+            vn := jdoc_obj_get(pdoc, op_n, "value")
+            if vn < 0 {
+                smap_free(move ov_map); svec_free(move add_keys); dvec_free(move add_vals); svec_free(move req_keys); dvec_free(move req_idx); jdoc_free(move adoc)
+                return (true, false, idx, "add missing 'value'")
+            }
+            if prev_st == -1 { svec_push(mut add_keys, k); dvec_push(mut add_vals, vn) }
+            smap_set_i64(mut ov_map, k, vn)
+        }
+        idx += 1
+        op_n = jdoc_next_sib(pdoc, op_n)
+    }
+
+    // Stream target object directly into `out` while tracking which keys existed
+    mut seen_orig := smap_new(op_cnt * 2 + 8)
+    dbuf_push(mut out, 123)
+    mut emitted := 0
+    mut ch := jdoc_first_child(adoc, adoc.root)
+    while ch >= 0 {
+        k := jdoc_key(adoc, ch)
+        ov := smap_get_i64(ov_map, k, -1)
+        if ov != -1 {
+            smap_set_i64(mut seen_orig, k, 1)
+            if ov >= 0 {
+                if emitted > 0 { dbuf_push(mut out, 44) }
+                _jp_push_json_str(mut out, k)
+                dbuf_push(mut out, 58)
+                _jp_emit_jdoc_node(pdoc, ov, mut out)
+                emitted += 1
+            }
+        } else {
+            if emitted > 0 { dbuf_push(mut out, 44) }
+            _jp_push_json_str(mut out, k)
+            dbuf_push(mut out, 58)
+            _jp_emit_jdoc_node(adoc, ch, mut out)
+            emitted += 1
+        }
+        ch = jdoc_next_sib(adoc, ch)
+    }
+
+    // Verify all `replace`/`remove` targets actually existed in the original object (RFC 6902 fail-closed!)
+    nr := svec_len(req_keys)
+    mut ri := 0
+    while ri < nr {
+        rk := svec_get(req_keys, ri)
+        if not smap_has(seen_orig, rk) {
+            fidx := dvec_get(req_idx, ri)
+            buf_truncate(out.buf, 0)
+            smap_free(move seen_orig); smap_free(move ov_map); svec_free(move add_keys); dvec_free(move add_vals); svec_free(move req_keys); dvec_free(move req_idx); jdoc_free(move adoc)
+            return (true, false, fidx, f"target key '/{rk}' not found")
+        }
+        ri += 1
+    }
+
+    // Emit newly added keys that were not in the original object
+    na := svec_len(add_keys)
+    mut ai := 0
+    while ai < na {
+        ak := svec_get(add_keys, ai)
+        if not smap_has(seen_orig, ak) {
+            cur_v := smap_get_i64(ov_map, ak, -1)
+            if cur_v >= 0 {
+                if emitted > 0 { dbuf_push(mut out, 44) }
+                _jp_push_json_str(mut out, ak)
+                dbuf_push(mut out, 58)
+                _jp_emit_jdoc_node(pdoc, cur_v, mut out)
+                emitted += 1
+                smap_set_i64(mut seen_orig, ak, 1)
+            }
+        }
+        ai += 1
+    }
+    dbuf_push(mut out, 125)
+    smap_free(move seen_orig); smap_free(move ov_map); svec_free(move add_keys); dvec_free(move add_vals); svec_free(move req_keys); dvec_free(move req_idx); jdoc_free(move adoc)
+    return (true, true, -1, "")
+}
+
+// Zero-allocation RFC 6902 apply into caller-reused DynByteBuf (0 str growth in hot loops!)
+fn jp_apply_into(doc_json: str, patch_json: str, mut out: DynByteBuf) -> (bool, i64, str) {
+    buf_truncate(out.buf, 0)
+    pdoc := jdoc_parse(patch_json) or _jp_empty_jdoc()
+    if pdoc.root < 0 or jdoc_type(pdoc, pdoc.root) != JVAL_ARRAY() {
+        jdoc_free(move pdoc)
+        return (false, -1, "patch must be a valid JSON array")
+    }
+    (used_fast, ok_fast, fidx_fast, err_fast) := _jp_try_flat_apply_into(doc_json, pdoc, mut out)
+    if used_fast {
+        jdoc_free(move pdoc)
+        return (ok_fast, fidx_fast, err_fast)
+    }
+    mut t := jp_tree_from_json(doc_json) or jp_tree_new()
+    if t.root < 0 {
+        jdoc_free(move pdoc)
+        jp_tree_free(move t)
+        return (false, -1, "invalid target JSON")
+    }
+
+    mut idx := 0
+    mut op_n := jdoc_first_child(pdoc, pdoc.root)
+    while op_n >= 0 {
+        if jdoc_type(pdoc, op_n) != JVAL_OBJECT() {
+            jdoc_free(move pdoc)
+            jp_tree_free(move t)
+            return (false, idx, "patch entry must be an object")
+        }
+        op_k := jdoc_obj_get(pdoc, op_n, "op")
+        path_k := jdoc_obj_get(pdoc, op_n, "path")
+        if op_k < 0 or path_k < 0 or jdoc_type(pdoc, op_k) != JVAL_STR() or jdoc_type(pdoc, path_k) != JVAL_STR() {
+            jdoc_free(move pdoc)
+            jp_tree_free(move t)
+            return (false, idx, "patch entry missing string 'op' or 'path'")
+        }
+        op := jdoc_as_str(pdoc, op_k, "")
+        path := jdoc_as_str(pdoc, path_k, "")
+        (ok_p, segs) := _jp_split_pointer(path)
+        if not ok_p {
+            svec_free(move segs)
+            jdoc_free(move pdoc)
+            jp_tree_free(move t)
+            return (false, idx, f"invalid JSON Pointer '{path}'")
+        }
+
+        mut op_ok := false
+        mut err_s := ""
+
+        if str_eq(op, "add") {
+            vn := jdoc_obj_get(pdoc, op_n, "value")
+            if vn < 0 { err_s = "add missing 'value'" }
+            else {
+                imported := _jp_import_jdoc_node(mut t, pdoc, vn, -1, 0)
+                op_ok = _jp_op_add(mut t, segs, imported)
+                if not op_ok { err_s = f"add failed at '{path}'" }
+            }
+        } else if str_eq(op, "remove") {
+            (rok, _) := _jp_op_remove(mut t, segs)
+            op_ok = rok
+            if not op_ok { err_s = f"remove target not found at '{path}'" }
+        } else if str_eq(op, "replace") {
+            vn := jdoc_obj_get(pdoc, op_n, "value")
+            if vn < 0 { err_s = "replace missing 'value'" }
+            else {
+                imported := _jp_import_jdoc_node(mut t, pdoc, vn, -1, 0)
+                op_ok = _jp_op_replace(mut t, segs, imported)
+                if not op_ok { err_s = f"replace target not found at '{path}'" }
+            }
+        } else if str_eq(op, "move") {
+            fn_k := jdoc_obj_get(pdoc, op_n, "from")
+            if fn_k < 0 or jdoc_type(pdoc, fn_k) != JVAL_STR() {
+                err_s = "move missing string 'from'"
+            } else {
+                from_p := jdoc_as_str(pdoc, fn_k, "")
+                if _jp_is_proper_prefix(from_p, path) {
+                    err_s = "move 'from' cannot be proper prefix of 'path'"
+                } else if str_eq(from_p, path) {
+                    (ok_f, fsegs) := _jp_split_pointer(from_p)
+                    op_ok = ok_f and _jp_navigate(t, fsegs, svec_len(fsegs)) >= 0
+                    svec_free(move fsegs)
+                    if not op_ok { err_s = f"move 'from' not found: '{from_p}'" }
+                } else {
+                    (ok_f, fsegs) := _jp_split_pointer(from_p)
+                    if not ok_f {
+                        err_s = f"invalid 'from' pointer '{from_p}'"
+                    } else {
+                        (rok, moved) := _jp_op_remove(mut t, fsegs)
+                        if not rok { err_s = f"move 'from' not found: '{from_p}'" }
+                        else {
+                            op_ok = _jp_op_add(mut t, segs, moved)
+                            if not op_ok { err_s = f"move failed adding to '{path}'" }
+                        }
+                    }
+                    svec_free(move fsegs)
+                }
+            }
+        } else if str_eq(op, "copy") {
+            fn_k := jdoc_obj_get(pdoc, op_n, "from")
+            if fn_k < 0 or jdoc_type(pdoc, fn_k) != JVAL_STR() {
+                err_s = "copy missing string 'from'"
+            } else {
+                from_p := jdoc_as_str(pdoc, fn_k, "")
+                (ok_f, fsegs) := _jp_split_pointer(from_p)
+                if not ok_f {
+                    err_s = f"invalid 'from' pointer '{from_p}'"
+                } else {
+                    src := _jp_navigate(t, fsegs, svec_len(fsegs))
+                    if src < 0 { err_s = f"copy 'from' not found: '{from_p}'" }
+                    else {
+                        cloned := _jp_clone_node(mut t, src, -1, 0)
+                        op_ok = _jp_op_add(mut t, segs, cloned)
+                        if not op_ok { err_s = f"copy failed adding to '{path}'" }
+                    }
+                }
+                svec_free(move fsegs)
+            }
+        } else if str_eq(op, "test") {
+            vn := jdoc_obj_get(pdoc, op_n, "value")
+            if vn < 0 { err_s = "test missing 'value'" }
+            else {
+                cur := _jp_navigate(t, segs, svec_len(segs))
+                if cur < 0 { err_s = f"test target not found at '{path}'" }
+                else {
+                    got_raw := jp_tree_to_json(t, cur)
+                    exp_raw := jdoc_stringify(pdoc, vn, false, 0)
+                    gc := json_canonicalize(got_raw) or got_raw
+                    ec := json_canonicalize(exp_raw) or exp_raw
+                    op_ok = str_eq(gc, ec)
+                    if not op_ok { err_s = f"test mismatch at '{path}'" }
+                }
+            }
+        } else {
+            err_s = f"unsupported patch op '{op}'"
+        }
+
+        svec_free(move segs)
+        if not op_ok {
+            jdoc_free(move pdoc)
+            jp_tree_free(move t)
+            return (false, idx, err_s)
+        }
+        idx += 1
+        op_n = jdoc_next_sib(pdoc, op_n)
+    }
+
+    _jp_emit_node(t, t.root, mut out, 0)
+    jdoc_free(move pdoc)
+    jp_tree_free(move t)
+    return (true, -1, "")
+}
+
+fn jp_apply(doc_json: str, patch_json: str) -> JpPatchResult {
+    mut out := dbuf_new(str_len(doc_json) + 64)
+    (ok_a, fidx, err_s) := jp_apply_into(doc_json, patch_json, mut out)
+    if not ok_a {
+        dbuf_free(move out)
+        return _jp_fail_res(doc_json, fidx, err_s)
+    }
+    return JpPatchResult(ok_flag = true, json = dbuf_to_str(move out), failed_op = -1, error = "")
+}
+
+// ==================== 4. RFC 7396 JSON MERGE PATCH ====================
+
+fn _jp_merge_apply(mut t: JpTree, target: i64, pdoc: JsonDoc, pnid: i64, depth: i64) -> i64 {
+    if depth > 64 { return target }
+    if jdoc_type(pdoc, pnid) != JVAL_OBJECT() {
+        return _jp_import_jdoc_node(mut t, pdoc, pnid, dvec_get(t.key_idx, target), depth + 1)
+    }
+    mut dst := target
+    if dst < 0 or dvec_get(t.types, dst) != JVAL_OBJECT() {
+        kidx := if dst >= 0 { dvec_get(t.key_idx, dst) } else { -1 }
+        dst = _jp_alloc(mut t, JVAL_OBJECT(), 0, kidx)
+    }
+    mut pc := jdoc_first_child(pdoc, pnid)
+    while pc >= 0 {
+        pk := jdoc_key(pdoc, pc)
+        (prev, existing) := _jp_obj_find(t, dst, pk)
+        if jdoc_type(pdoc, pc) == JVAL_NULL() {
+            if existing >= 0 {
+                nx := dvec_get(t.next_s, existing)
+                if prev < 0 { dvec_set(mut t.first_c, dst, nx) }
+                else { dvec_set(mut t.next_s, prev, nx) }
+                if nx < 0 { dvec_set(mut t.last_c, dst, prev) }
+                else { dvec_set(mut t.prev_s, nx, prev) }
+                if t.use_root_map and dst == t.root { _ := smap_remove(mut t.root_map, pk) }
+            }
+        } else {
+            if existing >= 0 {
+                merged := _jp_merge_apply(mut t, existing, pdoc, pc, depth + 1)
+                if merged != existing {
+                    nx := dvec_get(t.next_s, existing)
+                    dvec_set(mut t.key_idx, merged, dvec_get(t.key_idx, existing))
+                    dvec_set(mut t.prev_s, merged, prev)
+                    dvec_set(mut t.next_s, merged, nx)
+                    if prev < 0 { dvec_set(mut t.first_c, dst, merged) }
+                    else { dvec_set(mut t.next_s, prev, merged) }
+                    if nx < 0 { dvec_set(mut t.last_c, dst, merged) }
+                    else { dvec_set(mut t.prev_s, nx, merged) }
+                    if t.use_root_map and dst == t.root { smap_set_i64(mut t.root_map, pk, merged) }
+                }
+            } else {
+                ki := _jp_add_str(mut t, pk)
+                if jdoc_type(pdoc, pc) == JVAL_OBJECT() {
+                    empty_obj := _jp_alloc(mut t, JVAL_OBJECT(), 0, ki)
+                    merged := _jp_merge_apply(mut t, empty_obj, pdoc, pc, depth + 1)
+                    dvec_set(mut t.key_idx, merged, ki)
+                    _jp_append_child(mut t, dst, merged)
+                    if t.use_root_map and dst == t.root { smap_set_i64(mut t.root_map, pk, merged) }
+                } else {
+                    nv := _jp_import_jdoc_node(mut t, pdoc, pc, ki, depth + 1)
+                    _jp_append_child(mut t, dst, nv)
+                    if t.use_root_map and dst == t.root { smap_set_i64(mut t.root_map, pk, nv) }
+                }
+            }
+        }
+        pc = jdoc_next_sib(pdoc, pc)
+    }
+    return dst
+}
+
+fn jp_merge_patch(target_json: str, patch_json: str) -> str ! i64 {
+    mut t := jp_tree_from_json(target_json) or return err(400)
+    pdoc := jdoc_parse(patch_json) or JsonDoc(nodes = ibuf_new(1), nodes_cap = 1, node_count = 0, strings = buf_new(1), str_cap = 1, root = -1)
+    if pdoc.root < 0 {
+        jdoc_free(move pdoc)
+        jp_tree_free(move t)
+        return err(400)
+    }
+    t.root = _jp_merge_apply(mut t, t.root, pdoc, pdoc.root, 0)
+    out := jp_tree_to_json(t, t.root)
+    jdoc_free(move pdoc)
+    jp_tree_free(move t)
+    return ok(out)
+}
+
+// ==================== 5. STRUCTURAL JSON DIFF (RFC 6902 + DEEPDIFF) ====================
+
+fn _jp_parse_f64_num(s_in: str) -> f64 {
+    s := str_trim(s_in)
+    n := str_len(s)
+    if n == 0 { return 0.0 }
+    mut i := 0
+    mut neg := false
+    if str_byte(s, 0) == 45 { neg = true; i = 1 }
+    mut ip := 0.0
+    while i < n and str_byte(s, i) >= 48 and str_byte(s, i) <= 57 {
+        ip = ip * 10.0 + ((str_byte(s, i) - 48) as f64)
+        i += 1
+    }
+    mut fp := 0.0
+    mut sc := 0.1
+    if i < n and str_byte(s, i) == 46 {
+        i += 1
+        while i < n and str_byte(s, i) >= 48 and str_byte(s, i) <= 57 {
+            fp += ((str_byte(s, i) - 48) as f64) * sc
+            sc = sc * 0.1
+            i += 1
+        }
+    }
+    mut v := ip + fp
+    if neg { v = 0.0 - v }
+    return v
+}
+
+fn _jp_emit_patch_op(mut pbuf: DynByteBuf, mut op_cnt: IntBuf, op: str, path: str, has_val: bool, val_json: str) {
+    c := ibuf_get(op_cnt, 0)
+    if c > 0 { dbuf_push(mut pbuf, 44) }
+    dbuf_push_str(mut pbuf, "{\"op\":\"")
+    dbuf_push_str(mut pbuf, op)
+    dbuf_push_str(mut pbuf, "\",\"path\":")
+    _jp_push_json_str(mut pbuf, path)
+    if has_val {
+        dbuf_push_str(mut pbuf, ",\"value\":")
+        dbuf_push_str(mut pbuf, val_json)
+    }
+    dbuf_push(mut pbuf, 125)
+    ibuf_set(op_cnt, 0, c + 1)
+}
+
+fn _jp_diff_nodes(adoc: JsonDoc, an: i64, bdoc: JsonDoc, bn: i64, path: str, float_tol: f64, want_changes: bool, mut pbuf: DynByteBuf, mut op_cnt: IntBuf, mut changes: StrVec, depth: i64) {
+    if depth > 64 { return }
+    ta := jdoc_type(adoc, an)
+    tb := jdoc_type(bdoc, bn)
+
+    // Zero-alloc primitive equality fast-path!
+    if ta == tb {
+        if ta == JVAL_NULL() { return }
+        if ta == JVAL_BOOL() {
+            ba := jdoc_as_bool(adoc, an, false)
+            bb := jdoc_as_bool(bdoc, bn, false)
+            if ba == bb { return }
+            sb := if bb { "true" } else { "false" }
+            _jp_emit_patch_op(mut pbuf, mut op_cnt, "replace", path, true, sb)
+            if want_changes {
+                sa := if ba { "true" } else { "false" }
+                svec_push(mut changes, f"CHANGED {path}: {sa} -> {sb}")
+            }
+            return
+        }
+        if ta == JVAL_INT() {
+            ia := jdoc_as_i64(adoc, an, 0)
+            ib := jdoc_as_i64(bdoc, bn, 0)
+            if ia == ib { return }
+            if float_tol > 0.0 {
+                mut d := (ia - ib) as f64
+                if d < 0.0 { d = 0.0 - d }
+                if d <= float_tol { return }
+            }
+            sb := str_from_i64(ib)
+            _jp_emit_patch_op(mut pbuf, mut op_cnt, "replace", path, true, sb)
+            if want_changes { svec_push(mut changes, f"CHANGED {path}: {ia} -> {ib}") }
+            return
+        }
+        if ta == JVAL_STR() {
+            sa := jdoc_as_str(adoc, an, "")
+            sb := jdoc_as_str(bdoc, bn, "")
+            if str_eq(sa, sb) { return }
+            sb_js := jdoc_stringify(bdoc, bn, false, 0)
+            _jp_emit_patch_op(mut pbuf, mut op_cnt, "replace", path, true, sb_js)
+            if want_changes { svec_push(mut changes, f"CHANGED {path}: \"{sa}\" -> {sb_js}") }
+            return
+        }
+    }
+
+    // Numeric mixed int/float comparison with optional float tolerance
+    if (ta == JVAL_INT() or ta == JVAL_FLOAT()) and (tb == JVAL_INT() or tb == JVAL_FLOAT()) {
+        sa := jdoc_stringify(adoc, an, false, 0)
+        sb := jdoc_stringify(bdoc, bn, false, 0)
+        if str_eq(sa, sb) { return }
+        if float_tol > 0.0 {
+            va := _jp_parse_f64_num(sa)
+            vb := _jp_parse_f64_num(sb)
+            mut d := va - vb
+            if d < 0.0 { d = 0.0 - d }
+            if d <= float_tol { return }
+        }
+        _jp_emit_patch_op(mut pbuf, mut op_cnt, "replace", path, true, sb)
+        if want_changes { svec_push(mut changes, f"CHANGED {path}: {sa} -> {sb}") }
+        return
+    }
+
+    if ta != tb {
+        sb := jdoc_stringify(bdoc, bn, false, 0)
+        _jp_emit_patch_op(mut pbuf, mut op_cnt, "replace", path, true, sb)
+        if want_changes {
+            sa := jdoc_stringify(adoc, an, false, 0)
+            svec_push(mut changes, f"CHANGED {path}: {sa} -> {sb}")
+        }
+        return
+    }
+
+    if ta == JVAL_OBJECT() {
+        mut ca := jdoc_first_child(adoc, an)
+        while ca >= 0 {
+            k := jdoc_key(adoc, ca)
+            cpath := f"{path}/{jp_ptr_escape(k)}"
+            cb := jdoc_obj_get(bdoc, bn, k)
+            if cb < 0 {
+                _jp_emit_patch_op(mut pbuf, mut op_cnt, "remove", cpath, false, "")
+                if want_changes { svec_push(mut changes, f"REMOVED {cpath}: {jdoc_stringify(adoc, ca, false, 0)}") }
+            } else {
+                _jp_diff_nodes(adoc, ca, bdoc, cb, cpath, float_tol, want_changes, mut pbuf, mut op_cnt, mut changes, depth + 1)
+            }
+            ca = jdoc_next_sib(adoc, ca)
+        }
+        mut cb := jdoc_first_child(bdoc, bn)
+        while cb >= 0 {
+            k := jdoc_key(bdoc, cb)
+            if jdoc_obj_get(adoc, an, k) < 0 {
+                cpath := f"{path}/{jp_ptr_escape(k)}"
+                sb := jdoc_stringify(bdoc, cb, false, 0)
+                _jp_emit_patch_op(mut pbuf, mut op_cnt, "add", cpath, true, sb)
+                if want_changes { svec_push(mut changes, f"ADDED {cpath}: {sb}") }
+            }
+            cb = jdoc_next_sib(bdoc, cb)
+        }
+        return
+    }
+
+    if ta == JVAL_ARRAY() {
+        la := jdoc_len(adoc, an)
+        lb := jdoc_len(bdoc, bn)
+        min_l := if la < lb { la } else { lb }
+        mut i := 0
+        mut ca := jdoc_first_child(adoc, an)
+        mut cb := jdoc_first_child(bdoc, bn)
+        while i < min_l {
+            _jp_diff_nodes(adoc, ca, bdoc, cb, f"{path}/{i}", float_tol, want_changes, mut pbuf, mut op_cnt, mut changes, depth + 1)
+            ca = jdoc_next_sib(adoc, ca)
+            cb = jdoc_next_sib(bdoc, cb)
+            i += 1
+        }
+        while cb >= 0 {
+            sb := jdoc_stringify(bdoc, cb, false, 0)
+            _jp_emit_patch_op(mut pbuf, mut op_cnt, "add", f"{path}/-", true, sb)
+            if want_changes { svec_push(mut changes, f"ADDED {path}/{i}: {sb}") }
+            cb = jdoc_next_sib(bdoc, cb)
+            i += 1
+        }
+        if la > lb {
+            mut r := la - 1
+            while r >= lb {
+                _jp_emit_patch_op(mut pbuf, mut op_cnt, "remove", f"{path}/{r}", false, "")
+                if want_changes { svec_push(mut changes, f"REMOVED {path}/{r}") }
+                r -= 1
+            }
+        }
+        return
+    }
+}
+
+fn _jp_empty_jdoc() -> JsonDoc {
+    return JsonDoc(nodes = ibuf_new(1), nodes_cap = 1, node_count = 0, strings = buf_new(1), str_cap = 1, root = -1)
+}
+
+fn jp_deep_diff(a_json: str, b_json: str, float_tol: f64 = 0.0) -> JpDiffResult {
+    mut changes := svec_new(16, 256)
+    adoc := jdoc_parse(a_json) or _jp_empty_jdoc()
+    if adoc.root < 0 {
+        jdoc_free(move adoc)
+        svec_push(mut changes, "ERROR: invalid left JSON")
+        return JpDiffResult(equal = false, changes = changes, patch_json = "[]")
+    }
+    bdoc := jdoc_parse(b_json) or _jp_empty_jdoc()
+    if bdoc.root < 0 {
+        jdoc_free(move bdoc)
+        jdoc_free(move adoc)
+        svec_push(mut changes, "ERROR: invalid right JSON")
+        return JpDiffResult(equal = false, changes = changes, patch_json = "[]")
+    }
+    mut pbuf := dbuf_new(256)
+    dbuf_push(mut pbuf, 91)
+    mut op_cnt := ibuf_new(2)
+    ibuf_push(op_cnt, 0)
+    _jp_diff_nodes(adoc, adoc.root, bdoc, bdoc.root, "", float_tol, true, mut pbuf, mut op_cnt, mut changes, 0)
+    dbuf_push(mut pbuf, 93)
+    cnt := ibuf_get(op_cnt, 0)
+    buf_free(move op_cnt)
+    patch_s := dbuf_to_str(move pbuf)
+    jdoc_free(move bdoc)
+    jdoc_free(move adoc)
+    return JpDiffResult(equal = cnt == 0, changes = changes, patch_json = patch_s)
+}
+
+fn _jp_path_push_key(mut pb: DynByteBuf, k: str) {
+    dbuf_push(mut pb, 47)
+    n := str_len(k)
+    mut i := 0
+    while i < n {
+        b := str_byte(k, i)
+        if b == 126 { dbuf_push_str(mut pb, "~0") }
+        else if b == 47 { dbuf_push_str(mut pb, "~1") }
+        else { dbuf_push(mut pb, b) }
+        i += 1
+    }
+}
+
+fn _jp_path_push_idx(mut pb: DynByteBuf, idx: i64) {
+    dbuf_push(mut pb, 47)
+    _jp_push_i64(mut pb, idx)
+}
+
+fn _jp_emit_patch_op_buf(mut pbuf: DynByteBuf, mut op_cnt: IntBuf, op: str, path_buf: DynByteBuf, suffix: str, has_val: bool, bdoc: JsonDoc, bn: i64) {
+    c := ibuf_get(op_cnt, 0)
+    if c > 0 { dbuf_push(mut pbuf, 44) }
+    dbuf_push_str(mut pbuf, "{\"op\":\"")
+    dbuf_push_str(mut pbuf, op)
+    dbuf_push_str(mut pbuf, "\",\"path\":")
+    plen := buf_len(path_buf.buf)
+    pstr := if plen > 0 { buf_slice_str(path_buf.buf, 0, plen) } else { "" }
+    if str_len(suffix) == 0 {
+        _jp_push_json_str(mut pbuf, pstr)
+    } else {
+        dbuf_push(mut pbuf, 34)
+        // emit escaped pstr + suffix
+        n1 := str_len(pstr)
+        mut k := 0
+        while k < n1 {
+            b := str_byte(pstr, k)
+            if b == 34 { dbuf_push_str(mut pbuf, "\\\"") }
+            else if b == 92 { dbuf_push_str(mut pbuf, "\\\\") }
+            else { dbuf_push(mut pbuf, b) }
+            k += 1
+        }
+        dbuf_push_str(mut pbuf, suffix)
+        dbuf_push(mut pbuf, 34)
+    }
+    if has_val {
+        dbuf_push_str(mut pbuf, ",\"value\":")
+        bt := jdoc_type(bdoc, bn)
+        if bt == JVAL_INT() {
+            _jp_push_i64(mut pbuf, jdoc_as_i64(bdoc, bn, 0))
+        } else if bt == JVAL_BOOL() {
+            if jdoc_as_bool(bdoc, bn, false) { dbuf_push_str(mut pbuf, "true") } else { dbuf_push_str(mut pbuf, "false") }
+        } else if bt == JVAL_NULL() {
+            dbuf_push_str(mut pbuf, "null")
+        } else if bt == JVAL_STR() {
+            _jp_push_json_str(mut pbuf, jdoc_as_str(bdoc, bn, ""))
+        } else {
+            dbuf_push_str(mut pbuf, jdoc_stringify(bdoc, bn, false, 0))
+        }
+    }
+    dbuf_push(mut pbuf, 125)
+    ibuf_set(op_cnt, 0, c + 1)
+}
+
+// Zero-str-allocation recursive diff using stack-truncated `path_buf`!
+fn _jp_diff_fast(adoc: JsonDoc, an: i64, bdoc: JsonDoc, bn: i64, mut path_buf: DynByteBuf, mut pbuf: DynByteBuf, mut op_cnt: IntBuf, depth: i64) {
+    if depth > 64 { return }
+    ta := jdoc_type(adoc, an)
+    tb := jdoc_type(bdoc, bn)
+    if ta == tb {
+        if ta == JVAL_NULL() { return }
+        if ta == JVAL_BOOL() {
+            if jdoc_as_bool(adoc, an, false) == jdoc_as_bool(bdoc, bn, false) { return }
+            _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "replace", path_buf, "", true, bdoc, bn)
+            return
+        }
+        if ta == JVAL_INT() {
+            if jdoc_as_i64(adoc, an, 0) == jdoc_as_i64(bdoc, bn, 0) { return }
+            _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "replace", path_buf, "", true, bdoc, bn)
+            return
+        }
+        if ta == JVAL_STR() {
+            if str_eq(jdoc_as_str(adoc, an, ""), jdoc_as_str(bdoc, bn, "")) { return }
+            _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "replace", path_buf, "", true, bdoc, bn)
+            return
+        }
+        if ta == JVAL_OBJECT() {
+            saved := buf_len(path_buf.buf)
+            la := jdoc_len(adoc, an)
+            lb := jdoc_len(bdoc, bn)
+            if la > 8 or lb > 8 {
+                // Single-StrMap + flat `seen_b` IntBuf O(N) diff (1 hash pass total, zero duplicate key re-hashing!)
+                mut b_map := smap_new(lb * 2 + 8)
+                mut b_nodes := ibuf_new(lb + 4)
+                mut seen_b := ibuf_new(lb + 4)
+                mut bi := 0
+                mut cb_i := jdoc_first_child(bdoc, bn)
+                while cb_i >= 0 {
+                    smap_set_i64(mut b_map, jdoc_key(bdoc, cb_i), bi)
+                    ibuf_push(b_nodes, cb_i)
+                    ibuf_push(seen_b, 0)
+                    bi += 1
+                    cb_i = jdoc_next_sib(bdoc, cb_i)
+                }
+                mut ca := jdoc_first_child(adoc, an)
+                while ca >= 0 {
+                    k := jdoc_key(adoc, ca)
+                    bidx := smap_get_i64(b_map, k, -1)
+                    if bidx < 0 {
+                        _jp_path_push_key(mut path_buf, k)
+                        _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "remove", path_buf, "", false, bdoc, 0)
+                        buf_truncate(path_buf.buf, saved)
+                    } else {
+                        ibuf_set(seen_b, bidx, 1)
+                        cb := ibuf_get(b_nodes, bidx)
+                        _jp_path_push_key(mut path_buf, k)
+                        _jp_diff_fast(adoc, ca, bdoc, cb, mut path_buf, mut pbuf, mut op_cnt, depth + 1)
+                        buf_truncate(path_buf.buf, saved)
+                    }
+                    ca = jdoc_next_sib(adoc, ca)
+                }
+                mut j := 0
+                while j < bi {
+                    if ibuf_get(seen_b, j) == 0 {
+                        cb := ibuf_get(b_nodes, j)
+                        _jp_path_push_key(mut path_buf, jdoc_key(bdoc, cb))
+                        _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "add", path_buf, "", true, bdoc, cb)
+                        buf_truncate(path_buf.buf, saved)
+                    }
+                    j += 1
+                }
+                buf_free(move b_nodes)
+                buf_free(move seen_b)
+                smap_free(move b_map)
+                return
+            }
+            mut ca := jdoc_first_child(adoc, an)
+            while ca >= 0 {
+                k := jdoc_key(adoc, ca)
+                _jp_path_push_key(mut path_buf, k)
+                cb := jdoc_obj_get(bdoc, bn, k)
+                if cb < 0 {
+                    _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "remove", path_buf, "", false, bdoc, 0)
+                } else {
+                    _jp_diff_fast(adoc, ca, bdoc, cb, mut path_buf, mut pbuf, mut op_cnt, depth + 1)
+                }
+                buf_truncate(path_buf.buf, saved)
+                ca = jdoc_next_sib(adoc, ca)
+            }
+            mut cb := jdoc_first_child(bdoc, bn)
+            while cb >= 0 {
+                k := jdoc_key(bdoc, cb)
+                if jdoc_obj_get(adoc, an, k) < 0 {
+                    _jp_path_push_key(mut path_buf, k)
+                    _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "add", path_buf, "", true, bdoc, cb)
+                    buf_truncate(path_buf.buf, saved)
+                }
+                cb = jdoc_next_sib(bdoc, cb)
+            }
+            return
+        }
+        if ta == JVAL_ARRAY() {
+            saved := buf_len(path_buf.buf)
+            la := jdoc_len(adoc, an)
+            lb := jdoc_len(bdoc, bn)
+            min_l := if la < lb { la } else { lb }
+            mut i := 0
+            mut ca := jdoc_first_child(adoc, an)
+            mut cb := jdoc_first_child(bdoc, bn)
+            while i < min_l {
+                _jp_path_push_idx(mut path_buf, i)
+                _jp_diff_fast(adoc, ca, bdoc, cb, mut path_buf, mut pbuf, mut op_cnt, depth + 1)
+                buf_truncate(path_buf.buf, saved)
+                ca = jdoc_next_sib(adoc, ca)
+                cb = jdoc_next_sib(bdoc, cb)
+                i += 1
+            }
+            while cb >= 0 {
+                _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "add", path_buf, "/-", true, bdoc, cb)
+                cb = jdoc_next_sib(bdoc, cb)
+            }
+            if la > lb {
+                mut r := la - 1
+                while r >= lb {
+                    _jp_path_push_idx(mut path_buf, r)
+                    _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "remove", path_buf, "", false, bdoc, 0)
+                    buf_truncate(path_buf.buf, saved)
+                    r -= 1
+                }
+            }
+            return
+        }
+    }
+    if ta == JVAL_FLOAT() and tb == JVAL_FLOAT() {
+        if str_eq(jdoc_stringify(adoc, an, false, 0), jdoc_stringify(bdoc, bn, false, 0)) { return }
+    }
+    _jp_emit_patch_op_buf(mut pbuf, mut op_cnt, "replace", path_buf, "", true, bdoc, bn)
+}
+
+fn jp_diff_into(a_json: str, b_json: str, mut out: DynByteBuf) -> bool {
+    buf_truncate(out.buf, 0)
+    adoc := jdoc_parse(a_json) or _jp_empty_jdoc()
+    if adoc.root < 0 { jdoc_free(move adoc); return false }
+    bdoc := jdoc_parse(b_json) or _jp_empty_jdoc()
+    if bdoc.root < 0 { jdoc_free(move bdoc); jdoc_free(move adoc); return false }
+    mut path_buf := dbuf_new(128)
+    mut op_cnt := ibuf_new(2)
+    ibuf_push(op_cnt, 0)
+    dbuf_push(mut out, 91)
+    _jp_diff_fast(adoc, adoc.root, bdoc, bdoc.root, mut path_buf, mut out, mut op_cnt, 0)
+    dbuf_push(mut out, 93)
+    buf_free(move op_cnt)
+    dbuf_free(move path_buf)
+    jdoc_free(move bdoc)
+    jdoc_free(move adoc)
+    return true
+}
+
+fn jp_diff(a_json: str, b_json: str) -> str ! i64 {
+    mut pbuf := dbuf_new(256)
+    if not jp_diff_into(a_json, b_json, mut pbuf) {
+        dbuf_free(move pbuf)
+        return err(400)
+    }
+    return ok(dbuf_to_str(move pbuf))
+}
