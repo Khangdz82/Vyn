@@ -43,6 +43,9 @@ const NATIVE_ONLY = new Set([
   "jit_merkle_incr_hotswap.vyn",
   "gpu_std430_layout_parity.vyn",
   "gpu_unified_simd_math_f32_sroa.vyn",
+  "arena_codegen_taskgroup_compiled_suite.vyn",
+  "mcp_schema_and_test_suite.vyn",
+  "py_wave3_orm_soup_rich_aws_suite.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
