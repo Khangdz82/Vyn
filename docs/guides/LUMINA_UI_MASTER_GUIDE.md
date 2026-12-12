@@ -561,16 +561,16 @@ assert(ev.has_event and str_eq(ev.cmd, "tab") and str_eq(ev.arg, "1"))
 Before committing **any** change to `std/lumina.vyn`, `std/ui*.vyn`, `std/html.vyn`, `std/css.vyn`, `std/gui.vyn`, or any Lumina app:
 
 - [ ] **Gate 1 — Static Safety Check:** `bin\vync.exe check path\to\app.vyn` exits `0` (Perceus 0-GC, Taint `E0502`, Unsafe `E0503`, `@no_alloc` clean).
-- [ ] **Gate 2 — Lumina UI Doctor (7 Viewports × 20 Detectors):** `lumina_ui_doctor_assert(mut app)` returns `true` (`0 critical, 0 error`, score `>= 95/100`) on **EVERY tab/view** and **BOTH Dark (`Linear` #8) & Light (`AppleLight` #9) themes**!
-- [ ] **Gate 3 — E2E Mouse-Coordinate Click Loop:** Simulate clicking EVERY interactive tab/button/toast/switch/slider via `ui_dispatch_click(mut app.ui, cx, cy)` **AFTER** `lumina_set_html` replacements — verify you can switch forward AND back repeatedly (`0 -> 1 -> 2 -> 3 -> 0`).
+- [ ] **Gate 2 — Lumina UI Doctor (7 Viewports × 24 Detectors):** `lumina_verify_dual_theme(mut app, true)` & `lumina_verify_contract(mut app, ids, cmds, true, texts)` return `true` (`0 critical, 0 error`, score `100/100`) on **EVERY tab/view** and **BOTH Dark & Light themes** (all 12 themes `0..11` self-calibrate `--lm-*-ink` for >= 5.0:1 WCAG AA)!
+- [ ] **Gate 3 — E2E Mouse-Coordinate Click Loop:** Simulate clicking EVERY interactive tab/button/toast/switch/slider via `lumina_verify_click` / `ui_dispatch_click(mut app.ui, cx, cy)` **AFTER** `lumina_set_html` replacements — verify you can switch forward AND back repeatedly (`0 -> 1 -> 2 -> 3 -> 0`).
 - [ ] **Gate 4 — Security Boundary Check:** Verify JS VM `el.innerHTML` still strips `onclick`/`onerror`/`<script>` and trusted `lumina_set_html` still strips `onmouseover`/`onerror`/`<script>`/`javascript:`.
-- [ ] **Gate 5 — Real GPU Visual Inspection:** Capture real Direct2D 1.1 backbuffer screenshots at **BOTH `1280×800` AND `1920×1080`** (testing wide-screen charts, sliders, chat bubbles, donuts, toasts, and statusbar!) and inspect them visually.
-- [ ] **Gate 6 — Full UI Regression Suite:** Run all `tests\pass\*ui*.vyn` suites — **100% PASS (41/41)** with zero performance regression.
+- [ ] **Gate 5 — Real Visual Inspection:** Capture rendered screenshots at **BOTH `1280×800` AND `1920×1080`** (testing wide-screen charts, sparklines, sliders, chat bubbles, donuts, callouts, toasts, and statusbar!) and inspect them visually.
+- [ ] **Gate 6 — Full UI Regression Suite:** Run all `tests\pass\*ui*.vyn` suites — **100% PASS (44/44)** with zero performance regression.
 
 ```powershell
-# Quick one-liner to run ALL 41 UI regression suites on Windows:
+# Quick one-liner to run ALL 44 UI regression suites on Windows:
 Get-ChildItem tests\pass\*ui*.vyn | Sort-Object Name | ForEach-Object {
-    .\bin\vync.exe run $_.FullName
+    .\bin\vync.exe test $_.FullName
     if ($LASTEXITCODE -ne 0) { throw "FAILED: $($_.Name)" }
 }
 ```
