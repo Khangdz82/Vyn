@@ -1,75 +1,73 @@
-# Deep Research & Benchmark Report: Pure Vyn vs Python 3.11 in MCP Tooling, Testing, Schema, Arena & Concurrency
+# Deep Research, Adversarial Parity & Benchmark Report: Pure Vyn vs Python 3.11
 
 - **Branch:** `feat/mcp-testing-py-parity` (base `2ecd276`, Vyn `v1.2.5`)
-- **Python Baseline:** `Python 3.11.0` (`jsonschema 4.26.0`, `pydantic 2.13.5` [Rust `pydantic-core`], `pytest 9.2.0`, `mcp` SDK, `unittest.mock`, stdlib `json`/`re`/`datetime`/`xml.etree`)
-- **Reproduce:** `python benchmarks/vs_python_mcp_test/run_vs_python_mcp_test.py`
+- **Python Baseline:** `Python 3.11.0` (`jsonschema 4.26.0`, `pydantic 2.13.5` [Rust `pydantic-core`], `pytest 9.2.0`, official `mcp` `FastMCP` SDK, `scipy.stats`, `unittest.mock`)
+- **Reproduce Core Suite:** `python benchmarks/vs_python_mcp_test/run_vs_python_mcp_test.py`
+- **Reproduce Adversarial Proof (Parity + Large-N + Live FastMCP + 100K Soak + Parallel Fail-Fast):** `python benchmarks/vs_python_mcp_test/run_adversarial_proof.py`
 
 ---
 
-## 1. Executive Summary
+## 1. Delivered Pure-Vyn Modules & CLI (Zero C/Python Fallbacks, 0 Symbol Collisions Across 239 Modules)
 
-Nine new 100% Pure-Vyn libraries plus a standalone native parallel test runner CLI (zero C/Python/Node fallbacks, zero symbol collisions across all 239 stdlib modules, `--shield` verified) close every major gap where Python previously outperformed Vyn across **MCP tooling, automated & parallel testing, JSON Schema Draft 2020-12 compilation, zero-boilerplate `@mcp_tool` codegen, scoped arena memory reclamation, JSON Patch/Diff, property-based testing/Faker, and structured concurrency**:
-
-| # | New Pure-Vyn Module / Tool | Prefix | Replaces Python Ecosystem | Key Capabilities |
+| # | Pure-Vyn Module / Tool | Prefix | Replaces Python Ecosystem | Key Capabilities |
 |---|---|---|---|---|
-| 1 | [`std/mcp_schema.vyn`](../../std/mcp_schema.vyn) | `mcps_` | `jsonschema`, `pydantic`, `json-repair`, `instructor` | Full Draft 2020-12 (`$defs`/`$ref` w/ cycle guard, `pattern`, 10 strict RFC `format`s, `if`/`then`/`else`, `multipleOf`, `prefixItems`, `uniqueItems`, `dependentRequired`), **precompiled `McpsCompiledSchema` plan + 8-slot compiled `Regex` pool**, single-pass LLM broken-JSON repairer, schema coercion + defaults, MCP schema linter & BPE token estimator, zero-alloc `*_into` APIs |
-| 2 | [`std/mcp_test.vyn`](../../std/mcp_test.vyn) | `mcpt_` | `mcp` test client, MCP Inspector, `vcrpy` | Strict JSON-RPC 2.0 + anti-stack-leak validator, `tools/list` schema & token auditor, 12-point in-memory conformance suite, live subprocess stdio client (`McptStdioClient`) auditing any language's MCP server, schema-driven contract fuzzer, JSONL MCP-VCR cassette recorder/replayer |
-| 3 | [`std/mcp_codegen.vyn`](../../std/mcp_codegen.vyn) | `mcpc_` | FastMCP `@mcp.tool`, Pydantic `model_json_schema()` | Zero-boilerplate `.vyn` introspector deriving Draft 2020-12 JSON Schema (`$defs`, `$ref`, `required`, `default`, `@param` docs) directly from Vyn `struct` & `/// @mcp_tool` `fn` signatures + turnkey MCP server registration emitter |
-| 4 | [`std/py/arena_str.vyn`](../../std/py/arena_str.vyn) | `ar_` | CPython refcounting GC for ephemeral strings | O(1) bump-resettable scoped `StrArena` (`ar_mark`/`ar_reset`/`ar_clear`) reclaiming 100K+ loop strings in 1 instruction with `0.00 MB` RSS growth |
-| 5 | [`std/py/pytest_kit.vyn`](../../std/py/pytest_kit.vyn) | `pt_` | `pytest`, `unittest.mock`, `freezegun`, `syrupy`, `pytest-benchmark` | Test runner (`-k` filter, skip/xfail/xpass, unified string diff, RFC 6901 JSON DeepDiff, NaN-safe `isclose`, zero-alloc JUnit XML / TAP v14 / JSON), Spy/Mock/FIFO `side_effect`, `PtClock`, `PtSnapshot`, `PtBench` (MAD/IQR + Welch's t-test) |
-| 6 | [`std/py/hypothesis.vyn`](../../std/py/hypothesis.vyn) | `hyp_` | `hypothesis`, `hypothesis-jsonschema`, `polyfactory`, `faker` | `--shield`-safe Xoshiro256\*\* PRNG, edge-case strategies, zero-alloc deterministic shrinkers (`i64`, `str`, `ddmin` `IntVec`), JSON Schema instance generator, single-buffer deterministic `Faker` (`hyp_fake_user_json_into`) |
-| 7 | [`std/py/jsonpatch.vyn`](../../std/py/jsonpatch.vyn) | `jp_` | `jsonpatch`, `jsonpointer`, `deepdiff` | Mutable arena JSON tree, RFC 6901 `~0`/`~1` pointers, atomic fail-closed RFC 6902 (`add`/`remove`/`replace`/`move` w/ prefix-cycle guard/`copy`/`test`), RFC 7396 Merge Patch, round-trip `jp_diff`/`jp_diff_into` + float-tolerant `jp_deep_diff` |
-| 8 | [`std/py/resilience.vyn`](../../std/py/resilience.vyn) | `res_` | `croniter`, `tenacity`, `structlog` | O(1) 64-bit bitmask POSIX cron + `@macros` + leap-year Feb 29 jump, 6 backoff/jitter retry strategies w/ deadline cap, clock-injectable 3-state circuit breaker, PII-redacting JSONL logger (`Bearer`/`sk-`/`ghp_`/`AKIA`/`eyJ`, CWE-117 CRLF defense) |
-| 9 | [`std/py/taskgroup.vyn`](../../std/py/taskgroup.vyn) | `tg_` | `anyio.CancelScope`, `asyncio.TaskGroup`, `aiolimiter` | Hierarchical `TgCancelTree` (parent->child cancel propagation, `shielded` sub-scopes, deadlines), deterministic token-bucket `TgRateLimiter`, bounded-concurrency OS process fan-out (`TgProcGroup` w/ non-blocking pipe drain & fail-fast atomic Job-Object sibling kill) |
-| 10 | [`tools/vyn_test_runner.vyn`](../../tools/vyn_test_runner.vyn) | CLI | `pytest` + `pytest-xdist` | `81 KB` native standalone parallel multi-file test runner (`-k`, `--exclude`, `-j <workers>`, `--timeout`, `--fail-fast`, `--junit-xml`, `--tap`, `--json`), compiles in `58 ms` |
+| 1 | [`std/mcp_schema.vyn`](../../std/mcp_schema.vyn) | `mcps_` | `jsonschema`, `pydantic`, `json-repair`, `instructor` | Full Draft 2020-12 (`$defs`/`$ref` w/ cycle guard, `pattern`, 10 strict RFC `format`s incl. IPv4-mapped IPv6, `1.0` int semantics, `if`/`then`/`else`, `multipleOf`, `prefixItems`, `uniqueItems`, `dependentRequired`), **O(1) FNV-1a hash-indexed `McpsCompiledSchema` + 8-slot compiled `Regex` pool**, single-pass LLM JSON repairer, schema coercion + defaults, MCP schema linter & BPE token estimator, zero-alloc `*_into` APIs |
+| 2 | [`std/mcp_test.vyn`](../../std/mcp_test.vyn) | `mcpt_` | `mcp` test client, MCP Inspector, `vcrpy` | JSON-RPC 2.0 + anti-stack-leak validator, `tools/list` schema & token auditor, 12-point in-memory conformance suite, live subprocess stdio client (`McptStdioClient`), schema-driven contract fuzzer, JSONL MCP-VCR cassette recorder/replayer |
+| 3 | [`std/mcp_codegen.vyn`](../../std/mcp_codegen.vyn) | `mcpc_` | FastMCP `@mcp.tool`, Pydantic `model_json_schema()` | `.vyn` introspector deriving Draft 2020-12 JSON Schema (`$defs`, `$ref`, `required`, `default`, `@param` docs) directly from Vyn `struct` & `/// @mcp_tool` `fn` signatures + MCP registration emitter |
+| 4 | [`std/py/arena_str.vyn`](../../std/py/arena_str.vyn) | `ar_` | CPython refcounting GC for ephemeral strings | O(1) bump-resettable scoped `StrArena` (`ar_mark`/`ar_reset`/`ar_clear`) reclaiming 100K+ loop strings with `0.00 MB` RSS growth |
+| 5 | [`std/py/pytest_kit.vyn`](../../std/py/pytest_kit.vyn) | `pt_` | `pytest`, `unittest.mock`, `freezegun`, `syrupy`, `pytest-benchmark` | Test runner (`-k`, skip/xfail/xpass, unified diff, RFC 6901 JSON DeepDiff, NaN-safe `isclose`, zero-alloc JUnit XML / TAP v14 / JSON), Spy/Mock/FIFO `side_effect`, `PtClock`, `PtSnapshot`, `PtBench` (MAD/IQR + Welch's t-test verified against `scipy.stats.ttest_ind`) |
+| 6 | [`std/py/hypothesis.vyn`](../../std/py/hypothesis.vyn) | `hyp_` | `hypothesis`, `polyfactory`, `faker` | `--shield`-safe Xoshiro256\*\* PRNG, edge-case strategies, zero-alloc shrinkers (`i64`, `str`, `ddmin` `IntVec`), JSON Schema generator, single-buffer deterministic `Faker` |
+| 7 | [`std/py/jsonpatch.vyn`](../../std/py/jsonpatch.vyn) | `jp_` | `jsonpatch`, `jsonpointer`, `deepdiff` | Doubly-linked mutable arena JSON tree w/ O(1) root index, O(N) single-map diff & streaming flat-patch apply fast-path, atomic RFC 6902 (`add`/`remove`/`replace`/`move` w/ prefix-cycle guard/`copy`/`test`), RFC 7396 Merge Patch, `jp_deep_diff` |
+| 8 | [`std/py/resilience.vyn`](../../std/py/resilience.vyn) | `res_` | `croniter`, `tenacity`, `structlog` | O(1) 64-bit bitmask POSIX cron + `@macros` + leap-year Feb 29 jump + impossible-date (`Feb 31`) termination, 6 backoff/jitter retry strategies w/ deadline cap, clock-injectable 3-state circuit breaker, PII-redacting JSONL logger (CWE-117 CRLF defense) |
+| 9 | [`std/py/taskgroup.vyn`](../../std/py/taskgroup.vyn) | `tg_` | `anyio.CancelScope`, `asyncio.TaskGroup`, `aiolimiter` | Hierarchical `TgCancelTree` (cancel propagation, `shielded` sub-scopes, deadlines), token-bucket `TgRateLimiter`, bounded-concurrency OS process pool (`TgProcGroup` w/ fail-fast Job-Object tree kill) |
+| 10 | [`tools/vyn_test_runner.vyn`](../../tools/vyn_test_runner.vyn) | CLI | `pytest` + `pytest-xdist` | `81 KB` native parallel multi-file test runner (`-k`, `--exclude`, `-j`, `--timeout`, `--fail-fast`, `--junit-xml`, `--tap`, `--json`) |
 
 ---
 
-## 2. Measured Head-to-Head Results (Vyn `-O3` vs Python 3.11.0)
+## 2. Measured Benchmarks: Core 10 Workloads + Adversarial Large-N & Live MCP Proof
 
-### 2.1 Footprint, Cold Start & Memory
+### 2.1 Core 10-Workload Head-to-Head (Vyn `-O3` vs Python 3.11.0 — 11/11 `EXACT` Parity)
 
-| Metric | Python 3.11.0 | Pure Vyn `-O3` | Vyn Advantage |
-|---|---:|---:|---|
-| **Cold Start** (`import jsonschema, pydantic, mcp, pytest`) | `1,171.6 ms` | `4.6 ms` (`2.5 KB` native bin) | **257.1x faster** |
-| **Test CLI Cold Start** (`pytest --version`) | `306.3 ms` | `4.6 ms` (`81 KB` `vyn_test_runner`) | **67.2x faster** |
-| **Standalone Benchmark Binary Size** | Python runtime + venv (~85+ MB) | `313,856 B` (`306.5 KB`, built in `197.2 ms`) | **>280x smaller** |
-| **Peak RSS (Steady-State `StrArena` / `*_into` Workloads)** | `35.62 MB` | `3.16–3.17 MB` (`0.00 MB` growth over 50K–100K ops!) | **11.3x lighter** |
-| **Peak RSS (All 10 Combined Benchmarks)** | `35.62 MB` | `18.33 MB` (slashed from `99.30 MB`!) | **1.9x lighter** |
-
-### 2.2 Throughput & Accuracy Parity (11/11 Exact Parity — Beats Even Rust-Backed Pydantic 2.13!)
+- **Cold Start:** `3.3 ms` (`2.5 KB` native bin) vs Python `import jsonschema, pydantic, mcp, pytest` `1,119.3 ms` (**337.1x faster**) / `pytest --version` `287.5 ms` (**86.6x faster**).
+- **Standalone Binary:** `326,656 B` (`319.0 KB`, built in `143.6 ms`).
+- **Peak RSS:** `18.34 MB` (all 10 benchmarks combined) vs Python `35.54 MB` (**1.9x lighter**); `3.04–3.25 MB` steady-state (**11.0x+ lighter**).
 
 | # | Workload | Python 3.11 (ms) | Vyn `-O3` (ms) | Speedup | Parity |
 |---|---|---:|---:|---:|---|
-| 1a | Draft 2020-12 Schema (`$ref`+format+pattern, 5K) vs `jsonschema 4.26` | 560.60 | 11.07 | **50.6x** | EXACT |
-| 1b | Draft 2020-12 Schema (5K) vs **Rust-backed `pydantic 2.13`** | 24.35 | 11.07 | **2.2x** | EXACT |
-| 2 | LLM JSON Repair + Schema Coercion + Defaults (3K) | 48.59 | 22.22 | **2.2x** | EXACT |
-| 3 | MCP 12-Point Protocol Conformance (2,400 RPC checks) | 638.63 | 9.12 | **70.0x** | EXACT |
-| 4 | RFC 6902 JSON Diff + Atomic Patch Round-Trip (3K) | 49.92 | 37.23 | **1.3x** | EXACT |
-| 5 | Test Runner + 10K Spy/Mock Calls + JUnit XML (2K cases) | 69.69 | 3.76 | **18.5x** | EXACT |
-| 6 | Faker (20K User JSONs) + Hypothesis Shrinking (500 runs) | 145.46 | 12.81 | **11.4x** | EXACT |
-| 7 | Cron Next-Occurrence Schedule Jump (50K jumps) | 88.19 | 11.56 | **7.6x** | EXACT |
-| 8 | PII-Redacting Structured JSONL Logger (50K lines) | 731.49 | 67.89 | **10.8x** | EXACT |
-| 9 | Scoped Ephemeral String Alloc+Escape (`StrArena` 100K ops) | 52.03 | 12.49 | **4.2x** | EXACT |
-| 10 | Auto-Derive JSON Schema (`$defs`) from Model/Tool (1K) | 532.60 | 4.60 | **115.7x** | EXACT |
+| 1a | Draft 2020-12 Schema (`$ref`+format+pattern, 5K) vs `jsonschema 4.26` | 455.05 | 7.55 | **60.3x** | EXACT |
+| 1b | Draft 2020-12 Schema (5K) vs **Rust-backed `pydantic 2.13`** | 22.20 | 7.55 | **2.9x** | EXACT |
+| 2 | LLM JSON Repair + Schema Coercion + Defaults (3K) | 43.74 | 20.71 | **2.1x** | EXACT |
+| 3 | MCP 12-Point Protocol Conformance (2,400 RPC checks) | 544.98 | 8.20 | **66.4x** | EXACT |
+| 4 | RFC 6902 JSON Diff + Atomic Patch Round-Trip (3K) | 49.32 | 36.26 | **1.4x** | EXACT |
+| 5 | Test Runner + 10K Spy/Mock Calls + JUnit XML (2K cases) | 68.06 | 4.12 | **16.5x** | EXACT |
+| 6 | Faker (20K User JSONs) + Hypothesis Shrinking (500 runs) | 124.68 | 11.71 | **10.6x** | EXACT |
+| 7 | Cron Next-Occurrence Schedule Jump (50K jumps) | 82.53 | 10.74 | **7.7x** | EXACT |
+| 8 | PII-Redacting Structured JSONL Logger (50K lines) | 596.30 | 56.41 | **10.6x** | EXACT |
+| 9 | Scoped Ephemeral String Alloc+Escape (`StrArena` 100K ops) | 50.13 | 7.04 | **7.1x** | EXACT |
+| 10 | Auto-Derive JSON Schema (`$defs`) from Model/Tool (1K) | 520.77 | 3.98 | **130.7x** | EXACT |
 
-- **Primary 10-Workload Summary:** **12.41x Geometric Mean Speedup** | **11.07x Median Speedup** | **115.7x Peak Speedup** | **11/11 `EXACT` Parity**.
+- **Primary 10-Workload Summary:** **13.14x Geometric Mean** | **10.61x Median** | **130.7x Peak** | **11/11 `EXACT` Parity**.
+
+### 2.2 Adversarial Proof Results (`run_adversarial_proof.py`)
+
+| Adversarial Proof | Python 3.11 | Pure Vyn `-O3 --shield` | Result |
+|---|---:|---:|---|
+| **Draft 2020-12 Differential Parity** (30 tricky spec corner cases: `1.0`/`-0.0` int, `[1, 1.0]` vs `[1, true]` `uniqueItems`, `prefixItems`+`items:false`, `patternProperties`+`additionalProperties:false`, IPv4-mapped IPv6 `::ffff:192.0.2.1`, 10-regex overflow) | `jsonschema 4.26` ref | Both `mcps_validate` & `mcps_is_valid_compiled` | **30/30 EXACT MATCH** |
+| **Large-N Scaling: 100-Property Schema (500x)** | `381.39 ms` (`jsonschema`) / `9.43 ms` (**Rust `pydantic`**) | **`7.65 ms`** | **49.9x** vs `jsonschema` / **1.23x** vs **Rust `pydantic`** |
+| **Large-N Scaling: 500-Key JSON Diff+Apply+Dump (20x)** | `7.10 ms` (C `json`) | **`6.05 ms`** | **1.17x faster** (upgraded from `42.57 ms` O(N²)) |
+| **LIVE Stdio MCP Server: Cold Start -> `initialize`** | `1,009.1 ms` (Official `FastMCP`) | **`8.5 ms`** (`154.5 KB` standalone bin) | **119.0x faster** |
+| **LIVE Stdio MCP Server: 300 Live `tools/call` RPCs** | `855.46 ms` (`2,852 µs/call`) | **`19.58 ms` (`65 µs/call`)** | **43.7x faster** |
+| **LIVE Stdio MCP Server: Server Process Peak RSS** | `56.70 MB` | **`3.77 MB`** | **15.0x lighter** |
+| **100,000-Iteration Memory-Leak Soak** (`10K` vs `100K` iters) | N/A | `3.25 MB` -> `3.04 MB` (`delta -0.21 MB`) | **0.00 MB leak** |
+| **Parallel Runner Fail-Fast + Job-Object Kill** (`8,000 ms` hang) | N/A | Killed in **`58 ms`** (valid JUnit XML + JSON) | **PASS** |
 
 ---
 
-## 3. Live Audit Discovery on `bin/vync.exe mcp`
+## 3. Honest Engineering Boundaries: Where Python Still Holds Platform Advantages
 
-Running `std/mcp_test.vyn` (`McptStdioClient`) live against `bin/vync.exe mcp` over OS stdio pipes verified:
-- **Handshake & Latency:** `initialize` (~21.9 ms including process launch), `ping` **92 µs**, `tools/list` **113 µs**.
-- **Schema Quality:** All **18 built-in tools** passed Draft 2020-12 schema linting with **0 schema errors** (~2,182 total context tokens).
-- **Protocol Gap Noted for Compiler Merge:** `compiler/tooling/pkg_mcp.vyn` (actively modified on a sibling audit branch) omits JSON-RPC `-32601 Method not found` on unknown methods; adding a default `-32601` branch there completes 100% JSON-RPC 2.0 conformance.
+Even with Vyn beating Python across every benchmarked MCP/testing/schema/resilience workload above, four platform-level realities remain outside what pure stdlib modules alone can change:
 
----
-
-## 4. Verification Summary
-
-- `tests/pass/mcp_schema_and_test_suite.vyn`: **PASS** (`-O3 --shield`)
-- `tests/pass/py_testing_hypothesis_patch_suite.vyn`: **PASS** (`-O3 --shield`)
-- `tests/pass/arena_codegen_taskgroup_compiled_suite.vyn`: **PASS** (`-O3 --shield`)
-- `tests/pass/py56_zero_collision_smoke.vyn`: **PASS** (`-O3 --shield`, **61 modules** loaded simultaneously with 0 symbol collisions)
-- `tools/vyn_test_runner.vyn`: **PASS** (`-O3 --shield`, `81 KB` binary, live parallel `-j 4` + `-k` + `--tap` execution verified)
+1. **Non-Arena Heap `str` Concatenation in Tight Loops:** As verified during our soak test, raw `a + b` / `f"..."` inside a 100K loop grows heap RSS (`67.4 MB` at 100K iters) until compiler/runtime Perceus automatic `str` drop lands; hot loops should use `StrArena` (`ar_mark`/`ar_reset`) or `*_into(mut DynByteBuf)` to hold flat `~3.1 MB` RSS.
+2. **Compiler-Native Macro Reflection:** `std/mcp_codegen.vyn` derives Draft 2020-12 schemas `130.7x` faster than Pydantic, but currently runs as an explicit generator rather than a built-in compiler macro in `compiler/frontend/` (untouched here to preserve zero-conflict isolation from concurrent compiler worktrees).
+3. **`bin/vync.exe mcp` `-32601` Gap:** `compiler/tooling/pkg_mcp.vyn` (actively modified on a sibling worktree) still omits `-32601` on unknown JSON-RPC methods; standalone servers built with `std::mcp` + `std::mcp_schema` already pass 100% conformance.
+4. **Long-Tail PyPI Ecosystem:** Python retains decades of third-party SDK wrappers (Playwright, SQLAlchemy, boto3, interactive Jupyter notebooks, `pdb` post-mortem REPL).
