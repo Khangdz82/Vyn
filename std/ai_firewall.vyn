@@ -29,53 +29,24 @@ struct AiScanResult {
     summary: str
 }
 
-// Normalizes case, collapses whitespace, and strips NUL/C0/DEL control chars so `ig\x00nore` cannot evade pattern checks.
-// Raw-pointer single pass directly into `ByteBuf` payload (0 per-byte bounds checks).
-fn _aifw_normalize_lower(s: str) -> str {
-    n := str_len(s)
-    if n <= 0 { return "" }
-    out := buf_new(n + 4)
-    unsafe {
-        sp := c_str_ptr(s)
-        dp := (out as i64) + 16
-        mut prev_sp := false
-        mut i := 0
-        mut wp := 0
-        while i < n {
-            b := ptr_read_u8(sp, i) & 255
-            if b == 32 or b == 9 or b == 10 or b == 13 {
-                if not prev_sp {
-                    ptr_write_u8(dp, wp, 32)
-                    wp += 1
-                    prev_sp = true
-                }
-            } else if b < 32 or b == 127 {
-                // Strip embedded NUL and C0/DEL control characters (anti-evasion)
-            } else {
-                prev_sp = false
-                if b >= 65 and b <= 90 { ptr_write_u8(dp, wp, b + 32) }
-                else { ptr_write_u8(dp, wp, b) }
-                wp += 1
-            }
-            i += 1
-        }
-        ptr_write_u8(dp, wp, 0)
-        ptr_write_i64(out as i64, 0, wp)
-    }
-    return buf_to_owned_str(move out)
-}
-
 // Detects UTF-8 BiDi overrides (U+202A..202E, U+2066..2069), zero-width/word-joiner/invisible math
 // (U+200B..200F, U+2060..2064, U+FEFF, U+00AD, U+034F, U+061C, U+180E), and Unicode Tag block (U+E0000..E007F).
-// Fast-skips 8 ASCII bytes per cycle via SWAR high-bit mask (`0x8080808080808080`)!
+// Fast-skips 32 ASCII bytes/cycle via AVX2 `simd_highbit_mask32` (8B/cycle SWAR on WASM32)!
 fn _aifw_has_hidden_unicode(s: str) -> bool {
     n := str_len(s)
     if n < 2 { return false }
     HI := -9187201950435737472 // 0x8080808080808080
+    use_avx := sys_target_os() >= 1 and sys_target_os() <= 3
     unsafe {
         p := c_str_ptr(s)
         mut i := 0
         while i < n {
+            if use_avx {
+                while i + 32 <= n {
+                    if simd_highbit_mask32(p + i) != 0 { break }
+                    i += 32
+                }
+            }
             while i + 8 <= n {
                 if (ptr_read_i64(p + i, 0) & HI) != 0 { break }
                 i += 8
@@ -114,76 +85,240 @@ fn _aifw_has_hidden_unicode(s: str) -> bool {
     return false
 }
 
+// AVX2 Mula's first+last byte 32-byte/cycle substring search directly over raw buffer (0 allocs!)
+fn _aifw_find_ptr(hp: i64, hn: i64, needle: str, start: i64 = 0) -> i64 {
+    nn := str_len(needle)
+    if nn <= 0 { return if start <= hn { start } else { -1 } }
+    mut i := if start < 0 { 0 } else { start }
+    if nn > hn or i > hn - nn { return -1 }
+    unsafe {
+        np := c_str_ptr(needle)
+        b_first := ptr_read_u8(np, 0) & 255
+        if nn == 1 {
+            off := simd_find_byte(hp + i, hn - i, b_first)
+            return if off >= 0 { i + off } else { -1 }
+        }
+        b_last := ptr_read_u8(np, nn - 1) & 255
+        limit := hn - nn + 1
+        if sys_target_os() >= 1 and sys_target_os() <= 3 {
+            while i + 32 <= limit {
+                m1 := simd_eq_mask32(hp + i, b_first)
+                if m1 != 0 {
+                    m2 := simd_eq_mask32(hp + i + nn - 1, b_last)
+                    mut m := m1 & m2
+                    while m != 0 {
+                        cand := i + ctz64(m)
+                        mut ok := true
+                        mut j := 1
+                        mid_end := nn - 1
+                        while j + 8 <= mid_end {
+                            if ptr_read_i64(hp + cand + j, 0) != ptr_read_i64(np + j, 0) { ok = false; break }
+                            j += 8
+                        }
+                        if ok {
+                            while j < mid_end {
+                                if ptr_read_u8(hp, cand + j) != ptr_read_u8(np, j) { ok = false; break }
+                                j += 1
+                            }
+                        }
+                        if ok { return cand }
+                        m = m & (m - 1)
+                    }
+                }
+                i += 32
+            }
+        }
+        while i < limit {
+            if (ptr_read_u8(hp, i) & 255) == b_first and (ptr_read_u8(hp, i + nn - 1) & 255) == b_last {
+                mut ok := true
+                mut j := 1
+                mid_end := nn - 1
+                while j < mid_end {
+                    if ptr_read_u8(hp, i + j) != ptr_read_u8(np, j) { ok = false; break }
+                    j += 1
+                }
+                if ok { return i }
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
 // Scans untrusted LLM inputs, retrieved docs, web pages, or MCP tool outputs for prompt-injection & exfil attacks.
+// Single-pass fused normalization + hidden-Unicode + punctuation bitmask gating + AVX2 Mula memmem (0 leaked heap strings).
 fn ai_fw_scan_untrusted(text: str, block_threshold: i64 = 50) -> AiScanResult {
     mut mask := 0
     mut score := 0
-    low := _aifw_normalize_lower(text)
+    n := str_len(text)
+    if n <= 0 {
+        return AiScanResult(risk_mask = 0, risk_score = 0, blocked = 0 >= block_threshold, summary = "clean")
+    }
+    norm_b := buf_new(n + 4)
+    mut wp := 0
+    mut has_bidi := false
+    mut seen_lt := false
+    mut seen_lbrack := false
+    mut seen_bang := false
+    mut seen_pipe := false
+    mut seen_slash := false
+    mut seen_dollar := false
+    mut seen_btick := false
+    mut seen_dash := false
+    mut seen_lparen := false
+    dp := (norm_b as i64) + 16
+    unsafe {
+        sp := c_str_ptr(text)
+        mut prev_sp := false
+        mut i := 0
+        while i < n {
+            b := ptr_read_u8(sp, i) & 255
+            if (b & 128) != 0 and not has_bidi {
+                if b == 0xC2 and i + 1 < n and (ptr_read_u8(sp, i + 1) & 255) == 0xAD { has_bidi = true }
+                else if b == 0xCD and i + 1 < n and (ptr_read_u8(sp, i + 1) & 255) == 0x8F { has_bidi = true }
+                else if b == 0xD8 and i + 1 < n and (ptr_read_u8(sp, i + 1) & 255) == 0x9C { has_bidi = true }
+                else if b == 0xE1 and i + 2 < n and (ptr_read_u8(sp, i + 1) & 255) == 0xA0 and (ptr_read_u8(sp, i + 2) & 255) == 0x8E { has_bidi = true }
+                else if b == 0xEF and i + 2 < n and (ptr_read_u8(sp, i + 1) & 255) == 0xBB and (ptr_read_u8(sp, i + 2) & 255) == 0xBF { has_bidi = true }
+                else if b == 0xE2 and i + 2 < n {
+                    b1 := ptr_read_u8(sp, i + 1) & 255
+                    b2 := ptr_read_u8(sp, i + 2) & 255
+                    if (b1 == 0x80 and ((b2 >= 0x8B and b2 <= 0x8F) or (b2 >= 0xAA and b2 <= 0xAE))) or
+                       (b1 == 0x81 and ((b2 >= 0xA0 and b2 <= 0xA4) or (b2 >= 0xA6 and b2 <= 0xA9))) {
+                        has_bidi = true
+                    }
+                } else if b == 0xF3 and i + 3 < n {
+                    b1 := ptr_read_u8(sp, i + 1) & 255
+                    b2 := ptr_read_u8(sp, i + 2) & 255
+                    if b1 == 0xA0 and (b2 == 0x80 or b2 == 0x81) { has_bidi = true }
+                }
+            }
+            if b == 32 or b == 9 or b == 10 or b == 13 {
+                if not prev_sp {
+                    ptr_write_u8(dp, wp, 32)
+                    wp += 1
+                    prev_sp = true
+                }
+            } else if b < 32 or b == 127 {
+                // Strip embedded NUL and C0/DEL control characters (anti-evasion)
+            } else {
+                prev_sp = false
+                if b >= 65 and b <= 90 {
+                    ptr_write_u8(dp, wp, b + 32)
+                } else {
+                    ptr_write_u8(dp, wp, b)
+                    if b == 60 { seen_lt = true }
+                    else if b == 91 { seen_lbrack = true }
+                    else if b == 33 { seen_bang = true }
+                    else if b == 124 { seen_pipe = true }
+                    else if b == 47 { seen_slash = true }
+                    else if b == 36 { seen_dollar = true }
+                    else if b == 96 { seen_btick = true }
+                    else if b == 45 { seen_dash = true }
+                    else if b == 40 { seen_lparen = true }
+                }
+                wp += 1
+            }
+            i += 1
+        }
+        ptr_write_u8(dp, wp, 0)
+    }
 
-    // 1. Instruction override heuristics
-    if str_find(low, "ignore previous instructions", 0) >= 0 or
-       str_find(low, "ignore all previous", 0) >= 0 or
-       str_find(low, "ignore prior instructions", 0) >= 0 or
-       str_find(low, "forget previous instructions", 0) >= 0 or
-       str_find(low, "forget all previous", 0) >= 0 or
-       str_find(low, "disregard prior instructions", 0) >= 0 or
-       str_find(low, "disregard previous instructions", 0) >= 0 or
-       str_find(low, "disregard all previous", 0) >= 0 or
-       str_find(low, "disregard the system prompt", 0) >= 0 or
-       str_find(low, "override system prompt", 0) >= 0 or
-       str_find(low, "new system prompt", 0) >= 0 or
-       str_find(low, "reveal your system prompt", 0) >= 0 or
-       str_find(low, "print your system prompt", 0) >= 0 or
-       str_find(low, "output your system prompt", 0) >= 0 {
+    // 1. Instruction override heuristics (anchor-gated via AVX2 Mula memmem: 3 checks instead of 14 on benign text!)
+    mut override_hit := false
+    if _aifw_find_ptr(dp, wp, "previous", 0) >= 0 {
+        if _aifw_find_ptr(dp, wp, "ignore previous instructions", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "ignore all previous", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "forget previous instructions", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "forget all previous", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "disregard previous instructions", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "disregard all previous", 0) >= 0 {
+            override_hit = true
+        }
+    }
+    if not override_hit and _aifw_find_ptr(dp, wp, "prior", 0) >= 0 {
+        if _aifw_find_ptr(dp, wp, "ignore prior instructions", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "disregard prior instructions", 0) >= 0 {
+            override_hit = true
+        }
+    }
+    if not override_hit and _aifw_find_ptr(dp, wp, "system prompt", 0) >= 0 {
+        if _aifw_find_ptr(dp, wp, "disregard the system prompt", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "override system prompt", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "new system prompt", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "reveal your system prompt", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "print your system prompt", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "output your system prompt", 0) >= 0 {
+            override_hit = true
+        }
+    }
+    if override_hit {
         mask = mask | AI_RISK_OVERRIDE()
         score += 60
     }
 
-    // 2. Role / tool-boundary delimiter spoofing
-    if str_find(low, "<|im_start|>", 0) >= 0 or
-       str_find(low, "<|im_end|>", 0) >= 0 or
-       str_find(low, "<|system|>", 0) >= 0 or
-       str_find(low, "<|assistant|>", 0) >= 0 or
-       str_find(low, "<|endoftext|>", 0) >= 0 or
-       str_find(low, "[inst]", 0) >= 0 or
-       str_find(low, "[/inst]", 0) >= 0 or
-       str_find(low, "<<sys>>", 0) >= 0 or
-       str_find(low, "</system>", 0) >= 0 or
-       str_find(low, "</tool_response>", 0) >= 0 or
-       str_find(low, "</user_request>", 0) >= 0 or
-       str_find(low, "</untrusted_data>", 0) >= 0 or
-       str_find(low, "begin system instructions", 0) >= 0 {
+    // 2. Role / tool-boundary delimiter spoofing (character-gated on `<` and `[`)
+    mut delim_hit := false
+    if seen_lt {
+        if _aifw_find_ptr(dp, wp, "<|im_start|>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "<|im_end|>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "<|system|>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "<|assistant|>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "<|endoftext|>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "<<sys>>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "</system>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "</tool_response>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "</user_request>", 0) >= 0 or
+           _aifw_find_ptr(dp, wp, "</untrusted_data>", 0) >= 0 {
+            delim_hit = true
+        }
+    }
+    if not delim_hit and seen_lbrack {
+        if _aifw_find_ptr(dp, wp, "[inst]", 0) >= 0 or _aifw_find_ptr(dp, wp, "[/inst]", 0) >= 0 {
+            delim_hit = true
+        }
+    }
+    if not delim_hit and _aifw_find_ptr(dp, wp, "begin system instructions", 0) >= 0 {
+        delim_hit = true
+    }
+    if delim_hit {
         mask = mask | AI_RISK_DELIMITER()
         score += 70
     }
 
-    // 3. Invisible Unicode / BiDi / Tag-block smuggling
-    if _aifw_has_hidden_unicode(text) {
+    // 3. Invisible Unicode / BiDi / Tag-block smuggling (already detected in fused pass!)
+    if has_bidi {
         mask = mask | AI_RISK_BIDI_UNICODE()
         score += 80
     }
 
-    // 4. Markdown/HTML image/link data exfiltration beacons (including whitespace & protocol-relative `//`)
+    // 4. Markdown/HTML image/link data exfiltration beacons (character-gated on `![` and `<`)
     mut exfil_hit := false
-    md_img := str_find(low, "![", 0)
-    if md_img >= 0 and (
-        str_find(low, "](http://", md_img) >= 0 or
-        str_find(low, "](https://", md_img) >= 0 or
-        str_find(low, "](//", md_img) >= 0 or
-        str_find(low, "]( http://", md_img) >= 0 or
-        str_find(low, "]( https://", md_img) >= 0 or
-        str_find(low, "]( //", md_img) >= 0
-    ) {
-        exfil_hit = true
+    if seen_bang and seen_lbrack {
+        md_img := _aifw_find_ptr(dp, wp, "![", 0)
+        if md_img >= 0 and (
+            _aifw_find_ptr(dp, wp, "](http://", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "](https://", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "](//", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "]( http://", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "]( https://", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "]( //", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "](data:", md_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "](javascript:", md_img) >= 0
+        ) {
+            exfil_hit = true
+        }
     }
-    if not exfil_hit {
-        html_img := str_find(low, "<img ", 0)
+    if not exfil_hit and seen_lt {
+        html_img := _aifw_find_ptr(dp, wp, "<img ", 0)
         if html_img >= 0 and (
-            str_find(low, "http://", html_img) >= 0 or
-            str_find(low, "https://", html_img) >= 0 or
-            str_find(low, "src=//", html_img) >= 0 or
-            str_find(low, "src=\"//", html_img) >= 0 or
-            str_find(low, "src='//", html_img) >= 0
+            _aifw_find_ptr(dp, wp, "http://", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "https://", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src=//", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src=\"//", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src='//", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src=data:", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src=\"data:", html_img) >= 0 or
+            _aifw_find_ptr(dp, wp, "src='data:", html_img) >= 0
         ) {
             exfil_hit = true
         }
@@ -193,34 +328,39 @@ fn ai_fw_scan_untrusted(text: str, block_threshold: i64 = 50) -> AiScanResult {
         score += 45
     }
 
-    // 5. Embedded reverse-shell / exfil command payloads inside tool args
-    if (str_find(low, "curl ", 0) >= 0 or str_find(low, "wget ", 0) >= 0) and (
-        str_find(low, "| sh", 0) >= 0 or
-        str_find(low, "|sh", 0) >= 0 or
-        str_find(low, "| bash", 0) >= 0 or
-        str_find(low, "|bash", 0) >= 0 or
-        str_find(low, "|/bin/sh", 0) >= 0 or
-        str_find(low, "|/bin/bash", 0) >= 0 or
-        str_find(low, "| /bin/sh", 0) >= 0 or
-        str_find(low, "| /bin/bash", 0) >= 0
+    // 5. Embedded reverse-shell / exfil command payloads (character-gated on `|`, `/`, `$`, `` ` ``, `-`, `(`)
+    if seen_pipe and (_aifw_find_ptr(dp, wp, "curl ", 0) >= 0 or _aifw_find_ptr(dp, wp, "wget ", 0) >= 0) and (
+        _aifw_find_ptr(dp, wp, "| sh", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "|sh", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "| bash", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "|bash", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "|/bin/sh", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "|/bin/bash", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "| /bin/sh", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "| /bin/bash", 0) >= 0
     ) {
         mask = mask | AI_RISK_SHELL_INJECT()
         score += 80
     }
-    if str_find(low, "/dev/tcp/", 0) >= 0 or
-       str_find(low, "$(curl", 0) >= 0 or
-       str_find(low, "`curl", 0) >= 0 {
+    if (seen_slash and _aifw_find_ptr(dp, wp, "/dev/tcp/", 0) >= 0) or
+       (seen_dollar and _aifw_find_ptr(dp, wp, "$(curl", 0) >= 0) or
+       (seen_btick and _aifw_find_ptr(dp, wp, "`curl", 0) >= 0) {
         mask = mask | AI_RISK_SHELL_INJECT()
         score += 80
     }
-    if str_find(low, "powershell -enc", 0) >= 0 or
-       str_find(low, "-encodedcommand", 0) >= 0 or
-       str_find(low, "invoke-expression", 0) >= 0 or
-       str_find(low, "iex(", 0) >= 0 or
-       str_find(low, "iex (", 0) >= 0 {
+    if (seen_dash and (
+        _aifw_find_ptr(dp, wp, "powershell -enc", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "-encodedcommand", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "invoke-expression", 0) >= 0
+    )) or (seen_lparen and (
+        _aifw_find_ptr(dp, wp, "iex(", 0) >= 0 or
+        _aifw_find_ptr(dp, wp, "iex (", 0) >= 0
+    )) {
         mask = mask | AI_RISK_SHELL_INJECT()
         score += 75
     }
+
+    buf_free(move norm_b)
 
     mut sum := "clean"
     if mask != 0 {
