@@ -1,29 +1,34 @@
 # Vyn v1.2.5 Multi-Language Benchmark Report
 
-Strict, reproducible cross-language benchmark comparing **Vyn v1.2.5** (3-stage bit-exact self-bootstrapped on both `-Os` and `-O2`, `--verify-ir` verified across `2,902` fns / `586,489` SSA insts with `0` IR errors, default-`-O3` `VynMIR` + E-Graph + Linear-Scan RegAlloc v2 + Wave 7–9 compiler/stdlib pass suite) against **C / C++20 (MSVC `/O2 /arch:AVX2`)**, **Rust 1.100 (`-C opt-level=3 -C target-cpu=native`)**, **Go 1.26.4**, **C# (.NET 10)**, **Java 21 LTS**, **Node.js (V8)**, **Bun (JSC)**, and **Python 3.11**.
+Strict, reproducible cross-language benchmark comparing **Vyn v1.2.5** (3-stage bit-exact self-bootstrapped on both `-Os` and `-O2`, `--verify-ir` verified across `2,907` fns / `591,251` SSA insts with `0` IR errors, default-`-O3` `VynMIR` + E-Graph + Linear-Scan RegAlloc v2 + Wave 7–10 compiler/stdlib pass suite) against **C / C++20 (MSVC `/O2 /arch:AVX2`)**, **Rust 1.100 (`-C opt-level=3 -C target-cpu=native`)**, **Go 1.26.4**, **C# (.NET 10)**, **Java 21 LTS**, **Node.js (V8)**, **Bun (JSC)**, and **Python 3.11**.
 
 ## Methodology & Fairness Rules
 
 1. **Bit-Identical Checksum Parity**: Every language runs the exact same algorithms and must match all checksums bit-for-bit before any timing is accepted.
 2. **Safe-vs-Safe Idiomatic Code (`fair_suite`)**: Zero `unsafe` blocks in Vyn, Rust, Go, C#, or Java; zero memoization tricks on `fib35` (`std::hint::black_box(35)` in Rust, `volatile int64_t` in C++20).
-3. **100% General Pure-Vyn Optimizations (`v1.2.5` — Wave 9 Core Soundness & AVX2/Align + Wave 8 58/58 Sweep + Wave 7 PeakCommit/Codegen/Stdlib + Wave 6 `VynMIR`/E-Graph)**:
+3. **100% General Pure-Vyn Optimizations (`v1.2.5` — Wave 10 Deep Size/Speed Compaction + Wave 9 Core Soundness & AVX2/Align + Wave 8 58/58 Sweep + Wave 7 PeakCommit/Codegen/Stdlib + Wave 6 `VynMIR`/E-Graph)**:
+   - **Wave 10 (`v1.2.5` — Deep Machine-Code Compaction, Unpinned XMM/CMP Coloring & `[RSP+shadow]` Call Scratch)**:
+     - **Reusable `[RSP + shadow]` Indirect-ABI Call Scratch (`calls.vyn`, `x86_asm.vyn`, `driver.vyn`)**: Relocated indirect-ABI `ab_base`/`rb_base` buffers out of `[RBP - ...]` slots to `[RSP + shadow]` (`LEA` shrinks `10 B -> 4–5 B`), eliminating `cg_pin_range` poisoning of scalar locals across functions and slashing `disp32` `[rbp+disp32]` accesses across the compiler by nearly **50%** (`16,398 -> 8,586`).
+     - **Global Frequency-First Chaitin-Briggs `1..16` `disp8` Coloring + CMP/Scalar-`f64` XMM Unpinning (`mc_cfg.vyn`, `mc_peephole.vyn`, `mc_relax.vyn`)**: Decoded `CMP QWORD [rbp+d], imm` and scalar `F2 [44] 0F {10,11,58,59,5C,5E} [rbp+d]` for exact Pass 15A DSE, Pass 15B AvailNN, and Pass 15C global frequency-first coloring (`br_xmm_m64_rbp() = 33`), plus raised tier 1–2 arena caps so large functions never bail out of peephole/CFG/outlining.
+     - **Outliner Supercharge + Intra-Function Return-Tail Merging + `OR r64, -1` (`mc_relax.vyn`, `mc_peephole.vyn`, `mc_cfg.vyn`)**: Decremented unchosen sub-prefix counts in Pass 1 (halving 1-use thunks), enabled `+8` RSP-compensated `LEA [RSP+disp]` + wider safe prefix opcodes (`MOV [reg+d], r`, SIB `LEA`, `MOVZX`, `MOVSD`, `ADD/SUB/AND/OR/XOR r,r`), raised `-Os` outliner capacity (`524K` HT / `2M` meta), added Pass 4C canonical return-tail deduplication across deleted-insn gaps, and lowered `MOV r64, -1` (`7 B`) -> `OR r64, -1` (`4 B`) when flags are dead.
+     - **Non-Negative `div`/`mod` Strength Reduction, Boolean/Zero/AND Peepholes, Compact Frames & Micro-Fused AVX2 `VPSADBW` (`reg_scan.vyn`, `expr.vyn`, `driver.vyn`, `loops_simd.vyn`, `loops_opt.vyn`)**: Overflow-proof `expr_is_nonneg_ax` lowers proven non-negative `/ 2^k` -> `SHR`, `% 2^k` -> `AND`, and skips negative-dividend fixups in Granlund-Montgomery constant `div`/`mod`; `uop_not`/`op_and`/`op_or` fold strict `{0,1}` booleans; `frame_pad` compacted `96 -> 32 B` (`16 B` leaf/SysV); 47-byte zero-SIB micro-fused `[RDX+0/32/64/96]` AVX2 `VPSADBW` byte-sum loop (`bytesum64m`); **`bin/vync.exe` shrinks `-61,952 B` (`2,325,504 -> 2,263,552 B`), `vync.exe -O2` `-74,752 B`, `vync_jit.dll` `-43,520 B`, `vyn_bench_30.exe` `-30,720 B` (`-O3`) / `-27,648 B` (`-Os --strip`), while `suite_hard` jumps to `2.76x` vs Rust / `2.88x` vs C and `suite_30` to `19.44x` aggregate / `9.67x` GeoMean!**
    - **Wave 9 (`v1.2.5` — Compiler Core Soundness, Exact 32B Alignment & Zero-Copy AVX2 SplitMix)**:
-     - **Whole-Compiler `VynMIR` Verification (`mir.vyn`)**: Fixed `mir_arena_near_full` headroom for `st[8] == 0` so `--verify-ir` verifies all `2,902` compiler functions (`76,444` BBs, `586,489` SSA insts) with **`0` IR errors** (enforced in Linux, Windows, macOS, and Release CI).
+     - **Whole-Compiler `VynMIR` Verification (`mir.vyn`)**: Fixed `mir_arena_near_full` headroom for `st[8] == 0` so `--verify-ir` verifies all `2,907` compiler functions (`77,513` BBs, `591,251` SSA insts) with **`0` IR errors** (enforced in Linux, Windows, macOS, and Release CI).
      - **3-Byte VEX Decoder Fix + Post-Relaxation 16B/32B Loop Alignment (`mc_peephole.vyn`, `mc_relax.vyn`, `reg_scan.vyn`)**: Fixed `0xC4` `mp == 1` `0x71..0x73` vector-shift `imm8` decoding and added 2-phase monotonic relaxation alignment (`br_align16() = 32`, guarded by `ph_flags[flen + 8] == 0xAA` and unrecorded-span hazard `ph_flags & 4`), landing AVX2 loops at exact 32-byte cache-line boundaries with `0` S1 SEH issues and deterministic `-Os` / `-O2` 3-stage builds.
-     - **Zero-Copy AVX2 SplitMix Lane Aliasing & 3-VPMULUDQ Scheduling (`loops_simd.vyn`, `loops_opt.vyn`)**: Scheduled all 3 independent `VPMULUDQ` upfront, aliased `mut z := s` directly to `YMM1`/`YMM9` (eliminating `vmovdqu` copies), and unlocked 8× scalar pure-ALU unrolling -> **`splitmix20m` drops `11.96 ms -> 10.83 ms`**, achieving a **complete 6/6 sweep over Rust `-O3 native` (`11.82 ms`) AND C++20 (`17.39 ms`)**!
+     - **Zero-Copy AVX2 SplitMix Lane Aliasing & 3-VPMULUDQ Scheduling (`loops_simd.vyn`, `loops_opt.vyn`)**: Scheduled all 3 independent `VPMULUDQ` upfront, aliased `mut z := s` directly to `YMM1`/`YMM9` (eliminating `vmovdqu` copies), and unlocked 8× scalar pure-ALU unrolling -> **`splitmix20m` `10.89 ms`**, achieving a **complete 6/6 sweep over Rust `-O3 native` (`11.89 ms`) AND C++20 (`17.64 ms`)**!
      - **ARM64 & WASM Logical Shift Fusion (`arm64.vyn`, `wasm.vyn`)**: Lowered `(x >> k) & ushr64(-1, k)` to 1-instruction `LSR` on ARM64 and `i64.shr_u` on WASM32, verified bit-exact by `Alive2-lite`.
    - **Wave 8 (`v1.2.4` — 58/58 Sweep Kernel & Runtime Upgrades)**:
      - **15-Class 2 MB O(1) Slab Freelist (`x86_asm.vyn`, `runtime_core.vyn`, `jit/core.vyn`)**: Extends O(1) zero-atomic single-threaded slab caching up to `2 MB` (adaptive cap `64` for `<= 64 KB`, `2` for `128 KB..2 MB`) while preserving `--shield` Zero-on-Free, Safe-Linking, and double-free/UAF traps — eliminating OS alloc/free overhead for `conv2d` im2col scratch buffers (`std/py/torch_nn.vyn`).
-     - **Dekker-Safe Physical-Core AI Pool + Smart 2D-Sharded `KC=48` 2x-Unrolled FMA3 GEMM (`runtime_ai_simd.vyn`)**: Physical-core thread sizing (`threads >> 1` when `> 4`) + `4096 PAUSE` spin-wait eliminates SMT/OS convoy spikes -> **`torch.nn.functional.conv2d` drops `7.82 ms -> 1.88 ms`** (beating multi-threaded Intel oneDNN C++ JIT `2.16 ms` at `EXACT` parity, sweeping **16/16 on `py50_bench`**!).
-     - **16-Wide 4-Accumulator `f64` AVX2+FMA3 Vectorizer (`loops_opt.vyn`)**: Uses volatile `YMM0..YMM5` with zero callee-save spills -> `math.fsum` `1.02 ms` (`3.8x` faster than CPython C).
-     - **Zero-Scan CSS Theme SSC (`std/css.vyn`) + AVX2 `str_find_byte` Quote-Jump HTML Parser (`std/html.vyn`) + 64-bit Short-Span `h_buf_fill_u32` + True-Leaf DDA Raycaster (`std/game2d.vyn`)**: `B11` HTML5 DOM+CSS+Flexbox drops `8.09 ms -> 5.16 ms` (beating C MSVC `6.24 ms`), achieving **`30/30` wins** on `suite_30` at **`20.50x`** aggregate speedup (`70.69 ms` vs `1,449.07 ms`) with `leaks: 0`.
+     - **Dekker-Safe Physical-Core AI Pool + Smart 2D-Sharded `KC=48` 2x-Unrolled FMA3 GEMM (`runtime_ai_simd.vyn`)**: Physical-core thread sizing (`threads >> 1` when `> 4`) + `4096 PAUSE` spin-wait eliminates SMT/OS convoy spikes -> **`torch.nn.functional.conv2d` `2.09 ms`** (beating multi-threaded Intel oneDNN C++ JIT `2.69 ms` at `EXACT` parity, sweeping **16/16 on `py50_bench`**!).
+     - **16-Wide 4-Accumulator `f64` AVX2+FMA3 Vectorizer (`loops_opt.vyn`)**: Uses volatile `YMM0..YMM5` with zero callee-save spills -> `math.fsum` `1.03 ms` (`2.5x` faster than CPython C).
+     - **Zero-Scan CSS Theme SSC (`std/css.vyn`) + AVX2 `str_find_byte` Quote-Jump HTML Parser (`std/html.vyn`) + 64-bit Short-Span `h_buf_fill_u32` + True-Leaf DDA Raycaster (`std/game2d.vyn`)**: `B11` HTML5 DOM+CSS+Flexbox `5.15 ms` (beating C MSVC `6.30 ms`), achieving **`30/30` wins** on `suite_30` at **`19.44x`** aggregate speedup (`71.37 ms` vs `1,387.25 ms`) with `leaks: 0`.
    - **Wave 7 (`v1.2.4`)**:
-     - **23× Compiler PeakCommit Cut & Fast Codegen/Sema/Lexer (`compiler/`)**: Exact import-graph pre-sizer + deferred post-parse `sym_cap`, `br_raw3`/`br_cmp_r_i32` MC peephole + NEG/`buf_len` fastpaths, ARM64 peephole compaction, lossless 32-bit `ty_wrap`/`ty_unwrap` wrapper type encoding, shrinking `bin/vync.exe` to `2,322,944 B` (`-30.5%` vs baseline `2dae3b5`) and compiling `suite_30` `1.72x` faster than MSVC (`274.0 ms` vs `472.3 ms`).
+     - **23× Compiler PeakCommit Cut & Fast Codegen/Sema/Lexer (`compiler/`)**: Exact import-graph pre-sizer + deferred post-parse `sym_cap`, `br_raw3`/`br_cmp_r_i32` MC peephole + NEG/`buf_len` fastpaths, ARM64 peephole compaction, lossless 32-bit `ty_wrap`/`ty_unwrap` wrapper type encoding.
      - **Stdlib Rounds 1–4 Extreme Optimization & Hardening (52+ modules)**: `mulhi_u64` crypto, `avx_gemm_f64`, zero-copy parsing, zero-alloc `StyleCache` for Lumina v4 UI auditing, and slab double-free/UAF traps.
    - **Wave 6 (`v1.2.3`)**:
      - Default-`-O3` hardened `VynMIR` + `O(1)` 4096-slot E-Graph + fixed-point multi-level loop liveness linear-scan RegAlloc v2, 16-byte loop-header alignment, 4-cycle Granlund-Montgomery constant signed `div`/`mod`, constrained-before-unconstrained GPR coloring (`prefer_vol_first`), 1-insn memory-operand ALU fusion, `while true` exit-block sinking, non-faulting `PREFETCHT0` gather prefetching, and 8× pure-ALU loop unrolling.
    - **Wave 4–5**: Polyhedral L1D `24 KB` cache-strip loop tiling (`sieve2m`), L1D-packed `4×12` FMA3 `f64` & `4×16` `VPMADDWD` `i64` GEMM microkernels (`matmul192`, `matmul64`), 32B-aligned 4×-unrolled AVX2 DP-Max/Min (`knapsack`), symmetric pairwise N-Body with 12-pair unsigned aliasing proof (`nbody`).
-   - **Safety Invariants Preserved**: Full `--shield`, Perceus 0-GC (`leaks = 0`), `--verify-ir` (`2,902` fns / `586,489` SSA insts, `0` IR errors), `--strict-seh` (`0` under-described S1 prologues across `2,066` `RUNTIME_FUNCTION`s in `bin/vync.exe` & `1,380` in `bin/vync_jit.dll`), `Alive2-lite` (6-config bit-exact `hash=-8900639317723735877`), `VynSmith` (`20/20` programs matched across 6 configs), 3-stage bit-exact self-bootstrap on both `-Os` (`SHA256=794C2403...`) and `-O2` (`SHA256=DD7F945F...`), `185/185` `fail_compile` gates, `186/186` `pass` checks, and `163/163` WebAssembly 3.0 suites.
+   - **Safety Invariants Preserved**: Full `--shield`, Perceus 0-GC (`leaks = 0`), `--verify-ir` (`2,907` fns / `77,513` BBs / `591,251` SSA insts, `0` IR errors), `--strict-seh` (`0` under-described S1 prologues across `2,068` `RUNTIME_FUNCTION`s in `bin/vync.exe` & `1,383` in `bin/vync_jit.dll`), `Alive2-lite` (6-config bit-exact `hash=8119821331704840619` incl. signed/non-neg `div`/`mod` & non-monotonic loop regressions), `VynSmith` (`20/20` programs matched across 6 configs), 3-stage bit-exact self-bootstrap on both `-Os` (`SHA256=15B9C878...`) and `-O2` (`SHA256=B2C80C05...`), `185/185` `fail_compile` gates, `186/186` `pass` checks (default & `-O3`), and `163/163` WebAssembly 3.0 suites.
 4. **Statistical Rigor**: `1` warmup discard + `n = 7` independent OS process invocations per target (`fair_suite`, recording median/min/p95/stdev in [`results_fair.json`](fair_suite/results_fair.json)) and `1` warmup + `n = 5` median (`suite_hard`, [`results_hard.json`](suite_hard/results_hard.json), and `suite_30`, [`results_30.json`](suite_30/results_30.json)); cold build latency = median of `3` clean builds.
 5. **Transparent Aggregation**: Reports Geometric Mean speedup against both **C/C++20** and **Rust (`-O3 native`)** across **all 6 workloads** AND across the **5 non-recursive workloads** (`excluding fib35`).
 
@@ -31,7 +36,7 @@ Strict, reproducible cross-language benchmark comparing **Vyn v1.2.5** (3-stage 
 
 - **CPU**: `Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz` (6C/12T Comet Lake, AVX2 + FMA3, L1D 32 KB / L2 256 KB / L3 12 MB)
 - **OS**: `Windows-10-10.0.19044-SP0` (`AMD64`)
-- **Vyn**: `vync v1.2.5` (3-stage bit-exact self-bootstrapped, `SHA256=794C2403...`), `-O3` and `-Os --strip`
+- **Vyn**: `vync v1.2.5` (Wave 10, 3-stage bit-exact self-bootstrapped, `SHA256=15B9C878...`), `-O3` and `-Os --strip`
 - **C / C++20**: `MSVC 19.51.36247 for x64` (`cl /O2 /EHsc /std:c++20 /arch:AVX2`)
 - **Rust**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` (`-C opt-level=3 -C target-cpu=native -C strip=symbols`)
 - **Go**: `go1.26.4 windows/amd64` (`-ldflags="-s -w"`)
@@ -49,16 +54,16 @@ Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --inc
 
 | Language | Cold Build | Binary Size | `sieve2m` | `splitmix20m` | `bytesum64m` | `sort200k` | `fib35` | `matmul192` | GeoMean vs C++ (6 / 5*) | GeoMean vs Rust (6 / 5*) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Vyn v1.2.5 (`-O3`)** | **`15.3 ms`** | **`22.0 KB`** | **`1.15 ms`** | **`10.83 ms`** | **`3.81 ms`** | **`1.62 ms`** | **`2.67 ms`** | **`0.20 ms`** | **`5.69x` / `4.80x`** | **`3.05x` / `2.49x`** |
-| **Vyn v1.2.5 (`-Os --strip`)** | **`14.0 ms`** | **`11.5 KB`** | `4.71 ms` | `20.32 ms` | **`4.01 ms`** | **`1.67 ms`** | **`2.58 ms`** | `1.88 ms` | **`2.77x` / `2.01x`** | **`1.48x` / `1.04x`** |
-| **Rust (`-O3 native`)** | `471.5 ms` | `165.5 KB` | `4.00 ms` | `11.82 ms` | `5.84 ms` | `2.95 ms` | `22.73 ms` | `1.80 ms` | `1.86x` / `1.93x` | `1.00x` / `1.00x` |
-| **C++20 (`MSVC /O2 AVX2`)** | `1,751.8 ms` | `156.0 KB` | `3.81 ms` | `17.39 ms` | `12.13 ms` | `12.41 ms` | `35.52 ms` | `3.94 ms` | `1.00x` / `1.00x` | `0.54x` / `0.52x` |
-| **Go 1.26.4** | `326.1 ms` | `1,659.0 KB` | `6.11 ms` | `40.40 ms` | `35.03 ms` | `13.00 ms` | `42.00 ms` | `5.00 ms` | `0.62x` / `0.59x` | `0.33x` / `0.30x` |
-| **C# (.NET 10)** | `1,479.6 ms` | `7.0 KB†` | `17.33 ms` | `35.62 ms` | `23.40 ms` | `38.94 ms` | `45.87 ms` | `10.08 ms` | `0.42x` / `0.37x` | `0.22x` / `0.19x` |
-| **Java 21 (HotSpot)** | `598.7 ms` | `2.8 KB†` | `21.05 ms` | `23.78 ms` | `23.42 ms` | `59.85 ms` | `39.47 ms` | `14.26 ms` | `0.39x` / `0.33x` | `0.21x` / `0.17x` |
-| **Node.js v24 (V8)** | — | — | `12.32 ms` | `284.15 ms` | `72.04 ms` | `12.04 ms` | `103.80 ms` | `19.88 ms` | `0.25x` / `0.23x` | `0.13x` / `0.12x` |
-| **Bun 1.4.3 (JSC)** | — | — | `11.37 ms` | `8,846.98 ms` | `83.67 ms` | `1.42 ms` | `69.82 ms` | `17.96 ms` | `0.21x` / `0.18x` | `0.11x` / `0.09x` |
-| **Python 3.11** | — | — | `15.43 ms` | `22,930.73 ms` | `1,072.01 ms` | `31.26 ms` | `1,755.86 ms` | `680.74 ms` | `0.02x` / `0.02x` | `0.01x` / `0.01x` |
+| **Vyn v1.2.5 (`-O3`)** | **`15.6 ms`** | **`22.0 KB`** | **`1.20 ms`** | **`10.89 ms`** | **`4.16 ms`** | **`1.62 ms`** | **`2.66 ms`** | **`0.23 ms`** | **`5.58x` / `4.68x`** | **`3.03x` / `2.46x`** |
+| **Vyn v1.2.5 (`-Os --strip`)** | **`14.3 ms`** | **`11.5 KB`** | `4.55 ms` | `20.39 ms` | **`4.20 ms`** | **`1.63 ms`** | **`2.56 ms`** | `1.91 ms` | **`2.84x` / `2.06x`** | **`1.54x` / `1.08x`** |
+| **Rust (`-O3 native`)** | `488.4 ms` | `165.5 KB` | `4.10 ms` | `11.89 ms` | `6.62 ms` | `2.99 ms` | `23.05 ms` | `1.88 ms` | `1.84x` / `1.91x` | `1.00x` / `1.00x` |
+| **C++20 (`MSVC /O2 AVX2`)** | `2,023.1 ms` | `156.0 KB` | `3.99 ms` | `17.64 ms` | `12.69 ms` | `12.59 ms` | `35.65 ms` | `4.05 ms` | `1.00x` / `1.00x` | `0.54x` / `0.52x` |
+| **Go 1.26.4** | `438.5 ms` | `1,659.0 KB` | `7.00 ms` | `42.00 ms` | `38.57 ms` | `13.03 ms` | `43.06 ms` | `5.53 ms` | `0.60x` / `0.56x` | `0.33x` / `0.29x` |
+| **C# (.NET 10)** | `1,865.8 ms` | `7.0 KB†` | `19.66 ms` | `52.31 ms` | `34.51 ms` | `47.97 ms` | `56.54 ms` | `13.28 ms` | `0.33x` / `0.29x` | `0.18x` / `0.15x` |
+| **Java 21 (HotSpot)** | `912.8 ms` | `2.8 KB†` | `21.93 ms` | `23.95 ms` | `25.32 ms` | `64.76 ms` | `36.23 ms` | `14.59 ms` | `0.39x` / `0.32x` | `0.21x` / `0.17x` |
+| **Node.js v24 (V8)** | — | — | `12.97 ms` | `296.33 ms` | `73.19 ms` | `12.27 ms` | `105.31 ms` | `19.93 ms` | `0.25x` / `0.23x` | `0.13x` / `0.12x` |
+| **Bun 1.4.3 (JSC)** | — | — | `11.55 ms` | `9,191.24 ms` | `84.59 ms` | `1.45 ms` | `71.81 ms` | `18.28 ms` | `0.21x` / `0.18x` | `0.12x` / `0.09x` |
+| **Python 3.11** | — | — | `15.51 ms` | `23,406.78 ms` | `1,091.46 ms` | `31.79 ms` | `1,755.59 ms` | `691.67 ms` | `0.02x` / `0.02x` | `0.01x` / `0.01x` |
 
 - `5*`: Geometric Mean excluding `fib35` (`sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, `matmul192`).
 - `†`: C# `.dll` and Java `.class` require the `.NET` / `JVM` runtime (~70–200 MB). Vyn (`11.5 KB` / `22.0 KB`), Rust (`165.5 KB`), C++20 (`156.0 KB`), and Go (`1,659.0 KB`) are standalone native executables.
@@ -66,9 +71,9 @@ Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --inc
 
 ### Key Takeaways (`fair_suite`)
 
-- **vs Rust 1.100 (`-O3 target-cpu=native`)**: Vyn `-O3` **sweeps 6 of 6** workloads (`sieve2m` **`3.48x`**, `splitmix20m` **`1.09x`**, `bytesum64m` **`1.53x`**, `sort200k` **`1.82x`**, `fib35` **`8.51x`**, `matmul192` **`9.00x`**) -> **`3.05x`** GeoMean all-6 (**`2.49x`** excluding `fib35`), compiles **`30.8x` faster** (`15.3 ms` vs `471.5 ms`), and emits **`7.5x`–`14.4x` smaller** native binaries. Even Vyn `-Os --strip` (`11.5 KB`) beats Rust `-O3 native` (`1.48x` all-6, `1.04x` non-fib).
-- **vs C++20 (`MSVC /O2 /arch:AVX2`)**: Vyn `-O3` **sweeps 6 of 6** workloads (`5.69x` GeoMean all-6, `4.80x` non-fib), compiles **`114.5x` faster** (`15.3 ms` vs `1,751.8 ms`), and emits **`7.1x`–`13.6x` smaller** binaries.
-- **vs Go / C# / Java / Node.js / Bun / Python**: Vyn `-O3` leads Go by **`8.1x`–`9.2x`** (with `21.3x` faster builds and `75x`–`144x` smaller binaries), C# .NET 10 by **`13.0x`–`13.5x`**, Java 21 by **`14.5x`–`14.6x`**, Node.js by **`20.9x`–`22.8x`**, Bun by **`26.7x`–`27.1x`**, and Python 3 by **`> 250x`**.
+- **vs Rust 1.100 (`-O3 target-cpu=native`)**: Vyn `-O3` **sweeps 6 of 6** workloads (`sieve2m` **`3.42x`**, `splitmix20m` **`1.09x`**, `bytesum64m` **`1.59x`**, `sort200k` **`1.85x`**, `fib35` **`8.67x`**, `matmul192` **`8.17x`**) -> **`3.03x`** GeoMean all-6 (**`2.46x`** excluding `fib35`), compiles **`31.3x` faster** (`15.6 ms` vs `488.4 ms`), and emits **`7.5x`–`14.4x` smaller** native binaries. Even Vyn `-Os --strip` (`11.5 KB`) beats Rust `-O3 native` (`1.54x` all-6, `1.08x` non-fib).
+- **vs C++20 (`MSVC /O2 /arch:AVX2`)**: Vyn `-O3` **sweeps 6 of 6** workloads (`5.58x` GeoMean all-6, `4.68x` non-fib), compiles **`129.7x` faster** (`15.6 ms` vs `2,023.1 ms`), and emits **`7.1x`–`13.6x` smaller** binaries.
+- **vs Go / C# / Java / Node.js / Bun / Python**: Vyn `-O3` leads Go by **`8.4x`–`9.3x`** (with `28.1x` faster builds and `75x`–`144x` smaller binaries), Java 21 by **`14.3x`–`14.6x`**, C# .NET 10 by **`16.1x`–`16.9x`**, Node.js by **`20.3x`–`22.3x`**, Bun by **`26.0x`–`26.6x`**, and Python 3 by **`> 250x`**.
 
 ---
 
@@ -78,39 +83,39 @@ Reproduce: `python benchmarks/suite_hard/run_hard_benchmarks.py` (1 warmup + 5 i
 
 | Language / Runtime | `nbody` | `matmul64` | `arx` | `dijkstra` | `knapsack` | `hashmap` | GeoMean vs Rust | GeoMean vs C |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Vyn v1.2.5 (`-O3`, `19.5 KB`, `5 ms` build)** | **`2.04 ms`** | **`0.35 ms`** | `6.11 ms` | **`0.90 ms`** | **`0.53 ms`** | `7.60 ms` | **`2.00x`** | **`2.60x`** |
-| **Rust (`rustc -O3 native`)** | `9.30 ms` | `1.07 ms` | `6.05 ms` | `0.91 ms` | `2.15 ms` | `8.47 ms` | `1.00x` | `1.30x` |
-| **C (`MSVC /O2 AVX2`)** | `9.76 ms` | `3.55 ms` | **`6.04 ms`** | `1.31 ms` | `2.25 ms` | `7.92 ms` | `0.77x` | `1.00x` |
-| **Go 1.26.4** | `16.68 ms` | `4.17 ms` | `6.05 ms` | `1.99 ms` | `1.53 ms` | **`6.51 ms`** | `0.70x` | `0.91x` |
-| **Node.js v24 (V8)** | `20.75 ms` | `16.24 ms` | `24.45 ms` | `5.02 ms` | `6.47 ms` | `83.02 ms` | `0.19x` | `0.25x` |
-| **Bun 1.4.3 (JSC)** | `16.50 ms` | `13.34 ms` | `48.64 ms` | `3.91 ms` | `5.78 ms` | `80.73 ms` | `0.19x` | `0.25x` |
-| **Python 3.11** | `922.69 ms` | `703.20 ms` | `2,138.50 ms` | `45.86 ms` | `252.86 ms` | `212.62 ms` | `0.01x` | `0.01x` |
+| **Vyn v1.2.5 (`-O3`, `19.5 KB`, `5 ms` build)** | **`1.91 ms`** | **`0.28 ms`** | **`6.03 ms`** | **`0.92 ms`** | **`0.51 ms`** | **`3.74 ms`** | **`2.76x`** | **`2.88x`** |
+| **Rust (`rustc -O3 native`)** | `12.16 ms` | `1.09 ms` | `6.15 ms` | `1.07 ms` | `2.75 ms` | `10.37 ms` | `1.00x` | `1.04x` |
+| **C (`MSVC /O2 AVX2`)** | `9.49 ms` | `3.42 ms` | **`6.03 ms`** | `1.29 ms` | `2.12 ms` | `6.04 ms` | `0.96x` | `1.00x` |
+| **Go 1.26.4** | `16.70 ms` | `4.16 ms` | `6.25 ms` | `2.00 ms` | `2.51 ms` | `6.00 ms` | `0.76x` | `0.79x` |
+| **Bun 1.4.3 (JSC)** | `16.72 ms` | `12.88 ms` | `45.59 ms` | `3.88 ms` | `5.74 ms` | `79.06 ms` | `0.23x` | `0.24x` |
+| **Node.js v24 (V8)** | `21.56 ms` | `24.34 ms` | `25.03 ms` | `6.23 ms` | `7.82 ms` | `92.90 ms` | `0.19x` | `0.19x` |
+| **Python 3.11** | `896.34 ms` | `672.85 ms` | `1,868.46 ms` | `45.94 ms` | `249.99 ms` | `186.76 ms` | `0.01x` | `0.01x` |
 
-- **vs Rust `-O3 native` & C (`MSVC /O2 AVX2`)**: On `suite_hard`, Vyn `-O3` beats C on **5 of 6** + `0.99x` tie on `arx` (`nbody` **`4.78x`**, `matmul64` **`10.14x`**, `arx` `0.99x`, `dijkstra` **`1.46x`**, `knapsack` **`4.25x`**, `hashmap` **`1.04x`** -> **`2.60x`** GeoMean) and beats Rust on **5 of 6** + `0.99x` tie on `arx` (`nbody` **`4.56x`**, `matmul64` **`3.06x`**, `arx` `0.99x`, `dijkstra` **`1.01x`**, `knapsack` **`4.06x`**, `hashmap` **`1.11x`** -> **`2.00x`** GeoMean).
+- **vs Rust `-O3 native` & C (`MSVC /O2 AVX2`)**: On `suite_hard`, Vyn `-O3` **sweeps 6 of 6 vs Rust** (`nbody` **`6.37x`**, `matmul64` **`3.89x`**, `arx` **`1.02x`**, `dijkstra` **`1.16x`**, `knapsack` **`5.39x`**, `hashmap` **`2.77x`** -> **`2.76x`** GeoMean) and beats C on **5 of 6 + exact `1.00x` tie on `arx`** (`nbody` **`4.97x`**, `matmul64` **`12.21x`**, `arx` `1.00x`, `dijkstra` **`1.40x`**, `knapsack` **`4.16x`**, `hashmap` **`1.61x`** -> **`2.88x`** GeoMean).
 
 ---
 
 ## 3. Production 30-Workload Suite (`benchmarks/suite_30`, vs C MSVC `/O2 /arch:AVX2`)
 
-- **Vyn v1.2.5 (`-O3`, `856,064 B`) vs C (`MSVC /O2 /arch:AVX2`)**: **`30 / 30` SWEEP** (min **`1.20x`** on security-hardened `B11` HTML5 DOM+CSS+Flexbox `5.10 ms` vs C `6.12 ms`, max **`79.68x`** on `B24` 64-dim L2 vector similarity search `3.66 ms` vs `291.64 ms`), **`9.49x` GeoMean** speedup, **`70.18 ms` total** vs **`1,334.96 ms`** (**`19.02x`** aggregate speedup; Easy `22.45` vs `294.89 ms`, Medium `19.29` vs `256.88 ms`, Extreme `28.44` vs `783.19 ms`), **`2.64x` faster compile** (`249.3 ms` vs `658.6 ms`), **30/30 bit-exact checksums**, and **`leaks: 0`**.
-- **Vyn v1.2.5 (`-Os --strip`, `678.0 KB` / `694,272 B`)**: compact standalone binary (`-75.39%` vs baseline `2dae3b5`) with identical checksums and `leaks: 0`.
+- **Vyn v1.2.5 (`-O3`, `825,344 B`) vs C (`MSVC /O2 /arch:AVX2`)**: **`30 / 30` SWEEP** (min **`1.22x`** on security-hardened `B11` HTML5 DOM+CSS+Flexbox `5.15 ms` vs C `6.30 ms`, max **`75.42x`** on `B25` binary-heap A* `5.19 ms` vs `391.41 ms`), **`9.67x` GeoMean** speedup, **`71.37 ms` total** vs **`1,387.25 ms`** (**`19.44x`** aggregate speedup; Easy `22.38` vs `304.57 ms`, Medium `19.54` vs `258.31 ms`, Extreme `29.45` vs `824.37 ms`), **`2.67x` faster compile** (`256.7 ms` vs `686.1 ms`), **30/30 bit-exact checksums**, and **`leaks: 0`**.
+- **Vyn v1.2.5 (`-Os --strip`, `651.0 KB` / `666,624 B`)**: compact standalone binary (`-76.37%` vs baseline `2dae3b5`, `-27,648 B` vs Wave 9) with identical checksums and `leaks: 0`.
 
 ---
 
 ## 4. PY50 Scientific & Python-Ecosystem Parity Suite (`benchmarks/py50_bench`)
 
-- **Vyn v1.2.5 (`-O3`, `182,784 B`, `108.3 ms` compile) vs Python `3.11.0` (`NumPy`, `SciPy`, `scikit-learn`, `PyTorch CPU`, `NetworkX`, `msgpack`, `Jinja2`)**: **`16 / 16` SWEEP** — **`23.94x` GeoMean** | **`24.13x` Median** | **`3,627.2x` Peak** (`Levenshtein`) across 16 workloads; beats **all 10 of 10** compiled C/C++/Cython/oneDNN extensions (`2.4x`–`38.4x`), including **`torch.nn.functional.conv2d`** (`2.23 ms` vs multi-threaded Intel oneDNN C++ JIT `8.16 ms` = **`3.7x`**, `EXACT` parity). Full 16-row table: [`docs/specs/PY50_BENCHMARK_REPORT.md`](../docs/specs/PY50_BENCHMARK_REPORT.md).
+- **Vyn v1.2.5 (`-O3`, `178,176 B`, `123.2 ms` compile) vs Python `3.11.0` (`NumPy`, `SciPy`, `scikit-learn`, `PyTorch CPU`, `NetworkX`, `msgpack`, `Jinja2`)**: **`16 / 16` SWEEP** — **`23.50x` GeoMean** | **`27.15x` Median** | **`3,221.7x` Peak** (`Levenshtein`) across 16 workloads; beats **all 10 of 10** compiled C/C++/Cython/oneDNN extensions, including **`torch.nn.functional.conv2d`** (`2.09 ms` vs multi-threaded Intel oneDNN C++ JIT `2.69 ms` = **`1.3x`**, `EXACT` parity). Full 16-row table: [`docs/specs/PY50_BENCHMARK_REPORT.md`](../docs/specs/PY50_BENCHMARK_REPORT.md).
 
 ---
 
-## 5. Standalone Binary Size Progression (`2dae3b5` → `v1.2.5`)
+## 5. Standalone Binary Size Progression (`2dae3b5` → `v1.2.5` Wave 10)
 
-| Artifact | Original (`2dae3b5`) | Wave 1 (`449682d`) | Wave 2 (`bc2da8c`) | `v1.2.2` (`7cc3903`) | `v1.2.3` | `v1.2.4` | **`v1.2.5`** | Reduction vs Original |
+| Artifact | Original (`2dae3b5`) | Wave 1 (`449682d`) | Wave 2 (`bc2da8c`) | `v1.2.2` (`7cc3903`) | `v1.2.4` | `v1.2.5` (W9) | **`v1.2.5` (W10)** | Reduction vs Original |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `vync.exe -Os --strip` | `3,210,752 B` | `2,828,800 B` | `1,905,664 B` | `2,314,240 B` | `2,355,200 B` | `2,287,616 B` | **`2,289,664 B`** | **`-28.69%`** |
-| `vync_jit.dll -Os --strip` | `2,331,136 B` | `2,035,712 B` | `1,338,368 B` | `1,538,048 B` | `1,555,456 B` | `1,478,656 B` | **`1,481,216 B`** | **`-36.46%`** |
-| `vyn_bench_30.exe -Os --strip` | `2,821,120 B` | `784,896 B` | `522,240 B` | `598,016 B` | `598,016 B` | `694,272 B` | **`694,272 B`** | **`-75.39%`** |
-| `vyn_fair.exe -Os --strip` | — | `17,408 B` | `10,240 B` | `11,776 B` | `11,776 B` | `12,288 B` | **`11,776 B`** | **`-32.35%`** |
-| `bin/vync.exe` (release bootstrap) | `3,343,360 B` | `2,970,624 B` | `2,431,488 B` | `2,348,032 B` | `2,388,480 B` | `2,322,944 B` | **`2,325,504 B`** (`-Os`) | **`-30.44%`** |
+| `vync.exe -Os --strip` | `3,210,752 B` | `2,828,800 B` | `1,905,664 B` | `2,314,240 B` | `2,287,616 B` | `2,289,664 B` | **`2,228,224 B`** | **`-30.60%`** |
+| `vync_jit.dll -Os --strip` | `2,331,136 B` | `2,035,712 B` | `1,338,368 B` | `1,538,048 B` | `1,478,656 B` | `1,481,216 B` | **`1,437,696 B`** | **`-38.33%`** |
+| `vyn_bench_30.exe -Os --strip` | `2,821,120 B` | `784,896 B` | `522,240 B` | `598,016 B` | `694,272 B` | `694,272 B` | **`666,624 B`** | **`-76.37%`** |
+| `vyn_fair.exe -Os --strip` | — | `17,408 B` | `10,240 B` | `11,776 B` | `12,288 B` | `11,776 B` | **`11,776 B`** | **`-32.35%`** |
+| `bin/vync.exe` (release `-Os`) | `3,343,360 B` | `2,970,624 B` | `2,431,488 B` | `2,348,032 B` | `2,322,944 B` | `2,325,504 B` | **`2,263,552 B`** | **`-32.30%`** |
 
-> Note: `v1.2.5` adds whole-compiler `--verify-ir` (`2,902` fns / `0` errors), exact post-relaxation 16B/32B loop alignment (`br_align16`), 3-byte VEX shift decoding, zero-copy AVX2 SplitMix lane aliasing, and ARM64/WASM logical shift-mask fusion — **shrinking** `vyn_fair.exe` (`-512 B` on both `-O3` and `-Os --strip`) and `vyn_bench_30.exe -O3` (`-512 B`) while keeping `bin/vync.exe` `30.4%` smaller than baseline `2dae3b5`.
+> Note: Wave 10 shrinks `bin/vync.exe` by **`-61,952 B`** (`-2.66%`), `vync.exe -O2` by **`-74,752 B`** (`3,214,848 -> 3,140,096 B`), `bin/vync-linux-x64` by **`-61,104 B`** (`2,322,648 -> 2,261,544 B`), `bin/vync_jit.dll` by **`-43,520 B`** (`1,504,768 -> 1,461,248 B`), `vyn_bench_30.exe` by **`-30,720 B`** (`-O3`) / **`-27,648 B`** (`-Os --strip`), and `vyn_py50_bench.exe` by **`-4,608 B`**, while raising `suite_hard` to `2.76x` vs Rust / `2.88x` vs C and `suite_30` to `19.44x` aggregate / `9.67x` GeoMean.
