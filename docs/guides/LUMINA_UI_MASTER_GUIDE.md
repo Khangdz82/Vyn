@@ -1,8 +1,8 @@
-# Vyn Lumina v4 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
+# Vyn Lumina v5 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
 
 > **Audience:** Human application developers, UI engine contributors, and autonomous AI coding agents working in Vyn (`.vyn`).  
 > **Scope:** 100% Pure-Vyn Desktop UI/UX Stack (`std::lumina`, `std::ui`, `std::ui_layout`, `std::ui_audit`, `std::html`, `std::css`, `std::ui_tailwind`, `std::ui_svg`, `std::gui`, `std::ui_js`, `std::ui_js_vm`, `std::ui_signal`, `std::ui_3d`, `std::ui_aot`).  
-> **Golden Rule:** Build **100% in pure Vyn** using Lumina's Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_switch_theme`, `lumina_toast`, `lumina_modal_show`, `lumina_sync_slider`, `lumina_table`, `lumina_theme_id`) and **ALWAYS pass `lumina_verify(mut app, true)` (7 viewports `390..1920px` × 22 detectors incl. `E_DUPLICATE_ID` & `E_BAD_EVENT_HANDLER`)** before shipping any UI! See [`.agents/skills/lumina-ui/SKILL.md`](../../.agents/skills/lumina-ui/SKILL.md) for the 40-line zero-boilerplate template.
+> **Golden Rule:** Build **100% in pure Vyn** using Lumina v5's Zero-Drift Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_switch_theme`, `lumina_toast`, `lumina_modal_show`, `lumina_confirm_modal`, `lumina_drawer_show`, `lumina_command_palette_show`, `lumina_sync_slider`, `lumina_set_value`, `lumina_table`, `lumina_theme_id`) and **ALWAYS pass `lumina_verify_dual_theme(mut app, true)` + `lumina_verify_contract(...)` (7 viewports `390..1920px` × 24 detectors incl. `E_DUPLICATE_ID`, `E_BAD_EVENT_HANDLER`, `W_UNWIRED_INTERACTIVE`, `W_UNKNOWN_ICON`)** before shipping any UI! See [`.agents/skills/lumina-ui/SKILL.md`](../../.agents/skills/lumina-ui/SKILL.md) for the Intent-First Archetype Selector & zero-boilerplate starter template.
 
 ---
 
@@ -308,89 +308,95 @@ All Lumina builders automatically HTML-escape user-facing strings (`lumina_escap
   `54px` header with `<div id='lm-topbar-title'>` (update dynamically with `lumina_set_text`) and shrink-safe right controls.
 - `lumina_statusbar(left_text, right_text = "") -> str`  
   `28px` footer with `<span id='lm-status-left'>` and `<span id='lm-status-right'>`.
-- `lumina_tabs(items_pipe, active_idx, cmd_name = "tab") -> str`  
-  Horizontal segmented tab bar.
-- `lumina_breadcrumbs(items_pipe, cmd_name = "crumb") -> str`  
-  Clickable breadcrumb trail separated by `chevron-right` icons.
-- `lumina_pagination(id, current_page, total_pages, cmd_name = "page") -> str`  
+- `lumina_tabs(items_html) -> str` / `lumina_tab_bar(id, tabs_pipe, active_idx = 0, cmd_name = "tab") -> str`  
+  Horizontal tab bar (`lumina_tab_bar` accepts pipe-delimited labels in 1 line!).
+- `lumina_breadcrumb(items_pipe) -> str`  
+  Hierarchical breadcrumb trail (`"Workspace|Projects|Lumina v5"`).
+- `lumina_nav_section(title, items_html) -> str` / `lumina_profile_chip(initials, name, role = "", status = "online", color_hex = "#5460CE", action = "") -> str`
+- `lumina_pagination(id, current_page_in, total_pages_in, cmd_name = "page") -> str`  
   Accessible Prev/Next + numbered page buttons (auto-disables Prev on page 1 and Next on last page).
-- `lumina_segmented_control(id, items_pipe, active_idx, cmd_name = "seg") -> str`  
+- `lumina_segmented_control(id, options_pipe, active_idx = 0, cmd_name = "segment") -> str`  
   macOS-style pill segmented switcher.
 
-### 5.2 Layout & Cards
-- `lumina_grid(cols, gap_px, items_html) -> str`  
-  Responsive CSS Grid (`cols = 1..6`) that automatically collapses to `1 col` on mobile, `2 cols` on tablet, and `cols` on desktop (`grid-cols-1 sm:grid-cols-2 lg:grid-cols-4`).
-- `lumina_row(gap_px, items_html) -> str` / `lumina_col(gap_px, items_html) -> str`  
+### 5.2 Layout, Cards & Domain Primitives
+- `lumina_grid(cols, gap_px, children_html) -> str` / `lumina_auto_grid(min_col_px, gap_px, children_html) -> str` / `lumina_split(left_html, right_html, left_span = 1, right_span = 2, gap_px = 14) -> str`  
+  Responsive CSS Grid (`cols = 1..6`) and 2-pane Master-Detail split that automatically collapse cleanly on mobile/tablet.
+- `lumina_wrap(gap_px, children_html) -> str` / `lumina_toolbar(left_html, right_html = "") -> str` / `lumina_scroll_box(id, max_height_px, children_html) -> str`  
+  Wrapping chip/button bars, filter toolbars, and bounded scroll boxes (always use `lumina_wrap` for 3+ horizontal chips/buttons!).
+- `lumina_row(gap_px, children_html) -> str` / `lumina_col(gap_px, children_html) -> str`  
   Clean flex-row / flex-col containers with explicit pixel gap.
   > **Pro Tip (Wide Screens):** Inside a `lumina_row`, put `shrink-0` (or explicit width) on fixed-size items like donuts/avatars, and put `<div class='flex flex-col gap-3 flex-1'>` on the fluid content column so it expands cleanly from `1024px` to `2560px`!
-- `lumina_card(title, body_html, subtitle = "", id = "") -> str` / `lumina_glass_card(...)`  
-  Rounded `14px` elevated card (`backdrop-filter: blur(14px)` for glass).
-- `lumina_stat_card(label, value, delta = "", positive = true, id = "") -> str`  
-  KPI telemetry card with uppercase label, bold metric, and green/red delta pill.
+- `lumina_card(title, body_html, subtitle = "", footer_html = "", id = "") -> str` / `lumina_glass_card(title, body_html, accent_hex = "#6366F1", id = "") -> str` / `lumina_action_card(id, icon_name, title, desc, action, badge = "") -> str`  
+  Rounded `14px` elevated cards with subtle top specular rim on dark themes (`backdrop-filter: blur(14px)` for glass).
+- `lumina_page_header(title, subtitle = "", actions_html = "", breadcrumb_pipe = "") -> str` / `lumina_hero_banner(badge, title, subtitle, actions_html = "", right_html = "") -> str`
+- `lumina_list_item(id, title, subtitle = "", leading_html = "", trailing_html = "", action = "", active = false) -> str`
+- `lumina_kanban_column(id, title, count_text, cards_html, footer_html = "") -> str` / `lumina_kanban_card(id, title, desc = "", tag = "", tag_variant = "neutral", meta = "", action = "") -> str`
+- `lumina_stat_card(label, value, delta = "", positive = true, value_id = "") -> str` / `lumina_metric_row(label, value, pct_in = 0, variant = "accent") -> str` / `lumina_status_dot(label, variant = "success") -> str`
 - `lumina_accordion(id, title, body_html, expanded = false, onclick_js = "") -> str`  
   Collapsible disclosure card with animated chevron icon.
-- `lumina_divider() -> str` / `lumina_skeleton(width_css, height_px, rounded_cls) -> str` / `lumina_empty_state(icon, title, desc, action_html) -> str`
+- `lumina_divider() -> str` / `lumina_skeleton(width_css = "100%", height_px = 18, rounded_cls = "rounded-lg") -> str` / `lumina_empty_state(title, desc, action_html = "") -> str`
 
 ### 5.3 Buttons, Inputs & Native Form Controls
-- `lumina_button(id, label, variant = "primary", onclick_js = "") -> str`  
-  Variants: `"primary"`, `"secondary"`, `"ghost"`, `"danger"`, `"success"`.
-- `lumina_icon_button(id, icon_name, tooltip, variant = "ghost", onclick_js = "") -> str`  
+- `lumina_button(id, label, variant = "primary", onclick_js = "", icon_name = "") -> str`  
+  Variants: `"primary"`, `"secondary"`, `"ghost"`, `"danger"`, `"success"` with optional leading Lucide icon.
+- `lumina_icon_button(id, icon_name, aria_label, variant = "ghost", onclick_js = "") -> str`  
   Crisp `32×32px` icon button with built-in native GPU hover tooltip (`data-tooltip`).
 - `lumina_chip(id, label, active = false, onclick_js = "", icon_name = "") -> str`  
   Pill filter/tag chip (`inline-flex`, auto-fits text width).
-- `lumina_input(id, placeholder, value = "", label = "", onchange_js = "") -> str`
-- `lumina_search_input(id, placeholder = "Search...", value = "", shortcut = "Ctrl K") -> str`
-- `lumina_password_input(id, placeholder, label = "") -> str` (renders Unicode bullet mask `•`, grapheme-safe caret!)
-- `lumina_textarea(id, placeholder, value = "", label = "", rows = 4) -> str`
+- `lumina_input_bar(input_id, placeholder, btn_id, btn_label, action, value = "", btn_icon = "") -> str` (wires Enter + button click in 1 line!)
+- `lumina_input(id, placeholder, value = "", label = "", onenter_js = "", oninput_js = "") -> str`
+- `lumina_search_input(id, placeholder = "Search commands, files, or settings...", onenter_js = "", oninput_js = "") -> str`
+- `lumina_password_input(id, placeholder = "Enter password...", label = "", onenter_js = "") -> str` (renders Unicode bullet mask `•`, grapheme-safe caret!)
+- `lumina_textarea(id, placeholder, value = "", label = "", rows = 4, oninput_js = "") -> str`
+- `lumina_form_field(label, control_html, hint = "", error_msg = "") -> str`
 - `lumina_select(id, label, options_pipe, selected_val = "", onchange_js = "") -> str`  
   Clicking cycles `<option>` values cleanly and fires `onchange_js`.
 - `lumina_slider(id, label, min_v, max_v, val, step = 1, onchange_js = "") -> str`  
-  Full-width (`w-full` = `100%`) native Direct2D slider with live `<span id='{id}-val'>` badge.
+  Full-width (`w-full` = `100%`) theme-accent native Direct2D slider with live `<span id='{id}-val'>` badge.
 - `lumina_switch(id, label, desc = "", checked = false, onclick_js = "") -> str`  
   Apple/Shadcn pill toggle wrapped in W3C `<label>` — clicking **either** the pill or the label text toggles the checkbox cleanly AND fires `onclick_js` once!
 - `lumina_checkbox(id, label, checked = false, onchange_js = "") -> str`  
-  Wrapped in W3C `<label>` so clicking the label text toggles the checkbox.
+  Wrapped in W3C `<label>` with automatic WCAG AA checkmark ink across all 12 themes.
 - `lumina_radio_group(name, options_pipe, selected = "", onchange_js = "") -> str`  
   Mutually exclusive radio group by `name`, wrapped in `<label>`s.
-- `lumina_dropzone(id, title, subtitle, onclick_js = "") -> str`
+- `lumina_dropzone(id, title, subtitle = "Click to browse files (.vyn, .json, .png)", onclick_js = "") -> str`
 - `lumina_theme_picker(id, active_theme_id = 0, cmd_name = "theme") -> str`  
   1-line live visual palette switcher displaying all 12 curated themes with color dots and GPU hover tooltips.
 
 ### 5.4 Data, AI Chat & Telemetry
-- `lumina_table_header(cols_pipe)` / `lumina_table_row(cols_pipe, highlight = false)` / `lumina_virtual_table(...)` (O(visible) DOM for 100k+ rows!)
-- `lumina_progress(id, pct, label = "", color_hex = "") -> str`
+- `lumina_table(cols_pipe, rows_html)` / `lumina_table_header(cols_pipe)` / `lumina_table_row(cells_pipe, highlight = false)` / `lumina_table_row_action(id, cells_pipe, action, highlight = false)` / `lumina_virtual_table(...)` (O(visible) DOM for 100k+ rows!)
+- `lumina_progress(id, pct_in, label = "", color_hex = "") -> str` (live-updatable via `lumina_set_progress`)
 - `lumina_chat_bubble(role, author, message, time_str = "", avatar_initials = "") -> str`  
   Natural fit-content (`w-fit`, `max-width: 82%`) user (right-aligned accent) & assistant (left-aligned surface) chat bubbles with avatars.
-- `lumina_timeline(items_html)` + `lumina_timeline_item(title, desc, time_str, tone = "accent")`
-- `lumina_avatar(initials, size_px = 36, status = "", color_hex = "#6366F1")` (always `shrink-0`!) + `lumina_avatar_group(initials_pipe, size_px = 32, max_show = 4)`
-- `lumina_badge(text, variant = "neutral")` / `lumina_kbd(keys)` / `lumina_kv_row(k, v)` / `lumina_code_block(code)`
+- `lumina_timeline(items_html)` + `lumina_timeline_item(title, desc, time_str = "", status = "accent")`
+- `lumina_avatar(initials, size_px = 36, status = "", color_hex = "#6366F1")` (always `shrink-0` + auto WCAG ink!) + `lumina_avatar_group(initials_pipe, size_px = 32, max_show = 4)`
+- `lumina_badge(text, variant = "neutral")` / `lumina_kbd(keys)` / `lumina_kv_row(key, val, val_id = "")` / `lumina_code_block(code, lang = "vyn")`
 
 ### 5.5 Overlays & Notifications
-- `lumina_toast_stack(slot_id = "lumina-toasts", items_html = "")` + `lumina_toast_item(title, msg, variant = "info", dismiss_js = "")`  
+- `lumina_toast(mut app, title, msg, variant = "info")` / `lumina_toast_stack(slot_id = "lumina-toasts", items_html = "")` + `lumina_toast_item(title, msg, variant = "info", dismiss_js = "")`  
   Fixed bottom-right at `bottom: 42px; right: 16px; z-index: 90;` — sits cleanly **14px above** the `28px` statusbar and collapses to `0px` height when empty (never steals clicks!).
-- `lumina_callout(title, msg, variant = "info", icon_name = "")` / `lumina_alert(title, msg, variant = "info")`
-- `lumina_modal(id, title, body_html, footer_html, open = false, close_js = "")`
-- `lumina_drawer(id, title, body_html, side = "right", open = false, close_js = "")`
-- `lumina_command_palette(id, query, items_html, open = false)` (auto-wired to `Ctrl+K` -> `lumina:command_palette` event!)
-- `lumina_dropdown_menu(id, items_html, open = false)` + `lumina_menu_item(id, label, shortcut, danger, onclick_js)`
+- `lumina_callout(title, body, variant = "info", icon_name = "")` / `lumina_alert(title, msg, variant = "info")`
+- `lumina_modal_show(mut app, title, body_html, footer_html = "")` / `lumina_confirm_modal(mut app, title, message, confirm_label, confirm_action, danger = false)` / `lumina_modal(id, title, body_html, footer_html = "", visible = false)`
+- `lumina_drawer_show(mut app, title, body_html, side = "right")` / `lumina_drawer(id, title, body_html, side = "right", open = false, close_js = "")`
+- `lumina_command_palette_show(mut app, placeholder, items_html)` / `lumina_command_palette(id, placeholder, items_html, open = false, close_js = "")` (auto-wired to `Ctrl+K` -> `lumina:command_palette` event!)
+- `lumina_dropdown_menu(id, items_html, open = false)` + `lumina_menu_item(id, label, shortcut = "", danger = false, onclick_js = "")`
 
 ---
 
-## 6. 66 Lucide Vector SVG Icons & Responsive Chart Engine
+## 6. 155+ Lucide Vector SVG Icons & Responsive Chart Engine
 
-### Built-In Lucide Vector Icons (`lumina_icon(name, size_px = 16, extra_cls = "")`)
-Cached in Direct2D 1.1's **64-entry compiled GPU `ID2D1PathGeometry` cache** (0 CPU tessellation after frame 1!).  
-Supported icon names include:  
-`home`, `chart`, `sparkles`, `sliders`, `bell`, `palette`, `search`, `settings`, `user`, `users`, `shield`, `lock`, `key`, `check`, `check-circle`, `x`, `x-circle`, `plus`, `minus`, `info`, `alert-triangle`, `chevron-left`, `chevron-right`, `chevron-up`, `chevron-down`, `arrow-left`, `arrow-right`, `arrow-up`, `arrow-down`, `upload`, `download`, `folder`, `file`, `code`, `terminal`, `cpu`, `database`, `globe`, `layers`, `zap`, `flame`, `star`, `heart`, `trash`, `edit`, `copy`, `refresh`, `play`, `pause`, `eye`, `eye-off`, `sun`, `moon`, `mail`, `message`, `send`, `calendar`, `clock`, `filter`, `menu`, `more-horizontal`, `external-link`, `link`, `tag`, `bookmark`, `activity`.
+### Built-In Lucide Vector Icons (`lumina_icon(name, size_px = 16, cls = "")`)
+Cached in Direct2D 1.1's **64-entry compiled GPU `ID2D1PathGeometry` cache** (0 CPU tessellation after frame 1!). Automatically normalizes `snake_case`, spaces, and uppercase (`check_circle` -> `check-circle`), and `svg_has_builtin_icon(name)` powers UI Doctor Detector #24 (`W_UNKNOWN_ICON`).
 
 ### Responsive Vector Charts (Zero Chart-Library Dependency!)
-- `lumina_area_chart_svg(values_csv, labels_pipe = "", stroke_hex = "#6366F1", fill_hex = "#6366F128", w = 360, h = 140)`  
-  Renders `<svg viewBox="0 0 300 110" class="w-full" style="width:100%;height:{h}px">` — **always spans 100% of card width** aligned 1:1 with X-axis labels at `390px..2560px`, while `std/ui_svg.vyn` keeps data-point `<circle r="3.2">` markers **perfectly circular** even when stretched horizontally!
-- `lumina_bar_chart_svg(values_csv, accent_hex = "#6366F1", w = 320, h = 120)`  
-  Full-width responsive rounded bar chart with subtle horizontal gridlines.
-- `lumina_donut_chart_svg(pct, label = "", accent_hex = "#38BDF8", size_px = 96)`  
-  True W3C elliptical arc (`A 40 40 ...`) with CW-wound Direct2D geometry (zero vertex holes!), centered percentage label, and fixed `shrink-0` outer width (`sz + 16px`) so donuts never stretch awkwardly in wide `flex-row` cards.
-- `lumina_sparkline_svg(values_csv, stroke_hex = "#6366F1", w = 120, h = 32)`
+- `lumina_area_chart_svg(values_csv, labels_pipe = "", stroke_hex = "#6366F1", fill_hex = "#6366F128", w_in = 360, h_in = 140)`  
+  Pass `""` for `stroke_hex`/`fill_hex` to auto-match the active theme `--lm-accent`! Always spans 100% of card width aligned 1:1 with X-axis labels at `390px..2560px`, while `std/ui_svg.vyn` keeps data-point `<circle r="3.2">` markers **perfectly circular**.
+- `lumina_bar_chart_svg(values_csv, accent_hex = "#6366F1", w = 320, h = 120, labels_pipe = "")`  
+  Full-width responsive rounded bar chart with horizontal gridlines, optional X-axis labels (`labels_pipe`), and theme-adaptive `""` accent support.
+- `lumina_donut_chart_svg(pct_in, label = "", accent_hex = "#38BDF8", size_px = 96)`  
+  True W3C elliptical arc (`A 80 80 ...`) with CW-wound Direct2D geometry (zero vertex holes!), centered percentage label, and fixed `shrink-0` outer width (`sz + 16px`).
+- `lumina_sparkline_svg(values_csv, stroke_hex = "", fill_hex = "", w_in = 240, h_in = 64)`  
+  100% responsive fluid sparkline (zero `max-width` stunting!) with theme-adaptive `""` accent default.
 
 ---
 
@@ -494,6 +500,10 @@ ui_audit_report_free(move rep)
 | **18** | **`E_PHANTOM_ROOT_SCROLL`** | **Error** | **Fixed `100vh; overflow: hidden;` app shell still produces `doc_height > vp_h + 4` (phantom root scrollbar)** |
 | **19** | **`E_OVERLAY_STATUSBAR_CLASH`** | **Error** | **Non-empty fixed toast/overlay collides with bottom-pinned `<footer>`/`.lm-statusbar`** |
 | **20** | **`W_CHART_AXIS_MISMATCH`** | **Error** | **Chart `<svg>` width diverges `> 25%` from its sibling X-axis label row** |
+| **21** | **`E_DUPLICATE_ID`** | **Error** | **Two visible DOM nodes share the same `id` (breaks `dom_find_by_id` & `lumina_set_html`)** |
+| **22** | **`E_BAD_EVENT_HANDLER`** | **Error** | **Invalid `onclick`/`onchange`/`oninput` handler (unbalanced quotes, missing `vyn.invoke`, or undefined JS fn)** |
+| **23** | **`W_UNWIRED_INTERACTIVE`** | **Warning** | **Visible non-disabled clickable button/nav/chip/action-card has no action handler** |
+| **24** | **`W_UNKNOWN_ICON`** | **Warning** | **Unrecognized Lucide icon name (renders as fallback empty circle instead of vector icon)** |
 
 ### 9.4 Mandatory E2E Mouse-Coordinate Click Testing Pattern (For Multi-Tab / Dynamic Apps)
 
@@ -522,7 +532,7 @@ assert(ev.has_event and str_eq(ev.cmd, "tab") and str_eq(ev.arg, "1"))
      - Strips `<script>`, `<style>`, `srcdoc`, **ALL `on*` attributes** (including `onclick`, `onchange`, `onerror`, `onload`, `onmouseover`), unsafe URIs (`javascript:`, `vbscript:`, `data:text/html`), and unsafe CSS (`expression()`, `@import`, `behavior:`, `url(javascript:...)`).
      - Hard-capped at **64 KB** fragment size and **32,768** DOM nodes (CWE-400).
    - **Trusted Vyn Host (`lumina_set_html`, `lumina_append_html` -> `allow_trusted_events = true`):**
-     - Preserves **ONLY** the 4 explicit interactive UI handlers (`onclick`, `onchange`, `onsubmit`, `onenter`) so host-built buttons/tabs/sliders remain interactive.
+     - Preserves **ONLY** the 5 explicit interactive UI handlers (`onclick`, `onchange`, `oninput`, `onsubmit`, `onenter`) so host-built buttons/tabs/sliders/search inputs remain interactive.
      - **STILL strips** `<script>`, `<style>`, `srcdoc`, `onerror`, `onload`, `onmouseover`, `onfocus`, unsafe URIs, and unsafe CSS!
      - Never interpolate raw untrusted user strings directly into raw HTML tags — ALWAYS pass user strings through `lumina_*` builders (which call `lumina_escape`) or call `lumina_escape(user_str)` explicitly!
 2. **Attribute & Recycled-Slot Isolation (CWE-672):**
