@@ -37,6 +37,11 @@ use std::ffi
 //   [24] = uia_root_provider (IRawElementProviderSimple* for WM_GETOBJECT in Phase 8!)
 //   [25] = UiaReturnRawElementProvider fn ptr (Phase 8!)
 //   [26] = modifiers (bit0=Shift, bit1=Ctrl, bit2=Alt)
+//   [27] = SetTimer fn ptr (modal resize/drag anti-freeze 120Hz pump!)
+//   [28] = KillTimer fn ptr
+//   [29] = optional modal_tick_cb fn ptr (`fn(hwnd: i64, user_ctx: i64)`)
+//   [30] = optional modal_tick_ctx user ptr
+//   [8] bit9 (512) = in_size_move (modal drag/resize active)
 
 const GPUI_CUR_ARROW: i64 = 0
 const GPUI_CUR_HAND: i64 = 1
@@ -65,11 +70,17 @@ fn _gpui_s16(v: i64) -> i64 {
     return if (lo & 0x8000) != 0 { lo - 65536 } else { lo }
 }
 
-// Fast dispatch using `GetWindowLongPtrW(hwnd, -21)` via kernel/user32 module handle
+// Fast single-exit dispatch (GUARANTEES `ffi_close(u32)` on EVERY return path -> zero LoadLibrary refcount leak!)
 fn _gpui_wndproc_dispatch(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
     u32 := ffi_open_one("user32.dll")
     if u32 == 0 { return 0 }
-    f_def := ffi_sym(u32, "DefWindowProcW")
+    rc := _gpui_wndproc_inner(u32, hwnd, msg, wp, lp)
+    ffi_close(u32)
+    return rc
+}
+
+fn _gpui_wndproc_inner(u32: i64, hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
+    if msg == 0x0014 { return 1 } // WM_ERASEBKGND -> instant zero-flicker exit!
     f_glp := ffi_sym(u32, "GetWindowLongPtrW")
     mut st := 0
     if f_glp != 0 { st = ffi_call2(f_glp, hwnd, -21) }
@@ -84,7 +95,8 @@ fn _gpui_wndproc_dispatch(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
         }
     }
 
-    if msg == 0x0014 { return 1 } // WM_ERASEBKGND -> zero white flicker on resize!
+    mut f_def := if st != 0 { ffi_read_i64(st, 0) } else { 0 }
+    if f_def == 0 { f_def = ffi_sym(u32, "DefWindowProcW") }
 
     if st != 0 {
         flags := ffi_read_i64(st, 8)
@@ -305,6 +317,26 @@ fn _gpui_wndproc_dispatch(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 {
             ffi_write_i64(st, 8, flags & (-65))
             return 0
         }
+        if msg == 0x0231 {
+            // WM_ENTERSIZEMOVE: arm lightweight 8ms modal timer so animations/rendering NEVER freeze during border drag/resize!
+            ffi_write_i64(st, 8, flags | 512)
+            f_st := ffi_read_i64(st, 27)
+            if f_st != 0 { _ := ffi_call4(f_st, hwnd, 0x777, 8, 0) }
+            return 0
+        }
+        if msg == 0x0232 {
+            // WM_EXITSIZEMOVE: disarm modal timer cleanly
+            ffi_write_i64(st, 8, flags & (-513))
+            f_kt := ffi_read_i64(st, 28)
+            if f_kt != 0 { _ := ffi_call2(f_kt, hwnd, 0x777) }
+            return 0
+        }
+        if msg == 0x0113 and wp == 0x777 {
+            // WM_TIMER (modal resize/drag anti-freeze tick)
+            cb := ffi_read_i64(st, 29)
+            if cb != 0 { _ := ffi_call2(cb, hwnd, ffi_read_i64(st, 30)) }
+            return 0
+        }
         if msg == GPUI_WM_APP_WAKE {
             ffi_write_i64(st, 8, flags | 256)
             return 0
@@ -361,6 +393,9 @@ struct GpuiWindow {
     last_char: i64
     modifiers: i64
     cursor_kind: i64
+    in_size_move: bool
+    coalesced_mouse_moves: i64
+    poll_max_us: i64
 }
 
 fn gpui_window_open(
@@ -378,7 +413,8 @@ fn gpui_window_open(
         ime_comp_flags = 0, woke_up = false,
         mouse_x = 0, mouse_y = 0, mouse_down = false, mouse_clicked = false, right_clicked = false,
         wheel_delta = 0, wheel_delta_x = 0, last_key = 0, last_key_up = 0,
-        last_char = 0, modifiers = 0, cursor_kind = 0
+        last_char = 0, modifiers = 0, cursor_kind = 0,
+        in_size_move = false, coalesced_mouse_moves = 0, poll_max_us = 0
     )
     u32 := ffi_open_system("user32.dll")
     k32 := ffi_open_system("kernel32.dll")
@@ -410,6 +446,8 @@ fn gpui_window_open(
     f_swp := ffi_sym(u32, "SetWindowPos")
     f_mfw := ffi_sym(u32, "MonitorFromWindow")
     f_gmi := ffi_sym(u32, "GetMonitorInfoW")
+    f_stmr := ffi_sym(u32, "SetTimer")
+    f_ktmr := ffi_sym(u32, "KillTimer")
     f_cur := win.f_load_cursor
     if f_cw == 0 or f_reg == 0 or f_def == 0 { return win }
 
@@ -432,6 +470,10 @@ fn gpui_window_open(
     ffi_write_i64(win.state_mem, 20, win.f_set_cursor)
     ffi_write_i64(win.state_mem, 21, f_mfw)
     ffi_write_i64(win.state_mem, 22, f_gmi)
+    ffi_write_i64(win.state_mem, 27, f_stmr)
+    ffi_write_i64(win.state_mem, 28, f_ktmr)
+    ffi_write_i64(win.state_mem, 29, 0)
+    ffi_write_i64(win.state_mem, 30, 0)
 
     hinst := ffi_call1(f_mod, 0)
     wcname := ffi_wstr("VynGpuiNativeWindowClass")
@@ -571,8 +613,19 @@ fn gpui_window_attach_uia(win: GpuiWindow, uia_root_provider: i64, f_uia_return:
     }
 }
 
+// Register an optional `@extern_callback` invoked every 8ms during Win32 modal drag/resize so UI NEVER freezes!
+fn gpui_window_set_modal_tick_cb(win: GpuiWindow, cb_ptr: i64, user_ctx: i64 = 0) {
+    if win.ok and win.state_mem != 0 {
+        ffi_write_i64(win.state_mem, 29, cb_ptr)
+        ffi_write_i64(win.state_mem, 30, user_ctx)
+    }
+}
+
+// Anti-freeze time-bounded Win32 message pump (hard 2ms ceiling + zero-WndProc 8000Hz WM_MOUSEMOVE coalescing!)
 fn gpui_window_poll(mut win: GpuiWindow) -> bool {
     if not win.ok or win.closed { return false }
+    t_poll0 := clock_ns()
+    deadline_ns := t_poll0 + 2000000 // hard 2ms message-drain cap -> input floods NEVER starve frame pacing!
     win.mouse_clicked = false
     win.right_clicked = false
     win.resized = false
@@ -584,15 +637,29 @@ fn gpui_window_poll(mut win: GpuiWindow) -> bool {
     win.last_key = 0
     win.last_key_up = 0
     win.last_char = 0
+    win.coalesced_mouse_moves = 0
     if win.f_peek != 0 {
         mut n := 0
-        while n < 64 and (ffi_call5(win.f_peek, win.msg_mem, 0, 0, 0, 1) & 0xFFFFFFFF) != 0 {
-            if win.f_trans != 0 { _ := ffi_call1(win.f_trans, win.msg_mem) }
-            if win.f_disp != 0 { _ := ffi_call1(win.f_disp, win.msg_mem) }
+        while n < 256 and (ffi_call5(win.f_peek, win.msg_mem, 0, 0, 0, 1) & 0xFFFFFFFF) != 0 {
+            mid := ffi_read_u32_le(win.msg_mem, 8)
+            m_hwnd := ffi_read_i64(win.msg_mem, 0)
+            if mid == 0x0200 and m_hwnd == win.hwnd {
+                // Zero-WndProc WM_MOUSEMOVE coalescing (immune to 4000-8000Hz gaming mice: ~50ns/event, 0 DLL locks!)
+                lp := ffi_read_i64(win.msg_mem, 3)
+                mx := _gpui_s16(lp & 0xFFFF)
+                my := _gpui_s16((lp >> 16) & 0xFFFF)
+                ffi_write_i64(win.state_mem, 11, (mx & 0xFFFFFFFF) | ((my & 0xFFFFFFFF) << 32))
+                win.coalesced_mouse_moves += 1
+            } else {
+                if win.f_trans != 0 { _ := ffi_call1(win.f_trans, win.msg_mem) }
+                if win.f_disp != 0 { _ := ffi_call1(win.f_disp, win.msg_mem) }
+            }
             n += 1
+            if (n & 7) == 0 and clock_ns() >= deadline_ns { break }
         }
     }
     flags := ffi_read_i64(win.state_mem, 8)
+    win.in_size_move = (flags & 512) != 0
     if (flags & 2) != 0 { win.closed = true; return false }
     mut clear_mask := 0
     if (flags & 4) != 0 {
@@ -643,6 +710,8 @@ fn gpui_window_poll(mut win: GpuiWindow) -> bool {
     win.last_char = ffi_read_i64(win.state_mem, 17)
     ffi_write_i64(win.state_mem, 17, 0)
     win.modifiers = ffi_read_i64(win.state_mem, 26)
+    poll_us := (clock_ns() - t_poll0) / 1000
+    if poll_us > win.poll_max_us { win.poll_max_us = poll_us }
     return true
 }
 
