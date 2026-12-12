@@ -1,0 +1,428 @@
+// Vyn Standard Library: GPUI DispatchTree, Chorded Keymaps, FocusHandle & Internal Drag-and-Drop (`std/gpui_input.vyn`)
+// 100% Pure Vyn Modeled on Zed GPUI's Input Architecture:
+//   - 2-Phase `DispatchTree` (Capture Top-Down -> Bubble Bottom-Up with `stop_propagation`)
+//   - `KeyContext` Scoped Precedence + **Chorded Keybindings** (e.g. `Ctrl+K -> Ctrl+S`, `Ctrl+Shift+P`)
+//   - `FocusHandle` Tree: `tab_stop`, `Tab` / `Shift+Tab`, `:focus-visible`, **Modal Focus Trap** + Restore-Focus-on-Close
+//   - Internal Typed Drag-and-Drop (`on_drag` floating preview ghost + `drag_over` + `on_drop`)
+
+use std::os
+use std::str
+use std::ds
+
+// Key modifiers bitmask
+const GMOD_NONE: i64 = 0
+const GMOD_SHIFT: i64 = 1
+const GMOD_CTRL: i64 = 2
+const GMOD_ALT: i64 = 4
+
+// Dispatch phases
+const GPHASE_NONE: i64 = 0
+const GPHASE_CAPTURE: i64 = 1
+const GPHASE_BUBBLE: i64 = 2
+
+const GDISP_MAX_NODES: i64 = 1024
+const GDISP_NODE_STRIDE: i64 = 8 // [parent, el_id, focus_id, ctx_str_idx, action_mask, capture_mask, tab_stop, trap_scope]
+const GKM_MAX_BINDS: i64 = 512
+const GKM_BIND_STRIDE: i64 = 8   // [ctx_str_idx, k1, m1, k2, m2, action_id, priority, active]
+
+struct GpuiDispatchResult {
+    handled: bool
+    phase: i64
+    node_id: i64
+    el_id: i64
+    action_id: i64
+    pending_chord: bool
+}
+
+struct GpuiDragState {
+    active: bool
+    dragging: bool
+    payload_kind: i64
+    payload_id: i64
+    label: str
+    start_x: f64
+    start_y: f64
+    cur_x: f64
+    cur_y: f64
+    over_el: i64
+    can_drop: bool
+}
+
+struct GpuiInput {
+    nodes: IntBuf        // GDISP_MAX_NODES * 8
+    node_cnt: i64
+    binds: IntBuf        // GKM_MAX_BINDS * 8
+    bind_cnt: i64
+    strs: StrVec         // Context name strings
+    // Focus & Modal Trap state
+    focused_node: i64
+    focus_visible: bool
+    modal_trap_scope: i64
+    prev_focus_stack: IntBuf
+    prev_focus_sp: i64
+    // Chorded keymap state machine
+    chord_pending: bool
+    chord_k1: i64
+    chord_m1: i64
+    chord_ts_ms: i64
+    // Drag-and-drop state
+    drag: GpuiDragState
+    // Last dispatch trace (for tests & debugging)
+    last_capture_visited: i64
+    last_bubble_visited: i64
+}
+
+fn gpui_input_new() -> GpuiInput {
+    nd := ibuf_new(GDISP_MAX_NODES * GDISP_NODE_STRIDE)
+    bd := ibuf_new(GKM_MAX_BINDS * GKM_BIND_STRIDE)
+    ps := ibuf_new(32)
+    mut i := 0
+    while i < GDISP_MAX_NODES * GDISP_NODE_STRIDE { ibuf_push(nd, 0); i += 1 }
+    i = 0
+    while i < GKM_MAX_BINDS * GKM_BIND_STRIDE { ibuf_push(bd, 0); i += 1 }
+    i = 0
+    while i < 32 { ibuf_push(ps, -1); i += 1 }
+    return GpuiInput(
+        nodes = nd, node_cnt = 0,
+        binds = bd, bind_cnt = 0,
+        strs = svec_new(),
+        focused_node = -1, focus_visible = false,
+        modal_trap_scope = 0, prev_focus_stack = ps, prev_focus_sp = 0,
+        chord_pending = false, chord_k1 = 0, chord_m1 = 0, chord_ts_ms = 0,
+        drag = GpuiDragState(
+            active = false, dragging = false, payload_kind = 0, payload_id = 0,
+            label = "", start_x = 0.0, start_y = 0.0, cur_x = 0.0, cur_y = 0.0,
+            over_el = -1, can_drop = false
+        ),
+        last_capture_visited = 0, last_bubble_visited = 0
+    )
+}
+
+fn gpui_input_free(move inp: GpuiInput) {
+    buf_free(move inp.nodes)
+    buf_free(move inp.binds)
+    svec_free(move inp.strs)
+    buf_free(move inp.prev_focus_stack)
+}
+
+fn gpui_dispatch_reset(mut inp: GpuiInput) {
+    inp.node_cnt = 0
+}
+
+fn _gi_intern_ctx(mut inp: GpuiInput, ctx_name: str) -> i64 {
+    if str_len(ctx_name) == 0 { return -1 }
+    n := svec_len(inp.strs)
+    mut i := 0
+    while i < n {
+        if str_eq(svec_get(inp.strs, i), ctx_name) { return i }
+        i += 1
+    }
+    svec_push(mut inp.strs, ctx_name)
+    return n
+}
+
+// Register a node into the current frame's `DispatchTree`
+fn gpui_dispatch_push_node(
+    mut inp: GpuiInput, parent_node: i64, el_id: i64, key_context: str = "",
+    action_mask: i64 = 0, capture_mask: i64 = 0, tab_stop: bool = false, trap_scope: i64 = 0
+) -> i64 {
+    if inp.node_cnt >= GDISP_MAX_NODES { return -1 }
+    nid := inp.node_cnt
+    inp.node_cnt += 1
+    cidx := _gi_intern_ctx(mut inp, key_context)
+    b := nid * GDISP_NODE_STRIDE
+    ibuf_set(inp.nodes, b, parent_node)
+    ibuf_set(inp.nodes, b + 1, el_id)
+    ibuf_set(inp.nodes, b + 2, nid)
+    ibuf_set(inp.nodes, b + 3, cidx)
+    ibuf_set(inp.nodes, b + 4, action_mask)
+    ibuf_set(inp.nodes, b + 5, capture_mask)
+    ibuf_set(inp.nodes, b + 6, if tab_stop { 1 } else { 0 })
+    ibuf_set(inp.nodes, b + 7, trap_scope)
+    return nid
+}
+
+// ============================================================================
+// FocusHandle, Tab / Shift+Tab Traversal & Modal Focus Trap
+// ============================================================================
+
+fn gpui_focus_set(mut inp: GpuiInput, node_id: i64, via_keyboard: bool = false) {
+    if node_id >= 0 and node_id < inp.node_cnt {
+        inp.focused_node = node_id
+        inp.focus_visible = via_keyboard
+    } else {
+        inp.focused_node = -1
+        inp.focus_visible = false
+    }
+}
+
+fn gpui_focus_push_modal_trap(mut inp: GpuiInput, scope: i64, initial_focus: i64 = -1) {
+    if inp.prev_focus_sp < 32 {
+        ibuf_set(inp.prev_focus_stack, inp.prev_focus_sp, inp.focused_node)
+        inp.prev_focus_sp += 1
+    }
+    inp.modal_trap_scope = scope
+    if initial_focus >= 0 {
+        gpui_focus_set(mut inp, initial_focus, true)
+    } else {
+        // Auto-focus first tab_stop inside `scope`!
+        mut i := 0
+        while i < inp.node_cnt {
+            b := i * GDISP_NODE_STRIDE
+            if ibuf_get(inp.nodes, b + 6) == 1 and ibuf_get(inp.nodes, b + 7) == scope {
+                gpui_focus_set(mut inp, i, true)
+                return
+            }
+            i += 1
+        }
+    }
+}
+
+fn gpui_focus_pop_modal_trap(mut inp: GpuiInput) {
+    inp.modal_trap_scope = 0
+    if inp.prev_focus_sp > 0 {
+        inp.prev_focus_sp -= 1
+        prev := ibuf_get(inp.prev_focus_stack, inp.prev_focus_sp)
+        gpui_focus_set(mut inp, prev, true)
+    }
+}
+
+// Traverse `Tab` (reverse=false) or `Shift+Tab` (reverse=true), honoring Modal Focus Trap!
+fn gpui_focus_tab(mut inp: GpuiInput, reverse: bool = false) -> i64 {
+    stops := ibuf_new(256)
+    mut i := 0
+    while i < inp.node_cnt {
+        b := i * GDISP_NODE_STRIDE
+        if ibuf_get(inp.nodes, b + 6) == 1 {
+            sc := ibuf_get(inp.nodes, b + 7)
+            if inp.modal_trap_scope == 0 or sc == inp.modal_trap_scope {
+                ibuf_push(stops, i)
+            }
+        }
+        i += 1
+    }
+    n := ibuf_len(stops)
+    if n == 0 { buf_free(move stops); return -1 }
+    mut cur_pos := -1
+    i = 0
+    while i < n {
+        if ibuf_get(stops, i) == inp.focused_node { cur_pos = i; break }
+        i += 1
+    }
+    next_pos := if cur_pos < 0 {
+        if reverse { n - 1 } else { 0 }
+    } else if reverse {
+        if cur_pos == 0 { n - 1 } else { cur_pos - 1 }
+    } else {
+        if cur_pos + 1 >= n { 0 } else { cur_pos + 1 }
+    }
+    target := ibuf_get(stops, next_pos)
+    buf_free(move stops)
+    gpui_focus_set(mut inp, target, true)
+    return target
+}
+
+// ============================================================================
+// 2-Phase DispatchTree (Capture Top-Down -> Bubble Bottom-Up!)
+// ============================================================================
+
+fn gpui_dispatch_action(mut inp: GpuiInput, target_node: i64, action_bit: i64, action_id: i64) -> GpuiDispatchResult {
+    inp.last_capture_visited = 0
+    inp.last_bubble_visited = 0
+    if target_node < 0 or target_node >= inp.node_cnt {
+        return GpuiDispatchResult(handled = false, phase = GPHASE_NONE, node_id = -1, el_id = -1, action_id = action_id, pending_chord = false)
+    }
+    // Build path from `target_node` up to root
+    path := ibuf_new(64)
+    mut cur := target_node
+    mut guard := 0
+    while cur >= 0 and cur < inp.node_cnt and guard < 64 {
+        ibuf_push(path, cur)
+        cur = ibuf_get(inp.nodes, cur * GDISP_NODE_STRIDE)
+        guard += 1
+    }
+    plen := ibuf_len(path)
+
+    // Phase 1: Capture (Root -> Target, top-down!)
+    mut i := plen - 1
+    while i >= 0 {
+        nid := ibuf_get(path, i)
+        inp.last_capture_visited += 1
+        cmask := ibuf_get(inp.nodes, nid * GDISP_NODE_STRIDE + 5)
+        if (cmask & action_bit) != 0 {
+            el := ibuf_get(inp.nodes, nid * GDISP_NODE_STRIDE + 1)
+            buf_free(move path)
+            return GpuiDispatchResult(handled = true, phase = GPHASE_CAPTURE, node_id = nid, el_id = el, action_id = action_id, pending_chord = false)
+        }
+        i -= 1
+    }
+
+    // Phase 2: Bubble (Target -> Root, bottom-up!)
+    i = 0
+    while i < plen {
+        nid := ibuf_get(path, i)
+        inp.last_bubble_visited += 1
+        amask := ibuf_get(inp.nodes, nid * GDISP_NODE_STRIDE + 4)
+        if (amask & action_bit) != 0 {
+            el := ibuf_get(inp.nodes, nid * GDISP_NODE_STRIDE + 1)
+            buf_free(move path)
+            return GpuiDispatchResult(handled = true, phase = GPHASE_BUBBLE, node_id = nid, el_id = el, action_id = action_id, pending_chord = false)
+        }
+        i += 1
+    }
+
+    buf_free(move path)
+    return GpuiDispatchResult(handled = false, phase = GPHASE_NONE, node_id = -1, el_id = -1, action_id = action_id, pending_chord = false)
+}
+
+// ============================================================================
+// Scoped KeyContext & Chorded Keymap Engine (`"ctrl-k ctrl-s"`)
+// ============================================================================
+
+// Bind single key (`k2 == 0`) or 2-step chord (`k2 > 0`) under optional `context_name` ("" = global)
+fn gpui_keymap_bind(
+    mut inp: GpuiInput, context_name: str,
+    k1: i64, m1: i64, k2: i64, m2: i64,
+    action_id: i64, priority: i64 = 0
+) -> bool {
+    if inp.bind_cnt >= GKM_MAX_BINDS { return false }
+    cidx := _gi_intern_ctx(mut inp, context_name)
+    b := inp.bind_cnt * GKM_BIND_STRIDE
+    ibuf_set(inp.binds, b, cidx)
+    ibuf_set(inp.binds, b + 1, k1)
+    ibuf_set(inp.binds, b + 2, m1)
+    ibuf_set(inp.binds, b + 3, k2)
+    ibuf_set(inp.binds, b + 4, m2)
+    ibuf_set(inp.binds, b + 5, action_id)
+    ibuf_set(inp.binds, b + 6, priority)
+    ibuf_set(inp.binds, b + 7, 1)
+    inp.bind_cnt += 1
+    return true
+}
+
+// Feed a keystroke into the Keymap along the active focus path!
+// Deepest `KeyContext` wins; user bindings added later win ties; supports 2-stroke chords with 1500ms timeout!
+fn gpui_keymap_feed_key(mut inp: GpuiInput, vk: i64, mods: i64, now_ms: i64) -> GpuiDispatchResult {
+    // Expire stale pending chord (> 1500ms)
+    if inp.chord_pending and (now_ms - inp.chord_ts_ms) > 1500 {
+        inp.chord_pending = false
+    }
+
+    // Collect context indices along focus path (depth 0 = focused leaf, larger = ancestors, -1 = global)
+    ctxs := ibuf_new(32)
+    mut cur := inp.focused_node
+    mut guard := 0
+    while cur >= 0 and cur < inp.node_cnt and guard < 30 {
+        ci := ibuf_get(inp.nodes, cur * GDISP_NODE_STRIDE + 3)
+        if ci >= 0 { ibuf_push(ctxs, ci) }
+        cur = ibuf_get(inp.nodes, cur * GDISP_NODE_STRIDE)
+        guard += 1
+    }
+    ibuf_push(ctxs, -1) // global fallback context
+    clen := ibuf_len(ctxs)
+
+    // 1. If waiting on second stroke of a chord, resolve matching `(chord_k1, chord_m1) -> (vk, mods)`!
+    if inp.chord_pending {
+        inp.chord_pending = false
+        mut best_act := 0
+        mut best_score := -999999
+        mut d := 0
+        while d < clen {
+            cid := ibuf_get(ctxs, d)
+            mut bi := 0
+            while bi < inp.bind_cnt {
+                bb := bi * GKM_BIND_STRIDE
+                if ibuf_get(inp.binds, bb + 7) == 1
+                    and ibuf_get(inp.binds, bb) == cid
+                    and ibuf_get(inp.binds, bb + 1) == inp.chord_k1
+                    and ibuf_get(inp.binds, bb + 2) == inp.chord_m1
+                    and ibuf_get(inp.binds, bb + 3) == vk
+                    and ibuf_get(inp.binds, bb + 4) == mods {
+                    score := (100 - d) * 10000 + ibuf_get(inp.binds, bb + 6) * 100 + bi
+                    if score > best_score { best_score = score; best_act = ibuf_get(inp.binds, bb + 5) }
+                }
+                bi += 1
+            }
+            d += 1
+        }
+        buf_free(move ctxs)
+        if best_act > 0 {
+            return GpuiDispatchResult(handled = true, phase = GPHASE_BUBBLE, node_id = inp.focused_node, el_id = -1, action_id = best_act, pending_chord = false)
+        }
+        return GpuiDispatchResult(handled = false, phase = GPHASE_NONE, node_id = -1, el_id = -1, action_id = 0, pending_chord = false)
+    }
+
+    // 2. Check if `(vk, mods)` matches a chord prefix (`k2 > 0`) OR a single-stroke binding (`k2 == 0`)!
+    mut has_prefix := false
+    mut best_act := 0
+    mut best_score := -999999
+    mut d := 0
+    while d < clen {
+        cid := ibuf_get(ctxs, d)
+        mut bi := 0
+        while bi < inp.bind_cnt {
+            bb := bi * GKM_BIND_STRIDE
+            if ibuf_get(inp.binds, bb + 7) == 1
+                and ibuf_get(inp.binds, bb) == cid
+                and ibuf_get(inp.binds, bb + 1) == vk
+                and ibuf_get(inp.binds, bb + 2) == mods {
+                k2 := ibuf_get(inp.binds, bb + 3)
+                if k2 > 0 {
+                    has_prefix = true
+                } else {
+                    score := (100 - d) * 10000 + ibuf_get(inp.binds, bb + 6) * 100 + bi
+                    if score > best_score { best_score = score; best_act = ibuf_get(inp.binds, bb + 5) }
+                }
+            }
+            bi += 1
+        }
+        d += 1
+    }
+    buf_free(move ctxs)
+
+    if has_prefix {
+        inp.chord_pending = true
+        inp.chord_k1 = vk
+        inp.chord_m1 = mods
+        inp.chord_ts_ms = now_ms
+        return GpuiDispatchResult(handled = false, phase = GPHASE_NONE, node_id = inp.focused_node, el_id = -1, action_id = 0, pending_chord = true)
+    }
+    if best_act > 0 {
+        return GpuiDispatchResult(handled = true, phase = GPHASE_BUBBLE, node_id = inp.focused_node, el_id = -1, action_id = best_act, pending_chord = false)
+    }
+    return GpuiDispatchResult(handled = false, phase = GPHASE_NONE, node_id = -1, el_id = -1, action_id = 0, pending_chord = false)
+}
+
+// ============================================================================
+// Internal Typed Drag-and-Drop (`on_drag` ghost + `drag_over` + `on_drop`)
+// ============================================================================
+
+fn gpui_drag_begin(mut inp: GpuiInput, payload_kind: i64, payload_id: i64, label: str, sx: f64, sy: f64) {
+    inp.drag = GpuiDragState(
+        active = true, dragging = false, payload_kind = payload_kind, payload_id = payload_id,
+        label = label, start_x = sx, start_y = sy, cur_x = sx, cur_y = sy,
+        over_el = -1, can_drop = false
+    )
+}
+
+fn gpui_drag_update(mut inp: GpuiInput, mx: f64, my: f64, over_el: i64, accepts_kind: bool) -> bool {
+    if not inp.drag.active { return false }
+    inp.drag.cur_x = mx; inp.drag.cur_y = my
+    dx := mx - inp.drag.start_x; dy := my - inp.drag.start_y
+    if not inp.drag.dragging and (dx * dx + dy * dy) >= 25.0 { // 5px drag threshold!
+        inp.drag.dragging = true
+    }
+    if inp.drag.dragging {
+        inp.drag.over_el = over_el
+        inp.drag.can_drop = accepts_kind
+    }
+    return inp.drag.dragging
+}
+
+// Complete drop -> returns `(dropped, payload_kind, payload_id, target_el)`
+fn gpui_drag_finish(mut inp: GpuiInput) -> (bool, i64, i64, i64) {
+    ok := inp.drag.active and inp.drag.dragging and inp.drag.can_drop and inp.drag.over_el >= 0
+    pk := inp.drag.payload_kind; pid := inp.drag.payload_id; tgt := inp.drag.over_el
+    inp.drag.active = false; inp.drag.dragging = false; inp.drag.over_el = -1; inp.drag.can_drop = false
+    return (ok, pk, pid, tgt)
+}
