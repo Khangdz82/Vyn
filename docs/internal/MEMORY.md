@@ -7,20 +7,20 @@
 ## 1. Golden Project Invariants (`vync v1.2.5`)
 
 1. **100% Pure Vyn Self-Hosting & Zero Legacy Brand Drift:**
-   - Every compiler module ([`compiler/`](../../compiler/) — **`76` files, `127,447` LOC**, every file `<= 4,621` LOC, organized in **9 layered subsystems**) and standard library module ([`std/`](../../std/) — **`230` files: `180` core `std/*.vyn` [`135,567` LOC] + `50` `std/py/*.vyn` [`19,447` LOC] = `155,014` LOC**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
+   - Every compiler module ([`compiler/`](../../compiler/) — **`76` files, `128,553` LOC**, every file `<= 4,635` LOC, organized in **9 layered subsystems**) and standard library module ([`std/`](../../std/) — **`230` files: `180` core `std/*.vyn` [`135,567` LOC] + `50` `std/py/*.vyn` [`19,447` LOC] = `155,014` LOC**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
    - **Zero Legacy Brand Lock:** Enforced permanently by `tools/check_repo_hygiene.py` (`check_no_legacy_brand`) — `0` legacy brand tokens across tracked filenames, source/docs, `bin/vync*`, and `docs/wasm-demo/dist/*`. Canonical repo URL: `https://github.com/Khangdz82/Vyn`, Live Studio: `https://khangdz82.github.io/Vyn/`.
-2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.5` Wave 10):** Any edit to `compiler/**/*.vyn` MUST pass:
+2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.5` Wave 11):** Any edit to `compiler/**/*.vyn` MUST pass:
    ```powershell
    .\bin\vync.exe build compiler/main.vyn -Os -o _s1.exe
    .\_s1.exe build compiler/main.vyn -Os --verify-ir -o _s2.exe
    .\_s2.exe build compiler/main.vyn -Os --verify-ir -o _s3.exe
    ```
-   - Verified `-Os`: `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 15B9C8785D70768E460DE87EFB87F66206DBBF1ADF204C1468A4A5F90C7A50EC` (`2,263,552` B `win-x64`, `2,031` units, `-61,952 B` vs Wave 9, `--verify-ir` `2,907` fns / `77,513` BBs / `591,251` SSA insts -> **`0 IR errors`**, `0 S1` across `2,068` Win64 SEH `RUNTIME_FUNCTION`s, `148` unique UNWIND_INFOs).
-   - Verified `-O2`: `SHA256(O2_S2) == SHA256(O2_S3) = B2C80C050DFD0D6889D1D9F1D5F9B4D070FA7E495F9249652A6858B1AB56DA13` (`3,140,096` B, `-74,752 B` vs Wave 9, `0 IR errors`).
+   - Verified `-Os`: `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 1BB483D73B1F9C5009AC0AC1F162DC587A9D9E91D6B01247A7986F9E5CF4FCF0` (`2,217,984` B `win-x64`, `-45,568 B` vs Wave 10 / `-107,520 B` vs Wave 9; `-Os --strip` `2,182,144` B; `--verify-ir` `2,928` fns / `78,438` BBs / `596,158` SSA insts -> **`0 IR errors`**, `0 S1` across `2,085` Win64 SEH `RUNTIME_FUNCTION`s, `149` unique UNWIND_INFOs).
+   - Verified `-O2`: `SHA256(O2_S2) == SHA256(O2_S3) = 87FFE96B7EBF09031AFAB66BBAE31A5A5B2FDA10CB94EED6B55D5FFA7DAFB4F6` (`3,143,680` B, `0 IR errors`).
    - Cross-compiled & JIT artifacts:
-     - `bin/vync-linux-x64`: `2,261,544` B (`SHA256=77BF2CEEEEDC332A85DB2BBDE93F40D283A06C6968BFEEAC137368D5D9B8DD1C`, `-61,104 B`)
-     - `bin/vync-macos-arm64`: `2,823,776` B (`SHA256=B71C62C12E2D4804E8ABB1BDEF781211676E0A004BC5A1D9D1F3AD97B1CA4726`)
-     - `bin/vync_jit.dll`: `1,461,248` B (`SHA256=85E0B635E78F6E7CA9D1293178F450501188054B48E70BB8CA2031EA2EAB7FE9`, `-43,520 B`, `0 S1` across `1,383` SEH `RUNTIME_FUNCTION`s)
+     - `bin/vync-linux-x64`: `2,216,296` B (`SHA256=6210ADC598F9FC806B82490DD9C181CB7943C8315592A241C6C5CC3C8D140FA9`, `-45,248 B` vs Wave 10)
+     - `bin/vync-macos-arm64`: `2,823,776` B (`SHA256=50E73C22AB68DE67D673C1A6AD61987ADA2616BD648DE2A626964C8E2B36D826`, `suite_30 __text` `-4,780 B` / `-1,195` ARM64 insns)
+     - `bin/vync_jit.dll`: `1,431,040` B (`SHA256=B90F0E31B828C9759ACC1755729A74BE5A7B9801A9276A1760667E08A7652635`, `-30,208 B` vs Wave 10; `-Os --strip` `1,407,488` B; `0 S1` across `1,399` SEH `RUNTIME_FUNCTION`s, `131` unique UNWIND_INFOs)
 3. **Full Regression & Verification Gate:**
    - [`tests/pass/*.vyn`](../../tests/pass/): **`186 / 186`** pass (default & `-O3` via `verify_gate.vyn -- --all`).
    - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`185 / 185`** rejected (`0` unexpected pass).
@@ -53,15 +53,16 @@
 - **`VynIR` (`vynir_opt.vyn`):** `DCE-0` BFS reachability -> frequency-weighted bottom-up inliner -> `SRoA` (1..4 scalar structs) -> Shield-safe `ConstProp`/`GVN`/`CSE`/dead-branch fold (`nk_block()`) -> trap-free `LICM`. Capacity invariant: `ir_collect_muts_stmt` uses `32768`-slot tables.
 - **`mc_peephole.vyn`, `mc_cfg.vyn` & `mc_relax.vyn` Invariants:**
   - `ph_flags` bits: `1`=BB leader, `2`=fixup/reloc, `4`=raw/unrecorded jump span (NEVER resize `br_align16` when `(ph_flags[roff] & 4) != 0`), `8`=valid insn boundary (never include `8` in hazard mask — use `54`/`55`), `16`=rewritten, `32`=pre-existing `br_del`, `64`=LIVE rewrite (`br_mov_*`, never treat bit `64` as deleted). Sentinel `ph_flags[flen + 8] = 0xAA` proves complete decode (`flen` itself can be written by jumps targeting `fn_end`).
-  - `br_*` kind IDs: `10..15` (`mc_relax.vyn`), `16..19` & `22, 24..31, 33` (`mc_peephole.vyn`, `33 = br_xmm_m64_rbp`), `23` (`br_jt_slot`), **`32`** (`br_align16`). NEVER reuse `10..33`.
+  - `br_*` kind IDs: `9` (`br_jcc_inv`), `10..15` (`mc_relax.vyn`), `16..19` & `22, 24..31, 33, 35, 36` (`mc_peephole.vyn`: `33 = br_xmm_m64_rbp`, `35 = br_movq_gpr_xmm0`, `36 = br_movq_xmm0_gpr`), `23` (`br_jt_slot`), **`32`** (`br_align16`). NEVER reuse `9..36`.
   - **2-Phase Monotonic Relaxation (`mc_relax.vyn`):** When any record can grow (`br_align16`), `rpass 0..4` shrinks/aligns/widens and `rpass 5..7` is widen-only covering ALL `clen == 2` branches (`br_jcc8`, `br_jcc32`, `br_jmp32`).
   - **3-Byte VEX (`0xC4`) Decoder (`mc_peephole.vyn:136`):** `0x70..0x73`, `0xC2`, `0xC6` take `imm8` under `mp == 1`; `mp == 3` (`0F 3A`) always takes `imm8`.
-  - **Wave 10 Machine-Code Compaction Invariants (`calls.vyn`, `mc_cfg.vyn`, `mc_peephole.vyn`, `mc_relax.vyn`, `reg_scan.vyn`):**
+  - **Wave 10–11 Machine-Code Compaction, Win64 `XMM6..13` Zero-Spill & ARM64 Parity (`calls.vyn`, `mc_{cfg,peephole,relax}.vyn`, `runtime_core.vyn`, `x86_64/*.vyn`, `arm64_peephole.vyn`):**
     - `cg.state[fb + 159]` tracks `max_call_scratch` for reusable `[RSP + shadow]` indirect-ABI `ab_base`/`rb_base` buffers (added to `frame_pad` in `driver.vyn:789`; zero `cg_pin_range` poisoning of scalar locals).
-    - `ph_dinfo[sl * 3 + 1]` pin bits: `3` = no-rename & no-DSE (`LEA`/VEX/unknown), `1` = no-rename only, `0` = fully unpinned (incl. `CMP QWORD [rbp+d], imm` and scalar `F2 [44] 0F {10,11,58,59,5C,5E} [rbp+d]`, which use `kd_m == 5` for `MOVSD [rbp+d], xmm` writes across Pass 15A/15B/15C and rewrite via `br_xmm_m64_rbp() = 33`).
-    - `mc_outline_call_thunks_fn` decrements unchosen sub-prefix counts in Pass 1 and compensates `+8` on outlined `LEA r64, [RSP + disp8/32]` inside `mc_emit_ol_thunks`.
-    - Pass 4C merges duplicate `XOR EAX, EAX / MOV EAX, imm32 / MOV RAX, imm32 ; JMP epil_rel` tails in-place over `recs[0..orig_k)` (skipping deleted non-target insns `(fkp & 69) == 0 and (fkp & 48) != 0`), and Pattern 5c lowers `MOV r64, -1` -> 4B `OR r64, -1` when `not flags_live`.
-    - `expr_is_nonneg_ax` ONLY trusts loop IVs verified monotonic & bounded (`fb + 140` or `fb + 148`, NEVER raw candidate `fb + 143`!).
+    - `ph_dinfo[sl * 3 + 1]` pin bits: `3` = no-rename & no-DSE (`LEA`/VEX/unknown), `1` = no-rename only, `0` = fully unpinned (incl. `CMP QWORD [rbp+d], imm`, scalar `F2 [44] 0F {10,11,58,59,5C,5E} [rbp+d]` via `kd_m == 5` / `br_xmm_m64_rbp() = 33`, and aligned 16B `MOVUPS [rbp-d], XMMk` — only pin `sl0 + 1` when `(d_val & 7) != 0`).
+    - **Wave 11 Epilogue & Outliner:** 1-byte `LEAVE` (`0xC9`, `mc_cfg.vyn` returns `0`), Pass 3c Branch-Over-JMP inversion (`br_jcc_inv() = 9`, guarded by `(fl_ptr[exp_off] & 1) == 0`), exact insn-aligned suffix-fallthrough thunk merging + free 0-byte suffix reuse (`mc_relax.vyn` & `arm64_peephole.vyn`), `-Os` shared epilogue stubs `h_epil_pop3..7 = 10000070..10000074` (matching `mask & 0xFE` and `-Os` heavy-frame `k >= 3` non-self TCO -> `CALL + JMP epil`), plus `+8` RSP-compensated `LEA [RSP+disp]` outlining and Pass 4C return-tail deduplication.
+    - **Wave 11 Scalar SSE2 + Unpinned Rule C4 + Atomic Step 6 (`mc_peephole.vyn`, `mc_cfg.vyn`, `driver.vyn`):** `Case X` tracks `xmm0_slot` for Rule C1 (redundant `MOVSD` reload/self-store delete), Rule C2 (`MOVSD->MOV` -> 5B `MOVQ rdst, XMM0`, `br_movq_gpr_xmm0() = 35`), and Rule C3 generalized across `XMM0..15` (`MOV [rbp+d], r64 ; MOVSD XMMk, [rbp+d]` -> 5B `MOVQ XMMk, r64`, `br_movq_xmm0_gpr() = 36`). Rule C4 intra-BB stack-slot copy propagation stays **unpinned** (`ph_alias_*` in `ph_dinfo[3072..3135]`, `c4_cnt` + `(ii, rec_pos, root_sl)` in `ph_dinfo[3136..4093]`, read tag `kd_m == 6` in `mc_cfg.vyn`, patched in-place by `ph_remap_c4_recs`). `relax_recs` caps raised to `49152 / 98304 / 131072` with atomic all-or-nothing Step 6 rollback (`r6_abort`/`r6f_abort`) so large `-O3` functions never partially remap `[rbp]` slots.
+    - **Wave 11 Win64 `XMM6..13` Promotion & Codegen Soundness (`reg_scan.vyn`, `driver.vyn`, `calls.vyn`, `expr.vyn`, `stmt.vyn`, `loops_opt.vyn`):** Win64 `XMM6..13` promotion decoupled from `cg.state[96]` (gated only by `fb + 139` on `nk_for_each`/`nk_par_for_each`, `min_fw` `10` `-Os` / `5` `-O2`/`-O3`) with zero-spill `-7` `XMM6..13` and `-1` float-const call args (`calls.vyn`) and `1`-insn `MOVQ RAX, XMM(5+fr)` return (`stmt.vyn`). `f64` comparisons in `expr.vyn` MUST evaluate RHS with `emit_f64_expr_depth_ax(..., 1)` (never `depth = 0`) to preserve LHS in `XMM2`; binary `f64` uses 2-insn 7B `<OP>SD XMM(2+depth), XMM0 ; MOVAPS`; commutative `const <op> expr` folds directly; `@shield` `expr_bound_class_ax` expands provably-safe bounds and Phase 9C `loops_opt.vyn` unwraps `op_and()` guards; `expr_is_nonneg_ax` ONLY trusts verified monotonic/bounded IVs (`fb + 140` or `fb + 148`, NEVER raw candidate `fb + 143`!).
+    - **Wave 11 ARM64 Peephole (`arm64_peephole.vyn`):** Suffix-fallthrough thunk merging + free 0-byte suffix reuse, `XZR` (`rc_ptr[31]`) zero-slot forwarding (`STR XZR ; LDR Xt -> MOVZ Xt, #0`), redundant self-store delete, and Branch-Over-`B` inversion (`B.cc/CBZ/CBNZ ; B tgt`).
   - **`mir_arena_near_full` (`compiler/middle/mir.vyn`):** Uses large verification headroom (`31000 / 250000 / 62000 / 15500`) when `st[8] == 0` (`--verify-ir`, `--mir-egraph`, `mir_regalloc`) vs compact codegen cap (`3800 / 28000 / 7500 / 3800`) when `st[8] != 0`.
 - **Per-function `cg.state[fb + 140..159]`:** `140=rce_iv`, `141=rce_bsl`, `142=rce_k_bound`, `143=nonneg_iv_sl`, `144=safe_ovf`, `145=has_drops/has_secret` (disables DSE & coloring when `has_secret != 0`), `146=stub_rel`/`far_traps`, `147=epil_rel`, `148=iv_bound_sl`, `149=iv_bound_cls`, `159=max_call_scratch`.
 
@@ -88,14 +89,14 @@
 
 ---
 
-## 4. Live Verified `v1.2.5` (Wave 10) Benchmarks (Intel i5-10400F, Windows 10 x64)
+## 4. Live Verified `v1.2.5` (Wave 10–11) Benchmarks (Intel i5-10400F, Windows 10 x64)
 
 | Suite | Result | Headline Speedup | Notes |
 | :--- | :--- | :--- | :--- |
-| **`fair_suite`** (9 langs, `n=7`) | **6/6 SWEEP vs C++20 & Rust** | **`5.58x` / `4.68x`** vs C++20 · **`3.03x` / `2.46x`** vs Rust | `-O3` `22.0 KB` (`15.6 ms` build); `splitmix20m` `10.89 ms` vs Rust `11.89 ms`; `-Os --strip` `11.5 KB` (`1.54x`/`1.08x` vs Rust `-O3`) |
-| **`suite_hard`** (7 langs, `n=5`) | **6/6 SWEEP vs Rust · 5/6 + `arx` exact tie vs C** | **`2.88x`** vs C · **`2.76x`** vs Rust | `19.5 KB`, `5 ms` build; `nbody` `1.91 ms`, `matmul64` `0.28 ms`, `arx` `6.03 ms`, `dijkstra` `0.92 ms`, `knapsack` `0.51 ms`, `hashmap` `3.74 ms` |
-| **`suite_30`** (vs C MSVC) | **`30 / 30` SWEEP** | **`19.44x`** aggregate · **`9.67x`** GeoMean | `71.37 ms` vs `1,387.25 ms`; `2.67x` faster compile (`256.7 vs 686.1 ms`); `825,344 B` (`-O3`) / `666,624 B` (`-Os --strip`); `leaks = 0` |
-| **`py50_bench`** (vs Python 3.11) | **`16 / 16` SWEEP** | **`23.50x`** GeoMean · **`27.15x`** Median · **`3,221.7x`** Peak | `178,176 B`; beats all 10 compiled C/C++/Cython/oneDNN extensions incl. `conv2d` (`2.09 ms` vs `2.69 ms`, `EXACT`) |
+| **`fair_suite`** (9 langs, `n=7`) | **6/6 SWEEP vs C++20 & Rust** | **`5.58x` / `4.68x`** vs C++20 · **`3.03x` / `2.46x`** vs Rust | `-O3` `22.0 KB` (`15.6 ms` build); Wave 11 A/B min-of-5 `20.33 -> 20.25 ms` (`-0.39%`); `-Os --strip` `11.5 KB` (`1.54x`/`1.08x` vs Rust `-O3`) |
+| **`suite_hard`** (7 langs, `n=5`) | **6/6 SWEEP vs Rust · 5/6 + `arx` exact tie vs C** | **`2.88x`** vs C · **`2.76x`** vs Rust | Wave 11 `-O3` **`19.0 KB`** (`19,456 B`, `-512 B`), `5 ms` build; Wave 11 A/B min-of-5 `12.50 -> 12.46 ms` (`-0.32%`: `nbody 1.87`, `matmul64 0.27`, `arx 6.05`, `dijkstra 0.84`, `knapsack 0.49`, `hashmap 2.94`) |
+| **`suite_30`** (vs C MSVC) | **`30 / 30` SWEEP** | **`19.44x`** aggregate · **`9.67x`** GeoMean | Wave 11 A/B min-of-5 **`71.05 -> 68.71 ms` (`-3.29%`)** (`b10 -30.3%`, `b14 -25.7%`, `b20 -14.8%`, `b22 -9.7%`, `b26 -8.1%`); `-Os --strip` **`660,480 B`** (`-6,144 B` Win / `-9,328 B` Linux / `-4,780 B` macOS ARM64 `__text`); `leaks = 0` |
+| **`py50_bench`** (vs Python 3.11) | **`16 / 16` SWEEP** | **`23.50x`** GeoMean · **`27.15x`** Median · **`3,221.7x`** Peak | Wave 11 A/B min-of-5 **`58.94 -> 56.67 ms` (`-3.85%`)** (`03_math_fsum -17.5%`, `08_scipy_special -15.4%`, `10_xgboost -15.4%`, `07_scipy_edt -9.3%`, `16_gym_cartpole -7.5%`, `09_scipy_kdtree -6.4%`); beats all 10 compiled C/C++/Cython/oneDNN extensions |
 
 Full tables & JSON links: [`benchmarks/BENCHMARK_REPORT.md`](../../benchmarks/BENCHMARK_REPORT.md) · [`docs/specs/PY50_BENCHMARK_REPORT.md`](../specs/PY50_BENCHMARK_REPORT.md).
 
