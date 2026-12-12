@@ -72,6 +72,13 @@ struct GpuiMetalBackend {
     gpu_tier: i64         // 0=ECO, 1=BALANCED, 2=ULTRA
     clear_skips: i64      // Count of frames using MTLLoadActionDontCare!
     closed: bool
+    // Unified Cocoa Input State (parity with Win32 GpuiWindow & Linux GpuiLinuxWindow!)
+    mouse_down: bool
+    mouse_clicked: bool
+    right_clicked: bool
+    last_key: i64
+    last_char: i64
+    modifiers: i64        // bit0=Shift, bit1=Ctrl/Cmd, bit2=Alt
 }
 
 fn _gmtl_sel(b: GpuiMetalBackend, name: str) -> i64 {
@@ -139,7 +146,9 @@ fn gpui_metal_empty() -> GpuiMetalBackend {
         pso_kawase_down = 0, pso_kawase_up = 0, pso_backdrop = 0,
         inst_buf = 0, inst_buf_ptr = 0, inst_cap = 0, globals_scratch = 0,
         ns_app = 0, ns_window = 0, metal_layer = 0, w = 0, h = 0, scale_factor = 2.0,
-        unified_memory = false, is_low_power = false, gpu_tier = 2, clear_skips = 0, closed = false
+        unified_memory = false, is_low_power = false, gpu_tier = 2, clear_skips = 0, closed = false,
+        mouse_down = false, mouse_clicked = false, right_clicked = false,
+        last_key = 0, last_char = 0, modifiers = 0
     )
 }
 
@@ -330,9 +339,35 @@ fn gpui_metal_window_open(mut b: GpuiMetalBackend, title: str, w: i64, h: i64) -
     return true
 }
 
+fn _gmtl_process_nsevent(mut b: GpuiMetalBackend, ev: i64) {
+    if ev == 0 { return }
+    etype := ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "type"))
+    flags := ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "modifierFlags"))
+    mut mods := 0
+    if (flags & 0x20000) != 0 { mods |= 1 }           // NSEventModifierFlagShift
+    if (flags & 0x140000) != 0 { mods |= 2 }          // Control (0x40000) | Command (0x100000)
+    if (flags & 0x80000) != 0 { mods |= 4 }           // Option/Alt
+    b.modifiers = mods
+    if etype == 1 { b.mouse_down = true; b.mouse_clicked = true }       // LeftMouseDown
+    else if etype == 2 { b.mouse_down = false }                          // LeftMouseUp
+    else if etype == 3 { b.right_clicked = true }                        // RightMouseDown
+    else if etype == 10 {                                                // KeyDown
+        b.last_key = ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "keyCode")) & 0xFFFF
+        ch_ns := ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "characters"))
+        if ch_ns != 0 {
+            u8p := ffi_call2(b.f_msg_send, ch_ns, _gmtl_sel(b, "UTF8String"))
+            if u8p != 0 {
+                c0 := ffi_read_u8(u8p, 0)
+                if c0 >= 32 and c0 < 127 { b.last_char = c0 }
+            }
+        }
+    }
+}
+
 // 0.00% Idle CPU macOS Cocoa Event Pump (blocks inside Mach kernel via distantFuture when idle!)
 fn gpui_metal_window_poll(mut b: GpuiMetalBackend, is_animating: bool) -> bool {
     if b.ns_app == 0 or b.ns_window == 0 or b.closed { return false }
+    b.mouse_clicked = false; b.right_clicked = false; b.last_key = 0; b.last_char = 0
     pool := gpui_metal_pool_push(b)
     date_cls := _gmtl_cls(b, "NSDate")
     until_dt := ffi_call2(b.f_msg_send, date_cls, _gmtl_sel(b, if is_animating { "distantPast" } else { "distantFuture" }))
@@ -341,6 +376,7 @@ fn gpui_metal_window_poll(mut b: GpuiMetalBackend, is_animating: bool) -> bool {
     sel_send := _gmtl_sel(b, "sendEvent:")
     ev := ffi_call6(b.f_msg_send, b.ns_app, sel_next, -1, until_dt, mode_ns, 1)
     if ev != 0 {
+        _gmtl_process_nsevent(mut b, ev)
         _ := ffi_call3(b.f_msg_send, b.ns_app, sel_send, ev)
         // Drain any additional queued events without blocking!
         past_dt := ffi_call2(b.f_msg_send, date_cls, _gmtl_sel(b, "distantPast"))
@@ -348,6 +384,7 @@ fn gpui_metal_window_poll(mut b: GpuiMetalBackend, is_animating: bool) -> bool {
         while lim < 64 {
             ev2 := ffi_call6(b.f_msg_send, b.ns_app, sel_next, -1, past_dt, mode_ns, 1)
             if ev2 == 0 { break }
+            _gmtl_process_nsevent(mut b, ev2)
             _ := ffi_call3(b.f_msg_send, b.ns_app, sel_send, ev2)
             lim += 1
         }
@@ -462,6 +499,45 @@ fn gpui_coretext_create_bitmap_ctx(b: GpuiMetalBackend, w: i64, h: i64, dst_bgra
     cg_ctx := ffi_call7(f_ctx, dst_bgra_ptr, w, h, 8, w * 4, cs, CG_BITMAP_BGRA_PREMUL)
     if f_rel != 0 { _ := ffi_call1(f_rel, cs) }
     return cg_ctx
+}
+
+// Rasterize a single Unicode BMP codepoint via macOS CoreText (`CTFontGetGlyphsForCharacters` + `CTFontDrawGlyphs`)
+// into `dst_bgra_ptr` (size `gw * gh * 4`, 100% ARM64 + x64 pointer-ABI safe!)
+fn gpui_coretext_raster_glyph(
+    b: GpuiMetalBackend, ct_font: i64, codepoint: i64,
+    gw: i64, gh: i64, baseline_y: f64, dst_bgra_ptr: i64
+) -> bool {
+    if b.ct_lib == 0 or b.cg_lib == 0 or ct_font == 0 or gw <= 0 or gh <= 0 or dst_bgra_ptr == 0 { return false }
+    f_gfc := ffi_sym(b.ct_lib, "CTFontGetGlyphsForCharacters")
+    f_drw := ffi_sym(b.ct_lib, "CTFontDrawGlyphs")
+    f_aa  := ffi_sym(b.cg_lib, "CGContextSetShouldAntialias")
+    f_sm  := ffi_sym(b.cg_lib, "CGContextSetShouldSmoothFonts")
+    f_sp  := ffi_sym(b.cg_lib, "CGContextSetAllowsFontSubpixelPositioning")
+    f_rel := ffi_sym(b.cg_lib, "CGContextRelease")
+    if f_gfc == 0 or f_drw == 0 { return false }
+
+    unsafe { mem_set(dst_bgra_ptr, 0, gw * gh * 4) }
+    cg_ctx := gpui_coretext_create_bitmap_ctx(b, gw, gh, dst_bgra_ptr)
+    if cg_ctx == 0 { return false }
+    if f_aa != 0 { _ := ffi_call2(f_aa, cg_ctx, 1) }
+    if f_sm != 0 { _ := ffi_call2(f_sm, cg_ctx, 1) }
+    if f_sp != 0 { _ := ffi_call2(f_sp, cg_ctx, 1) }
+
+    sc := ffi_alloc(48)
+    mut ok := false
+    if sc != 0 {
+        ffi_write_u16_le(sc, 0, codepoint & 0xFFFF)   // UniChar[1]
+        ffi_write_u16_le(sc, 8, 0)                    // CGGlyph[1]
+        if ffi_call4(f_gfc, ct_font, sc, sc + 8, 1) != 0 {
+            pt := sc + 16 // CGPoint { double x, double y }
+            unsafe { ptr_write_f64(pt, 0, 1.0); ptr_write_f64(pt, 1, baseline_y) }
+            _ := ffi_call5(f_drw, ct_font, sc + 8, pt, 1, cg_ctx)
+            ok = true
+        }
+        ffi_free(sc)
+    }
+    if f_rel != 0 { _ := ffi_call1(f_rel, cg_ctx) }
+    return ok
 }
 
 fn gpui_metal_abi_selftest() -> bool {
