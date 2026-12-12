@@ -395,11 +395,11 @@ function tickRaymarch(now) {
   const hits = api.render_raymarch(BigInt(rm.fb), BigInt(rm.w), BigInt(rm.h), tSec, rm.yaw, rm.pitch, rm.pulse, BigInt(rm.preset));
   const dt = performance.now() - t0;
 
-  const rm = state.rm;
   const cvs = $("canvas-raymarch");
   if (!rm.ctx) rm.ctx = cvs.getContext("2d");
-  if (rm.imgBuf !== api.memory.buffer || rm.imgW !== rm.w || rm.imgH !== rm.h) {
+  if (rm.imgBuf !== api.memory.buffer || rm.imgFb !== rm.fb || rm.imgW !== rm.w || rm.imgH !== rm.h) {
     rm.imgBuf = api.memory.buffer;
+    rm.imgFb = rm.fb;
     rm.imgW = rm.w;
     rm.imgH = rm.h;
     rm.imgData = new ImageData(new Uint8ClampedArray(api.memory.buffer, rm.fb, rm.w * rm.h * 4), rm.w, rm.h);

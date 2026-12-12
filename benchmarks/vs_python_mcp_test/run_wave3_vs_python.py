@@ -116,8 +116,8 @@ def run_sigv4_differential_proof(tdp: Path) -> None:
     src = tdp / "sigv4_diff.vyn"
     exe = tdp / ("sigv4_diff.exe" if os.name == "nt" else "sigv4_diff")
     src.write_text("\n".join(lines), encoding="utf-8")
-    subprocess.run([str(VYNC), "build", str(src), "-O3", "--shield", "-o", str(exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
-    out = subprocess.check_output([str(exe)], text=True)
+    subprocess.run([str(VYNC), "build", str(src), "-O3", "--shield", "-o", str(exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
+    out = subprocess.check_output([str(exe)], text=True, timeout=60)
     got = {}
     for ln in out.splitlines():
         if ln.startswith("SIG "):
@@ -252,18 +252,18 @@ def _py_bench_rich_table() -> tuple[int, int]:
 
 def run_vyn_mcp_gen_e2e_proof(tdp: Path) -> None:
     gen_exe = tdp / ("vyn_mcp_gen.exe" if os.name == "nt" else "vyn_mcp_gen")
-    subprocess.run([str(VYNC), "build", "tools/vyn_mcp_gen.vyn", "-O3", "--shield", "-o", str(gen_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(VYNC), "build", "tools/vyn_mcp_gen.vyn", "-O3", "--shield", "-o", str(gen_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
 
     # Cold start comparison: compiled Vyn CLI vs Python Typer+Rich import+version
     t0 = time.perf_counter()
     p_v = subprocess.Popen([str(gen_exe), "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    v_out, _ = p_v.communicate()
+    v_out, _ = p_v.communicate(timeout=30)
     v_cold_ms = (time.perf_counter() - t0) * 1000.0
     v_cli_rss = peak_mb(p_v)
 
     t1 = time.perf_counter()
     p_p = subprocess.Popen([sys.executable, "-c", "import typer, rich; print('py-cli 1.2.5')"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    _p_out, _ = p_p.communicate()
+    _p_out, _ = p_p.communicate(timeout=30)
     p_cold_ms = (time.perf_counter() - t1) * 1000.0
     p_cli_rss = peak_mb(p_p)
     print(f"[CLI COLD START] Vyn rich_cli={v_cold_ms:5.1f} ms ({v_cli_rss:.2f} MB) vs Python typer+rich={p_cold_ms:6.1f} ms ({p_cli_rss:.2f} MB) -> {p_cold_ms/max(v_cold_ms,0.1):.1f}x faster, {p_cli_rss/max(v_cli_rss,0.1):.1f}x lighter")
@@ -281,8 +281,8 @@ def run_vyn_mcp_gen_e2e_proof(tdp: Path) -> None:
         '}\n',
         encoding="utf-8",
     )
-    subprocess.run([str(gen_exe), str(tools_vyn), "-o", str(srv_vyn), "--name", "gen-demo", "--ver", "1.0.0", "--no-color"], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([str(VYNC), "build", str(srv_vyn), "-O3", "--shield", "-o", str(srv_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(gen_exe), str(tools_vyn), "-o", str(srv_vyn), "--name", "gen-demo", "--ver", "1.0.0", "--no-color"], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=60)
+    subprocess.run([str(VYNC), "build", str(srv_vyn), "-O3", "--shield", "-o", str(srv_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
 
     proc = subprocess.Popen([str(srv_exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
     proc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n')
@@ -312,9 +312,9 @@ def main() -> int:
         run_sigv4_differential_proof(tdp)
 
         bench_exe = tdp / ("vyn_w3_bench.exe" if os.name == "nt" else "vyn_w3_bench")
-        subprocess.run([str(VYNC), "build", "benchmarks/vs_python_mcp_test/vyn_wave3_bench.vyn", "-O3", "--shield", "-o", str(bench_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([str(VYNC), "build", "benchmarks/vs_python_mcp_test/vyn_wave3_bench.vyn", "-O3", "--shield", "-o", str(bench_exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
         p = subprocess.Popen([str(bench_exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        out, err = p.communicate()
+        out, err = p.communicate(timeout=120)
         vyn_rss = peak_mb(p)
         if p.returncode != 0:
             raise RuntimeError(f"vyn_wave3_bench failed ({p.returncode}): {err}")

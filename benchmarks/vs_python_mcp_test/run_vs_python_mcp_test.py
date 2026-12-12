@@ -295,7 +295,7 @@ def _measure_cmd_ms(cmd: list[str], runs: int) -> float:
     vals = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
         vals.append((time.perf_counter() - t0) * 1000.0)
     return statistics.median(vals)
 
@@ -312,7 +312,7 @@ def _measure_rss_mb(vyn_exe: Path) -> tuple[float, float]:
     m1.cb, m2.cb = ctypes.sizeof(m1), ctypes.sizeof(m2)
     py_mb = m1.PeakWS / (1024 * 1024) if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(m1), m1.cb) else 0.0
     proc = subprocess.Popen([str(vyn_exe)], stdout=subprocess.DEVNULL)
-    proc.wait()
+    proc.wait(timeout=60)
     vyn_mb = m2.PeakWS / (1024 * 1024) if psapi.GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)), ctypes.byref(m2), m2.cb) else 0.0
     return py_mb, vyn_mb
 
@@ -322,14 +322,14 @@ def _run_vyn_suite(td: Path) -> tuple[float, int, dict[str, list[float]], dict[s
     cold_src = td / "vyn_cold.vyn"
     cold_exe = td / ("vyn_cold.exe" if os.name == "nt" else "vyn_cold")
     bt0 = time.perf_counter()
-    subprocess.run([str(VYNC), "build", str(VYN_SRC), "-O3", "-o", str(exe)], cwd=str(ROOT), check=True)
+    subprocess.run([str(VYNC), "build", str(VYN_SRC), "-O3", "-o", str(exe)], cwd=str(ROOT), check=True, timeout=120)
     build_ms = (time.perf_counter() - bt0) * 1000.0
     cold_src.write_text('use std::mcp_schema\nfn main() -> i32 { if mcps_is_uuid("550e8400-e29b-41d4-a716-446655440000") { return 0 }; return 1 }\n', encoding="utf-8")
-    subprocess.run([str(VYNC), "build", str(cold_src), "-O3", "-o", str(cold_exe)], cwd=str(ROOT), check=True)
+    subprocess.run([str(VYNC), "build", str(cold_src), "-O3", "-o", str(cold_exe)], cwd=str(ROOT), check=True, timeout=120)
 
     vyn_runs, vyn_chk = {}, {}
     for _ in range(3):
-        for ln in subprocess.check_output([str(exe)], text=True).strip().splitlines():
+        for ln in subprocess.check_output([str(exe)], text=True, timeout=60).strip().splitlines():
             p = ln.split()
             if len(p) == 5 and p[0] == "BENCH":
                 vyn_runs.setdefault(p[2], []).append(int(p[3]) / 1000.0)

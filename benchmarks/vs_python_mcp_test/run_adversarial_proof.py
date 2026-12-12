@@ -130,8 +130,8 @@ def run_parity_and_scaling(tdp: Path) -> None:
 
     src, exe = tdp / "parity.vyn", tdp / ("parity.exe" if os.name == "nt" else "parity")
     src.write_text(_build_parity_vyn(big_a, big_b, big_sc, big_inst), encoding="utf-8")
-    subprocess.run([str(VYNC), "build", str(src), "-O3", "--shield", "-o", str(exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
-    out = subprocess.check_output([str(exe)], text=True)
+    subprocess.run([str(VYNC), "build", str(src), "-O3", "--shield", "-o", str(exe)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
+    out = subprocess.check_output([str(exe)], text=True, timeout=60)
 
     vyn_map, v_big500, v_big100 = {}, 0.0, 0.0
     for ln in out.splitlines():
@@ -227,7 +227,7 @@ fn main() -> i32 {
     ps = tdp / "py_srv.py"
     vs.write_text(vyn_srv, encoding="utf-8")
     ps.write_text(py_srv, encoding="utf-8")
-    subprocess.run([str(VYNC), "build", str(vs), "-O3", "--shield", "-o", str(ve)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(VYNC), "build", str(vs), "-O3", "--shield", "-o", str(ve)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
     vi, vr, vm = _bench_stdio_mcp([str(ve)], "Vyn -O3")
     pi, pr, pm = _bench_stdio_mcp([sys.executable, str(ps)], "Python FastMCP")
     print(f"[PASS] Live Stdio MCP Advantage: cold_init={pi/vi:.1f}x | 300_RPCs={pr/vr:.1f}x | server_RSS={pm/vm:.1f}x lighter | bin={ve.stat().st_size/1024:.1f} KB")
@@ -260,20 +260,20 @@ fn main() -> i32 {
 '''
     sf, se = tdp / "soak.vyn", tdp / ("soak.exe" if os.name == "nt" else "soak")
     sf.write_text(soak, encoding="utf-8")
-    subprocess.run([str(VYNC), "build", str(sf), "-O3", "--shield", "-o", str(se)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(VYNC), "build", str(sf), "-O3", "--shield", "-o", str(se)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
     p10 = subprocess.Popen([str(se), "10000"])
-    p10.wait()
+    p10.wait(timeout=60)
     assert p10.returncode == 0
     r10 = peak_mb(p10)
     p100 = subprocess.Popen([str(se), "100000"])
-    p100.wait()
+    p100.wait(timeout=60)
     assert p100.returncode == 0
     r100 = peak_mb(p100)
     assert (r100 - r10) <= 0.5, f"memory soak leak detected: {r10:.2f} -> {r100:.2f} MB"
     print(f"[PASS] 100K Memory-Leak Soak: 10K={r10:.2f} MB | 100K={r100:.2f} MB | delta={r100-r10:+.2f} MB (0 leak)")
 
     vtr = tdp / ("vtr.exe" if os.name == "nt" else "vtr")
-    subprocess.run([str(VYNC), "build", "tools/vyn_test_runner.vyn", "-O3", "--shield", "-o", str(vtr)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(VYNC), "build", "tools/vyn_test_runner.vyn", "-O3", "--shield", "-o", str(vtr)], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL, timeout=120)
     tdir = tdp / "tcases"
     tdir.mkdir()
     (tdir / "a_pass.vyn").write_text("fn main() -> i32 { return 0 }\n", encoding="utf-8")
@@ -281,7 +281,7 @@ fn main() -> i32 {
     (tdir / "c_hang.vyn").write_text('use std::ffi\nfn main() -> i32 { k := ffi_open_one("kernel32.dll"); f := ffi_sym(k, "Sleep"); _ := ffi_call1(f, 8000); return 0 }\n', encoding="utf-8")
     jxml, jjson = tdp / "out.xml", tdp / "out.json"
     t0 = time.perf_counter()
-    res = subprocess.run([str(vtr), str(tdir), "-j", "3", "--timeout", "1500", "--fail-fast", "--junit-xml", str(jxml), "--json", str(jjson), "--vync", str(VYNC)], cwd=str(ROOT), capture_output=True, text=True)
+    res = subprocess.run([str(vtr), str(tdir), "-j", "3", "--timeout", "1500", "--fail-fast", "--junit-xml", str(jxml), "--json", str(jjson), "--vync", str(VYNC)], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     assert res.returncode == 1 and dt_ms < 2000.0
     xml_txt = jxml.read_text(encoding="utf-8")
