@@ -1,4 +1,4 @@
-# Vyn Lumina v5 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
+# Vyn Lumina v6 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
 
 > **Audience:** Human application developers, UI engine contributors, and autonomous AI coding agents working in Vyn (`.vyn`).  
 > **Scope:** 100% Pure-Vyn Desktop UI/UX Stack (`std::lumina`, `std::ui`, `std::ui_layout`, `std::ui_audit`, `std::html`, `std::css`, `std::ui_tailwind`, `std::ui_svg`, `std::gui`, `std::ui_js`, `std::ui_js_vm`, `std::ui_signal`, `std::ui_3d`, `std::ui_aot`).  
@@ -281,9 +281,11 @@ Every theme is verified for **WCAG 2.1 AA contrast** (`>= 4.5:1` body text, `>= 
 --lm-accent        /* Primary brand action color */
 --lm-accent-hover  /* Hover accent state */
 --lm-on-accent     /* Automatically chosen #FFFFFF or #0B0F17 for >=4.5:1 contrast on accent! */
---lm-success / --lm-on-success / --lm-success-soft
---lm-warn / --lm-warn-soft
---lm-danger / --lm-on-danger / --lm-danger-soft
+--lm-accent-soft / --lm-accent-border / --lm-accent-glow
+--lm-hero-from / --lm-hero-via / --lm-nav-tint
+--lm-success / --lm-on-success / --lm-success-soft / --lm-success-border
+--lm-warn / --lm-warn-soft / --lm-warn-border
+--lm-danger / --lm-on-danger / --lm-danger-soft / --lm-danger-border
 --lm-glass-bg / --lm-glass-border
 ```
 
@@ -331,10 +333,10 @@ All Lumina builders automatically HTML-escape user-facing strings (`lumina_escap
 - `lumina_page_header(title, subtitle = "", actions_html = "", breadcrumb_pipe = "") -> str` / `lumina_hero_banner(badge, title, subtitle, actions_html = "", right_html = "") -> str`
 - `lumina_list_item(id, title, subtitle = "", leading_html = "", trailing_html = "", action = "", active = false) -> str`
 - `lumina_kanban_column(id, title, count_text, cards_html, footer_html = "") -> str` / `lumina_kanban_card(id, title, desc = "", tag = "", tag_variant = "neutral", meta = "", action = "") -> str`
-- `lumina_stat_card(label, value, delta = "", positive = true, value_id = "") -> str` / `lumina_metric_row(label, value, pct_in = 0, variant = "accent") -> str` / `lumina_status_dot(label, variant = "success") -> str`
+- `lumina_stat_card(label, value, delta = "", positive = true, value_id = "") -> str` / `lumina_stat_card_spark(label, value, delta, positive, values_csv, value_id = "") -> str` / `lumina_metric_row(label, value, pct_in = 0, variant = "accent") -> str` / `lumina_status_dot(label, variant = "success") -> str`
 - `lumina_accordion(id, title, body_html, expanded = false, onclick_js = "") -> str`  
   Collapsible disclosure card with animated chevron icon.
-- `lumina_divider() -> str` / `lumina_skeleton(width_css = "100%", height_px = 18, rounded_cls = "rounded-lg") -> str` / `lumina_empty_state(title, desc, action_html = "") -> str`
+- `lumina_divider() -> str` / `lumina_skeleton(width_css = "100%", height_px = 18, rounded_cls = "rounded-lg") -> str` / `lumina_empty_card(icon, title, subtitle, cta_id = "", cta_label = "", cta_action = "") -> str` / `lumina_empty_state(title, desc, action_html = "") -> str`
 
 ### 5.3 Buttons, Inputs & Native Form Controls
 - `lumina_button(id, label, variant = "primary", onclick_js = "", icon_name = "") -> str`  
@@ -368,7 +370,7 @@ All Lumina builders automatically HTML-escape user-facing strings (`lumina_escap
 - `lumina_progress(id, pct_in, label = "", color_hex = "") -> str` (live-updatable via `lumina_set_progress`)
 - `lumina_chat_bubble(role, author, message, time_str = "", avatar_initials = "") -> str`  
   Natural fit-content (`w-fit`, `max-width: 82%`) user (right-aligned accent) & assistant (left-aligned surface) chat bubbles with avatars.
-- `lumina_timeline(items_html)` + `lumina_timeline_item(title, desc, time_str = "", status = "accent")`
+- `lumina_timeline(items_html)` + `lumina_timeline_item(title, desc, time_str = "", status = "accent", is_last = false)`
 - `lumina_avatar(initials, size_px = 36, status = "", color_hex = "#6366F1")` (always `shrink-0` + auto WCAG ink!) + `lumina_avatar_group(initials_pipe, size_px = 32, max_show = 4)`
 - `lumina_badge(text, variant = "neutral")` / `lumina_kbd(keys)` / `lumina_kv_row(key, val, val_id = "")` / `lumina_code_block(code, lang = "vyn")`
 
@@ -390,11 +392,11 @@ Cached in Direct2D 1.1's **64-entry compiled GPU `ID2D1PathGeometry` cache** (0 
 
 ### Responsive Vector Charts (Zero Chart-Library Dependency!)
 - `lumina_area_chart_svg(values_csv, labels_pipe = "", stroke_hex = "#6366F1", fill_hex = "#6366F128", w_in = 360, h_in = 140)`  
-  Pass `""` for `stroke_hex`/`fill_hex` to auto-match the active theme `--lm-accent`! Always spans 100% of card width aligned 1:1 with X-axis labels at `390px..2560px`, while `std/ui_svg.vyn` keeps data-point `<circle r="3.2">` markers **perfectly circular**.
+  Catmull-Rom smooth cubic Bezier curve + vertical `<linearGradient>` fade + dashed horizontal gridlines + luminous latest-point beacon! Pass `""` for `stroke_hex`/`fill_hex` to auto-match `--lm-accent`.
 - `lumina_bar_chart_svg(values_csv, accent_hex = "#6366F1", w = 320, h = 120, labels_pipe = "")`  
-  Full-width responsive rounded bar chart with horizontal gridlines, optional X-axis labels (`labels_pipe`), and theme-adaptive `""` accent support.
+  Full-width glossy vertical-gradient rounded bars (peak bar highlighted!) with dashed gridlines, optional X-axis labels (`labels_pipe`), and theme-adaptive `""` accent support.
 - `lumina_donut_chart_svg(pct_in, label = "", accent_hex = "#38BDF8", size_px = 96)`  
-  True W3C elliptical arc (`A 80 80 ...`) with CW-wound Direct2D geometry (zero vertex holes!), centered percentage label, and fixed `shrink-0` outer width (`sz + 16px`).
+  True W3C elliptical arc (`A 80 80 ...`) with CW-wound Direct2D geometry (zero vertex holes!), theme-adaptive `accent_hex = ""` support, centered percentage label, and fixed `shrink-0` outer width (`sz + 16px`).
 - `lumina_sparkline_svg(values_csv, stroke_hex = "", fill_hex = "", w_in = 240, h_in = 64)`  
   100% responsive fluid sparkline (zero `max-width` stunting!) with theme-adaptive `""` accent default.
 
