@@ -8,7 +8,6 @@ use compiler::codegen::arm64_rt
 use compiler::middle::mir
 use compiler::codegen::mir_arm64
 use compiler::sema::pass_registry
-use compiler::sema::perceus
 use compiler::linker::unix_bare
 
 struct ArmCg {
@@ -54,28 +53,17 @@ fn arm_mov_imm64(c: ByteBuf, rd: i64, val: i64) {
 }
 
 // `LDR Xt, [SP, #off]` / `STR Xt, [SP, #off]` where `off = slot * 8` (`slot >= 2`, `0..32760` via unsigned scaled U12, else `X16` scratch)
-fn arm_ldr_slot(c: ByteBuf, rt: i64, slot: i64, sub: i64) {
+fn arm_mem_slot(c: ByteBuf, u12_op: i64, reg_op: i64, rt: i64, slot: i64, sub: i64) {
     qidx := slot + sub
     if qidx >= 0 and qidx < 4096 {
-        // LDR Xt, [SP, #(qidx * 8)] -> `0xF94003E0 | (qidx << 10) | rt`
-        arm_emit(c, 0xF94003E0 | (qidx << 10) | (rt & 31))
+        arm_emit(c, u12_op | (qidx << 10) | (rt & 31))
     } else {
         arm_mov_imm64(c, 16, qidx * 8)
-        // LDR Xt, [SP, X16] -> `0xF8706BE0 | rt`
-        arm_emit(c, 0xF8706BE0 | (rt & 31))
+        arm_emit(c, reg_op | (rt & 31))
     }
 }
-
-fn arm_str_slot(c: ByteBuf, rt: i64, slot: i64, sub: i64) {
-    qidx := slot + sub
-    if qidx >= 0 and qidx < 4096 {
-        // STR Xt, [SP, #(qidx * 8)] -> `0xF90003E0 | (qidx << 10) | rt`
-        arm_emit(c, 0xF90003E0 | (qidx << 10) | (rt & 31))
-    } else {
-        arm_mov_imm64(c, 16, qidx * 8)
-        arm_emit(c, 0xF8306BE0 | (rt & 31))
-    }
-}
+fn arm_ldr_slot(c: ByteBuf, rt: i64, slot: i64, sub: i64) { arm_mem_slot(c, 0xF94003E0, 0xF8706BE0, rt, slot, sub) }
+fn arm_str_slot(c: ByteBuf, rt: i64, slot: i64, sub: i64) { arm_mem_slot(c, 0xF90003E0, 0xF8306BE0, rt, slot, sub) }
 
 // Phase 4 (Fix S2): AArch64 SP-slot address & base-reg load/store helpers for overflow (`> 8` slots) & `mut` ABI!
 fn arm_lea_slot(c: ByteBuf, rd: i64, slot: i64) {
@@ -1071,6 +1059,223 @@ fn arm_emit_cond_true_list(ac: ArmCg, vars: IntBuf, cond_nid: i64, t_jmps: IntBu
     ibuf_push(t_jmps, arm_invert_cond_tok(arm_emit_cond_false(ac, vars, cond_nid)))
 }
 
+fn arm_match_named_arg(p: ByteBuf, nodes: IntBuf, extra: IntBuf, aoff: i64, acnt: i64, idx: i64, name_soff: i64, name_slen: i64) -> i64 {
+    mut ai := 0
+    while ai < acnt {
+        ca := ibuf_get(extra, aoff + ai)
+        an_soff := ast_get(nodes, ca, 2)
+        an_slen := ast_get(nodes, ca, 3)
+        if an_soff >= 0 and an_slen == name_slen and pool_str_eq2(p, an_soff, name_slen, name_soff) {
+            return ca
+        }
+        ai += 1
+    }
+    if idx < acnt {
+        cand := ibuf_get(extra, aoff + idx)
+        if ast_get(nodes, cand, 2) < 0 { return cand }
+    }
+    return 0
+}
+
+fn arm_is_intrinsic_override(p: ByteBuf, csoff: i64, cslen: i64) -> bool {
+    if is_intrinsic_override_name(p, csoff, cslen) { return true }
+    if cslen == 11 and pool_str_eq_lit(p, csoff, cslen, "f64_to_bits") { return true }
+    if cslen == 10 and pool_str_eq_lit(p, csoff, cslen, "shell_exec") { return true }
+    if cslen == 9 and pool_str_eq_lit(p, csoff, cslen, "taint_str") { return true }
+    return false
+}
+
+fn arm_emit_direct_fn_call(ac: ArmCg, vars: IntBuf, fidx: i64, aoff: i64, acnt: i64, want_x0: i64) -> i64 {
+    c := ac.code
+    fo := ibuf_get(ac.sym, 7) + fidx * 10
+    p_base := ibuf_get(ac.sym, fo + 3)
+    p_cnt := ibuf_get(ac.sym, fo + 4)
+    rty := ibuf_get(ac.sym, fo + 5)
+    rslots := ibuf_get(ac.sym, fo + 6)
+    tot_arg_slots := ibuf_get(ac.sym, fo + 7)
+    // Zero-arg pure constant function folding (`nk_*()`, `ty_*()`, `op_*()`, `tk_*()`, ...)
+    if p_cnt == 0 and acnt == 0 {
+        cbase_c := ibuf_get(ac.state, 13)
+        if cbase_c > 0 and ibuf_get(ac.state, cbase_c + fidx * 2) == 1 {
+            cv := ibuf_get(ac.state, cbase_c + fidx * 2 + 1)
+            if want_x0 == 1 {
+                arm_mov_imm64(c, 0, cv)
+                ibuf_set(ac.state, 11, 1)
+                return arm_pack(0, rty)
+            }
+            sc := arm_alloc_slots(ac, 1)
+            if cv == 0 { arm_str_slot(c, 31, sc, 0) }
+            else { arm_mov_imm64(c, 0, cv); arm_str_slot(c, 0, sc, 0) }
+            return arm_pack(sc, rty)
+        }
+    }
+    c_fast := arm_fn_is_fast_abi(ac.sym, fo)
+    cbox_a := ibuf_new(2); ibuf_push(cbox_a, 0)
+    if c_fast {
+        ev := ibuf_new(p_cnt * 4 + 32)
+        mut pi := 0
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            pn_soff := ibuf_get(ac.sym, po)
+            pn_slen := ibuf_get(ac.sym, po + 1)
+            p_ty := ibuf_get(ac.sym, po + 3)
+            def_nid := ibuf_get(ac.sym, po + 5)
+            pslots := type_slots(ac.sym, p_ty)
+            matched_ca := arm_match_named_arg(ac.pool, ac.nodes, ac.extra, aoff, acnt, pi, pn_soff, pn_slen)
+            mut aslot := 0
+            mut aux_v := 0
+            mut imm_v := 0
+            if matched_ca > 0 {
+                aexpr := ast_get(ac.nodes, matched_ca, 4)
+                aek := if aexpr > 0 { ast_kind(ac.nodes, aexpr) } else { 0 }
+                if pslots == 1 and arm_try_const_i64(ac, aexpr, cbox_a) {
+                    aslot = -1
+                    imm_v = ibuf_get(cbox_a, 0)
+                } else if pslots == 1 and arm_local_i64_slot(ac, vars, aexpr) >= 0 {
+                    aslot = arm_local_i64_slot(ac, vars, aexpr)
+                } else if pslots == 2 and (aek == nk_str() or aek == nk_secret_str()) {
+                    aslot = -2
+                    aux_v = ast_get(ac.nodes, aexpr, 2)
+                    imm_v = arm_intern_slice(ac, ast_get(ac.nodes, aexpr, 1), aux_v)
+                } else {
+                    ar := arm_emit_expr(ac, vars, aexpr)
+                    aslot = arm_slot(ar)
+                }
+            } else if def_nid > 0 {
+                if pslots == 1 and arm_try_const_i64(ac, def_nid, cbox_a) {
+                    aslot = -1
+                    imm_v = ibuf_get(cbox_a, 0)
+                } else {
+                    dr := arm_emit_expr(ac, vars, def_nid)
+                    aslot = arm_slot(dr)
+                }
+            } else {
+                if pslots == 1 {
+                    aslot = -1
+                    imm_v = 0
+                } else {
+                    aslot = arm_alloc_slots(ac, pslots)
+                    mut zs := 0
+                    while zs < pslots { arm_str_slot(c, 31, aslot, zs); zs += 1 }
+                }
+            }
+            ibuf_push(ev, aslot); ibuf_push(ev, pslots); ibuf_push(ev, aux_v); ibuf_push(ev, imm_v)
+            pi += 1
+        }
+        buf_free(move cbox_a)
+        mut cur_r := 0
+        pi = 0
+        while pi < p_cnt {
+            aslot := ibuf_get(ev, pi * 4)
+            pcnt_s := ibuf_get(ev, pi * 4 + 1)
+            if aslot == -1 and pcnt_s == 1 {
+                arm_mov_imm64(c, cur_r, ibuf_get(ev, pi * 4 + 3))
+                cur_r += 1
+            } else if aslot == -2 and pcnt_s == 2 {
+                arm_adr_rdata_reg(ac, cur_r, ibuf_get(ev, pi * 4 + 3))
+                arm_mov_imm64(c, cur_r + 1, ibuf_get(ev, pi * 4 + 2))
+                cur_r += 2
+            } else {
+                mut s := 0
+                while s < pcnt_s {
+                    arm_ldr_slot(c, cur_r, aslot, s)
+                    cur_r += 1
+                    s += 1
+                }
+            }
+            pi += 1
+        }
+        arm_call_fn(ac, fidx)
+        buf_free(move ev)
+        if want_x0 == 1 and rslots == 1 and rty != ty_unit() {
+            ibuf_set(ac.state, 11, 1)
+            return arm_pack(0, rty)
+        }
+        dst := arm_alloc_slots(ac, if rslots > 0 { rslots } else { 1 })
+        if rty != ty_unit() {
+            mut rs := 0
+            while rs < rslots { arm_str_slot(c, rs, dst, rs); rs += 1 }
+        }
+        return arm_pack(dst, rty)
+    }
+    mut ab_cnt := tot_arg_slots
+    if ab_cnt < 1 { ab_cnt = 1 }
+    ab_base := arm_alloc_slots(ac, ab_cnt)
+    dst := arm_alloc_slots(ac, if rslots > 0 { rslots } else { 1 })
+    wb_list := ibuf_new(p_cnt * 3 + 8)
+    mut cur_off := 0
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        pn_soff := ibuf_get(ac.sym, po)
+        pn_slen := ibuf_get(ac.sym, po + 1)
+        p_ty := ibuf_get(ac.sym, po + 3)
+        def_nid := ibuf_get(ac.sym, po + 5)
+        pslots := type_slots(ac.sym, p_ty)
+        matched_ca := arm_match_named_arg(ac.pool, ac.nodes, ac.extra, aoff, acnt, pi, pn_soff, pn_slen)
+        if matched_ca > 0 {
+            amode := ast_get(ac.nodes, matched_ca, 1)
+            aexpr := ast_get(ac.nodes, matched_ca, 4)
+            aek := if aexpr > 0 { ast_kind(ac.nodes, aexpr) } else { 0 }
+            mut wb_slot := 0
+            if amode == pmode_mut() and aek == nk_ident() {
+                vb_m := arm_var_find(ac.pool, vars, ast_get(ac.nodes, aexpr, 1), ast_get(ac.nodes, aexpr, 2))
+                if vb_m >= 0 { wb_slot = ibuf_get(vars, vb_m + 2) }
+            }
+            if wb_slot > 0 {
+                ibuf_push(wb_list, wb_slot); ibuf_push(wb_list, cur_off); ibuf_push(wb_list, pslots)
+            }
+            if wb_slot == 0 and pslots == 1 and arm_try_const_i64(ac, aexpr, cbox_a) {
+                iv := ibuf_get(cbox_a, 0)
+                if iv == 0 { arm_str_slot(c, 31, ab_base, cur_off) }
+                else { arm_mov_imm64(c, 9, iv); arm_str_slot(c, 9, ab_base, cur_off) }
+            } else if wb_slot == 0 and pslots == 1 and arm_expr_is_scalar_i64(ac, vars, aexpr) {
+                arm_eval_i64_reg(ac, vars, aexpr, 0)
+                arm_str_slot(c, 0, ab_base, cur_off)
+            } else if wb_slot == 0 and pslots == 2 and (aek == nk_str() or aek == nk_secret_str()) {
+                slen_s := ast_get(ac.nodes, aexpr, 2)
+                roff_s := arm_intern_slice(ac, ast_get(ac.nodes, aexpr, 1), slen_s)
+                arm_adr_rdata_reg(ac, 9, roff_s)
+                arm_str_slot(c, 9, ab_base, cur_off)
+                if slen_s == 0 { arm_str_slot(c, 31, ab_base, cur_off + 1) }
+                else { arm_mov_imm64(c, 9, slen_s); arm_str_slot(c, 9, ab_base, cur_off + 1) }
+            } else {
+                ar := arm_emit_expr(ac, vars, aexpr)
+                arm_copy_slots_sp(ac, ab_base + cur_off, arm_slot(ar), pslots)
+            }
+        } else if def_nid > 0 {
+            if pslots == 1 and arm_try_const_i64(ac, def_nid, cbox_a) {
+                iv := ibuf_get(cbox_a, 0)
+                if iv == 0 { arm_str_slot(c, 31, ab_base, cur_off) }
+                else { arm_mov_imm64(c, 9, iv); arm_str_slot(c, 9, ab_base, cur_off) }
+            } else if pslots == 1 and arm_expr_is_scalar_i64(ac, vars, def_nid) {
+                arm_eval_i64_reg(ac, vars, def_nid, 0)
+                arm_str_slot(c, 0, ab_base, cur_off)
+            } else {
+                dr := arm_emit_expr(ac, vars, def_nid)
+                arm_copy_slots_sp(ac, ab_base + cur_off, arm_slot(dr), pslots)
+            }
+        } else {
+            mut zs := 0
+            while zs < pslots { arm_str_slot(c, 31, ab_base, cur_off + zs); zs += 1 }
+        }
+        cur_off += pslots
+        pi += 1
+    }
+    buf_free(move cbox_a)
+    arm_lea_slot(c, 0, ab_base)
+    arm_lea_slot(c, 1, dst)
+    arm_call_fn(ac, fidx)
+    wbc := ibuf_len(wb_list) / 3
+    mut wi := 0
+    while wi < wbc {
+        arm_copy_slots_sp(ac, ibuf_get(wb_list, wi * 3), ab_base + ibuf_get(wb_list, wi * 3 + 1), ibuf_get(wb_list, wi * 3 + 2))
+        wi += 1
+    }
+    buf_free(move wb_list)
+    return arm_pack(dst, rty)
+}
+
 fn arm_emit_expr(ac: ArmCg, vars: IntBuf, enid: i64) -> i64 {
     c := ac.code
     want_x0 := ibuf_get(ac.state, 10)
@@ -1890,6 +2095,21 @@ fn arm_emit_expr(ac: ArmCg, vars: IntBuf, enid: i64) -> i64 {
         cslen := ast_get(ac.nodes, enid, 2)
         aoff := ast_get(ac.nodes, enid, 3)
         acnt := ast_get(ac.nodes, enid, 4)
+        // W4-8: O(1) user function fast path BEFORE scanning 137 sequential ARM64 intrinsics!
+        cb0 := unsafe { if cslen > 0 { ptr_read_u8((ac.pool as i64) + 16, csoff) } else { 0 } }
+        if cb0 < 65 or cb0 > 90 {
+            mut hot_intr_a := false
+            if cslen >= 7 and (cb0 == 105 or cb0 == 98 or cb0 == 112) {
+                w4a := unsafe { ptr_read_u32((ac.pool as i64) + 16 + csoff, 0) } & 0xFFFFFFFF
+                if w4a == 0x66756269 or w4a == 0x5F667562 or w4a == 0x5F727470 { hot_intr_a = true }
+            }
+            if not hot_intr_a and not arm_is_intrinsic_override(ac.pool, csoff, cslen) {
+                fidx_fast := find_fn_idx(ac.pool, ac.sym, csoff, cslen)
+                if fidx_fast >= 0 {
+                    return arm_emit_direct_fn_call(ac, vars, fidx_fast, aoff, acnt, want_x0)
+                }
+            }
+        }
         if pool_str_eq_lit(ac.pool, csoff, cslen, "print") or pool_str_eq_lit(ac.pool, csoff, cslen, "println") {
             mut i := 0
             while i < acnt {
@@ -3003,239 +3223,7 @@ fn arm_emit_expr(ac: ArmCg, vars: IntBuf, enid: i64) -> i64 {
         }
         fidx := find_fn_idx(ac.pool, ac.sym, csoff, cslen)
         if fidx >= 0 {
-            fo := ibuf_get(ac.sym, 7) + fidx * 10
-            p_base := ibuf_get(ac.sym, fo + 3)
-            p_cnt := ibuf_get(ac.sym, fo + 4)
-            rty := ibuf_get(ac.sym, fo + 5)
-            rslots := ibuf_get(ac.sym, fo + 6)
-            tot_arg_slots := ibuf_get(ac.sym, fo + 7)
-            // Zero-arg pure constant function folding (`nk_*()`, `ty_*()`, `op_*()`, `tk_*()`, ...)
-            if p_cnt == 0 and acnt == 0 {
-                cbase_c := ibuf_get(ac.state, 13)
-                if cbase_c > 0 and ibuf_get(ac.state, cbase_c + fidx * 2) == 1 {
-                    cv := ibuf_get(ac.state, cbase_c + fidx * 2 + 1)
-                    if want_x0 == 1 {
-                        arm_mov_imm64(c, 0, cv)
-                        ibuf_set(ac.state, 11, 1)
-                        return arm_pack(0, rty)
-                    }
-                    sc := arm_alloc_slots(ac, 1)
-                    if cv == 0 { arm_str_slot(c, 31, sc, 0) }
-                    else { arm_mov_imm64(c, 0, cv); arm_str_slot(c, 0, sc, 0) }
-                    return arm_pack(sc, rty)
-                }
-            }
-            c_fast := arm_fn_is_fast_abi(ac.sym, fo)
-            cbox_a := ibuf_new(2); ibuf_push(cbox_a, 0)
-
-            if c_fast {
-                // Fast ARM64 ABI: direct-reg lowering for constants, string literals, and local scalars!
-                ev := ibuf_new(p_cnt * 4 + 32)
-                mut pi := 0
-                while pi < p_cnt {
-                    po := p_base + pi * 6
-                    pn_soff := ibuf_get(ac.sym, po)
-                    pn_slen := ibuf_get(ac.sym, po + 1)
-                    p_ty := ibuf_get(ac.sym, po + 3)
-                    def_nid := ibuf_get(ac.sym, po + 5)
-                    pslots := type_slots(ac.sym, p_ty)
-
-                    mut matched_ca := 0
-                    mut ai := 0
-                    while ai < acnt {
-                        ca := ibuf_get(ac.extra, aoff + ai)
-                        an_soff := ast_get(ac.nodes, ca, 2)
-                        an_slen := ast_get(ac.nodes, ca, 3)
-                        if an_soff >= 0 and an_slen == pn_slen and pool_str_eq2(ac.pool, an_soff, pn_slen, pn_soff) {
-                            matched_ca = ca
-                            break
-                        }
-                        ai += 1
-                    }
-                    if matched_ca == 0 and pi < acnt {
-                        cand := ibuf_get(ac.extra, aoff + pi)
-                        if ast_get(ac.nodes, cand, 2) < 0 { matched_ca = cand }
-                    }
-                    mut aslot := 0
-                    mut aux_v := 0
-                    mut imm_v := 0
-                    if matched_ca > 0 {
-                        aexpr := ast_get(ac.nodes, matched_ca, 4)
-                        aek := if aexpr > 0 { ast_kind(ac.nodes, aexpr) } else { 0 }
-                        if pslots == 1 and arm_try_const_i64(ac, aexpr, cbox_a) {
-                            aslot = -1
-                            imm_v = ibuf_get(cbox_a, 0)
-                        } else if pslots == 1 and arm_local_i64_slot(ac, vars, aexpr) >= 0 {
-                            aslot = arm_local_i64_slot(ac, vars, aexpr)
-                        } else if pslots == 2 and (aek == nk_str() or aek == nk_secret_str()) {
-                            aslot = -2
-                            aux_v = ast_get(ac.nodes, aexpr, 2)
-                            imm_v = arm_intern_slice(ac, ast_get(ac.nodes, aexpr, 1), aux_v)
-                        } else {
-                            ar := arm_emit_expr(ac, vars, aexpr)
-                            aslot = arm_slot(ar)
-                        }
-                    } else if def_nid > 0 {
-                        if pslots == 1 and arm_try_const_i64(ac, def_nid, cbox_a) {
-                            aslot = -1
-                            imm_v = ibuf_get(cbox_a, 0)
-                        } else {
-                            dr := arm_emit_expr(ac, vars, def_nid)
-                            aslot = arm_slot(dr)
-                        }
-                    } else {
-                        if pslots == 1 {
-                            aslot = -1
-                            imm_v = 0
-                        } else {
-                            aslot = arm_alloc_slots(ac, pslots)
-                            mut zs := 0
-                            while zs < pslots { arm_str_slot(c, 31, aslot, zs); zs += 1 }
-                        }
-                    }
-                    ibuf_push(ev, aslot)
-                    ibuf_push(ev, pslots)
-                    ibuf_push(ev, aux_v)
-                    ibuf_push(ev, imm_v)
-                    pi += 1
-                }
-                buf_free(move cbox_a)
-
-                mut cur_r := 0
-                pi = 0
-                while pi < p_cnt {
-                    aslot := ibuf_get(ev, pi * 4)
-                    pcnt_s := ibuf_get(ev, pi * 4 + 1)
-                    if aslot == -1 and pcnt_s == 1 {
-                        arm_mov_imm64(c, cur_r, ibuf_get(ev, pi * 4 + 3))
-                        cur_r += 1
-                    } else if aslot == -2 and pcnt_s == 2 {
-                        arm_adr_rdata_reg(ac, cur_r, ibuf_get(ev, pi * 4 + 3))
-                        arm_mov_imm64(c, cur_r + 1, ibuf_get(ev, pi * 4 + 2))
-                        cur_r += 2
-                    } else {
-                        mut s := 0
-                        while s < pcnt_s {
-                            arm_ldr_slot(c, cur_r, aslot, s)
-                            cur_r += 1
-                            s += 1
-                        }
-                    }
-                    pi += 1
-                }
-                arm_call_fn(ac, fidx)
-                buf_free(move ev)
-                if want_x0 == 1 and rslots == 1 and rty != ty_unit() {
-                    ibuf_set(ac.state, 11, 1)
-                    return arm_pack(0, rty)
-                }
-                dst := arm_alloc_slots(ac, if rslots > 0 { rslots } else { 1 })
-                if rty != ty_unit() {
-                    mut rs := 0
-                    while rs < rslots {
-                        arm_str_slot(c, rs, dst, rs)
-                        rs += 1
-                    }
-                }
-                return arm_pack(dst, rty)
-            } else {
-                // Slow ARM64 ABI: allocate `ab_base` up front and store computed/const/str args DIRECTLY into `ab_base`!
-                mut ab_cnt := tot_arg_slots
-                if ab_cnt < 1 { ab_cnt = 1 }
-                ab_base := arm_alloc_slots(ac, ab_cnt)
-                dst := arm_alloc_slots(ac, if rslots > 0 { rslots } else { 1 })
-                wb_list := ibuf_new(p_cnt * 3 + 8)
-                mut cur_off := 0
-                mut pi := 0
-                while pi < p_cnt {
-                    po := p_base + pi * 6
-                    pn_soff := ibuf_get(ac.sym, po)
-                    pn_slen := ibuf_get(ac.sym, po + 1)
-                    p_ty := ibuf_get(ac.sym, po + 3)
-                    def_nid := ibuf_get(ac.sym, po + 5)
-                    pslots := type_slots(ac.sym, p_ty)
-
-                    mut matched_ca := 0
-                    mut ai := 0
-                    while ai < acnt {
-                        ca := ibuf_get(ac.extra, aoff + ai)
-                        an_soff := ast_get(ac.nodes, ca, 2)
-                        an_slen := ast_get(ac.nodes, ca, 3)
-                        if an_soff >= 0 and an_slen == pn_slen and pool_str_eq2(ac.pool, an_soff, pn_slen, pn_soff) {
-                            matched_ca = ca
-                            break
-                        }
-                        ai += 1
-                    }
-                    if matched_ca == 0 and pi < acnt {
-                        cand := ibuf_get(ac.extra, aoff + pi)
-                        if ast_get(ac.nodes, cand, 2) < 0 { matched_ca = cand }
-                    }
-                    if matched_ca > 0 {
-                        amode := ast_get(ac.nodes, matched_ca, 1)
-                        aexpr := ast_get(ac.nodes, matched_ca, 4)
-                        aek := if aexpr > 0 { ast_kind(ac.nodes, aexpr) } else { 0 }
-                        mut wb_slot := 0
-                        if amode == pmode_mut() and aek == nk_ident() {
-                            vb_m := arm_var_find(ac.pool, vars, ast_get(ac.nodes, aexpr, 1), ast_get(ac.nodes, aexpr, 2))
-                            if vb_m >= 0 { wb_slot = ibuf_get(vars, vb_m + 2) }
-                        }
-                        if wb_slot > 0 {
-                            ibuf_push(wb_list, wb_slot)
-                            ibuf_push(wb_list, cur_off)
-                            ibuf_push(wb_list, pslots)
-                        }
-                        if wb_slot == 0 and pslots == 1 and arm_try_const_i64(ac, aexpr, cbox_a) {
-                            iv := ibuf_get(cbox_a, 0)
-                            if iv == 0 { arm_str_slot(c, 31, ab_base, cur_off) }
-                            else { arm_mov_imm64(c, 9, iv); arm_str_slot(c, 9, ab_base, cur_off) }
-                        } else if wb_slot == 0 and pslots == 1 and arm_expr_is_scalar_i64(ac, vars, aexpr) {
-                            arm_eval_i64_reg(ac, vars, aexpr, 0)
-                            arm_str_slot(c, 0, ab_base, cur_off)
-                        } else if wb_slot == 0 and pslots == 2 and (aek == nk_str() or aek == nk_secret_str()) {
-                            slen_s := ast_get(ac.nodes, aexpr, 2)
-                            roff_s := arm_intern_slice(ac, ast_get(ac.nodes, aexpr, 1), slen_s)
-                            arm_adr_rdata_reg(ac, 9, roff_s)
-                            arm_str_slot(c, 9, ab_base, cur_off)
-                            if slen_s == 0 { arm_str_slot(c, 31, ab_base, cur_off + 1) }
-                            else { arm_mov_imm64(c, 9, slen_s); arm_str_slot(c, 9, ab_base, cur_off + 1) }
-                        } else {
-                            ar := arm_emit_expr(ac, vars, aexpr)
-                            arm_copy_slots_sp(ac, ab_base + cur_off, arm_slot(ar), pslots)
-                        }
-                    } else if def_nid > 0 {
-                        if pslots == 1 and arm_try_const_i64(ac, def_nid, cbox_a) {
-                            iv := ibuf_get(cbox_a, 0)
-                            if iv == 0 { arm_str_slot(c, 31, ab_base, cur_off) }
-                            else { arm_mov_imm64(c, 9, iv); arm_str_slot(c, 9, ab_base, cur_off) }
-                        } else if pslots == 1 and arm_expr_is_scalar_i64(ac, vars, def_nid) {
-                            arm_eval_i64_reg(ac, vars, def_nid, 0)
-                            arm_str_slot(c, 0, ab_base, cur_off)
-                        } else {
-                            dr := arm_emit_expr(ac, vars, def_nid)
-                            arm_copy_slots_sp(ac, ab_base + cur_off, arm_slot(dr), pslots)
-                        }
-                    } else {
-                        mut zs := 0
-                        while zs < pslots { arm_str_slot(c, 31, ab_base, cur_off + zs); zs += 1 }
-                    }
-                    cur_off += pslots
-                    pi += 1
-                }
-                buf_free(move cbox_a)
-                arm_lea_slot(c, 0, ab_base)
-                arm_lea_slot(c, 1, dst)
-                arm_call_fn(ac, fidx)
-                // Write back `mut` args from `ab_base` into caller local slots!
-                wbc := ibuf_len(wb_list) / 3
-                mut wi := 0
-                while wi < wbc {
-                    arm_copy_slots_sp(ac, ibuf_get(wb_list, wi * 3), ab_base + ibuf_get(wb_list, wi * 3 + 1), ibuf_get(wb_list, wi * 3 + 2))
-                    wi += 1
-                }
-                buf_free(move wb_list)
-                return arm_pack(dst, rty)
-            }
+            return arm_emit_direct_fn_call(ac, vars, fidx, aoff, acnt, want_x0)
         }
         // Struct Constructor `StructName(args...)` (Positional + Named Field Args!)
         sidx := find_struct_idx(ac.pool, ac.sym, csoff, cslen)
@@ -3253,22 +3241,7 @@ fn arm_emit_expr(ac: ArmCg, vars: IntBuf, enid: i64) -> i64 {
                 f_slot_off := ibuf_get(ac.sym, fo + 2)
                 f_ty := ibuf_get(ac.sym, fo + 3)
                 f_nslots := type_slots(ac.sym, f_ty)
-                mut matched_ca := 0
-                mut ai := 0
-                while ai < acnt {
-                    ca := ibuf_get(ac.extra, aoff + ai)
-                    an_soff := ast_get(ac.nodes, ca, 2)
-                    an_slen := ast_get(ac.nodes, ca, 3)
-                    if an_soff >= 0 and an_slen == fn_slen and pool_str_eq2(ac.pool, an_soff, fn_slen, fn_soff) {
-                        matched_ca = ca
-                        break
-                    }
-                    ai += 1
-                }
-                if matched_ca == 0 and fi < acnt {
-                    cand := ibuf_get(ac.extra, aoff + fi)
-                    if ast_get(ac.nodes, cand, 2) < 0 { matched_ca = cand }
-                }
+                matched_ca := arm_match_named_arg(ac.pool, ac.nodes, ac.extra, aoff, acnt, fi, fn_soff, fn_slen)
                 if matched_ca > 0 {
                     ar := arm_emit_expr(ac, vars, ast_get(ac.nodes, matched_ca, 4))
                     arm_copy_slots_sp(ac, dst + f_slot_off, arm_slot(ar), f_nslots)
@@ -4055,20 +4028,33 @@ fn compile_module_to_arm64(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
     live := ibuf_new(f_cnt + 8)
+    mut a_live_cnt := f_cnt
     if is_dce {
         mark_reachable_fns_ax(pool, nodes, extra, sym, false, false, live)
+        a_live_cnt = 0
+        mut alci := 0
+        while alci < f_cnt {
+            if ibuf_get(live, alci) >= 1 { a_live_cnt += 1 }
+            alci += 1
+        }
+        if a_live_cnt < 1 { a_live_cnt = 1 }
     }
     a_nw := ibuf_len(nodes)
-    mut a_code_cap := a_nw + f_cnt * 1024 + 262144
-    if a_code_cap < 131072 { a_code_cap = 131072 }
+    a_ir40 := ibuf_get(sym, 40)
+    a_ir_nw := a_ir40 & 0xFFFFFFFF
+    a_max_fn := ushr64(a_ir40, 32)
+    a_eff_nw := if is_dce and a_ir_nw > 0 and a_ir_nw < a_nw { a_ir_nw } else { a_nw }
+    a_tiny := a_eff_nw <= 16384
+    mut a_code_cap := a_eff_nw + a_live_cnt * 1024 + (if a_tiny { 16384 } else { 196608 })
+    if a_code_cap < (if a_tiny { 16384 } else { 131072 }) { a_code_cap = if a_tiny { 16384 } else { 131072 } }
     if a_code_cap > 16777216 { a_code_cap = 16777216 }
-    mut a_rdata_cap := buf_len(pool) * 2 + 32768
-    if a_rdata_cap < 32768 { a_rdata_cap = 32768 }
+    mut a_rdata_cap := buf_len(pool) * 2 + (if a_tiny { 8192 } else { 32768 })
+    if a_rdata_cap < (if a_tiny { 8192 } else { 32768 }) { a_rdata_cap = if a_tiny { 8192 } else { 32768 } }
     if a_rdata_cap > 2097152 { a_rdata_cap = 2097152 }
-    mut a_fix_cap := a_code_cap / 8 + 32768
-    if a_fix_cap < 16384 { a_fix_cap = 16384 }
+    mut a_fix_cap := a_code_cap / 8 + (if a_tiny { 4096 } else { 24576 })
+    if a_fix_cap < (if a_tiny { 4096 } else { 16384 }) { a_fix_cap = if a_tiny { 4096 } else { 16384 } }
     if a_fix_cap > 1048576 { a_fix_cap = 1048576 }
-    mut a_int_cap := f_cnt * 16 + 4096
+    mut a_int_cap := a_live_cnt * 24 + (if a_tiny { 1024 } else { 4096 })
     if a_int_cap > 65536 { a_int_cap = 65536 }
     code := buf_new(a_code_cap)
     rdata := buf_new(a_rdata_cap)
@@ -4122,7 +4108,7 @@ fn compile_module_to_arm64(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
         }
         cfi += 1
     }
-    breaks := ibuf_new(4096)
+    breaks := ibuf_new(if a_tiny { 256 } else { 4096 })
     ac := ArmCg(pool, nodes, extra, sym, code, rdata, fixups, interns, state, breaks)
 
     // Find `main`
@@ -4161,11 +4147,12 @@ fn compile_module_to_arm64(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
     arm_emit(code, 0xD4200000) // BRK #0
 
     // Compile all functions with bodies (with AArch64 peephole + ICF + size-report metrics!)
-    icf_tab := ibuf_new(f_cnt * 4 + 32)
+    icf_tab := ibuf_new(a_live_cnt * 4 + 32)
     mir_arena := mir_arena_new(bt_flag_has(sym, btflag_mir_codegen()))
-    a64_peep := a64_peep_arenas_new(if f_cnt > 256 { 65536 } else { 16384 }, ibuf_get(sym, 35) == 4)
-    vars := ibuf_new(if f_cnt > 256 { 32768 } else { 8192 })
-    fn_sym_meta_a := ibuf_new(f_cnt * 3 + 32)
+    a_peep_cap := if a_tiny { 2048 } else if a_live_cnt > 256 or a_max_fn > 1500 { 65536 } else { 16384 }
+    a64_peep := a64_peep_arenas_new(a_peep_cap, ibuf_get(sym, 35) == 4)
+    vars := ibuf_new(if a_live_cnt > 256 or a_max_fn > 1500 { 32768 } else if a_tiny { 1024 } else { 8192 })
+    fn_sym_meta_a := ibuf_new(a_live_cnt * 3 + 32)
     mut emitted := 0
     fi = 0
     while fi < f_cnt {

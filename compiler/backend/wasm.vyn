@@ -2,15 +2,9 @@
 // (`compiler/backend/wasm.vyn`) - 100% Pure Vyn, Zero LLVM/Binaryen.
 
 use compiler::frontend::ast
-use compiler::sema::effects
-use compiler::sema::perceus
 use compiler::frontend::comptime
 use compiler::backend::wasm_runtime
 use compiler::backend::wasm_opt
-use compiler::backend::gpu_abi_gate
-use compiler::middle::autodiff_fwd
-use compiler::middle::autodiff_gpu
-use compiler::backend::gpu_spirv
 
 // ============================================================================
 // PART 1: W3C WebAssembly 3.0 (`wasm32` / `wasm32-web` + `SIMD128` + Relaxed SIMD + Tail Calls + WASI) Backend
@@ -1733,11 +1727,46 @@ fn wasm_emit_expr(wc: WasmCtx, c: ByteBuf, enid: i64) {
 
 // --- Built-in & User Call Dispatcher ---
 
+fn wasm_is_intrinsic_override(p: ByteBuf, fsoff: i64, fslen: i64) -> bool {
+    if fslen < 4 { return false }
+    pp := (p as i64) + 16
+    b0 := unsafe { ptr_read_u8(pp, fsoff) }
+    if b0 == 95 { return true } // `_secrets_fill_raw`
+    if b0 == 102 and unsafe { ptr_read_u8(pp, fsoff + 1) } == 115 and unsafe { ptr_read_u8(pp, fsoff + 2) } == 95 { return true } // `fs_*`
+    if b0 == 111 and unsafe { ptr_read_u8(pp, fsoff + 1) } == 115 and unsafe { ptr_read_u8(pp, fsoff + 2) } == 95 { return true } // `os_*`
+    if b0 == 115 and unsafe { ptr_read_u8(pp, fsoff + 1) } == 121 and unsafe { ptr_read_u8(pp, fsoff + 2) } == 115 and unsafe { ptr_read_u8(pp, fsoff + 3) } == 95 { return true } // `sys_*`
+    if is_intrinsic_override_name(p, fsoff, fslen) { return true }
+    if b0 == 109 and (pool_str_eq_lit(p, fsoff, fslen, "main") or pool_str_eq_lit(p, fsoff, fslen, "max_i64") or pool_str_eq_lit(p, fsoff, fslen, "min_i64")) { return true }
+    if b0 == 102 and pool_str_eq_lit(p, fsoff, fslen, "f64_to_bits") { return true }
+    if b0 == 114 and pool_str_eq_lit(p, fsoff, fslen, "rotl64") { return true }
+    if b0 == 116 and pool_str_eq_lit(p, fsoff, fslen, "taint_str") { return true }
+    return false
+}
+
 fn wasm_emit_call_expr(wc: WasmCtx, c: ByteBuf, enid: i64) {
     allow_tail_ret := ibuf_get(wc.state, wst_tail_ret_req())
     ibuf_set(wc.state, wst_tail_ret_req(), 0)
     fsoff := ast_get(wc.nodes, enid, 1); fslen := ast_get(wc.nodes, enid, 2)
     aoff := ast_get(wc.nodes, enid, 3); acnt := ast_get(wc.nodes, enid, 4)
+
+    // W4-8: O(1) user/stdlib function fast path BEFORE scanning 209 sequential WASM intrinsics!
+    wb0 := unsafe { if fslen > 0 { ptr_read_u8((wc.pool as i64) + 16, fsoff) } else { 0 } }
+    if wb0 < 65 or wb0 > 90 {
+        mut hot_wi := false
+        if fslen >= 7 and (wb0 == 105 or wb0 == 98 or wb0 == 112) {
+            w4w := unsafe { ptr_read_u32((wc.pool as i64) + 16 + fsoff, 0) } & 0xFFFFFFFF
+            if w4w == 0x66756269 or w4w == 0x5F667562 or w4w == 0x5F727470 { hot_wi = true }
+        }
+        if not hot_wi and not wasm_is_intrinsic_override(wc.pool, fsoff, fslen) {
+            fi_fast := find_fn_idx(wc.pool, wc.sym, fsoff, fslen)
+            if fi_fast >= 0 {
+                if wasm_emit_user_call_with_recv_ex(wc, c, fi_fast, 0, aoff, acnt, allow_tail_ret) {
+                    ibuf_set(wc.state, wst_tail_ret_emit(), 1)
+                }
+                return
+            }
+        }
+    }
 
     // 1. I/O & Print
     if pool_str_eq_lit(wc.pool, fsoff, fslen, "print") or pool_str_eq_lit(wc.pool, fsoff, fslen, "println") {
@@ -3839,19 +3868,22 @@ fn compile_module_to_wasm32_ex(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym:
     buf_free(move live)
     ucnt := ibuf_len(user_fns)
 
-    // Generously scaled buffers so even 50K+ LOC stdlib suites compile with ZERO compiler OOB traps!
-    mut data_cap := buf_len(pool) * 2 + 131072
-    if data_cap < 131072 { data_cap = 131072 }
-    mut intern_ht_sz := 16384
-    while intern_ht_sz < (buf_len(pool) / 8 + 4096) { intern_ht_sz = intern_ht_sz * 2 }
+    // Right-size WASM compiler scratch from LIVE user functions `ucnt` (prevents 24+ MB commit when stdlib has dead fns!)
+    is_small_wasm := ucnt <= 32
+    mut data_cap := if is_small_wasm { ucnt * 1024 + 16384 } else { buf_len(pool) * 2 + 65536 }
+    if data_cap > buf_len(pool) * 2 + 65536 { data_cap = buf_len(pool) * 2 + 65536 }
+    if data_cap < 16384 { data_cap = 16384 }
+    mut intern_ht_sz := if is_small_wasm { 1024 } else { 4096 }
+    while intern_ht_sz < (data_cap / 16 + 512) { intern_ht_sz = intern_ht_sz * 2 }
+    if intern_ht_sz > 65536 { intern_ht_sz = 65536 }
     data_buf := buf_new(data_cap)
     interns := ibuf_new(intern_ht_sz * 2)
     intern_ht := ibuf_new(intern_ht_sz)
     mut hi_z := 0
     while hi_z < intern_ht_sz { ibuf_push(intern_ht, 0); hi_z += 1 }
-    locals := ibuf_new(16384)
-    tmp_active := ibuf_new(4096)
-    tmp_pool := ibuf_new(4096)
+    locals := ibuf_new(if is_small_wasm { 2048 } else { 16384 })
+    tmp_active := ibuf_new(if is_small_wasm { 512 } else { 4096 })
+    tmp_pool := ibuf_new(if is_small_wasm { 512 } else { 4096 })
     state := ibuf_new(272)
     mut si := 0
     while si < 272 { ibuf_push(state, 0); si += 1 }
@@ -3890,7 +3922,10 @@ fn compile_module_to_wasm32_ex(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym:
 
     // Pass 0 (dry-run): discover exact live helpers, live WASI/Web imports, and per-fn `v128` usage!
     fn_uses_v128 := ibuf_new(ucnt + 16)
-    mut fn_buf_cap := ibuf_len(nodes) * 16 + 131072
+    mut live_nw_est := ibuf_len(nodes)
+    if ucnt * 4096 + 32768 < live_nw_est { live_nw_est = ucnt * 4096 + 32768 }
+    mut fn_buf_cap := live_nw_est * 4 + 32768
+    if fn_buf_cap < 65536 { fn_buf_cap = 65536 }
     if fn_buf_cap > 2097152 { fn_buf_cap = 2097152 }
     dry_buf := buf_new(fn_buf_cap)
     uk = 0
@@ -4168,8 +4203,8 @@ fn compile_module_to_wasm32_ex(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym:
 
     // 6. Code Section (Pass 1: emission + peephole opt + local recycling + tail-loop + leaf inliner + v128!)
     ibuf_set(wc.state, wst_pass_idx(), 1)
-    mut code_cap := ibuf_len(nodes) * 48 + ucnt * 1024 + 524288
-    if code_cap < 524288 { code_cap = 524288 }
+    mut code_cap := live_nw_est * 12 + ucnt * 2048 + 65536
+    if code_cap < 65536 { code_cap = 65536 }
     sec_code := buf_new(code_cap)
     wasm_uleb(sec_code, defined_fn_cnt)
 

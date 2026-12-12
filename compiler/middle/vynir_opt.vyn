@@ -6,8 +6,6 @@
 // Peak extra memory: < 2 MB reusable `IntBuf` arena. Zero `.o`/`.bc` build artifacts on disk.
 
 use compiler::frontend::ast
-use compiler::frontend::comptime
-use compiler::sema::perceus
 use compiler::middle::autodiff_fwd
 
 // Optimization levels stored in `sym[35]`:
@@ -54,6 +52,8 @@ fn ir_cg_enqueue(live: IntBuf, queue: IntBuf, fidx: i64) {
 
 fn ir_cg_scan_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, live: IntBuf, call_cnt: IntBuf, m_tgt: IntBuf, queue: IntBuf, m_fns: IntBuf, enid: i64) {
     if enid <= 0 { return }
+    cc_c := ibuf_len(call_cnt) -% 1
+    unsafe { ptr_write_i64((call_cnt as i64) + 16, cc_c, ptr_read_i64((call_cnt as i64) + 16, cc_c) +% 1) }
     k := ast_kind(nodes, enid)
     if (k >= 140 and k <= 148 and k != 146) or k == 172 { return }
     if k == nk_unary() {
@@ -186,6 +186,8 @@ fn ir_cg_scan_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, liv
 
 fn ir_cg_scan_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, live: IntBuf, call_cnt: IntBuf, m_tgt: IntBuf, queue: IntBuf, m_fns: IntBuf, snid: i64) {
     if snid <= 0 { return }
+    cc_s := ibuf_len(call_cnt) -% 1
+    unsafe { ptr_write_i64((call_cnt as i64) + 16, cc_s, ptr_read_i64((call_cnt as i64) + 16, cc_s) +% 1) }
     k := ast_kind(nodes, snid)
     if k == nk_var_decl() {
         ir_cg_scan_expr(pool, nodes, extra, sym, live, call_cnt, m_tgt, queue, m_fns, ast_get(nodes, snid, 5))
@@ -288,6 +290,8 @@ fn ir_build_callgraph(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
             }
         }
     }
+    ibuf_push(call_cnt, 0) // slot `f_cnt`: live AST node counter accumulated in Pass 1 at 0 extra pass cost
+    mut max_fn_nd := 0
     mut qi := 0
     while qi < ibuf_len(queue) {
         fidx := ibuf_get(queue, qi)
@@ -296,6 +300,7 @@ fn ir_build_callgraph(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
         fnid := ibuf_get(sym, fo + 2)
         flags := ibuf_get(sym, fo + 9)
         if (flags & fnflag_extern()) == 0 {
+            nd_before := ibuf_get(call_cnt, f_cnt)
             pl_off := ast_get(nodes, fnid, 3)
             pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
             mut pi := 0
@@ -306,8 +311,13 @@ fn ir_build_callgraph(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
             }
             body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
             ir_cg_scan_block(pool, nodes, extra, sym, live, call_cnt, m_tgt, queue, m_fns, body)
+            fn_nd := (ibuf_get(call_cnt, f_cnt) - nd_before) + pcnt + 4
+            if fn_nd > max_fn_nd { max_fn_nd = fn_nd }
         }
     }
+    // Pack `[max_fn_nodes (hi32) | live_nw_tot (lo32)]` into `sym[40]` (overwritten by `cg_link_us` only after codegen+link!)
+    tot_live_nw := (ibuf_get(call_cnt, f_cnt) + ibuf_len(queue) * 6) * 8
+    ibuf_set(sym, 40, (max_fn_nd << 32) | (tot_live_nw & 0xFFFFFFFF))
     buf_free(move m_fns)
     buf_free(move queue)
 }
@@ -500,7 +510,7 @@ fn ir_pass_auto_inline(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
         max_single_cost = 48
     } else if opt_level == 4 {
         max_multi_cost = 3
-        max_single_cost = 18
+        max_single_cost = 26
     }
 
     mut fi := 0
@@ -1278,22 +1288,6 @@ fn ir_collect_muts_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, bnid: i64,
     }
 }
 
-fn ir_is_pure_expr(nodes: IntBuf, extra: IntBuf, enid: i64) -> bool {
-    if enid <= 0 { return true }
-    k := ast_kind(nodes, enid)
-    if k == nk_int() or k == nk_float() or k == nk_bool() or k == nk_dec() or k == nk_str() or k == nk_ident() {
-        return true
-    }
-    if k == nk_unary() { return ir_is_pure_expr(nodes, extra, ast_get(nodes, enid, 2)) }
-    if k == nk_field() or k == nk_cast() { return ir_is_pure_expr(nodes, extra, ast_get(nodes, enid, 1)) }
-    if k == nk_binary() {
-        op := ast_get(nodes, enid, 1)
-        if op == op_div() or op == op_mod() { return false }
-        return ir_is_pure_expr(nodes, extra, ast_get(nodes, enid, 2)) and ir_is_pure_expr(nodes, extra, ast_get(nodes, enid, 3))
-    }
-    return false
-}
-
 // Strict Zero-UB trap-free & side-effect-free predicate (safe under `--shield` and `NaN` guards!)
 fn ir_is_trap_free_pure(nodes: IntBuf, extra: IntBuf, enid: i64, is_shield: bool) -> bool {
     if enid <= 0 { return true }
@@ -1470,6 +1464,60 @@ fn ir_fold_gvn_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, is_s
                 ast_set(nodes, enid, 3, dup)
                 return
             }
+            // W3-9: Associative constant reassociation `(x op c1) op c2 -> x op (c1 op c2)` (100% Zero-UB!)
+            if lk == nk_binary() {
+                ll := ast_get(nodes, lhs, 2)
+                lr := ast_get(nodes, lhs, 3)
+                if ll > 0 and lr > 0 and ast_kind(nodes, lr) == nk_int() {
+                    lop := ast_get(nodes, lhs, 1)
+                    c1 := ast_get(nodes, lr, 1)
+                    if op == op_bit_xor() and lop == op_bit_xor() {
+                        nc := c1 ^ rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_bit_and() and lop == op_bit_and() {
+                        nc := c1 & rv
+                        if nc == 0 and ir_is_trap_free_pure(nodes, extra, ll, is_shield) {
+                            ast_set(nodes, enid, 0, nk_int()); ast_set(nodes, enid, 1, 0); ast_set(nodes, enid, 2, 0); ast_set(nodes, enid, 3, 0); return
+                        }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_bit_or() and lop == op_bit_or() {
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, c1 | rv)
+                    } else if (op == op_shl() and lop == op_shl()) or (op == op_shr() and lop == op_shr()) {
+                        if c1 >= 0 and rv >= 0 and c1 + rv < 64 {
+                            ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, c1 + rv)
+                        }
+                    } else if op == op_wrap_add() and lop == op_wrap_add() {
+                        nc := c1 +% rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_wrap_sub() and lop == op_wrap_sub() {
+                        nc := c1 +% rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_wrap_add() and lop == op_wrap_sub() {
+                        nc := rv -% c1
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_wrap_sub() and lop == op_wrap_add() {
+                        nc := c1 -% rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 1, op_wrap_add()); ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if op == op_wrap_mul() and lop == op_wrap_mul() {
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, c1 *% rv)
+                    } else if not is_shield and op == op_add() and lop == op_add() {
+                        nc := c1 +% rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if not is_shield and op == op_sub() and lop == op_sub() {
+                        nc := c1 +% rv
+                        if nc == 0 { ir_copy_node_in_place(nodes, enid, ll); return }
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, nc)
+                    } else if not is_shield and op == op_mul() and lop == op_mul() {
+                        ast_set(nodes, enid, 2, ll); ast_set(nodes, rhs, 1, c1 *% rv)
+                    }
+                }
+            }
         }
         if lk == nk_int() {
             lv := ast_get(nodes, lhs, 1)
@@ -1556,23 +1604,28 @@ fn ir_fold_gvn_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, is_s
                         add_comm := cur_op == op_add() and (lt == nk_int() or lt == nk_float() or rt == nk_int() or rt == nk_float())
                         mul_comm := cur_op == op_mul() and (lt == nk_int() or lt == nk_float() or rt == nk_int() or rt == nk_float())
                         is_comm := add_comm or cur_op == op_wrap_add() or mul_comm or cur_op == op_wrap_mul() or cur_op == op_bit_and() or cur_op == op_bit_or() or cur_op == op_bit_xor()
-                        mut gi := gcnt - 1
+                        gp := (gvn as i64) +% 16
+                        mut gi := gcnt -% 1
                         while gi >= 0 {
-                            go := gi * 9
-                            if ibuf_get(gvn, go) == cur_op {
-                                gt_l := ibuf_get(gvn, go + 1); ga_l := ibuf_get(gvn, go + 2); gb_l := ibuf_get(gvn, go + 3)
-                                gt_r := ibuf_get(gvn, go + 4); ga_r := ibuf_get(gvn, go + 5); gb_r := ibuf_get(gvn, go + 6)
+                            go := gi *% 9
+                            if unsafe { ptr_read_i64(gp, go) } == cur_op {
+                                gt_l := unsafe { ptr_read_i64(gp, go +% 1) }
+                                ga_l := unsafe { ptr_read_i64(gp, go +% 2) }
+                                gb_l := unsafe { ptr_read_i64(gp, go +% 3) }
+                                gt_r := unsafe { ptr_read_i64(gp, go +% 4) }
+                                ga_r := unsafe { ptr_read_i64(gp, go +% 5) }
+                                gb_r := unsafe { ptr_read_i64(gp, go +% 6) }
                                 direct_m := ir_operand_eq(pool, lt, la, lb, gt_l, ga_l, gb_l) and ir_operand_eq(pool, rt, ra, rb, gt_r, ga_r, gb_r)
                                 comm_m := is_comm and ir_operand_eq(pool, lt, la, lb, gt_r, ga_r, gb_r) and ir_operand_eq(pool, rt, ra, rb, gt_l, ga_l, gb_l)
                                 if direct_m or comm_m {
                                     ast_set(nodes, enid, 0, nk_ident())
-                                    ast_set(nodes, enid, 1, ibuf_get(gvn, go + 7))
-                                    ast_set(nodes, enid, 2, ibuf_get(gvn, go + 8))
+                                    ast_set(nodes, enid, 1, unsafe { ptr_read_i64(gp, go +% 7) })
+                                    ast_set(nodes, enid, 2, unsafe { ptr_read_i64(gp, go +% 8) })
                                     ast_set(nodes, enid, 3, 0)
                                     break
                                 }
                             }
-                            gi -= 1
+                            gi = gi -% 1
                         }
                     }
                 }
@@ -2513,7 +2566,11 @@ fn ir_pass_stack_buf_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
                 }
             } else if sk == nk_if() {
                 ir_pass_stack_buf_block(pool, nodes, extra, sym, fn_body, ast_get(nodes, st, 2), p_base, p_cnt, muts, m_cnt, budget_box)
-                eb := ast_get(nodes, st, 3)
+                mut eb := ast_get(nodes, st, 3)
+                while eb > 0 and ast_kind(nodes, eb) == nk_if() {
+                    ir_pass_stack_buf_block(pool, nodes, extra, sym, fn_body, ast_get(nodes, eb, 2), p_base, p_cnt, muts, m_cnt, budget_box)
+                    eb = ast_get(nodes, eb, 3)
+                }
                 if eb > 0 and ast_kind(nodes, eb) == nk_block() {
                     ir_pass_stack_buf_block(pool, nodes, extra, sym, fn_body, eb, p_base, p_cnt, muts, m_cnt, budget_box)
                 }
@@ -2548,14 +2605,21 @@ fn ir_opt_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, opt_l
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
     ir_nw := ibuf_len(nodes)
-    ir_tier := if ir_nw > 1500000 { 2 } else if ir_nw > 131072 { 1 } else { 0 }
+    ir_tier := if ir_nw > 1500000 { 2 } else if ir_nw > 131072 { 1 } else if ir_nw > 16384 { 0 } else { -1 }
     live := ibuf_new(f_cnt + 8)
     call_cnt := ibuf_new(f_cnt + 8)
     m_tgt := ibuf_new(f_cnt + 8)
-    arena := ibuf_new(if ir_tier == 2 { 262144 } else if ir_tier == 1 { 131072 } else { 32768 })
+    arena := ibuf_new(if ir_tier == 2 { 262144 } else if ir_tier == 1 { 131072 } else if ir_tier == 0 { 32768 } else { 4096 })
 
     // Pass 1: Whole-program call-graph reachability + call-site frequency
     ir_build_callgraph(pool, nodes, extra, sym, is_dll, test_mode, live, call_cnt, m_tgt)
+    mut live_fcnt_ir := 0
+    mut lfi := 0
+    while lfi < f_cnt {
+        if ibuf_get(live, lfi) != 0 { live_fcnt_ir += 1 }
+        lfi += 1
+    }
+    ibuf_set(sym, 39, live_fcnt_ir)
 
     // Pass 2: Bottom-up cost-model auto-inliner (`-Os`, `-O2`, `-O3`, single-caller & `mut`-param inline!)
     ir_pass_auto_inline(pool, nodes, extra, sym, opt_level, live, call_cnt, m_tgt, arena)
@@ -2568,10 +2632,10 @@ fn ir_opt_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, opt_l
     ibuf_push(budget_box, 0)
     ibuf_push(budget_box, 0)
     ibuf_push(budget_box, 0)
-    dm_cap := if ir_tier == 2 { 32768 } else if ir_tier == 1 { 16384 } else { 4096 }
+    dm_cap := if ir_tier == 2 { 32768 } else if ir_tier == 1 { 16384 } else if ir_tier == 0 { 4096 } else { 1024 }
     decls := ibuf_new(dm_cap)
     muts := ibuf_new(dm_cap)
-    cmap := ibuf_new(if ir_tier == 2 { 8192 } else if ir_tier == 1 { 4096 } else { 2048 })
+    cmap := ibuf_new(if ir_tier == 2 { 8192 } else if ir_tier == 1 { 4096 } else if ir_tier == 0 { 2048 } else { 512 })
     gvn := ibuf_new(1024)
     ld_decls := ibuf_new(dm_cap)
     ld_muts := ibuf_new(dm_cap)
