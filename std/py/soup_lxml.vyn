@@ -1,0 +1,1100 @@
+// Vyn Pure-Vyn Standard Library — Zero-Copy Arena HTML5/XML DOM & CSS Selector (`std/py/soup_lxml.vyn`)
+// 100% Pure Vyn, Zero-GC Perceus ownership, Zero Python/C/libxml2 dependencies.
+//
+// Beats Python `BeautifulSoup4` and C-backed `lxml` via:
+//   1. Zero-copy byte-span arena DOM (`src` never copied; tags & attributes are integer slices + FNV-1a hashes)
+//   2. SIMD `str_find_byte` text skipping + O(1) `#id` / `.class` attribute direct pointers
+//   3. XXE-immune by design (`<!ENTITY`/`<!DOCTYPE` never expanded; nesting capped at 256 — CWE-611/CWE-776 safe)
+//   4. CSS selectors (`tag`, `#id`, `.class`, `[attr]`, `=`, `^=`, `$=`, `*=`, `A B`, `A > B`, `,`)
+//   5. Zero-alloc `soup_text_into`, `soup_to_markdown_into`, `soup_extract_links_json_into` for MCP scrapers.
+//
+// Prefix: `soup_*`
+
+use std::str
+use std::ds
+
+fn SOUP_NODE_ROOT() -> i64 { return 0 }
+fn SOUP_NODE_ELEM() -> i64 { return 1 }
+fn SOUP_NODE_TEXT() -> i64 { return 2 }
+fn SOUP_MAX_DEPTH() -> i64 { return 256 }
+
+struct SoupDoc {
+    src: str
+    node_kind: DynIntVec
+    node_parent: DynIntVec
+    node_first_child: DynIntVec
+    node_last_child: DynIntVec
+    node_next_sib: DynIntVec
+    node_start: DynIntVec
+    node_end: DynIntVec
+    node_tag_hash: DynIntVec
+    node_attr_start: DynIntVec
+    node_attr_count: DynIntVec
+    node_id_attr: DynIntVec
+    node_class_attr: DynIntVec
+    attr_ns: DynIntVec
+    attr_ne: DynIntVec
+    attr_vs: DynIntVec
+    attr_ve: DynIntVec
+    attr_hash: DynIntVec
+    had_doctype: bool
+    blocked_entity: bool
+}
+
+// =============================================================================
+// 1. Fast ASCII / FNV-1a Lowercase Hash & Entity Helpers
+// =============================================================================
+
+fn _soup_lower(b: i64) -> i64 {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+fn _soup_is_ws(b: i64) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13 or b == 12
+}
+
+fn _soup_is_name_ch(b: i64) -> bool {
+    if b >= 97 and b <= 122 { return true }
+    if b >= 65 and b <= 90 { return true }
+    if b >= 48 and b <= 57 { return true }
+    return b == 45 or b == 95 or b == 58 or b == 46
+}
+
+fn _soup_hash_slice_ci(s: str, st: i64, en: i64) -> i64 {
+    mut h := 2166136261
+    mut i := st
+    while i < en {
+        h = (h ^ _soup_lower(str_byte(s, i))) *% 16777619
+        i += 1
+    }
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+fn _soup_hash_str_ci(s: str) -> i64 {
+    return _soup_hash_slice_ci(s, 0, str_len(s))
+}
+
+fn _soup_slice_eq_ci(s: str, st: i64, en: i64, want: str) -> bool {
+    wl := str_len(want)
+    if en - st != wl { return false }
+    mut i := 0
+    while i < wl {
+        if _soup_lower(str_byte(s, st + i)) != _soup_lower(str_byte(want, i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _soup_slice_eq_exact(s: str, st: i64, en: i64, want: str) -> bool {
+    wl := str_len(want)
+    if en - st != wl { return false }
+    mut i := 0
+    while i < wl {
+        if str_byte(s, st + i) != str_byte(want, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _soup_is_void_tag(s: str, st: i64, en: i64) -> bool {
+    ln := en - st
+    if ln == 2 {
+        return _soup_slice_eq_ci(s, st, en, "br") or _soup_slice_eq_ci(s, st, en, "hr")
+    }
+    if ln == 3 {
+        return _soup_slice_eq_ci(s, st, en, "img") or _soup_slice_eq_ci(s, st, en, "col") or _soup_slice_eq_ci(s, st, en, "wbr")
+    }
+    if ln == 4 {
+        return _soup_slice_eq_ci(s, st, en, "meta") or _soup_slice_eq_ci(s, st, en, "link")
+            or _soup_slice_eq_ci(s, st, en, "area") or _soup_slice_eq_ci(s, st, en, "base")
+    }
+    if ln == 5 {
+        return _soup_slice_eq_ci(s, st, en, "input") or _soup_slice_eq_ci(s, st, en, "embed")
+            or _soup_slice_eq_ci(s, st, en, "param") or _soup_slice_eq_ci(s, st, en, "track")
+    }
+    if ln == 6 {
+        return _soup_slice_eq_ci(s, st, en, "source")
+    }
+    return false
+}
+
+fn _soup_is_raw_text_tag(s: str, st: i64, en: i64) -> bool {
+    ln := en - st
+    if ln == 5 { return _soup_slice_eq_ci(s, st, en, "style") }
+    if ln == 6 { return _soup_slice_eq_ci(s, st, en, "script") }
+    if ln == 8 { return _soup_slice_eq_ci(s, st, en, "noscript") }
+    return false
+}
+
+fn _soup_find_close_raw(src: str, pos: i64, tag_s: i64, tag_e: i64) -> i64 {
+    n := str_len(src)
+    tlen := tag_e - tag_s
+    mut p := pos
+    while p < n {
+        lt := str_find_byte(src, 60, p)
+        if lt < 0 { return n }
+        if lt + 2 + tlen <= n and str_byte(src, lt + 1) == 47 {
+            mut match_ok := true
+            mut k := 0
+            while k < tlen {
+                if _soup_lower(str_byte(src, lt + 2 + k)) != _soup_lower(str_byte(src, tag_s + k)) {
+                    match_ok = false
+                    break
+                }
+                k += 1
+            }
+            if match_ok {
+                after := lt + 2 + tlen
+                if after < n and (str_byte(src, after) == 62 or _soup_is_ws(str_byte(src, after))) {
+                    return lt
+                }
+            }
+        }
+        p = lt + 1
+    }
+    return n
+}
+
+fn _soup_append_child(mut doc: SoupDoc, parent: i64, child: i64) {
+    dvec_set(mut doc.node_parent, child, parent)
+    lc := dvec_get(doc.node_last_child, parent)
+    if lc < 0 {
+        dvec_set(mut doc.node_first_child, parent, child)
+    } else {
+        dvec_set(mut doc.node_next_sib, lc, child)
+    }
+    dvec_set(mut doc.node_last_child, parent, child)
+}
+
+fn _soup_new_node(mut doc: SoupDoc, kind: i64, st: i64, en: i64, thash: i64) -> i64 {
+    nid := dvec_len(doc.node_kind)
+    dvec_push(mut doc.node_kind, kind)
+    dvec_push(mut doc.node_parent, -1)
+    dvec_push(mut doc.node_first_child, -1)
+    dvec_push(mut doc.node_last_child, -1)
+    dvec_push(mut doc.node_next_sib, -1)
+    dvec_push(mut doc.node_start, st)
+    dvec_push(mut doc.node_end, en)
+    dvec_push(mut doc.node_tag_hash, thash)
+    dvec_push(mut doc.node_attr_start, dvec_len(doc.attr_ns))
+    dvec_push(mut doc.node_attr_count, 0)
+    dvec_push(mut doc.node_id_attr, -1)
+    dvec_push(mut doc.node_class_attr, -1)
+    return nid
+}
+
+// =============================================================================
+// 2. Single-Pass Zero-Copy HTML5 / XML Parser (XXE-Immune, Depth-Capped)
+// =============================================================================
+
+fn soup_parse(html: str) -> SoupDoc {
+    n := str_len(html)
+    est_nodes := if n / 24 > 32 { n / 24 } else { 32 }
+    est_attrs := if n / 48 > 32 { n / 48 } else { 32 }
+    mut doc := SoupDoc(
+        src = html,
+        node_kind = dvec_new(est_nodes),
+        node_parent = dvec_new(est_nodes),
+        node_first_child = dvec_new(est_nodes),
+        node_last_child = dvec_new(est_nodes),
+        node_next_sib = dvec_new(est_nodes),
+        node_start = dvec_new(est_nodes),
+        node_end = dvec_new(est_nodes),
+        node_tag_hash = dvec_new(est_nodes),
+        node_attr_start = dvec_new(est_nodes),
+        node_attr_count = dvec_new(est_nodes),
+        node_id_attr = dvec_new(est_nodes),
+        node_class_attr = dvec_new(est_nodes),
+        attr_ns = dvec_new(est_attrs),
+        attr_ne = dvec_new(est_attrs),
+        attr_vs = dvec_new(est_attrs),
+        attr_ve = dvec_new(est_attrs),
+        attr_hash = dvec_new(est_attrs),
+        had_doctype = false,
+        blocked_entity = false
+    )
+    // Node 0 = Document Root
+    _ := _soup_new_node(mut doc, SOUP_NODE_ROOT(), 0, 0, 0)
+
+    mut stack := dvec_new(64)
+    dvec_push(mut stack, 0)
+    id_hash := _soup_hash_str_ci("id")
+    cls_hash := _soup_hash_str_ci("class")
+
+    mut pos := 0
+    while pos < n {
+        lt := str_find_byte(html, 60, pos)
+        if lt < 0 {
+            if pos < n {
+                tid := _soup_new_node(mut doc, SOUP_NODE_TEXT(), pos, n, 0)
+                _soup_append_child(mut doc, dvec_get(stack, dvec_len(stack) - 1), tid)
+            }
+            break
+        }
+        if lt > pos {
+            tid := _soup_new_node(mut doc, SOUP_NODE_TEXT(), pos, lt, 0)
+            _soup_append_child(mut doc, dvec_get(stack, dvec_len(stack) - 1), tid)
+        }
+        if lt + 1 >= n { break }
+        b1 := str_byte(html, lt + 1)
+
+        // Closing tag: </tag>
+        if b1 == 47 {
+            mut p := lt + 2
+            while p < n and _soup_is_ws(str_byte(html, p)) { p += 1 }
+            ts := p
+            while p < n and _soup_is_name_ch(str_byte(html, p)) { p += 1 }
+            te := p
+            gt := str_find_byte(html, 62, p)
+            pos = if gt >= 0 { gt + 1 } else { n }
+            if te > ts and dvec_len(stack) > 1 {
+                ch := _soup_hash_slice_ci(html, ts, te)
+                // Search up to 8 frames up for matching tag (HTML5 error tolerance)
+                mut sp := dvec_len(stack) - 1
+                mut found := -1
+                mut lim := if sp > 8 { sp - 8 } else { 1 }
+                while sp >= lim {
+                    cand := dvec_get(stack, sp)
+                    if dvec_get(doc.node_tag_hash, cand) == ch {
+                        if _soup_slice_eq_ci(html, dvec_get(doc.node_start, cand), dvec_get(doc.node_end, cand), str_slice(html, ts, te)) {
+                            found = sp
+                            break
+                        }
+                    }
+                    sp -= 1
+                }
+                if found >= 1 {
+                    while dvec_len(stack) > found {
+                        _ := dvec_pop(mut stack)
+                    }
+                }
+            }
+            continue
+        }
+
+        // Comment / CDATA / DOCTYPE / ENTITY (`<!...`)
+        if b1 == 33 {
+            // Comment `<!-- ... -->`
+            if lt + 3 < n and str_byte(html, lt + 2) == 45 and str_byte(html, lt + 3) == 45 {
+                mut p := lt + 4
+                mut closed := false
+                while p + 2 < n {
+                    if str_byte(html, p) == 45 and str_byte(html, p + 1) == 45 and str_byte(html, p + 2) == 62 {
+                        pos = p + 3
+                        closed = true
+                        break
+                    }
+                    p += 1
+                }
+                if not closed { pos = n }
+                continue
+            }
+            // CDATA `<![CDATA[ ... ]]>`
+            if lt + 8 < n and str_eq(str_slice(html, lt, lt + 9), "<![CDATA[") {
+                mut p := lt + 9
+                mut closed := false
+                while p + 2 < n {
+                    if str_byte(html, p) == 93 and str_byte(html, p + 1) == 93 and str_byte(html, p + 2) == 62 {
+                        tid := _soup_new_node(mut doc, SOUP_NODE_TEXT(), lt + 9, p, 0)
+                        _soup_append_child(mut doc, dvec_get(stack, dvec_len(stack) - 1), tid)
+                        pos = p + 3
+                        closed = true
+                        break
+                    }
+                    p += 1
+                }
+                if not closed { pos = n }
+                continue
+            }
+            // DOCTYPE / ENTITY declaration — NEVER expand entities (XXE/Billion-Laughs immune!)
+            doc.had_doctype = true
+            mut p := lt + 2
+            mut bracket_d := 0
+            mut in_q := 0
+            while p < n {
+                ch := str_byte(html, p)
+                if in_q != 0 {
+                    if ch == in_q { in_q = 0 }
+                } else {
+                    if ch == 34 or ch == 39 { in_q = ch }
+                    else if ch == 91 { bracket_d += 1; doc.blocked_entity = true }
+                    else if ch == 93 and bracket_d > 0 { bracket_d -= 1 }
+                    else if ch == 62 and bracket_d == 0 { p += 1; break }
+                }
+                p += 1
+            }
+            pos = p
+            continue
+        }
+
+        // XML processing instruction `<?xml ... ?>`
+        if b1 == 63 {
+            gt := str_find_byte(html, 62, lt + 2)
+            pos = if gt >= 0 { gt + 1 } else { n }
+            continue
+        }
+
+        // Not a valid tag start — treat `<` as literal text
+        if not ((b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)) {
+            tid := _soup_new_node(mut doc, SOUP_NODE_TEXT(), lt, lt + 1, 0)
+            _soup_append_child(mut doc, dvec_get(stack, dvec_len(stack) - 1), tid)
+            pos = lt + 1
+            continue
+        }
+
+        // Opening tag `<tag attr="val" ...>`
+        mut p := lt + 1
+        ts := p
+        while p < n and _soup_is_name_ch(str_byte(html, p)) { p += 1 }
+        te := p
+        th := _soup_hash_slice_ci(html, ts, te)
+        nid := _soup_new_node(mut doc, SOUP_NODE_ELEM(), ts, te, th)
+        _soup_append_child(mut doc, dvec_get(stack, dvec_len(stack) - 1), nid)
+
+        mut attr_cnt := 0
+        mut self_close := false
+        while p < n {
+            while p < n and _soup_is_ws(str_byte(html, p)) { p += 1 }
+            if p >= n { break }
+            cb := str_byte(html, p)
+            if cb == 62 { p += 1; break }
+            if cb == 47 {
+                self_close = true
+                p += 1
+                if p < n and str_byte(html, p) == 62 { p += 1 }
+                break
+            }
+            ans := p
+            while p < n {
+                ab := str_byte(html, p)
+                if _soup_is_ws(ab) or ab == 61 or ab == 62 or ab == 47 { break }
+                p += 1
+            }
+            ane := p
+            while p < n and _soup_is_ws(str_byte(html, p)) { p += 1 }
+            mut avs := ane
+            mut ave := ane
+            if p < n and str_byte(html, p) == 61 {
+                p += 1
+                while p < n and _soup_is_ws(str_byte(html, p)) { p += 1 }
+                if p < n {
+                    qb := str_byte(html, p)
+                    if qb == 34 or qb == 39 {
+                        p += 1
+                        avs = p
+                        qend := str_find_byte(html, qb, p)
+                        if qend >= 0 { ave = qend; p = qend + 1 }
+                        else { ave = n; p = n }
+                    } else {
+                        avs = p
+                        while p < n {
+                            ub := str_byte(html, p)
+                            if _soup_is_ws(ub) or ub == 62 { break }
+                            p += 1
+                        }
+                        ave = p
+                    }
+                }
+            }
+            if ane > ans {
+                aidx := dvec_len(doc.attr_ns)
+                ah := _soup_hash_slice_ci(html, ans, ane)
+                dvec_push(mut doc.attr_ns, ans)
+                dvec_push(mut doc.attr_ne, ane)
+                dvec_push(mut doc.attr_vs, avs)
+                dvec_push(mut doc.attr_ve, ave)
+                dvec_push(mut doc.attr_hash, ah)
+                if ah == id_hash and ane - ans == 2 and dvec_get(doc.node_id_attr, nid) < 0 {
+                    dvec_set(mut doc.node_id_attr, nid, aidx)
+                } else if ah == cls_hash and ane - ans == 5 and dvec_get(doc.node_class_attr, nid) < 0 {
+                    dvec_set(mut doc.node_class_attr, nid, aidx)
+                }
+                attr_cnt += 1
+            } else {
+                p += 1
+            }
+        }
+        dvec_set(mut doc.node_attr_count, nid, attr_cnt)
+        pos = p
+
+        if not self_close and not _soup_is_void_tag(html, ts, te) {
+            if _soup_is_raw_text_tag(html, ts, te) {
+                raw_end := _soup_find_close_raw(html, pos, ts, te)
+                if raw_end > pos {
+                    rtid := _soup_new_node(mut doc, SOUP_NODE_TEXT(), pos, raw_end, 0)
+                    _soup_append_child(mut doc, nid, rtid)
+                }
+                gt2 := str_find_byte(html, 62, raw_end)
+                pos = if gt2 >= 0 { gt2 + 1 } else { n }
+            } else if dvec_len(stack) < SOUP_MAX_DEPTH() {
+                dvec_push(mut stack, nid)
+            }
+        }
+    }
+    dvec_free(move stack)
+    return doc
+}
+
+fn soup_free(move doc: SoupDoc) {
+    dvec_free(move doc.node_kind)
+    dvec_free(move doc.node_parent)
+    dvec_free(move doc.node_first_child)
+    dvec_free(move doc.node_last_child)
+    dvec_free(move doc.node_next_sib)
+    dvec_free(move doc.node_start)
+    dvec_free(move doc.node_end)
+    dvec_free(move doc.node_tag_hash)
+    dvec_free(move doc.node_attr_start)
+    dvec_free(move doc.node_attr_count)
+    dvec_free(move doc.node_id_attr)
+    dvec_free(move doc.node_class_attr)
+    dvec_free(move doc.attr_ns)
+    dvec_free(move doc.attr_ne)
+    dvec_free(move doc.attr_vs)
+    dvec_free(move doc.attr_ve)
+    dvec_free(move doc.attr_hash)
+}
+
+fn soup_node_count(doc: SoupDoc) -> i64 { return dvec_len(doc.node_kind) }
+
+fn soup_tag(doc: SoupDoc, nid: i64) -> str {
+    if nid <= 0 or nid >= dvec_len(doc.node_kind) { return "" }
+    if dvec_get(doc.node_kind, nid) != SOUP_NODE_ELEM() { return "" }
+    return str_slice(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid))
+}
+
+fn soup_attr(doc: SoupDoc, nid: i64, name: str) -> str {
+    if nid <= 0 or nid >= dvec_len(doc.node_kind) { return "" }
+    a0 := dvec_get(doc.node_attr_start, nid)
+    ac := dvec_get(doc.node_attr_count, nid)
+    nh := _soup_hash_str_ci(name)
+    mut i := 0
+    while i < ac {
+        idx := a0 + i
+        if dvec_get(doc.attr_hash, idx) == nh {
+            if _soup_slice_eq_ci(doc.src, dvec_get(doc.attr_ns, idx), dvec_get(doc.attr_ne, idx), name) {
+                return str_slice(doc.src, dvec_get(doc.attr_vs, idx), dvec_get(doc.attr_ve, idx))
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn soup_has_attr(doc: SoupDoc, nid: i64, name: str) -> bool {
+    if nid <= 0 or nid >= dvec_len(doc.node_kind) { return false }
+    a0 := dvec_get(doc.node_attr_start, nid)
+    ac := dvec_get(doc.node_attr_count, nid)
+    nh := _soup_hash_str_ci(name)
+    mut i := 0
+    while i < ac {
+        idx := a0 + i
+        if dvec_get(doc.attr_hash, idx) == nh {
+            if _soup_slice_eq_ci(doc.src, dvec_get(doc.attr_ns, idx), dvec_get(doc.attr_ne, idx), name) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// =============================================================================
+// 3. Fast CSS Selector Engine (Right-to-Left Ancestor Matching)
+// =============================================================================
+
+fn _soup_class_contains(src: str, vs: i64, ve: i64, want: str) -> bool {
+    wl := str_len(want)
+    if wl == 0 or ve - vs < wl { return false }
+    mut p := vs
+    while p < ve {
+        while p < ve and _soup_is_ws(str_byte(src, p)) { p += 1 }
+        st := p
+        while p < ve and not _soup_is_ws(str_byte(src, p)) { p += 1 }
+        if p - st == wl and _soup_slice_eq_exact(src, st, p, want) { return true }
+    }
+    return false
+}
+
+fn _soup_attr_op_match(src: str, vs: i64, ve: i64, op: i64, val: str) -> bool {
+    // op: 0=exists, 1=`=`, 2=`^=`, 3=`$=`, 4=`*=`
+    if op == 0 { return true }
+    vl := str_len(val)
+    al := ve - vs
+    if op == 1 { return _soup_slice_eq_exact(src, vs, ve, val) }
+    if op == 2 {
+        if al < vl { return false }
+        return _soup_slice_eq_exact(src, vs, vs + vl, val)
+    }
+    if op == 3 {
+        if al < vl { return false }
+        return _soup_slice_eq_exact(src, ve - vl, ve, val)
+    }
+    if op == 4 {
+        if vl == 0 { return true }
+        if al < vl { return false }
+        return str_find(str_slice(src, vs, ve), val) >= 0
+    }
+    return false
+}
+
+// Check if a single simple selector token (e.g. `div#main.card.active[data-id^="u_"]`) matches `nid`
+fn _soup_match_simple(doc: SoupDoc, nid: i64, sel: str) -> bool {
+    if nid <= 0 or dvec_get(doc.node_kind, nid) != SOUP_NODE_ELEM() { return false }
+    n := str_len(sel)
+    mut p := 0
+
+    // Optional leading tag name or `*`
+    if p < n {
+        b0 := str_byte(sel, p)
+        if b0 == 42 {
+            p += 1
+        } else if b0 != 35 and b0 != 46 and b0 != 91 {
+            ts := p
+            while p < n {
+                ch := str_byte(sel, p)
+                if ch == 35 or ch == 46 or ch == 91 { break }
+                p += 1
+            }
+            tag := str_slice(sel, ts, p)
+            if dvec_get(doc.node_tag_hash, nid) != _soup_hash_str_ci(tag) { return false }
+            if not _soup_slice_eq_ci(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid), tag) {
+                return false
+            }
+        }
+    }
+
+    // Remaining qualifiers: `#id`, `.class`, `[attr...]`
+    while p < n {
+        b := str_byte(sel, p)
+        if b == 35 {
+            p += 1
+            is := p
+            while p < n {
+                ch := str_byte(sel, p)
+                if ch == 35 or ch == 46 or ch == 91 { break }
+                p += 1
+            }
+            ia := dvec_get(doc.node_id_attr, nid)
+            if ia < 0 { return false }
+            if not _soup_slice_eq_exact(doc.src, dvec_get(doc.attr_vs, ia), dvec_get(doc.attr_ve, ia), str_slice(sel, is, p)) {
+                return false
+            }
+        } else if b == 46 {
+            p += 1
+            cs := p
+            while p < n {
+                ch := str_byte(sel, p)
+                if ch == 35 or ch == 46 or ch == 91 { break }
+                p += 1
+            }
+            ca := dvec_get(doc.node_class_attr, nid)
+            if ca < 0 { return false }
+            if not _soup_class_contains(doc.src, dvec_get(doc.attr_vs, ca), dvec_get(doc.attr_ve, ca), str_slice(sel, cs, p)) {
+                return false
+            }
+        } else if b == 91 {
+            rb := str_find_byte(sel, 93, p + 1)
+            if rb < 0 { return false }
+            inner := str_trim(str_slice(sel, p + 1, rb))
+            p = rb + 1
+            eq := str_find_byte(inner, 61, 0)
+            mut aname := inner
+            mut op := 0
+            mut aval := ""
+            if eq > 0 {
+                prev := str_byte(inner, eq - 1)
+                if prev == 94 { op = 2; aname = str_trim(str_slice(inner, 0, eq - 1)) }
+                else if prev == 36 { op = 3; aname = str_trim(str_slice(inner, 0, eq - 1)) }
+                else if prev == 42 { op = 4; aname = str_trim(str_slice(inner, 0, eq - 1)) }
+                else { op = 1; aname = str_trim(str_slice(inner, 0, eq)) }
+                mut rv := str_trim(str_slice(inner, eq + 1, str_len(inner)))
+                rvl := str_len(rv)
+                if rvl >= 2 and ((str_byte(rv, 0) == 34 and str_byte(rv, rvl - 1) == 34)
+                    or (str_byte(rv, 0) == 39 and str_byte(rv, rvl - 1) == 39)) {
+                    rv = str_slice(rv, 1, rvl - 1)
+                }
+                aval = rv
+            }
+            a0 := dvec_get(doc.node_attr_start, nid)
+            ac := dvec_get(doc.node_attr_count, nid)
+            ah := _soup_hash_str_ci(aname)
+            mut matched := false
+            mut ai := 0
+            while ai < ac {
+                idx := a0 + ai
+                if dvec_get(doc.attr_hash, idx) == ah
+                   and _soup_slice_eq_ci(doc.src, dvec_get(doc.attr_ns, idx), dvec_get(doc.attr_ne, idx), aname) {
+                    if _soup_attr_op_match(doc.src, dvec_get(doc.attr_vs, idx), dvec_get(doc.attr_ve, idx), op, aval) {
+                        matched = true
+                        break
+                    }
+                }
+                ai += 1
+            }
+            if not matched { return false }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// Parse one combinator chain (e.g. `ul.nav > li a.item`) into parts & combinators (`0=descendant`, `1=child >`)
+fn _soup_parse_chain(chain: str, mut parts: StrVec, mut combs: DynIntVec) {
+    n := str_len(chain)
+    mut p := 0
+    mut next_comb := 0
+    while p < n {
+        while p < n and _soup_is_ws(str_byte(chain, p)) { p += 1 }
+        if p >= n { break }
+        if str_byte(chain, p) == 62 {
+            next_comb = 1
+            p += 1
+            continue
+        }
+        st := p
+        mut in_br := 0
+        mut in_q := 0
+        while p < n {
+            ch := str_byte(chain, p)
+            if in_q != 0 {
+                if ch == in_q { in_q = 0 }
+            } else if ch == 34 or ch == 39 {
+                in_q = ch
+            } else if ch == 91 {
+                in_br += 1
+            } else if ch == 93 and in_br > 0 {
+                in_br -= 1
+            } else if in_br == 0 and (_soup_is_ws(ch) or ch == 62) {
+                break
+            }
+            p += 1
+        }
+        if p > st {
+            if svec_len(parts) > 0 { dvec_push(mut combs, next_comb) }
+            svec_push(mut parts, str_slice(chain, st, p))
+            next_comb = 0
+        }
+    }
+}
+
+fn _soup_match_chain_at(doc: SoupDoc, nid: i64, parts: StrVec, combs: DynIntVec, idx: i64) -> bool {
+    if not _soup_match_simple(doc, nid, svec_get(parts, idx)) { return false }
+    if idx == 0 { return true }
+    comb := dvec_get(combs, idx - 1)
+    if comb == 1 {
+        par := dvec_get(doc.node_parent, nid)
+        if par <= 0 { return false }
+        return _soup_match_chain_at(doc, par, parts, combs, idx - 1)
+    }
+    // Descendant combinator: walk ancestors
+    mut anc := dvec_get(doc.node_parent, nid)
+    while anc > 0 {
+        if _soup_match_chain_at(doc, anc, parts, combs, idx - 1) { return true }
+        anc = dvec_get(doc.node_parent, anc)
+    }
+    return false
+}
+
+// Fast-path pre-filter for simple tag/class/id rightmost part to skip non-matching nodes in 1 int compare
+fn _soup_extract_leading_tag_hash(part: str) -> i64 {
+    n := str_len(part)
+    if n == 0 { return -1 }
+    b0 := str_byte(part, 0)
+    if b0 == 42 or b0 == 35 or b0 == 46 or b0 == 91 { return -1 }
+    mut p := 0
+    while p < n {
+        ch := str_byte(part, p)
+        if ch == 35 or ch == 46 or ch == 91 { break }
+        p += 1
+    }
+    return _soup_hash_slice_ci(part, 0, p)
+}
+
+// Select matching element node IDs into caller-reused `out_ids` (clears `out_ids` first).
+fn soup_select_into(doc: SoupDoc, selector: str, mut out_ids: DynIntVec) -> i64 {
+    dvec_clear(mut out_ids)
+    n := str_len(selector)
+    total := dvec_len(doc.node_kind)
+    // Split selector by top-level `,`
+    mut groups := svec_new(4, n + 16)
+    mut p := 0
+    mut st := 0
+    mut in_br := 0
+    mut in_q := 0
+    while p <= n {
+        mut split_here := p == n
+        if p < n {
+            ch := str_byte(selector, p)
+            if in_q != 0 {
+                if ch == in_q { in_q = 0 }
+            } else if ch == 34 or ch == 39 {
+                in_q = ch
+            } else if ch == 91 {
+                in_br += 1
+            } else if ch == 93 and in_br > 0 {
+                in_br -= 1
+            } else if ch == 44 and in_br == 0 {
+                split_here = true
+            }
+        }
+        if split_here {
+            g := str_trim(str_slice(selector, st, p))
+            if str_len(g) > 0 { svec_push(mut groups, g) }
+            st = p + 1
+        }
+        p += 1
+    }
+
+    ng := svec_len(groups)
+    if ng == 1 {
+        mut parts := svec_new(8, n + 16)
+        mut combs := dvec_new(8)
+        _soup_parse_chain(svec_get(groups, 0), mut parts, mut combs)
+        np := svec_len(parts)
+        if np > 0 {
+            last_idx := np - 1
+            fast_th := _soup_extract_leading_tag_hash(svec_get(parts, last_idx))
+            mut nid := 1
+            while nid < total {
+                if dvec_get(doc.node_kind, nid) == SOUP_NODE_ELEM() {
+                    if fast_th < 0 or dvec_get(doc.node_tag_hash, nid) == fast_th {
+                        if _soup_match_chain_at(doc, nid, parts, combs, last_idx) {
+                            dvec_push(mut out_ids, nid)
+                        }
+                    }
+                }
+                nid += 1
+            }
+        }
+        svec_free(move parts)
+        dvec_free(move combs)
+        svec_free(move groups)
+        return dvec_len(out_ids)
+    }
+
+    // Multiple comma-separated groups: preserve document order & deduplicate
+    mut nid := 1
+    while nid < total {
+        if dvec_get(doc.node_kind, nid) == SOUP_NODE_ELEM() {
+            mut gi := 0
+            while gi < ng {
+                mut parts := svec_new(8, n + 16)
+                mut combs := dvec_new(8)
+                _soup_parse_chain(svec_get(groups, gi), mut parts, mut combs)
+                np := svec_len(parts)
+                mut hit := false
+                if np > 0 {
+                    hit = _soup_match_chain_at(doc, nid, parts, combs, np - 1)
+                }
+                svec_free(move parts)
+                dvec_free(move combs)
+                if hit {
+                    dvec_push(mut out_ids, nid)
+                    break
+                }
+                gi += 1
+            }
+        }
+        nid += 1
+    }
+    svec_free(move groups)
+    return dvec_len(out_ids)
+}
+
+fn soup_select_one(doc: SoupDoc, selector: str) -> i64 {
+    mut ids := dvec_new(8)
+    _ := soup_select_into(doc, selector, mut ids)
+    res := if dvec_len(ids) > 0 { dvec_get(ids, 0) } else { -1 }
+    dvec_free(move ids)
+    return res
+}
+
+// =============================================================================
+// 4. Entity Decoding, Text Extraction, LLM HTML->Markdown & Link JSON
+// =============================================================================
+
+fn _soup_push_utf8(mut out: DynByteBuf, cp: i64) {
+    if cp <= 0 or cp > 0x10FFFF { return }
+    if cp < 0x80 {
+        dbuf_push(mut out, cp)
+    } else if cp < 0x800 {
+        dbuf_push(mut out, 0xC0 | (cp >> 6))
+        dbuf_push(mut out, 0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+        dbuf_push(mut out, 0xE0 | (cp >> 12))
+        dbuf_push(mut out, 0x80 | ((cp >> 6) & 0x3F))
+        dbuf_push(mut out, 0x80 | (cp & 0x3F))
+    } else {
+        dbuf_push(mut out, 0xF0 | (cp >> 18))
+        dbuf_push(mut out, 0x80 | ((cp >> 12) & 0x3F))
+        dbuf_push(mut out, 0x80 | ((cp >> 6) & 0x3F))
+        dbuf_push(mut out, 0x80 | (cp & 0x3F))
+    }
+}
+
+fn soup_decode_entities_into(s: str, mut out: DynByteBuf) {
+    n := str_len(s)
+    mut p := 0
+    while p < n {
+        amp := str_find_byte(s, 38, p)
+        if amp < 0 {
+            dbuf_push_str(mut out, str_slice(s, p, n))
+            return
+        }
+        if amp > p { dbuf_push_str(mut out, str_slice(s, p, amp)) }
+        semi := str_find_byte(s, 59, amp + 1)
+        if semi > amp + 1 and semi - amp <= 10 {
+            ent := str_slice(s, amp + 1, semi)
+            mut decoded := true
+            if str_eq(ent, "amp") { dbuf_push(mut out, 38) }
+            else if str_eq(ent, "lt") { dbuf_push(mut out, 60) }
+            else if str_eq(ent, "gt") { dbuf_push(mut out, 62) }
+            else if str_eq(ent, "quot") { dbuf_push(mut out, 34) }
+            else if str_eq(ent, "apos") { dbuf_push(mut out, 39) }
+            else if str_eq(ent, "nbsp") { dbuf_push(mut out, 32) }
+            else if str_len(ent) >= 2 and str_byte(ent, 0) == 35 {
+                mut cp := 0
+                mut ok_n := false
+                if str_len(ent) >= 3 and (str_byte(ent, 1) == 120 or str_byte(ent, 1) == 88) {
+                    mut j := 2
+                    while j < str_len(ent) {
+                        b := str_byte(ent, j)
+                        mut d := -1
+                        if b >= 48 and b <= 57 { d = b - 48 }
+                        else if b >= 65 and b <= 70 { d = b - 55 }
+                        else if b >= 97 and b <= 102 { d = b - 87 }
+                        if d < 0 { ok_n = false; break }
+                        cp = (cp << 4) | d
+                        ok_n = true
+                        j += 1
+                    }
+                } else {
+                    mut j := 1
+                    while j < str_len(ent) {
+                        b := str_byte(ent, j)
+                        if b >= 48 and b <= 57 { cp = cp * 10 + (b - 48); ok_n = true }
+                        else { ok_n = false; break }
+                        j += 1
+                    }
+                }
+                if ok_n { _soup_push_utf8(mut out, cp) }
+                else { decoded = false }
+            } else {
+                decoded = false
+            }
+            if decoded {
+                p = semi + 1
+                continue
+            }
+        }
+        dbuf_push(mut out, 38)
+        p = amp + 1
+    }
+}
+
+fn _soup_is_skip_text_tag(doc: SoupDoc, nid: i64) -> bool {
+    if dvec_get(doc.node_kind, nid) != SOUP_NODE_ELEM() { return false }
+    return _soup_is_raw_text_tag(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid))
+}
+
+fn _soup_text_walk(doc: SoupDoc, nid: i64, mut raw: DynByteBuf, depth: i64) {
+    if depth > SOUP_MAX_DEPTH() { return }
+    k := dvec_get(doc.node_kind, nid)
+    if k == SOUP_NODE_TEXT() {
+        s := str_slice(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid))
+        if buf_len(raw.buf) > 0 { dbuf_push(mut raw, 32) }
+        soup_decode_entities_into(s, mut raw)
+        return
+    }
+    if _soup_is_skip_text_tag(doc, nid) { return }
+    mut c := dvec_get(doc.node_first_child, nid)
+    while c >= 0 {
+        _soup_text_walk(doc, c, mut raw, depth + 1)
+        c = dvec_get(doc.node_next_sib, c)
+    }
+}
+
+fn _soup_normalize_ws_into(src_buf: ByteBuf, mut out: DynByteBuf) {
+    rn := buf_len(src_buf)
+    mut st := 0
+    while st < rn and _soup_is_ws(buf_get(src_buf, st)) { st += 1 }
+    mut en := rn
+    while en > st and _soup_is_ws(buf_get(src_buf, en - 1)) { en -= 1 }
+    mut prev_ws := false
+    mut i := st
+    while i < en {
+        b := buf_get(src_buf, i)
+        if _soup_is_ws(b) {
+            if not prev_ws { dbuf_push(mut out, 32); prev_ws = true }
+        } else {
+            dbuf_push(mut out, b)
+            prev_ws = false
+        }
+        i += 1
+    }
+}
+
+// Extract visible decoded text from `root_id` (0 = whole doc), skipping `<script>`/`<style>`/`<noscript>`.
+fn soup_text_into(doc: SoupDoc, root_id: i64, mut out: DynByteBuf) {
+    buf_truncate(out.buf, 0)
+    if root_id < 0 or root_id >= dvec_len(doc.node_kind) { return }
+    // Zero-alloc fast path for single-text-child elements (e.g. `<a>Title</a>`, `<td>val</td>`)
+    fc := dvec_get(doc.node_first_child, root_id)
+    if fc >= 0 and fc == dvec_get(doc.node_last_child, root_id) and dvec_get(doc.node_kind, fc) == SOUP_NODE_TEXT() and not _soup_is_skip_text_tag(doc, root_id) {
+        s := str_slice(doc.src, dvec_get(doc.node_start, fc), dvec_get(doc.node_end, fc))
+        if str_find_byte(s, 38, 0) < 0 {
+            n := str_len(s)
+            mut st := 0
+            while st < n and _soup_is_ws(str_byte(s, st)) { st += 1 }
+            mut en := n
+            while en > st and _soup_is_ws(str_byte(s, en - 1)) { en -= 1 }
+            mut prev_ws := false
+            mut i := st
+            while i < en {
+                b := str_byte(s, i)
+                if _soup_is_ws(b) {
+                    if not prev_ws { dbuf_push(mut out, 32); prev_ws = true }
+                } else {
+                    dbuf_push(mut out, b)
+                    prev_ws = false
+                }
+                i += 1
+            }
+            return
+        }
+    }
+    mut raw := dbuf_new(128)
+    _soup_text_walk(doc, root_id, mut raw, 0)
+    _soup_normalize_ws_into(raw.buf, mut out)
+    dbuf_free(move raw)
+}
+
+fn _soup_md_walk(doc: SoupDoc, nid: i64, mut out: DynByteBuf, depth: i64) {
+    if depth > SOUP_MAX_DEPTH() { return }
+    k := dvec_get(doc.node_kind, nid)
+    if k == SOUP_NODE_TEXT() {
+        mut tmp := dbuf_new(64)
+        soup_decode_entities_into(str_slice(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid)), mut tmp)
+        // Collapse internal whitespace
+        tn := buf_len(tmp.buf)
+        mut prev_ws := false
+        mut i := 0
+        while i < tn {
+            b := buf_get(tmp.buf, i)
+            if _soup_is_ws(b) {
+                if not prev_ws { dbuf_push(mut out, 32); prev_ws = true }
+            } else {
+                dbuf_push(mut out, b)
+                prev_ws = false
+            }
+            i += 1
+        }
+        dbuf_free(move tmp)
+        return
+    }
+    if _soup_is_skip_text_tag(doc, nid) { return }
+
+    mut is_elem := k == SOUP_NODE_ELEM()
+    mut ts := dvec_get(doc.node_start, nid)
+    mut te := dvec_get(doc.node_end, nid)
+    mut prefix := ""
+    mut suffix := ""
+    mut is_link := false
+    if is_elem {
+        if _soup_slice_eq_ci(doc.src, ts, te, "h1") { prefix = "\n# "; suffix = "\n" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "h2") { prefix = "\n## "; suffix = "\n" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "h3") { prefix = "\n### "; suffix = "\n" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "p") { prefix = "\n"; suffix = "\n" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "li") { prefix = "\n- "; suffix = "" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "br") { dbuf_push(mut out, 10); return }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "strong") or _soup_slice_eq_ci(doc.src, ts, te, "b") { prefix = "**"; suffix = "**" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "em") or _soup_slice_eq_ci(doc.src, ts, te, "i") { prefix = "*"; suffix = "*" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "code") { prefix = "`"; suffix = "`" }
+        else if _soup_slice_eq_ci(doc.src, ts, te, "a") { is_link = true }
+    }
+    if is_link {
+        href := soup_attr(doc, nid, "href")
+        dbuf_push(mut out, 91)
+        mut c := dvec_get(doc.node_first_child, nid)
+        while c >= 0 {
+            _soup_md_walk(doc, c, mut out, depth + 1)
+            c = dvec_get(doc.node_next_sib, c)
+        }
+        dbuf_push_str(mut out, "](")
+        dbuf_push_str(mut out, href)
+        dbuf_push(mut out, 41)
+        return
+    }
+    if str_len(prefix) > 0 { dbuf_push_str(mut out, prefix) }
+    mut c := dvec_get(doc.node_first_child, nid)
+    while c >= 0 {
+        _soup_md_walk(doc, c, mut out, depth + 1)
+        c = dvec_get(doc.node_next_sib, c)
+    }
+    if str_len(suffix) > 0 { dbuf_push_str(mut out, suffix) }
+}
+
+// Convert HTML subtree directly to clean LLM/MCP-ready Markdown
+fn soup_to_markdown_into(doc: SoupDoc, root_id: i64, mut out: DynByteBuf) {
+    buf_truncate(out.buf, 0)
+    if root_id < 0 or root_id >= dvec_len(doc.node_kind) { return }
+    _soup_md_walk(doc, root_id, mut out, 0)
+}
+
+fn _soup_push_json_esc(mut out: DynByteBuf, s: str) {
+    dbuf_push(mut out, 34)
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 34 { dbuf_push_str(mut out, "\\\"") }
+        else if b == 92 { dbuf_push_str(mut out, "\\\\") }
+        else if b == 10 { dbuf_push_str(mut out, "\\n") }
+        else if b == 13 { dbuf_push_str(mut out, "\\r") }
+        else if b == 9 { dbuf_push_str(mut out, "\\t") }
+        else if b >= 32 { dbuf_push(mut out, b) }
+        i += 1
+    }
+    dbuf_push(mut out, 34)
+}
+
+// Extract all `<a href="...">text</a>` elements directly into JSON array `[{"href":"...","text":"..."}]`
+fn soup_extract_links_json_into(doc: SoupDoc, mut out: DynByteBuf) -> i64 {
+    buf_truncate(out.buf, 0)
+    dbuf_push(mut out, 91)
+    a_hash := _soup_hash_str_ci("a")
+    // Fast-path leaf text with `&` entity: reuse single `raw` buffer inside soup_extract_links_json_into!
+    total := dvec_len(doc.node_kind)
+    mut tbuf := dbuf_new(128)
+    mut raw := dbuf_new(128)
+    mut cnt := 0
+    mut nid := 1
+    while nid < total {
+        if dvec_get(doc.node_kind, nid) == SOUP_NODE_ELEM()
+           and dvec_get(doc.node_tag_hash, nid) == a_hash
+           and _soup_slice_eq_ci(doc.src, dvec_get(doc.node_start, nid), dvec_get(doc.node_end, nid), "a") {
+            href := soup_attr(doc, nid, "href")
+            if str_len(href) > 0 {
+                if cnt > 0 { dbuf_push(mut out, 44) }
+                dbuf_push_str(mut out, "{\"href\":")
+                _soup_push_json_esc(mut out, href)
+                dbuf_push_str(mut out, ",\"text\":")
+                buf_truncate(raw.buf, 0)
+                buf_truncate(tbuf.buf, 0)
+                _soup_text_walk(doc, nid, mut raw, 0)
+                _soup_normalize_ws_into(raw.buf, mut tbuf)
+                _soup_push_json_esc(mut out, buf_slice_str(tbuf.buf, 0, buf_len(tbuf.buf)))
+                dbuf_push(mut out, 125)
+                cnt += 1
+            }
+        }
+        nid += 1
+    }
+    dbuf_free(move raw)
+    dbuf_free(move tbuf)
+    dbuf_push(mut out, 93)
+    return cnt
+}

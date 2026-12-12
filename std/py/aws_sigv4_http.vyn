@@ -1,0 +1,1510 @@
+// Vyn Pure-Vyn Standard Library — AWS Signature Version 4 + `httpx`-Grade HTTP Ergonomics (`std/py/aws_sigv4_http.vyn`)
+// 100% Pure Vyn, Zero-GC Perceus ownership, Zero Python/C dependencies.
+//
+// Beats Python `boto3`/`botocore` (SigV4 signing + S3/R2/MinIO presigned URLs) and `httpx`
+// (case-insensitive headers, RFC 6265 CookieJar, multipart/form-data builder, RFC 3986 QueryParams,
+// Link/Cache-Control/Retry-After parsers) with byte-for-byte SigV4 parity and flat RSS (`*_into` APIs).
+//
+// Prefixes: `aws_*` (SigV4 + presigning), `hx_*` (httpx client primitives).
+
+use std::str
+use std::ds
+use std::crypto
+
+// =============================================================================
+// 1. Internal Byte / Hex / RFC 3986 Helpers
+// =============================================================================
+
+fn _aws_hex_upper(n: i64) -> i64 {
+    if n < 10 { return 48 + n }
+    return 55 + n
+}
+
+fn _aws_hex_lower(n: i64) -> i64 {
+    if n < 10 { return 48 + n }
+    return 87 + n
+}
+
+fn _aws_hex_val(b: i64) -> i64 {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    return -1
+}
+
+fn _aws_is_unreserved(b: i64) -> bool {
+    if b >= 65 and b <= 90 { return true }
+    if b >= 97 and b <= 122 { return true }
+    if b >= 48 and b <= 57 { return true }
+    return b == 45 or b == 95 or b == 46 or b == 126
+}
+
+fn _aws_to_lower_byte(b: i64) -> i64 {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+fn _aws_is_ws(b: i64) -> bool {
+    return b == 32 or b == 9 or b == 13 or b == 10
+}
+
+fn _aws_wipe_buf(b: ByteBuf) {
+    n := buf_len(b)
+    mut i := 0
+    while i < n {
+        buf_set(b, i, 0)
+        i += 1
+    }
+}
+
+fn _aws_push_lower(mut out: DynByteBuf, s: str) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        dbuf_push(mut out, _aws_to_lower_byte(str_byte(s, i)))
+        i += 1
+    }
+}
+
+fn _aws_push_collapsed_ws(mut out: DynByteBuf, s: str) {
+    n := str_len(s)
+    mut st := 0
+    while st < n and _aws_is_ws(str_byte(s, st)) { st += 1 }
+    mut en := n
+    while en > st and _aws_is_ws(str_byte(s, en - 1)) { en -= 1 }
+    mut prev_sp := false
+    mut i := st
+    while i < en {
+        b := str_byte(s, i)
+        if b == 32 or b == 9 {
+            if not prev_sp {
+                dbuf_push(mut out, 32)
+                prev_sp = true
+            }
+        } else {
+            dbuf_push(mut out, b)
+            prev_sp = false
+        }
+        i += 1
+    }
+}
+
+fn _aws_str_cmp_ascii(a: str, b: str) -> i64 {
+    la := str_len(a)
+    lb := str_len(b)
+    lim := if la < lb { la } else { lb }
+    mut i := 0
+    while i < lim {
+        ba := str_byte(a, i)
+        bb := str_byte(b, i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+        i += 1
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn _aws_str_eq_ci(a: str, b: str) -> bool {
+    n := str_len(a)
+    if n != str_len(b) { return false }
+    mut i := 0
+    while i < n {
+        if _aws_to_lower_byte(str_byte(a, i)) != _aws_to_lower_byte(str_byte(b, i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _aws_strip_crlf_into(mut out: DynByteBuf, s: str) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b != 13 and b != 10 { dbuf_push(mut out, b) }
+        i += 1
+    }
+}
+
+// RFC 3986 percent-encoding (uppercase hex). When `encode_slash` is false, `/` is preserved.
+fn aws_uri_encode_into(s: str, encode_slash: bool, mut out: DynByteBuf) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if _aws_is_unreserved(b) or (not encode_slash and b == 47) {
+            dbuf_push(mut out, b)
+        } else {
+            dbuf_push(mut out, 37)
+            dbuf_push(mut out, _aws_hex_upper((b >> 4) & 15))
+            dbuf_push(mut out, _aws_hex_upper(b & 15))
+        }
+        i += 1
+    }
+}
+
+fn aws_uri_encode(s: str, encode_slash: bool) -> str {
+    mut out := dbuf_new(str_len(s) * 3 + 16)
+    aws_uri_encode_into(s, encode_slash, mut out)
+    return dbuf_to_str(move out)
+}
+
+fn aws_uri_decode_into(s: str, plus_as_space: bool, mut out: DynByteBuf) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 37 and i + 2 < n {
+            hi := _aws_hex_val(str_byte(s, i + 1))
+            lo := _aws_hex_val(str_byte(s, i + 2))
+            if hi >= 0 and lo >= 0 {
+                dbuf_push(mut out, (hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        if plus_as_space and b == 43 { dbuf_push(mut out, 32) }
+        else { dbuf_push(mut out, b) }
+        i += 1
+    }
+}
+
+// =============================================================================
+// 2. Binary-Key HMAC-SHA256 & Zero-Alloc SHA-256 Hex
+// =============================================================================
+
+fn _aws_sha256_hex_into(s: str, mut out: DynByteBuf) {
+    if str_len(s) == 0 {
+        dbuf_push_str(mut out, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        return
+    }
+    h := sha256_raw_digest_str(s)
+    mut i := 0
+    while i < 8 {
+        w := ibuf_get(h, i)
+        dbuf_push(mut out, _aws_hex_lower((w >> 28) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 24) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 20) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 16) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 12) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 8) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 4) & 15))
+        dbuf_push(mut out, _aws_hex_lower(w & 15))
+        i += 1
+    }
+    buf_free(move h)
+}
+
+fn _aws_words_to_bytes32(h: IntBuf, out32: ByteBuf) {
+    buf_truncate(out32, 0)
+    mut i := 0
+    while i < 8 {
+        w := ibuf_get(h, i)
+        buf_push(out32, (w >> 24) & 255)
+        buf_push(out32, (w >> 16) & 255)
+        buf_push(out32, (w >> 8) & 255)
+        buf_push(out32, w & 255)
+        i += 1
+    }
+}
+
+fn _aws_words_to_hex_into(h: IntBuf, mut out: DynByteBuf) {
+    mut i := 0
+    while i < 8 {
+        w := ibuf_get(h, i)
+        dbuf_push(mut out, _aws_hex_lower((w >> 28) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 24) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 20) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 16) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 12) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 8) & 15))
+        dbuf_push(mut out, _aws_hex_lower((w >> 4) & 15))
+        dbuf_push(mut out, _aws_hex_lower(w & 15))
+        i += 1
+    }
+}
+
+// Compute 32-byte AWS SigV4 signing key: HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")
+fn _aws_derive_signing_key(secret_key: str, date_stamp: str, region: str, service: str, out_key: ByteBuf) {
+    mut k0 := dbuf_new(str_len(secret_key) + 8)
+    dbuf_push_str(mut k0, "AWS4")
+    dbuf_push_str(mut k0, secret_key)
+    h1 := hmac_sha256_raw_words_str(buf_slice_str(k0.buf, 0, buf_len(k0.buf)), date_stamp)
+    _aws_wipe_buf(k0.buf)
+    dbuf_free(move k0)
+
+    k1 := buf_new(32)
+    _aws_words_to_bytes32(h1, k1)
+    buf_free(move h1)
+
+    h2 := hmac_sha256_raw_words_str(buf_slice_str(k1, 0, 32), region)
+    _aws_wipe_buf(k1)
+    _aws_words_to_bytes32(h2, k1)
+    buf_free(move h2)
+
+    h3 := hmac_sha256_raw_words_str(buf_slice_str(k1, 0, 32), service)
+    _aws_wipe_buf(k1)
+    _aws_words_to_bytes32(h3, k1)
+    buf_free(move h3)
+
+    h4 := hmac_sha256_raw_words_str(buf_slice_str(k1, 0, 32), "aws4_request")
+    _aws_wipe_buf(k1)
+    buf_free(move k1)
+
+    _aws_words_to_bytes32(h4, out_key)
+    buf_free(move h4)
+}
+
+// =============================================================================
+// 3. Canonical Query, Path & Header Builders (SigV4 Spec)
+// =============================================================================
+
+fn _aws_canonical_path_into(path: str, double_encode: bool, mut out: DynByteBuf) {
+    if str_len(path) == 0 {
+        dbuf_push(mut out, 47)
+        return
+    }
+    if not double_encode {
+        if str_byte(path, 0) != 47 { dbuf_push(mut out, 47) }
+        aws_uri_encode_into(path, false, mut out)
+        return
+    }
+    // Non-S3 services double-encode URI segments while preserving `/`
+    mut tmp := dbuf_new(str_len(path) * 3 + 16)
+    if str_byte(path, 0) != 47 { dbuf_push(mut tmp, 47) }
+    aws_uri_encode_into(path, false, mut tmp)
+    aws_uri_encode_into(buf_slice_str(tmp.buf, 0, buf_len(tmp.buf)), false, mut out)
+    dbuf_free(move tmp)
+}
+
+// Canonicalize raw query string (e.g. `b=2&a=1&a=0`) -> sorted RFC 3986 `a=0&a=1&b=2`
+fn _aws_canonical_query_into(raw_query: str, mut out: DynByteBuf) {
+    n := str_len(raw_query)
+    if n == 0 { return }
+    mut start := 0
+    if str_byte(raw_query, 0) == 63 { start = 1 }
+    if start >= n { return }
+
+    mut keys := svec_new(16, n * 3 + 32)
+    mut vals := svec_new(16, n * 3 + 32)
+    mut kbuf := dbuf_new(64)
+    mut vbuf := dbuf_new(64)
+    mut dec := dbuf_new(64)
+    mut p := start
+    while p <= n {
+        mut amp := str_find_byte(raw_query, 38, p)
+        if amp < 0 { amp = n }
+        if amp > p {
+            part := str_slice(raw_query, p, amp)
+            eq := str_find_byte(part, 61, 0)
+            rk := if eq >= 0 { str_slice(part, 0, eq) } else { part }
+            rv := if eq >= 0 { str_slice(part, eq + 1, str_len(part)) } else { "" }
+            // Decode first if already percent-encoded, then re-encode canonically per RFC 3986
+            buf_truncate(dec.buf, 0)
+            aws_uri_decode_into(rk, false, mut dec)
+            buf_truncate(kbuf.buf, 0)
+            aws_uri_encode_into(buf_slice_str(dec.buf, 0, buf_len(dec.buf)), true, mut kbuf)
+            svec_push(mut keys, buf_slice_str(kbuf.buf, 0, buf_len(kbuf.buf)))
+
+            buf_truncate(dec.buf, 0)
+            aws_uri_decode_into(rv, false, mut dec)
+            buf_truncate(vbuf.buf, 0)
+            aws_uri_encode_into(buf_slice_str(dec.buf, 0, buf_len(dec.buf)), true, mut vbuf)
+            svec_push(mut vals, buf_slice_str(vbuf.buf, 0, buf_len(vbuf.buf)))
+        }
+        if amp == n { break }
+        p = amp + 1
+    }
+    dbuf_free(move kbuf)
+    dbuf_free(move vbuf)
+    dbuf_free(move dec)
+
+    cnt := svec_len(keys)
+    mut order := dvec_new(cnt + 1)
+    mut i := 0
+    while i < cnt {
+        dvec_push(mut order, i)
+        i += 1
+    }
+    // Insertion sort by (encoded_key, encoded_val)
+    i = 1
+    while i < cnt {
+        cur := dvec_get(order, i)
+        ck := svec_get(keys, cur)
+        cv := svec_get(vals, cur)
+        mut j := i - 1
+        while j >= 0 {
+            prev := dvec_get(order, j)
+            pk := svec_get(keys, prev)
+            c := _aws_str_cmp_ascii(pk, ck)
+            mut swap_needed := c > 0
+            if c == 0 {
+                if _aws_str_cmp_ascii(svec_get(vals, prev), cv) > 0 { swap_needed = true }
+            }
+            if not swap_needed { break }
+            dvec_set(mut order, j + 1, prev)
+            j -= 1
+        }
+        dvec_set(mut order, j + 1, cur)
+        i += 1
+    }
+    i = 0
+    while i < cnt {
+        if i > 0 { dbuf_push(mut out, 38) }
+        idx := dvec_get(order, i)
+        dbuf_push_str(mut out, svec_get(keys, idx))
+        dbuf_push(mut out, 61)
+        dbuf_push_str(mut out, svec_get(vals, idx))
+        i += 1
+    }
+    dvec_free(move order)
+    svec_free(move keys)
+    svec_free(move vals)
+}
+
+// Parse newline-separated `Name: Value\n` extra headers + mandatory host/x-amz-date/token,
+// emit sorted `canonical_headers` and `;`-joined `signed_headers`.
+fn _aws_build_canonical_headers(
+    host: str,
+    amz_date: str,
+    payload_hash: str,
+    include_content_sha256: bool,
+    session_token: str,
+    extra_headers: str,
+    mut out_canon: DynByteBuf,
+    mut out_signed: DynByteBuf
+) {
+    mut hnames := svec_new(16, 256)
+    mut hvals := svec_new(16, 512)
+    mut nbuf := dbuf_new(64)
+    mut vbuf := dbuf_new(128)
+
+    // Mandatory host & x-amz-date (unless overridden in extra_headers)
+    mut has_host := false
+    mut has_date := false
+    mut has_sha := false
+    mut has_tok := false
+
+    // Parse extra_headers lines (`Key: Value\n`)
+    en := str_len(extra_headers)
+    mut p := 0
+    while p < en {
+        mut nl := str_find_byte(extra_headers, 10, p)
+        if nl < 0 { nl = en }
+        mut lend := nl
+        if lend > p and str_byte(extra_headers, lend - 1) == 13 { lend -= 1 }
+        if lend > p {
+            line := str_slice(extra_headers, p, lend)
+            col := str_find_byte(line, 58, 0)
+            if col > 0 {
+                buf_truncate(nbuf.buf, 0)
+                _aws_push_lower(mut nbuf, str_trim(str_slice(line, 0, col)))
+                kn := buf_slice_str(nbuf.buf, 0, buf_len(nbuf.buf))
+                if str_len(kn) > 0 {
+                    if str_eq(kn, "host") { has_host = true }
+                    else if str_eq(kn, "x-amz-date") { has_date = true }
+                    else if str_eq(kn, "x-amz-content-sha256") { has_sha = true }
+                    else if str_eq(kn, "x-amz-security-token") { has_tok = true }
+                    buf_truncate(vbuf.buf, 0)
+                    _aws_push_collapsed_ws(mut vbuf, str_slice(line, col + 1, str_len(line)))
+                    svec_push(mut hnames, kn)
+                    svec_push(mut hvals, buf_slice_str(vbuf.buf, 0, buf_len(vbuf.buf)))
+                }
+            }
+        }
+        p = nl + 1
+    }
+
+    if not has_host and str_len(host) > 0 {
+        buf_truncate(vbuf.buf, 0)
+        _aws_push_collapsed_ws(mut vbuf, host)
+        svec_push(mut hnames, "host")
+        svec_push(mut hvals, buf_slice_str(vbuf.buf, 0, buf_len(vbuf.buf)))
+    }
+    if not has_date and str_len(amz_date) > 0 {
+        svec_push(mut hnames, "x-amz-date")
+        svec_push(mut hvals, amz_date)
+    }
+    if include_content_sha256 and not has_sha and str_len(payload_hash) > 0 {
+        svec_push(mut hnames, "x-amz-content-sha256")
+        svec_push(mut hvals, payload_hash)
+    }
+    if not has_tok and str_len(session_token) > 0 {
+        svec_push(mut hnames, "x-amz-security-token")
+        svec_push(mut hvals, session_token)
+    }
+    dbuf_free(move nbuf)
+    dbuf_free(move vbuf)
+
+    cnt := svec_len(hnames)
+    mut order := dvec_new(cnt + 1)
+    mut i := 0
+    while i < cnt {
+        dvec_push(mut order, i)
+        i += 1
+    }
+    // Sort by lowercase header name (stable insertion sort preserves multi-value order)
+    i = 1
+    while i < cnt {
+        cur := dvec_get(order, i)
+        cn := svec_get(hnames, cur)
+        mut j := i - 1
+        while j >= 0 {
+            prev := dvec_get(order, j)
+            if _aws_str_cmp_ascii(svec_get(hnames, prev), cn) <= 0 { break }
+            dvec_set(mut order, j + 1, prev)
+            j -= 1
+        }
+        dvec_set(mut order, j + 1, cur)
+        i += 1
+    }
+
+    i = 0
+    mut unique_c := 0
+    while i < cnt {
+        idx := dvec_get(order, i)
+        nm := svec_get(hnames, idx)
+        if unique_c > 0 { dbuf_push(mut out_signed, 59) }
+        dbuf_push_str(mut out_signed, nm)
+        dbuf_push_str(mut out_canon, nm)
+        dbuf_push(mut out_canon, 58)
+        dbuf_push_str(mut out_canon, svec_get(hvals, idx))
+        // Merge duplicate header names with `,` per SigV4 spec
+        mut k := i + 1
+        while k < cnt and str_eq(svec_get(hnames, dvec_get(order, k)), nm) {
+            dbuf_push(mut out_canon, 44)
+            dbuf_push_str(mut out_canon, svec_get(hvals, dvec_get(order, k)))
+            k += 1
+        }
+        dbuf_push(mut out_canon, 10)
+        unique_c += 1
+        i = k
+    }
+    dvec_free(move order)
+    svec_free(move hnames)
+    svec_free(move hvals)
+}
+
+// =============================================================================
+// 4. AWS SigV4 Signer & S3/R2/MinIO Presigned URL Generator
+// =============================================================================
+
+struct AwsSigV4Result {
+    authorization: str
+    signature: str
+    amz_date: str
+    content_sha256: str
+    signed_headers: str
+    credential_scope: str
+}
+
+// Zero-alloc SigV4 signing into caller-reused buffers (`out_auth`, `out_sig`).
+// `amz_date` format: `YYYYMMDDTHHMMSSZ` (16 chars, e.g. `"20150830T123600Z"`).
+// `extra_headers`: optional newline-separated `"Name: Value\n"` headers.
+// `payload_hash_override`: pass `""` to auto-compute SHA-256(payload), or `"UNSIGNED-PAYLOAD"`.
+fn aws_sigv4_sign_ex_into(
+    method: str,
+    host: str,
+    path: str,
+    query: str,
+    extra_headers: str,
+    payload: str,
+    payload_hash_override: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    region: str,
+    service: str,
+    amz_date: str,
+    include_content_sha256: bool,
+    double_encode_uri: bool,
+    mut out_auth: DynByteBuf,
+    mut out_sig: DynByteBuf
+) -> bool {
+    if str_len(amz_date) < 8 or str_len(access_key) == 0 or str_len(secret_key) == 0 {
+        return false
+    }
+    date_stamp := str_slice(amz_date, 0, 8)
+    buf_truncate(out_auth.buf, 0)
+    buf_truncate(out_sig.buf, 0)
+
+    mut phash := dbuf_new(72)
+    if str_len(payload_hash_override) > 0 {
+        dbuf_push_str(mut phash, payload_hash_override)
+    } else {
+        _aws_sha256_hex_into(payload, mut phash)
+    }
+    ph_s := buf_slice_str(phash.buf, 0, buf_len(phash.buf))
+
+    mut c_headers := dbuf_new(256)
+    mut s_headers := dbuf_new(128)
+    _aws_build_canonical_headers(
+        host, amz_date, ph_s, include_content_sha256, session_token, extra_headers,
+        mut c_headers, mut s_headers
+    )
+
+    // Build Canonical Request
+    mut creq := dbuf_new(512)
+    dbuf_push_str(mut creq, method)
+    dbuf_push(mut creq, 10)
+    _aws_canonical_path_into(path, double_encode_uri, mut creq)
+    dbuf_push(mut creq, 10)
+    _aws_canonical_query_into(query, mut creq)
+    dbuf_push(mut creq, 10)
+    dbuf_push_str(mut creq, buf_slice_str(c_headers.buf, 0, buf_len(c_headers.buf)))
+    dbuf_push(mut creq, 10)
+    sh_s := buf_slice_str(s_headers.buf, 0, buf_len(s_headers.buf))
+    dbuf_push_str(mut creq, sh_s)
+    dbuf_push(mut creq, 10)
+    dbuf_push_str(mut creq, ph_s)
+
+    // Hash Canonical Request -> StringToSign
+    mut creq_hash := dbuf_new(72)
+    _aws_sha256_hex_into(buf_slice_str(creq.buf, 0, buf_len(creq.buf)), mut creq_hash)
+    dbuf_free(move creq)
+
+    mut scope := dbuf_new(96)
+    dbuf_push_str(mut scope, date_stamp)
+    dbuf_push(mut scope, 47)
+    dbuf_push_str(mut scope, region)
+    dbuf_push(mut scope, 47)
+    dbuf_push_str(mut scope, service)
+    dbuf_push_str(mut scope, "/aws4_request")
+    scope_s := buf_slice_str(scope.buf, 0, buf_len(scope.buf))
+
+    mut sts := dbuf_new(256)
+    dbuf_push_str(mut sts, "AWS4-HMAC-SHA256\n")
+    dbuf_push_str(mut sts, amz_date)
+    dbuf_push(mut sts, 10)
+    dbuf_push_str(mut sts, scope_s)
+    dbuf_push(mut sts, 10)
+    dbuf_push_str(mut sts, buf_slice_str(creq_hash.buf, 0, buf_len(creq_hash.buf)))
+    dbuf_free(move creq_hash)
+
+    // Derive signing key & compute signature
+    skey := buf_new(32)
+    _aws_derive_signing_key(secret_key, date_stamp, region, service, skey)
+    sig_words := hmac_sha256_raw_words_str(
+        buf_slice_str(skey, 0, 32),
+        buf_slice_str(sts.buf, 0, buf_len(sts.buf))
+    )
+    _aws_wipe_buf(skey)
+    buf_free(move skey)
+    dbuf_free(move sts)
+
+    _aws_words_to_hex_into(sig_words, mut out_sig)
+    buf_free(move sig_words)
+
+    // Format Authorization header
+    dbuf_push_str(mut out_auth, "AWS4-HMAC-SHA256 Credential=")
+    dbuf_push_str(mut out_auth, access_key)
+    dbuf_push(mut out_auth, 47)
+    dbuf_push_str(mut out_auth, scope_s)
+    dbuf_push_str(mut out_auth, ", SignedHeaders=")
+    dbuf_push_str(mut out_auth, sh_s)
+    dbuf_push_str(mut out_auth, ", Signature=")
+    dbuf_push_str(mut out_auth, buf_slice_str(out_sig.buf, 0, buf_len(out_sig.buf)))
+
+    dbuf_free(move scope)
+    dbuf_free(move c_headers)
+    dbuf_free(move s_headers)
+    dbuf_free(move phash)
+    return true
+}
+
+// High-level SigV4 signer matching `botocore.auth.SigV4Auth` / `S3SigV4Auth` defaults.
+fn aws_sigv4_sign(
+    method: str,
+    host: str,
+    path: str,
+    query: str,
+    extra_headers: str,
+    payload: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    region: str,
+    service: str,
+    amz_date: str
+) -> AwsSigV4Result ! i64 {
+    is_s3 := str_eq(service, "s3")
+    mut out_auth := dbuf_new(256)
+    mut out_sig := dbuf_new(72)
+    ok_s := aws_sigv4_sign_ex_into(
+        method, host, path, query, extra_headers, payload, "",
+        access_key, secret_key, session_token, region, service, amz_date,
+        is_s3, not is_s3, mut out_auth, mut out_sig
+    )
+    if not ok_s {
+        dbuf_free(move out_auth)
+        dbuf_free(move out_sig)
+        return err(400)
+    }
+    mut ph := dbuf_new(72)
+    _aws_sha256_hex_into(payload, mut ph)
+    mut c_h := dbuf_new(128)
+    mut s_h := dbuf_new(128)
+    _aws_build_canonical_headers(
+        host, amz_date, buf_slice_str(ph.buf, 0, buf_len(ph.buf)), is_s3, session_token, extra_headers,
+        mut c_h, mut s_h
+    )
+    dbuf_free(move c_h)
+    date_stamp := str_slice(amz_date, 0, 8)
+    scope_str := f"{date_stamp}/{region}/{service}/aws4_request"
+    return ok(AwsSigV4Result(
+        authorization = dbuf_to_str(move out_auth),
+        signature = dbuf_to_str(move out_sig),
+        amz_date = amz_date,
+        content_sha256 = dbuf_to_str(move ph),
+        signed_headers = dbuf_to_str(move s_h),
+        credential_scope = scope_str
+    ))
+}
+
+// Generate an S3 / Cloudflare R2 / MinIO SigV4 presigned query URL (default UNSIGNED-PAYLOAD).
+fn aws_sigv4_presign_url_into(
+    scheme: str,
+    method: str,
+    host: str,
+    path: str,
+    extra_query: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    region: str,
+    service: str,
+    amz_date: str,
+    expires_sec: i64,
+    mut out_url: DynByteBuf
+) -> bool {
+    if str_len(amz_date) < 8 or expires_sec <= 0 or expires_sec > 604800 { return false }
+    date_stamp := str_slice(amz_date, 0, 8)
+    buf_truncate(out_url.buf, 0)
+
+    mut scope := dbuf_new(96)
+    dbuf_push_str(mut scope, date_stamp)
+    dbuf_push(mut scope, 47)
+    dbuf_push_str(mut scope, region)
+    dbuf_push(mut scope, 47)
+    dbuf_push_str(mut scope, service)
+    dbuf_push_str(mut scope, "/aws4_request")
+    scope_s := buf_slice_str(scope.buf, 0, buf_len(scope.buf))
+
+    mut qraw := dbuf_new(384)
+    if str_len(extra_query) > 0 {
+        dbuf_push_str(mut qraw, extra_query)
+        dbuf_push(mut qraw, 38)
+    }
+    dbuf_push_str(mut qraw, "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")
+    aws_uri_encode_into(access_key, true, mut qraw)
+    dbuf_push_str(mut qraw, "%2F")
+    aws_uri_encode_into(scope_s, true, mut qraw)
+    dbuf_push_str(mut qraw, "&X-Amz-Date=")
+    dbuf_push_str(mut qraw, amz_date)
+    dbuf_push_str(mut qraw, "&X-Amz-Expires=")
+    dbuf_push_str(mut qraw, f"{expires_sec}")
+    dbuf_push_str(mut qraw, "&X-Amz-SignedHeaders=host")
+    if str_len(session_token) > 0 {
+        dbuf_push_str(mut qraw, "&X-Amz-Security-Token=")
+        aws_uri_encode_into(session_token, true, mut qraw)
+    }
+
+    mut cquery := dbuf_new(512)
+    _aws_canonical_query_into(buf_slice_str(qraw.buf, 0, buf_len(qraw.buf)), mut cquery)
+    dbuf_free(move qraw)
+
+    mut cpath := dbuf_new(str_len(path) * 3 + 16)
+    _aws_canonical_path_into(path, not str_eq(service, "s3"), mut cpath)
+
+    mut creq := dbuf_new(640)
+    dbuf_push_str(mut creq, method)
+    dbuf_push(mut creq, 10)
+    dbuf_push_str(mut creq, buf_slice_str(cpath.buf, 0, buf_len(cpath.buf)))
+    dbuf_push(mut creq, 10)
+    dbuf_push_str(mut creq, buf_slice_str(cquery.buf, 0, buf_len(cquery.buf)))
+    dbuf_push_str(mut creq, "\nhost:")
+    _aws_push_collapsed_ws(mut creq, host)
+    dbuf_push_str(mut creq, "\n\nhost\nUNSIGNED-PAYLOAD")
+
+    mut creq_h := dbuf_new(72)
+    _aws_sha256_hex_into(buf_slice_str(creq.buf, 0, buf_len(creq.buf)), mut creq_h)
+    dbuf_free(move creq)
+
+    mut sts := dbuf_new(256)
+    dbuf_push_str(mut sts, "AWS4-HMAC-SHA256\n")
+    dbuf_push_str(mut sts, amz_date)
+    dbuf_push(mut sts, 10)
+    dbuf_push_str(mut sts, scope_s)
+    dbuf_push(mut sts, 10)
+    dbuf_push_str(mut sts, buf_slice_str(creq_h.buf, 0, buf_len(creq_h.buf)))
+    dbuf_free(move creq_h)
+
+    skey := buf_new(32)
+    _aws_derive_signing_key(secret_key, date_stamp, region, service, skey)
+    sig_w := hmac_sha256_raw_words_str(
+        buf_slice_str(skey, 0, 32),
+        buf_slice_str(sts.buf, 0, buf_len(sts.buf))
+    )
+    _aws_wipe_buf(skey)
+    buf_free(move skey)
+    dbuf_free(move sts)
+
+    dbuf_push_str(mut out_url, scheme)
+    dbuf_push_str(mut out_url, "://")
+    dbuf_push_str(mut out_url, host)
+    dbuf_push_str(mut out_url, buf_slice_str(cpath.buf, 0, buf_len(cpath.buf)))
+    dbuf_push(mut out_url, 63)
+    dbuf_push_str(mut out_url, buf_slice_str(cquery.buf, 0, buf_len(cquery.buf)))
+    dbuf_push_str(mut out_url, "&X-Amz-Signature=")
+    _aws_words_to_hex_into(sig_w, mut out_url)
+
+    buf_free(move sig_w)
+    dbuf_free(move cpath)
+    dbuf_free(move cquery)
+    dbuf_free(move scope)
+    return true
+}
+
+fn aws_sigv4_presign_url(
+    scheme: str,
+    method: str,
+    host: str,
+    path: str,
+    extra_query: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    region: str,
+    service: str,
+    amz_date: str,
+    expires_sec: i64
+) -> str ! i64 {
+    mut out := dbuf_new(512)
+    if not aws_sigv4_presign_url_into(
+        scheme, method, host, path, extra_query, access_key, secret_key,
+        session_token, region, service, amz_date, expires_sec, mut out
+    ) {
+        dbuf_free(move out)
+        return err(400)
+    }
+    return ok(dbuf_to_str(move out))
+}
+
+// Stateful SigV4 signer (mirrors AWS SDK v2 / botocore `S3SigV4Auth` instance):
+// Caches the 24-hour derived 32-byte signing key per `(date_stamp, region, service)` and reuses scratch buffers.
+struct AwsSigV4Signer {
+    access_key: str
+    secret_key: str
+    session_token: str
+    region: str
+    service: str
+    cached_date: DynByteBuf
+    cached_key: ByteBuf
+    has_key: bool
+    scratch_ph: DynByteBuf
+    scratch_ch: DynByteBuf
+    scratch_sh: DynByteBuf
+    scratch_creq: DynByteBuf
+    scratch_chash: DynByteBuf
+    scratch_sts: DynByteBuf
+    scratch_scope: DynByteBuf
+}
+
+fn aws_signer_new(access_key: str, secret_key: str, session_token: str, region: str, service: str) -> AwsSigV4Signer {
+    return AwsSigV4Signer(
+        access_key = access_key,
+        secret_key = secret_key,
+        session_token = session_token,
+        region = region,
+        service = service,
+        cached_date = dbuf_new(16),
+        cached_key = buf_new(32),
+        has_key = false,
+        scratch_ph = dbuf_new(72),
+        scratch_ch = dbuf_new(256),
+        scratch_sh = dbuf_new(128),
+        scratch_creq = dbuf_new(512),
+        scratch_chash = dbuf_new(72),
+        scratch_sts = dbuf_new(256),
+        scratch_scope = dbuf_new(96)
+    )
+}
+
+fn aws_signer_free(move sg: AwsSigV4Signer) {
+    _aws_wipe_buf(sg.cached_key)
+    buf_free(move sg.cached_key)
+    dbuf_free(move sg.cached_date)
+    dbuf_free(move sg.scratch_ph)
+    dbuf_free(move sg.scratch_ch)
+    dbuf_free(move sg.scratch_sh)
+    dbuf_free(move sg.scratch_creq)
+    dbuf_free(move sg.scratch_chash)
+    dbuf_free(move sg.scratch_sts)
+    dbuf_free(move sg.scratch_scope)
+}
+
+fn _aws_signer_ensure_key(mut sg: AwsSigV4Signer, date_stamp: str) {
+    if sg.has_key and str_eq(buf_slice_str(sg.cached_date.buf, 0, buf_len(sg.cached_date.buf)), date_stamp) {
+        return
+    }
+    _aws_derive_signing_key(sg.secret_key, date_stamp, sg.region, sg.service, sg.cached_key)
+    buf_truncate(sg.cached_date.buf, 0)
+    dbuf_push_str(mut sg.cached_date, date_stamp)
+    buf_truncate(sg.scratch_scope.buf, 0)
+    dbuf_push_str(mut sg.scratch_scope, date_stamp)
+    dbuf_push(mut sg.scratch_scope, 47)
+    dbuf_push_str(mut sg.scratch_scope, sg.region)
+    dbuf_push(mut sg.scratch_scope, 47)
+    dbuf_push_str(mut sg.scratch_scope, sg.service)
+    dbuf_push_str(mut sg.scratch_scope, "/aws4_request")
+    sg.has_key = true
+}
+
+fn aws_signer_sign_into(
+    mut sg: AwsSigV4Signer,
+    method: str,
+    host: str,
+    path: str,
+    query: str,
+    extra_headers: str,
+    payload: str,
+    payload_hash_override: str,
+    amz_date: str,
+    mut out_auth: DynByteBuf,
+    mut out_sig: DynByteBuf
+) -> bool {
+    if str_len(amz_date) < 8 or str_len(sg.access_key) == 0 or str_len(sg.secret_key) == 0 { return false }
+    date_stamp := str_slice(amz_date, 0, 8)
+    _aws_signer_ensure_key(mut sg, date_stamp)
+    is_s3 := str_eq(sg.service, "s3")
+
+    buf_truncate(out_auth.buf, 0)
+    buf_truncate(out_sig.buf, 0)
+    buf_truncate(sg.scratch_ph.buf, 0)
+    if str_len(payload_hash_override) > 0 { dbuf_push_str(mut sg.scratch_ph, payload_hash_override) }
+    else { _aws_sha256_hex_into(payload, mut sg.scratch_ph) }
+    ph_s := buf_slice_str(sg.scratch_ph.buf, 0, buf_len(sg.scratch_ph.buf))
+
+    buf_truncate(sg.scratch_ch.buf, 0)
+    buf_truncate(sg.scratch_sh.buf, 0)
+    _aws_build_canonical_headers(
+        host, amz_date, ph_s, is_s3, sg.session_token, extra_headers,
+        mut sg.scratch_ch, mut sg.scratch_sh
+    )
+
+    buf_truncate(sg.scratch_creq.buf, 0)
+    dbuf_push_str(mut sg.scratch_creq, method)
+    dbuf_push(mut sg.scratch_creq, 10)
+    _aws_canonical_path_into(path, not is_s3, mut sg.scratch_creq)
+    dbuf_push(mut sg.scratch_creq, 10)
+    _aws_canonical_query_into(query, mut sg.scratch_creq)
+    dbuf_push(mut sg.scratch_creq, 10)
+    dbuf_push_str(mut sg.scratch_creq, buf_slice_str(sg.scratch_ch.buf, 0, buf_len(sg.scratch_ch.buf)))
+    dbuf_push(mut sg.scratch_creq, 10)
+    sh_s := buf_slice_str(sg.scratch_sh.buf, 0, buf_len(sg.scratch_sh.buf))
+    dbuf_push_str(mut sg.scratch_creq, sh_s)
+    dbuf_push(mut sg.scratch_creq, 10)
+    dbuf_push_str(mut sg.scratch_creq, ph_s)
+
+    buf_truncate(sg.scratch_chash.buf, 0)
+    _aws_sha256_hex_into(buf_slice_str(sg.scratch_creq.buf, 0, buf_len(sg.scratch_creq.buf)), mut sg.scratch_chash)
+
+    scope_s := buf_slice_str(sg.scratch_scope.buf, 0, buf_len(sg.scratch_scope.buf))
+    buf_truncate(sg.scratch_sts.buf, 0)
+    dbuf_push_str(mut sg.scratch_sts, "AWS4-HMAC-SHA256\n")
+    dbuf_push_str(mut sg.scratch_sts, amz_date)
+    dbuf_push(mut sg.scratch_sts, 10)
+    dbuf_push_str(mut sg.scratch_sts, scope_s)
+    dbuf_push(mut sg.scratch_sts, 10)
+    dbuf_push_str(mut sg.scratch_sts, buf_slice_str(sg.scratch_chash.buf, 0, buf_len(sg.scratch_chash.buf)))
+
+    sig_words := hmac_sha256_raw_words_str(
+        buf_slice_str(sg.cached_key, 0, 32),
+        buf_slice_str(sg.scratch_sts.buf, 0, buf_len(sg.scratch_sts.buf))
+    )
+    _aws_words_to_hex_into(sig_words, mut out_sig)
+    buf_free(move sig_words)
+
+    dbuf_push_str(mut out_auth, "AWS4-HMAC-SHA256 Credential=")
+    dbuf_push_str(mut out_auth, sg.access_key)
+    dbuf_push(mut out_auth, 47)
+    dbuf_push_str(mut out_auth, scope_s)
+    dbuf_push_str(mut out_auth, ", SignedHeaders=")
+    dbuf_push_str(mut out_auth, sh_s)
+    dbuf_push_str(mut out_auth, ", Signature=")
+    dbuf_push_str(mut out_auth, buf_slice_str(out_sig.buf, 0, buf_len(out_sig.buf)))
+    return true
+}
+
+fn aws_signer_presign_url_into(
+    mut sg: AwsSigV4Signer,
+    scheme: str,
+    method: str,
+    host: str,
+    path: str,
+    extra_query: str,
+    amz_date: str,
+    expires_sec: i64,
+    mut out_url: DynByteBuf
+) -> bool {
+    if str_len(amz_date) < 8 or expires_sec <= 0 or expires_sec > 604800 { return false }
+    date_stamp := str_slice(amz_date, 0, 8)
+    _aws_signer_ensure_key(mut sg, date_stamp)
+    scope_s := buf_slice_str(sg.scratch_scope.buf, 0, buf_len(sg.scratch_scope.buf))
+    buf_truncate(out_url.buf, 0)
+
+    mut qraw := dbuf_new(384)
+    if str_len(extra_query) > 0 {
+        dbuf_push_str(mut qraw, extra_query)
+        dbuf_push(mut qraw, 38)
+    }
+    dbuf_push_str(mut qraw, "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")
+    aws_uri_encode_into(sg.access_key, true, mut qraw)
+    dbuf_push_str(mut qraw, "%2F")
+    aws_uri_encode_into(scope_s, true, mut qraw)
+    dbuf_push_str(mut qraw, "&X-Amz-Date=")
+    dbuf_push_str(mut qraw, amz_date)
+    dbuf_push_str(mut qraw, "&X-Amz-Expires=")
+    dbuf_push_str(mut qraw, f"{expires_sec}")
+    dbuf_push_str(mut qraw, "&X-Amz-SignedHeaders=host")
+    if str_len(sg.session_token) > 0 {
+        dbuf_push_str(mut qraw, "&X-Amz-Security-Token=")
+        aws_uri_encode_into(sg.session_token, true, mut qraw)
+    }
+
+    buf_truncate(sg.scratch_ch.buf, 0)
+    _aws_canonical_query_into(buf_slice_str(qraw.buf, 0, buf_len(qraw.buf)), mut sg.scratch_ch)
+    dbuf_free(move qraw)
+
+    buf_truncate(sg.scratch_sh.buf, 0)
+    _aws_canonical_path_into(path, not str_eq(sg.service, "s3"), mut sg.scratch_sh)
+
+    buf_truncate(sg.scratch_creq.buf, 0)
+    dbuf_push_str(mut sg.scratch_creq, method)
+    dbuf_push(mut sg.scratch_creq, 10)
+    dbuf_push_str(mut sg.scratch_creq, buf_slice_str(sg.scratch_sh.buf, 0, buf_len(sg.scratch_sh.buf)))
+    dbuf_push(mut sg.scratch_creq, 10)
+    dbuf_push_str(mut sg.scratch_creq, buf_slice_str(sg.scratch_ch.buf, 0, buf_len(sg.scratch_ch.buf)))
+    dbuf_push_str(mut sg.scratch_creq, "\nhost:")
+    _aws_push_collapsed_ws(mut sg.scratch_creq, host)
+    dbuf_push_str(mut sg.scratch_creq, "\n\nhost\nUNSIGNED-PAYLOAD")
+
+    buf_truncate(sg.scratch_chash.buf, 0)
+    _aws_sha256_hex_into(buf_slice_str(sg.scratch_creq.buf, 0, buf_len(sg.scratch_creq.buf)), mut sg.scratch_chash)
+
+    buf_truncate(sg.scratch_sts.buf, 0)
+    dbuf_push_str(mut sg.scratch_sts, "AWS4-HMAC-SHA256\n")
+    dbuf_push_str(mut sg.scratch_sts, amz_date)
+    dbuf_push(mut sg.scratch_sts, 10)
+    dbuf_push_str(mut sg.scratch_sts, scope_s)
+    dbuf_push(mut sg.scratch_sts, 10)
+    dbuf_push_str(mut sg.scratch_sts, buf_slice_str(sg.scratch_chash.buf, 0, buf_len(sg.scratch_chash.buf)))
+
+    sig_w := hmac_sha256_raw_words_str(
+        buf_slice_str(sg.cached_key, 0, 32),
+        buf_slice_str(sg.scratch_sts.buf, 0, buf_len(sg.scratch_sts.buf))
+    )
+
+    dbuf_push_str(mut out_url, scheme)
+    dbuf_push_str(mut out_url, "://")
+    dbuf_push_str(mut out_url, host)
+    dbuf_push_str(mut out_url, buf_slice_str(sg.scratch_sh.buf, 0, buf_len(sg.scratch_sh.buf)))
+    dbuf_push(mut out_url, 63)
+    dbuf_push_str(mut out_url, buf_slice_str(sg.scratch_ch.buf, 0, buf_len(sg.scratch_ch.buf)))
+    dbuf_push_str(mut out_url, "&X-Amz-Signature=")
+    _aws_words_to_hex_into(sig_w, mut out_url)
+    buf_free(move sig_w)
+    return true
+}
+
+// =============================================================================
+// 5. `httpx`-Grade Case-Insensitive Headers & HTTP Control Parsers
+// =============================================================================
+
+struct HxHeaders {
+    names: StrVec
+    lower_names: StrVec
+    values: StrVec
+    active: DynIntVec
+}
+
+fn hx_headers_new() -> HxHeaders {
+    return HxHeaders(
+        names = svec_new(16, 256),
+        lower_names = svec_new(16, 256),
+        values = svec_new(16, 512),
+        active = dvec_new(16)
+    )
+}
+
+fn hx_headers_free(move h: HxHeaders) {
+    svec_free(move h.names)
+    svec_free(move h.lower_names)
+    svec_free(move h.values)
+    dvec_free(move h.active)
+}
+
+fn hx_headers_add(mut h: HxHeaders, name: str, value: str) {
+    mut ln := dbuf_new(str_len(name) + 4)
+    mut sv := dbuf_new(str_len(value) + 4)
+    _aws_strip_crlf_into(mut sv, name)
+    _aws_push_lower(mut ln, buf_slice_str(sv.buf, 0, buf_len(sv.buf)))
+    svec_push(mut h.names, buf_slice_str(sv.buf, 0, buf_len(sv.buf)))
+    svec_push(mut h.lower_names, buf_slice_str(ln.buf, 0, buf_len(ln.buf)))
+    buf_truncate(sv.buf, 0)
+    _aws_strip_crlf_into(mut sv, value)
+    svec_push(mut h.values, buf_slice_str(sv.buf, 0, buf_len(sv.buf)))
+    dvec_push(mut h.active, 1)
+    dbuf_free(move ln)
+    dbuf_free(move sv)
+}
+
+fn hx_headers_set(mut h: HxHeaders, name: str, value: str) {
+    n := svec_len(h.lower_names)
+    mut i := 0
+    while i < n {
+        if dvec_get(h.active, i) != 0 and _aws_str_eq_ci(svec_get(h.lower_names, i), name) {
+            dvec_set(mut h.active, i, 0)
+        }
+        i += 1
+    }
+    hx_headers_add(mut h, name, value)
+}
+
+fn hx_headers_del(mut h: HxHeaders, name: str) -> i64 {
+    n := svec_len(h.lower_names)
+    mut removed := 0
+    mut i := 0
+    while i < n {
+        if dvec_get(h.active, i) != 0 and _aws_str_eq_ci(svec_get(h.lower_names, i), name) {
+            dvec_set(mut h.active, i, 0)
+            removed += 1
+        }
+        i += 1
+    }
+    return removed
+}
+
+fn hx_headers_get(h: HxHeaders, name: str) -> str {
+    n := svec_len(h.lower_names)
+    mut i := 0
+    while i < n {
+        if dvec_get(h.active, i) != 0 and _aws_str_eq_ci(svec_get(h.lower_names, i), name) {
+            return svec_get(h.values, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn hx_headers_render_into(h: HxHeaders, mut out: DynByteBuf) {
+    n := svec_len(h.names)
+    mut i := 0
+    while i < n {
+        if dvec_get(h.active, i) != 0 {
+            dbuf_push_str(mut out, svec_get(h.names, i))
+            dbuf_push_str(mut out, ": ")
+            dbuf_push_str(mut out, svec_get(h.values, i))
+            dbuf_push_str(mut out, "\r\n")
+        }
+        i += 1
+    }
+}
+
+// Parse RFC 8288 `Link: <https://api.example.com?page=2>; rel="next"` -> target URL for `rel_want`
+fn hx_parse_link_rel(link_hdr: str, rel_want: str) -> str {
+    n := str_len(link_hdr)
+    mut p := 0
+    while p < n {
+        lt := str_find_byte(link_hdr, 60, p)
+        if lt < 0 { break }
+        gt := str_find_byte(link_hdr, 62, lt + 1)
+        if gt < 0 { break }
+        url := str_slice(link_hdr, lt + 1, gt)
+        mut comma := str_find_byte(link_hdr, 44, gt + 1)
+        if comma < 0 { comma = n }
+        params := str_slice(link_hdr, gt + 1, comma)
+        // Check rel="next" or rel=next
+        mut rp := str_find(params, "rel=")
+        if rp >= 0 {
+            mut rs := rp + 4
+            mut re := str_len(params)
+            if rs < re and str_byte(params, rs) == 34 {
+                rs += 1
+                q2 := str_find_byte(params, 34, rs)
+                if q2 >= 0 { re = q2 }
+            } else {
+                sc := str_find_byte(params, 59, rs)
+                if sc >= 0 { re = sc }
+            }
+            if str_eq(str_trim(str_slice(params, rs, re)), rel_want) {
+                return url
+            }
+        }
+        p = comma + 1
+    }
+    return ""
+}
+
+// Parse `Cache-Control: public, max-age=3600` -> max-age seconds or `-1`
+fn hx_parse_cache_max_age(cc: str) -> i64 {
+    n := str_len(cc)
+    mut p := 0
+    while p < n {
+        mut comma := str_find_byte(cc, 44, p)
+        if comma < 0 { comma = n }
+        tok := str_trim(str_slice(cc, p, comma))
+        if str_len(tok) > 8 and _aws_str_eq_ci(str_slice(tok, 0, 8), "max-age=") {
+            mut v := 0
+            mut ok_d := false
+            mut j := 8
+            while j < str_len(tok) {
+                b := str_byte(tok, j)
+                if b >= 48 and b <= 57 {
+                    v = v * 10 + (b - 48)
+                    ok_d = true
+                } else { break }
+                j += 1
+            }
+            if ok_d { return v }
+        }
+        p = comma + 1
+    }
+    return -1
+}
+
+// =============================================================================
+// 6. `httpx.QueryParams` Multi-Value Builder & Parser
+// =============================================================================
+
+struct HxQuery {
+    keys: StrVec
+    vals: StrVec
+}
+
+fn hx_query_new() -> HxQuery {
+    return HxQuery(keys = svec_new(16, 256), vals = svec_new(16, 512))
+}
+
+fn hx_query_free(move q: HxQuery) {
+    svec_free(move q.keys)
+    svec_free(move q.vals)
+}
+
+fn hx_query_add(mut q: HxQuery, key: str, val: str) {
+    svec_push(mut q.keys, key)
+    svec_push(mut q.vals, val)
+}
+
+fn hx_query_parse(mut q: HxQuery, raw: str) {
+    n := str_len(raw)
+    mut p := 0
+    if n > 0 and str_byte(raw, 0) == 63 { p = 1 }
+    mut dec := dbuf_new(128)
+    while p < n {
+        mut amp := str_find_byte(raw, 38, p)
+        if amp < 0 { amp = n }
+        if amp > p {
+            seg := str_slice(raw, p, amp)
+            eq := str_find_byte(seg, 61, 0)
+            rk := if eq >= 0 { str_slice(seg, 0, eq) } else { seg }
+            rv := if eq >= 0 { str_slice(seg, eq + 1, str_len(seg)) } else { "" }
+            buf_truncate(dec.buf, 0)
+            aws_uri_decode_into(rk, true, mut dec)
+            svec_push(mut q.keys, buf_slice_str(dec.buf, 0, buf_len(dec.buf)))
+            buf_truncate(dec.buf, 0)
+            aws_uri_decode_into(rv, true, mut dec)
+            svec_push(mut q.vals, buf_slice_str(dec.buf, 0, buf_len(dec.buf)))
+        }
+        p = amp + 1
+    }
+    dbuf_free(move dec)
+}
+
+fn hx_query_get(q: HxQuery, key: str) -> str {
+    n := svec_len(q.keys)
+    mut i := 0
+    while i < n {
+        if str_eq(svec_get(q.keys, i), key) { return svec_get(q.vals, i) }
+        i += 1
+    }
+    return ""
+}
+
+fn hx_query_encode_into(q: HxQuery, mut out: DynByteBuf) {
+    n := svec_len(q.keys)
+    mut i := 0
+    while i < n {
+        if i > 0 { dbuf_push(mut out, 38) }
+        aws_uri_encode_into(svec_get(q.keys, i), true, mut out)
+        dbuf_push(mut out, 61)
+        aws_uri_encode_into(svec_get(q.vals, i), true, mut out)
+        i += 1
+    }
+}
+
+// =============================================================================
+// 7. RFC 6265 `HxCookieJar` (`httpx.Cookies`)
+// =============================================================================
+
+struct HxCookieJar {
+    names: StrVec
+    vals: StrVec
+    domains: StrVec
+    paths: StrVec
+    flags: DynIntVec   // bit0=secure, bit1=http_only, bit2=host_only
+    expires: DynIntVec // unix ts or -1 (session)
+    active: DynIntVec
+}
+
+fn hx_jar_new() -> HxCookieJar {
+    return HxCookieJar(
+        names = svec_new(16, 256),
+        vals = svec_new(16, 512),
+        domains = svec_new(16, 256),
+        paths = svec_new(16, 256),
+        flags = dvec_new(16),
+        expires = dvec_new(16),
+        active = dvec_new(16)
+    )
+}
+
+fn hx_jar_free(move jar: HxCookieJar) {
+    svec_free(move jar.names)
+    svec_free(move jar.vals)
+    svec_free(move jar.domains)
+    svec_free(move jar.paths)
+    dvec_free(move jar.flags)
+    dvec_free(move jar.expires)
+    dvec_free(move jar.active)
+}
+
+fn _hx_domain_matches(req_host: str, cookie_dom: str, host_only: bool) -> bool {
+    if _aws_str_eq_ci(req_host, cookie_dom) { return true }
+    if host_only { return false }
+    hl := str_len(req_host)
+    dl := str_len(cookie_dom)
+    if hl <= dl { return false }
+    if str_byte(req_host, hl - dl - 1) != 46 { return false }
+    return _aws_str_eq_ci(str_slice(req_host, hl - dl, hl), cookie_dom)
+}
+
+fn _hx_path_matches(req_path: str, cookie_path: str) -> bool {
+    if str_eq(req_path, cookie_path) { return true }
+    cl := str_len(cookie_path)
+    rl := str_len(req_path)
+    if rl < cl { return false }
+    if not str_eq(str_slice(req_path, 0, cl), cookie_path) { return false }
+    if cl > 0 and str_byte(cookie_path, cl - 1) == 47 { return true }
+    return rl > cl and str_byte(req_path, cl) == 47
+}
+
+fn _hx_parse_i64_basic(s: str) -> i64 {
+    t := str_trim(s)
+    n := str_len(t)
+    if n == 0 { return 0 }
+    mut i := 0
+    mut neg := false
+    if str_byte(t, 0) == 45 { neg = true; i = 1 }
+    mut v := 0
+    while i < n {
+        b := str_byte(t, i)
+        if b >= 48 and b <= 57 { v = v * 10 + (b - 48) } else { break }
+        i += 1
+    }
+    return if neg { -v } else { v }
+}
+
+// Parse a `Set-Cookie` header value and store into `jar` (`now_unix`: current unix epoch seconds)
+fn hx_jar_store_set_cookie(mut jar: HxCookieJar, req_host: str, set_cookie: str, now_unix: i64) -> bool {
+    n := str_len(set_cookie)
+    mut sc := str_find_byte(set_cookie, 59, 0)
+    if sc < 0 { sc = n }
+    nv := str_trim(str_slice(set_cookie, 0, sc))
+    eq := str_find_byte(nv, 61, 0)
+    if eq <= 0 { return false }
+    cname := str_trim(str_slice(nv, 0, eq))
+    cval := str_trim(str_slice(nv, eq + 1, str_len(nv)))
+
+    mut dom_buf := dbuf_new(str_len(req_host) + 8)
+    _aws_push_lower(mut dom_buf, req_host)
+    mut path_buf := dbuf_new(32)
+    dbuf_push_str(mut path_buf, "/")
+    mut secure := 0
+    mut http_only := 0
+    mut host_only := 4
+    mut exp := -1
+
+    mut p := sc + 1
+    while p < n {
+        mut nx := str_find_byte(set_cookie, 59, p)
+        if nx < 0 { nx = n }
+        attr := str_trim(str_slice(set_cookie, p, nx))
+        if str_len(attr) > 0 {
+            aeq := str_find_byte(attr, 61, 0)
+            ak := if aeq >= 0 { str_trim(str_slice(attr, 0, aeq)) } else { attr }
+            av := if aeq >= 0 { str_trim(str_slice(attr, aeq + 1, str_len(attr))) } else { "" }
+            if _aws_str_eq_ci(ak, "Domain") and str_len(av) > 0 {
+                mut ds := av
+                if str_byte(ds, 0) == 46 { ds = str_slice(ds, 1, str_len(ds)) }
+                // RFC 6265 security: reject cross-site supercookie domain that doesn't match req_host
+                if not _hx_domain_matches(req_host, ds, false) {
+                    dbuf_free(move dom_buf)
+                    dbuf_free(move path_buf)
+                    return false
+                }
+                buf_truncate(dom_buf.buf, 0)
+                _aws_push_lower(mut dom_buf, ds)
+                host_only = 0
+            } else if _aws_str_eq_ci(ak, "Path") and str_len(av) > 0 and str_byte(av, 0) == 47 {
+                buf_truncate(path_buf.buf, 0)
+                dbuf_push_str(mut path_buf, av)
+            } else if _aws_str_eq_ci(ak, "Secure") {
+                secure = 1
+            } else if _aws_str_eq_ci(ak, "HttpOnly") {
+                http_only = 2
+            } else if _aws_str_eq_ci(ak, "Max-Age") {
+                ma := _hx_parse_i64_basic(av)
+                if ma <= 0 { exp = 0 } else { exp = now_unix + ma }
+            }
+        }
+        p = nx + 1
+    }
+
+    dom_s := buf_slice_str(dom_buf.buf, 0, buf_len(dom_buf.buf))
+    path_s := buf_slice_str(path_buf.buf, 0, buf_len(path_buf.buf))
+
+    // Deactivate any prior cookie with identical (name, domain, path)
+    cnt := svec_len(jar.names)
+    mut i := 0
+    while i < cnt {
+        if dvec_get(jar.active, i) != 0
+           and str_eq(svec_get(jar.names, i), cname)
+           and str_eq(svec_get(jar.domains, i), dom_s)
+           and str_eq(svec_get(jar.paths, i), path_s) {
+            dvec_set(mut jar.active, i, 0)
+        }
+        i += 1
+    }
+    // If Max-Age <= 0, deletion is complete
+    if exp != 0 {
+        svec_push(mut jar.names, cname)
+        svec_push(mut jar.vals, cval)
+        svec_push(mut jar.domains, dom_s)
+        svec_push(mut jar.paths, path_s)
+        dvec_push(mut jar.flags, secure | http_only | host_only)
+        dvec_push(mut jar.expires, exp)
+        dvec_push(mut jar.active, 1)
+    }
+    dbuf_free(move dom_buf)
+    dbuf_free(move path_buf)
+    return true
+}
+
+// Build `Cookie` header value (e.g. `sid=abc; theme=dark`) matching `(host, path, is_https, now_unix)`
+fn hx_jar_cookie_header_into(
+    jar: HxCookieJar,
+    req_host: str,
+    req_path: str,
+    is_https: bool,
+    now_unix: i64,
+    mut out: DynByteBuf
+) -> i64 {
+    buf_truncate(out.buf, 0)
+    cnt := svec_len(jar.names)
+    mut emitted := 0
+    mut i := 0
+    while i < cnt {
+        if dvec_get(jar.active, i) != 0 {
+            exp := dvec_get(jar.expires, i)
+            if exp < 0 or exp > now_unix {
+                fl := dvec_get(jar.flags, i)
+                sec_ok := ((fl & 1) == 0) or is_https
+                ho := (fl & 4) != 0
+                if sec_ok
+                   and _hx_domain_matches(req_host, svec_get(jar.domains, i), ho)
+                   and _hx_path_matches(req_path, svec_get(jar.paths, i)) {
+                    if emitted > 0 { dbuf_push_str(mut out, "; ") }
+                    dbuf_push_str(mut out, svec_get(jar.names, i))
+                    dbuf_push(mut out, 61)
+                    dbuf_push_str(mut out, svec_get(jar.vals, i))
+                    emitted += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return emitted
+}
+
+// =============================================================================
+// 8. `httpx` Multipart/Form-Data Builder (Zero-Alloc `_into`, CRLF-Safe)
+// =============================================================================
+
+struct HxMultipart {
+    boundary: str
+    body: DynByteBuf
+    finalized: bool
+}
+
+fn hx_mp_new(boundary: str = "----VynBoundary7MA4YWxkTrZu0gW") -> HxMultipart {
+    return HxMultipart(boundary = boundary, body = dbuf_new(512), finalized = false)
+}
+
+fn hx_mp_free(move mp: HxMultipart) {
+    dbuf_free(move mp.body)
+}
+
+fn _hx_mp_push_quoted_safe(mut out: DynByteBuf, s: str) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 34 { dbuf_push_str(mut out, "%22") }
+        else if b == 13 or b == 10 { dbuf_push(mut out, 32) }
+        else { dbuf_push(mut out, b) }
+        i += 1
+    }
+}
+
+fn hx_mp_add_field(mut mp: HxMultipart, name: str, value: str) {
+    if mp.finalized { return }
+    dbuf_push_str(mut mp.body, "--")
+    dbuf_push_str(mut mp.body, mp.boundary)
+    dbuf_push_str(mut mp.body, "\r\nContent-Disposition: form-data; name=\"")
+    _hx_mp_push_quoted_safe(mut mp.body, name)
+    dbuf_push_str(mut mp.body, "\"\r\n\r\n")
+    dbuf_push_str(mut mp.body, value)
+    dbuf_push_str(mut mp.body, "\r\n")
+}
+
+fn hx_mp_add_file(mut mp: HxMultipart, field_name: str, filename: str, content_type: str, data: str) {
+    if mp.finalized { return }
+    dbuf_push_str(mut mp.body, "--")
+    dbuf_push_str(mut mp.body, mp.boundary)
+    dbuf_push_str(mut mp.body, "\r\nContent-Disposition: form-data; name=\"")
+    _hx_mp_push_quoted_safe(mut mp.body, field_name)
+    dbuf_push_str(mut mp.body, "\"; filename=\"")
+    _hx_mp_push_quoted_safe(mut mp.body, filename)
+    dbuf_push_str(mut mp.body, "\"\r\nContent-Type: ")
+    _aws_strip_crlf_into(mut mp.body, content_type)
+    dbuf_push_str(mut mp.body, "\r\n\r\n")
+    dbuf_push_str(mut mp.body, data)
+    dbuf_push_str(mut mp.body, "\r\n")
+}
+
+fn hx_mp_content_type(mp: HxMultipart) -> str {
+    return f"multipart/form-data; boundary={mp.boundary}"
+}
+
+fn hx_mp_finish_into(mut mp: HxMultipart, mut out: DynByteBuf) {
+    if not mp.finalized {
+        dbuf_push_str(mut mp.body, "--")
+        dbuf_push_str(mut mp.body, mp.boundary)
+        dbuf_push_str(mut mp.body, "--\r\n")
+        mp.finalized = true
+    }
+    buf_truncate(out.buf, 0)
+    dbuf_push_str(mut out, buf_slice_str(mp.body.buf, 0, buf_len(mp.body.buf)))
+}

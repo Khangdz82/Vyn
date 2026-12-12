@@ -1,0 +1,940 @@
+// Vyn Pure-Vyn Standard Library — Declarative SQLite ORM & Migrations (`std/py/sqlalchemy_orm.vyn`)
+// 100% Pure Vyn, Zero-GC Perceus ownership, Zero Python/C ORM overhead (`std::sqlite` backend).
+//
+// Surpasses Python `SQLAlchemy` + `Alembic` on safety, cold start, RSS, and JSON serialization speed:
+//   1. Declarative `OrmTable` DDL (`CREATE TABLE IF NOT EXISTS`, indexes) + Alembic-style schema diff migrations
+//   2. CWE-89 SQLi-proof `OrmQuery` builder: strict `[a-zA-Z_][a-zA-Z0-9_.]*` ident allowlist + `?` typed bindings
+//   3. `SELECT`/`JOIN`/`WHERE`/`ORDER BY`/`LIMIT`/`OFFSET`, `INSERT`, `UPSERT (ON CONFLICT)`, `UPDATE`, `DELETE`
+//   4. Zero-intermediate-object `orm_query_json_into`: streams SQLite rows directly into JSON `DynByteBuf`
+//
+// Prefix: `orm_*`
+
+use std::str
+use std::ds
+use std::ffi
+use std::sqlite
+
+fn ORM_KIND_SELECT() -> i64 { return 1 }
+fn ORM_KIND_INSERT() -> i64 { return 2 }
+fn ORM_KIND_UPSERT() -> i64 { return 3 }
+fn ORM_KIND_UPDATE() -> i64 { return 4 }
+fn ORM_KIND_DELETE() -> i64 { return 5 }
+
+fn ORM_PARAM_NULL() -> i64 { return 0 }
+fn ORM_PARAM_I64() -> i64 { return 1 }
+fn ORM_PARAM_F64() -> i64 { return 2 }
+fn ORM_PARAM_TEXT() -> i64 { return 3 }
+
+// =============================================================================
+// 1. CWE-89 Strict Identifier Validation & Zero-Alloc Formatters
+// =============================================================================
+
+fn _orm_is_ident_char(b: i64, allow_dot: bool) -> bool {
+    if b >= 97 and b <= 122 { return true }
+    if b >= 65 and b <= 90 { return true }
+    if b >= 48 and b <= 57 { return true }
+    if b == 95 { return true }
+    return allow_dot and b == 46
+}
+
+fn orm_is_valid_ident(s: str, allow_dot: bool) -> bool {
+    n := str_len(s)
+    if n == 0 or n > 128 { return false }
+    b0 := str_byte(s, 0)
+    if not ((b0 >= 97 and b0 <= 122) or (b0 >= 65 and b0 <= 90) or b0 == 95) { return false }
+    mut prev_dot := false
+    mut i := 1
+    while i < n {
+        b := str_byte(s, i)
+        if not _orm_is_ident_char(b, allow_dot) { return false }
+        if b == 46 {
+            if prev_dot or i == n - 1 { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Validate comma-separated column projections (`*`, `id`, `u.name`, `u.id AS uid`, `COUNT(*) AS cnt`)
+fn _orm_is_valid_select_expr(expr: str) -> bool {
+    t := str_trim(expr)
+    if str_len(t) == 0 { return false }
+    if str_eq(t, "*") { return true }
+    if str_eq(t, "COUNT(*)") { return true }
+    if orm_is_valid_ident(t, true) { return true }
+    // Allow `<ident> AS <ident>` or `COUNT(*) AS <ident>`
+    as_pos := str_find(t, " AS ")
+    if as_pos > 0 {
+        lhs := str_trim(str_slice(t, 0, as_pos))
+        rhs := str_trim(str_slice(t, as_pos + 4, str_len(t)))
+        if (str_eq(lhs, "COUNT(*)") or orm_is_valid_ident(lhs, true)) and orm_is_valid_ident(rhs, false) {
+            return true
+        }
+    }
+    // Allow `table.*`
+    tl := str_len(t)
+    if tl >= 3 and str_byte(t, tl - 1) == 42 and str_byte(t, tl - 2) == 46 {
+        return orm_is_valid_ident(str_slice(t, 0, tl - 2), false)
+    }
+    return false
+}
+
+fn _orm_is_valid_sql_type(t: str) -> bool {
+    return str_eq(t, "INTEGER") or str_eq(t, "TEXT") or str_eq(t, "REAL")
+        or str_eq(t, "BLOB") or str_eq(t, "NUMERIC")
+}
+
+fn _orm_push_i64_buf(mut out: DynByteBuf, v: i64, tmp: ByteBuf) {
+    if v == 0 { dbuf_push(mut out, 48); return }
+    mut x := v
+    if x < 0 {
+        dbuf_push(mut out, 45)
+        if x == -9223372036854775807 - 1 {
+            dbuf_push_str(mut out, "9223372036854775808")
+            return
+        }
+        x = -x
+    }
+    buf_truncate(tmp, 0)
+    while x > 0 {
+        buf_push(tmp, 48 + (x % 10))
+        x = x / 10
+    }
+    mut i := buf_len(tmp) - 1
+    while i >= 0 {
+        dbuf_push(mut out, buf_get(tmp, i))
+        i -= 1
+    }
+}
+
+fn _orm_push_i64(mut out: DynByteBuf, v: i64) {
+    tmp := buf_new(24)
+    _orm_push_i64_buf(mut out, v, tmp)
+    buf_free(move tmp)
+}
+
+fn _orm_push_json_str(mut out: DynByteBuf, s: str) {
+    dbuf_push(mut out, 34)
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 34 { dbuf_push_str(mut out, "\\\"") }
+        else if b == 92 { dbuf_push_str(mut out, "\\\\") }
+        else if b == 10 { dbuf_push_str(mut out, "\\n") }
+        else if b == 13 { dbuf_push_str(mut out, "\\r") }
+        else if b == 9 { dbuf_push_str(mut out, "\\t") }
+        else if b < 32 { dbuf_push(mut out, 32) }
+        else { dbuf_push(mut out, b) }
+        i += 1
+    }
+    dbuf_push(mut out, 34)
+}
+
+// =============================================================================
+// 2. Declarative `OrmTable` Schema & Alembic-Style Migration Generator
+// =============================================================================
+
+struct OrmTable {
+    name: str
+    col_names: StrVec
+    col_types: StrVec
+    col_flags: DynIntVec   // bit0=PK, bit1=AUTOINC, bit2=NOT NULL, bit3=UNIQUE
+    col_defaults: StrVec
+    idx_names: StrVec
+    idx_cols: StrVec
+    idx_unique: DynIntVec
+    valid: bool
+}
+
+fn orm_table_new(name: str) -> OrmTable {
+    return OrmTable(
+        name = name,
+        col_names = svec_new(16, 256),
+        col_types = svec_new(16, 128),
+        col_flags = dvec_new(16),
+        col_defaults = svec_new(16, 256),
+        idx_names = svec_new(8, 128),
+        idx_cols = svec_new(8, 128),
+        idx_unique = dvec_new(8),
+        valid = orm_is_valid_ident(name, false)
+    )
+}
+
+fn orm_table_free(move t: OrmTable) {
+    svec_free(move t.col_names)
+    svec_free(move t.col_types)
+    dvec_free(move t.col_flags)
+    svec_free(move t.col_defaults)
+    svec_free(move t.idx_names)
+    svec_free(move t.idx_cols)
+    dvec_free(move t.idx_unique)
+}
+
+fn orm_col(mut t: OrmTable, name: str, sql_type: str, pk: bool, not_null: bool, unique: bool, default_lit: str = "") {
+    if not orm_is_valid_ident(name, false) or not _orm_is_valid_sql_type(sql_type) {
+        t.valid = false
+        return
+    }
+    // Reject semicolons / comment markers in default literal
+    if str_find(default_lit, ";") >= 0 or str_find(default_lit, "--") >= 0 {
+        t.valid = false
+        return
+    }
+    mut fl := 0
+    if pk { fl = fl | 1 }
+    if not_null { fl = fl | 4 }
+    if unique { fl = fl | 8 }
+    svec_push(mut t.col_names, name)
+    svec_push(mut t.col_types, sql_type)
+    dvec_push(mut t.col_flags, fl)
+    svec_push(mut t.col_defaults, default_lit)
+}
+
+fn orm_col_pk_auto(mut t: OrmTable, name: str) {
+    if not orm_is_valid_ident(name, false) { t.valid = false; return }
+    svec_push(mut t.col_names, name)
+    svec_push(mut t.col_types, "INTEGER")
+    dvec_push(mut t.col_flags, 1 | 2)
+    svec_push(mut t.col_defaults, "")
+}
+
+fn orm_index(mut t: OrmTable, idx_name: str, cols_csv: str, unique: bool) {
+    if not orm_is_valid_ident(idx_name, false) { t.valid = false; return }
+    // Validate every column in cols_csv
+    n := str_len(cols_csv)
+    mut p := 0
+    mut cnt := 0
+    while p < n {
+        mut c := str_find_byte(cols_csv, 44, p)
+        if c < 0 { c = n }
+        col := str_trim(str_slice(cols_csv, p, c))
+        if not orm_is_valid_ident(col, false) { t.valid = false; return }
+        cnt += 1
+        p = c + 1
+    }
+    if cnt == 0 { t.valid = false; return }
+    svec_push(mut t.idx_names, idx_name)
+    svec_push(mut t.idx_cols, cols_csv)
+    dvec_push(mut t.idx_unique, if unique { 1 } else { 0 })
+}
+
+fn _orm_emit_col_def(mut out: DynByteBuf, t: OrmTable, idx: i64) {
+    dbuf_push_str(mut out, svec_get(t.col_names, idx))
+    dbuf_push(mut out, 32)
+    dbuf_push_str(mut out, svec_get(t.col_types, idx))
+    fl := dvec_get(t.col_flags, idx)
+    if (fl & 1) != 0 {
+        dbuf_push_str(mut out, " PRIMARY KEY")
+        if (fl & 2) != 0 { dbuf_push_str(mut out, " AUTOINCREMENT") }
+    }
+    if (fl & 4) != 0 { dbuf_push_str(mut out, " NOT NULL") }
+    if (fl & 8) != 0 { dbuf_push_str(mut out, " UNIQUE") }
+    dflt := svec_get(t.col_defaults, idx)
+    if str_len(dflt) > 0 {
+        dbuf_push_str(mut out, " DEFAULT ")
+        dbuf_push_str(mut out, dflt)
+    }
+}
+
+fn orm_create_table_sql(t: OrmTable) -> str ! i64 {
+    if not t.valid or svec_len(t.col_names) == 0 { return err(400) }
+    mut out := dbuf_new(256)
+    dbuf_push_str(mut out, "CREATE TABLE IF NOT EXISTS ")
+    dbuf_push_str(mut out, t.name)
+    dbuf_push_str(mut out, " (")
+    nc := svec_len(t.col_names)
+    mut i := 0
+    while i < nc {
+        if i > 0 { dbuf_push_str(mut out, ", ") }
+        _orm_emit_col_def(mut out, t, i)
+        i += 1
+    }
+    dbuf_push_str(mut out, ");")
+    ni := svec_len(t.idx_names)
+    i = 0
+    while i < ni {
+        dbuf_push(mut out, 10)
+        if dvec_get(t.idx_unique, i) != 0 { dbuf_push_str(mut out, "CREATE UNIQUE INDEX IF NOT EXISTS ") }
+        else { dbuf_push_str(mut out, "CREATE INDEX IF NOT EXISTS ") }
+        dbuf_push_str(mut out, svec_get(t.idx_names, i))
+        dbuf_push_str(mut out, " ON ")
+        dbuf_push_str(mut out, t.name)
+        dbuf_push(mut out, 40)
+        dbuf_push_str(mut out, svec_get(t.idx_cols, i))
+        dbuf_push_str(mut out, ");")
+        i += 1
+    }
+    return ok(dbuf_to_str(move out))
+}
+
+fn _orm_table_has_col(t: OrmTable, col: str) -> bool {
+    n := svec_len(t.col_names)
+    mut i := 0
+    while i < n {
+        if str_eq(svec_get(t.col_names, i), col) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn _orm_table_has_idx(t: OrmTable, idx_name: str) -> bool {
+    n := svec_len(t.idx_names)
+    mut i := 0
+    while i < n {
+        if str_eq(svec_get(t.idx_names, i), idx_name) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Alembic-style additive schema diff: emits `ALTER TABLE ... ADD COLUMN` & new `CREATE INDEX` statements
+fn orm_diff_migration_sql(old_t: OrmTable, new_t: OrmTable) -> str ! i64 {
+    if not old_t.valid or not new_t.valid or not str_eq(old_t.name, new_t.name) { return err(400) }
+    mut out := dbuf_new(256)
+    nc := svec_len(new_t.col_names)
+    mut i := 0
+    while i < nc {
+        cn := svec_get(new_t.col_names, i)
+        if not _orm_table_has_col(old_t, cn) {
+            if buf_len(out.buf) > 0 { dbuf_push(mut out, 10) }
+            dbuf_push_str(mut out, "ALTER TABLE ")
+            dbuf_push_str(mut out, new_t.name)
+            dbuf_push_str(mut out, " ADD COLUMN ")
+            _orm_emit_col_def(mut out, new_t, i)
+            dbuf_push(mut out, 59)
+        }
+        i += 1
+    }
+    ni := svec_len(new_t.idx_names)
+    i = 0
+    while i < ni {
+        iname := svec_get(new_t.idx_names, i)
+        if not _orm_table_has_idx(old_t, iname) {
+            if buf_len(out.buf) > 0 { dbuf_push(mut out, 10) }
+            if dvec_get(new_t.idx_unique, i) != 0 { dbuf_push_str(mut out, "CREATE UNIQUE INDEX IF NOT EXISTS ") }
+            else { dbuf_push_str(mut out, "CREATE INDEX IF NOT EXISTS ") }
+            dbuf_push_str(mut out, iname)
+            dbuf_push_str(mut out, " ON ")
+            dbuf_push_str(mut out, new_t.name)
+            dbuf_push(mut out, 40)
+            dbuf_push_str(mut out, svec_get(new_t.idx_cols, i))
+            dbuf_push_str(mut out, ");")
+        }
+        i += 1
+    }
+    return ok(dbuf_to_str(move out))
+}
+
+// =============================================================================
+// 3. Parameterized Zero-SQLi Query Builder (`OrmQuery`)
+// =============================================================================
+
+struct OrmQuery {
+    kind: i64
+    table: str
+    table_alias: str
+    select_cols: StrVec
+    joins_sql: StrVec
+    set_cols: StrVec
+    set_p_kind: DynIntVec
+    set_p_i64: DynIntVec
+    set_p_text: StrVec
+    where_sql: StrVec
+    where_p_kind: DynIntVec
+    where_p_i64: DynIntVec
+    where_p_text: StrVec
+    conflict_col: str
+    order_cols: StrVec
+    order_desc: DynIntVec
+    limit_val: i64
+    offset_val: i64
+    valid: bool
+}
+
+fn _orm_query_base(kind: i64, table: str, alias: str) -> OrmQuery {
+    mut ok_v := orm_is_valid_ident(table, false)
+    if str_len(alias) > 0 and not orm_is_valid_ident(alias, false) { ok_v = false }
+    return OrmQuery(
+        kind = kind,
+        table = table,
+        table_alias = alias,
+        select_cols = svec_new(8, 128),
+        joins_sql = svec_new(4, 128),
+        set_cols = svec_new(8, 128),
+        set_p_kind = dvec_new(8),
+        set_p_i64 = dvec_new(8),
+        set_p_text = svec_new(8, 256),
+        where_sql = svec_new(8, 128),
+        where_p_kind = dvec_new(8),
+        where_p_i64 = dvec_new(8),
+        where_p_text = svec_new(8, 256),
+        conflict_col = "",
+        order_cols = svec_new(4, 64),
+        order_desc = dvec_new(4),
+        limit_val = -1,
+        offset_val = -1,
+        valid = ok_v
+    )
+}
+
+fn orm_query_free(move q: OrmQuery) {
+    svec_free(move q.select_cols)
+    svec_free(move q.joins_sql)
+    svec_free(move q.set_cols)
+    dvec_free(move q.set_p_kind)
+    dvec_free(move q.set_p_i64)
+    svec_free(move q.set_p_text)
+    svec_free(move q.where_sql)
+    dvec_free(move q.where_p_kind)
+    dvec_free(move q.where_p_i64)
+    svec_free(move q.where_p_text)
+    svec_free(move q.order_cols)
+    dvec_free(move q.order_desc)
+}
+
+fn orm_select(table: str, cols_csv: str, alias: str = "") -> OrmQuery {
+    mut q := _orm_query_base(ORM_KIND_SELECT(), table, alias)
+    n := str_len(cols_csv)
+    mut p := 0
+    while p < n {
+        mut c := str_find_byte(cols_csv, 44, p)
+        if c < 0 { c = n }
+        expr := str_trim(str_slice(cols_csv, p, c))
+        if not _orm_is_valid_select_expr(expr) { q.valid = false }
+        else { svec_push(mut q.select_cols, expr) }
+        p = c + 1
+    }
+    if svec_len(q.select_cols) == 0 { q.valid = false }
+    return q
+}
+
+fn orm_insert(table: str) -> OrmQuery { return _orm_query_base(ORM_KIND_INSERT(), table, "") }
+
+fn orm_upsert(table: str, conflict_col: str) -> OrmQuery {
+    mut q := _orm_query_base(ORM_KIND_UPSERT(), table, "")
+    q.conflict_col = conflict_col
+    if not orm_is_valid_ident(conflict_col, false) { q.valid = false }
+    return q
+}
+
+fn orm_update(table: str) -> OrmQuery { return _orm_query_base(ORM_KIND_UPDATE(), table, "") }
+fn orm_delete(table: str) -> OrmQuery { return _orm_query_base(ORM_KIND_DELETE(), table, "") }
+
+fn orm_join(mut q: OrmQuery, join_type: str, target_table: str, alias: str, on_left: str, on_right: str) {
+    if not (str_eq(join_type, "INNER") or str_eq(join_type, "LEFT")) { q.valid = false; return }
+    if not orm_is_valid_ident(target_table, false)
+       or (str_len(alias) > 0 and not orm_is_valid_ident(alias, false))
+       or not orm_is_valid_ident(on_left, true)
+       or not orm_is_valid_ident(on_right, true) {
+        q.valid = false
+        return
+    }
+    mut jb := dbuf_new(96)
+    dbuf_push_str(mut jb, join_type)
+    dbuf_push_str(mut jb, " JOIN ")
+    dbuf_push_str(mut jb, target_table)
+    if str_len(alias) > 0 {
+        dbuf_push(mut jb, 32)
+        dbuf_push_str(mut jb, alias)
+    }
+    dbuf_push_str(mut jb, " ON ")
+    dbuf_push_str(mut jb, on_left)
+    dbuf_push_str(mut jb, " = ")
+    dbuf_push_str(mut jb, on_right)
+    svec_push(mut q.joins_sql, buf_slice_str(jb.buf, 0, buf_len(jb.buf)))
+    dbuf_free(move jb)
+}
+
+fn orm_set_i64(mut q: OrmQuery, col: str, val: i64) {
+    if not orm_is_valid_ident(col, false) { q.valid = false; return }
+    svec_push(mut q.set_cols, col)
+    dvec_push(mut q.set_p_kind, ORM_PARAM_I64())
+    dvec_push(mut q.set_p_i64, val)
+    svec_push(mut q.set_p_text, "")
+}
+
+fn orm_set_str(mut q: OrmQuery, col: str, val: str) {
+    if not orm_is_valid_ident(col, false) { q.valid = false; return }
+    svec_push(mut q.set_cols, col)
+    dvec_push(mut q.set_p_kind, ORM_PARAM_TEXT())
+    dvec_push(mut q.set_p_i64, 0)
+    svec_push(mut q.set_p_text, val)
+}
+
+fn orm_set_f64_str(mut q: OrmQuery, col: str, val_decimal: str) {
+    if not orm_is_valid_ident(col, false) { q.valid = false; return }
+    svec_push(mut q.set_cols, col)
+    dvec_push(mut q.set_p_kind, ORM_PARAM_F64())
+    dvec_push(mut q.set_p_i64, 0)
+    svec_push(mut q.set_p_text, val_decimal)
+}
+
+fn orm_set_null(mut q: OrmQuery, col: str) {
+    if not orm_is_valid_ident(col, false) { q.valid = false; return }
+    svec_push(mut q.set_cols, col)
+    dvec_push(mut q.set_p_kind, ORM_PARAM_NULL())
+    dvec_push(mut q.set_p_i64, 0)
+    svec_push(mut q.set_p_text, "")
+}
+
+fn _orm_add_where_i64(mut q: OrmQuery, col: str, op: str, val: i64) {
+    if not orm_is_valid_ident(col, true) { q.valid = false; return }
+    mut wb := dbuf_new(str_len(col) + 12)
+    dbuf_push_str(mut wb, col)
+    dbuf_push_str(mut wb, op)
+    dbuf_push(mut wb, 63)
+    svec_push(mut q.where_sql, buf_slice_str(wb.buf, 0, buf_len(wb.buf)))
+    dbuf_free(move wb)
+    dvec_push(mut q.where_p_kind, ORM_PARAM_I64())
+    dvec_push(mut q.where_p_i64, val)
+    svec_push(mut q.where_p_text, "")
+}
+
+fn _orm_add_where_str(mut q: OrmQuery, col: str, op: str, val: str) {
+    if not orm_is_valid_ident(col, true) { q.valid = false; return }
+    mut wb := dbuf_new(str_len(col) + 16)
+    dbuf_push_str(mut wb, col)
+    dbuf_push_str(mut wb, op)
+    dbuf_push(mut wb, 63)
+    svec_push(mut q.where_sql, buf_slice_str(wb.buf, 0, buf_len(wb.buf)))
+    dbuf_free(move wb)
+    dvec_push(mut q.where_p_kind, ORM_PARAM_TEXT())
+    dvec_push(mut q.where_p_i64, 0)
+    svec_push(mut q.where_p_text, val)
+}
+
+fn orm_where_eq_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " = ", val) }
+fn orm_where_ne_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " != ", val) }
+fn orm_where_gt_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " > ", val) }
+fn orm_where_ge_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " >= ", val) }
+fn orm_where_lt_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " < ", val) }
+fn orm_where_le_i64(mut q: OrmQuery, col: str, val: i64) { _orm_add_where_i64(mut q, col, " <= ", val) }
+fn orm_where_eq_str(mut q: OrmQuery, col: str, val: str) { _orm_add_where_str(mut q, col, " = ", val) }
+fn orm_where_ne_str(mut q: OrmQuery, col: str, val: str) { _orm_add_where_str(mut q, col, " != ", val) }
+fn orm_where_like(mut q: OrmQuery, col: str, pattern: str) { _orm_add_where_str(mut q, col, " LIKE ", pattern) }
+
+fn orm_where_is_null(mut q: OrmQuery, col: str) {
+    if not orm_is_valid_ident(col, true) { q.valid = false; return }
+    mut wb := dbuf_new(str_len(col) + 12)
+    dbuf_push_str(mut wb, col)
+    dbuf_push_str(mut wb, " IS NULL")
+    svec_push(mut q.where_sql, buf_slice_str(wb.buf, 0, buf_len(wb.buf)))
+    dbuf_free(move wb)
+    dvec_push(mut q.where_p_kind, -1) // no placeholder
+    dvec_push(mut q.where_p_i64, 0)
+    svec_push(mut q.where_p_text, "")
+}
+
+fn orm_order_by(mut q: OrmQuery, col: str, desc: bool) {
+    if not orm_is_valid_ident(col, true) { q.valid = false; return }
+    svec_push(mut q.order_cols, col)
+    dvec_push(mut q.order_desc, if desc { 1 } else { 0 })
+}
+
+fn orm_limit_offset(mut q: OrmQuery, limit: i64, offset: i64 = 0) {
+    if limit < 0 or offset < 0 { q.valid = false; return }
+    q.limit_val = limit
+    q.offset_val = offset
+}
+
+// Render parameterized SQL string with `?` placeholders into `out_sql`.
+fn orm_build_sql_into(q: OrmQuery, mut out_sql: DynByteBuf) -> bool {
+    buf_truncate(out_sql.buf, 0)
+    if not q.valid { return false }
+
+    if q.kind == ORM_KIND_SELECT() {
+        dbuf_push_str(mut out_sql, "SELECT ")
+        nc := svec_len(q.select_cols)
+        mut i := 0
+        while i < nc {
+            if i > 0 { dbuf_push_str(mut out_sql, ", ") }
+            dbuf_push_str(mut out_sql, svec_get(q.select_cols, i))
+            i += 1
+        }
+        dbuf_push_str(mut out_sql, " FROM ")
+        dbuf_push_str(mut out_sql, q.table)
+        if str_len(q.table_alias) > 0 {
+            dbuf_push(mut out_sql, 32)
+            dbuf_push_str(mut out_sql, q.table_alias)
+        }
+        nj := svec_len(q.joins_sql)
+        i = 0
+        while i < nj {
+            dbuf_push(mut out_sql, 32)
+            dbuf_push_str(mut out_sql, svec_get(q.joins_sql, i))
+            i += 1
+        }
+        nw := svec_len(q.where_sql)
+        if nw > 0 {
+            dbuf_push_str(mut out_sql, " WHERE ")
+            i = 0
+            while i < nw {
+                if i > 0 { dbuf_push_str(mut out_sql, " AND ") }
+                dbuf_push_str(mut out_sql, svec_get(q.where_sql, i))
+                i += 1
+            }
+        }
+        no := svec_len(q.order_cols)
+        if no > 0 {
+            dbuf_push_str(mut out_sql, " ORDER BY ")
+            i = 0
+            while i < no {
+                if i > 0 { dbuf_push_str(mut out_sql, ", ") }
+                dbuf_push_str(mut out_sql, svec_get(q.order_cols, i))
+                if dvec_get(q.order_desc, i) != 0 { dbuf_push_str(mut out_sql, " DESC") }
+                else { dbuf_push_str(mut out_sql, " ASC") }
+                i += 1
+            }
+        }
+        if q.limit_val >= 0 {
+            dbuf_push_str(mut out_sql, " LIMIT ")
+            _orm_push_i64(mut out_sql, q.limit_val)
+            if q.offset_val > 0 {
+                dbuf_push_str(mut out_sql, " OFFSET ")
+                _orm_push_i64(mut out_sql, q.offset_val)
+            }
+        }
+        return true
+    }
+
+    if q.kind == ORM_KIND_INSERT() or q.kind == ORM_KIND_UPSERT() {
+        ns := svec_len(q.set_cols)
+        if ns == 0 { return false }
+        dbuf_push_str(mut out_sql, "INSERT INTO ")
+        dbuf_push_str(mut out_sql, q.table)
+        dbuf_push(mut out_sql, 40)
+        mut i := 0
+        while i < ns {
+            if i > 0 { dbuf_push_str(mut out_sql, ", ") }
+            dbuf_push_str(mut out_sql, svec_get(q.set_cols, i))
+            i += 1
+        }
+        dbuf_push_str(mut out_sql, ") VALUES (")
+        i = 0
+        while i < ns {
+            if i > 0 { dbuf_push_str(mut out_sql, ", ") }
+            dbuf_push(mut out_sql, 63)
+            i += 1
+        }
+        dbuf_push(mut out_sql, 41)
+        if q.kind == ORM_KIND_UPSERT() {
+            dbuf_push_str(mut out_sql, " ON CONFLICT(")
+            dbuf_push_str(mut out_sql, q.conflict_col)
+            dbuf_push_str(mut out_sql, ") DO UPDATE SET ")
+            mut upd := 0
+            i = 0
+            while i < ns {
+                cn := svec_get(q.set_cols, i)
+                if not str_eq(cn, q.conflict_col) {
+                    if upd > 0 { dbuf_push_str(mut out_sql, ", ") }
+                    dbuf_push_str(mut out_sql, cn)
+                    dbuf_push_str(mut out_sql, " = excluded.")
+                    dbuf_push_str(mut out_sql, cn)
+                    upd += 1
+                }
+                i += 1
+            }
+            if upd == 0 { return false }
+        }
+        return true
+    }
+
+    if q.kind == ORM_KIND_UPDATE() {
+        ns := svec_len(q.set_cols)
+        if ns == 0 { return false }
+        dbuf_push_str(mut out_sql, "UPDATE ")
+        dbuf_push_str(mut out_sql, q.table)
+        dbuf_push_str(mut out_sql, " SET ")
+        mut i := 0
+        while i < ns {
+            if i > 0 { dbuf_push_str(mut out_sql, ", ") }
+            dbuf_push_str(mut out_sql, svec_get(q.set_cols, i))
+            dbuf_push_str(mut out_sql, " = ?")
+            i += 1
+        }
+        nw := svec_len(q.where_sql)
+        if nw > 0 {
+            dbuf_push_str(mut out_sql, " WHERE ")
+            i = 0
+            while i < nw {
+                if i > 0 { dbuf_push_str(mut out_sql, " AND ") }
+                dbuf_push_str(mut out_sql, svec_get(q.where_sql, i))
+                i += 1
+            }
+        }
+        return true
+    }
+
+    if q.kind == ORM_KIND_DELETE() {
+        dbuf_push_str(mut out_sql, "DELETE FROM ")
+        dbuf_push_str(mut out_sql, q.table)
+        nw := svec_len(q.where_sql)
+        if nw > 0 {
+            dbuf_push_str(mut out_sql, " WHERE ")
+            mut i := 0
+            while i < nw {
+                if i > 0 { dbuf_push_str(mut out_sql, " AND ") }
+                dbuf_push_str(mut out_sql, svec_get(q.where_sql, i))
+                i += 1
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// =============================================================================
+// 4. Direct SQLite3 Execution & Zero-Object JSON Row Streaming
+// =============================================================================
+
+fn orm_begin(db: SqliteDb) -> bool { return sqlite_exec(db, "BEGIN TRANSACTION;") }
+fn orm_commit(db: SqliteDb) -> bool { return sqlite_exec(db, "COMMIT;") }
+fn orm_rollback(db: SqliteDb) -> bool { return sqlite_exec(db, "ROLLBACK;") }
+
+fn orm_migrate(db: SqliteDb, t: OrmTable) -> bool {
+    ddl := orm_create_table_sql(t) or return false
+    return sqlite_exec(db, ddl)
+}
+
+fn _orm_bind_query_params(stmt: SqliteStmt, q: OrmQuery) -> bool {
+    mut p_idx := 1
+    ns := dvec_len(q.set_p_kind)
+    mut i := 0
+    while i < ns {
+        k := dvec_get(q.set_p_kind, i)
+        if k == ORM_PARAM_NULL() {
+            if not sqlite_bind_null(stmt, p_idx) { return false }
+        } else if k == ORM_PARAM_I64() {
+            if not sqlite_bind_i64(stmt, p_idx, dvec_get(q.set_p_i64, i)) { return false }
+        } else {
+            if not sqlite_bind_text(stmt, p_idx, svec_get(q.set_p_text, i)) { return false }
+        }
+        p_idx += 1
+        i += 1
+    }
+    nw := dvec_len(q.where_p_kind)
+    i = 0
+    while i < nw {
+        k := dvec_get(q.where_p_kind, i)
+        if k >= 0 {
+            if k == ORM_PARAM_NULL() {
+                if not sqlite_bind_null(stmt, p_idx) { return false }
+            } else if k == ORM_PARAM_I64() {
+                if not sqlite_bind_i64(stmt, p_idx, dvec_get(q.where_p_i64, i)) { return false }
+            } else {
+                if not sqlite_bind_text(stmt, p_idx, svec_get(q.where_p_text, i)) { return false }
+            }
+            p_idx += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn _orm_empty_stmt(db: SqliteDb) -> SqliteStmt {
+    return SqliteStmt(handle = 0, api = db.api)
+}
+
+fn _orm_prepare_query(db: SqliteDb, q: OrmQuery) -> SqliteStmt ! i64 {
+    mut sql := dbuf_new(256)
+    if not orm_build_sql_into(q, mut sql) {
+        dbuf_free(move sql)
+        return err(400)
+    }
+    stmt := sqlite_prepare(db, buf_slice_str(sql.buf, 0, buf_len(sql.buf))) or _orm_empty_stmt(db)
+    dbuf_free(move sql)
+    if stmt.handle == 0 { return err(500) }
+    return ok(stmt)
+}
+
+fn orm_exec(db: SqliteDb, q: OrmQuery) -> i64 ! i64 {
+    stmt := _orm_prepare_query(db, q) or return
+    if not _orm_bind_query_params(stmt, q) {
+        sqlite_finalize(stmt)
+        return err(422)
+    }
+    rc := sqlite_step(stmt)
+    sqlite_finalize(stmt)
+    if rc != 101 and rc != 100 { return err(rc) }
+    return ok(sqlite_changes(db))
+}
+
+fn orm_exec_insert_id(db: SqliteDb, q: OrmQuery) -> i64 ! i64 {
+    stmt := _orm_prepare_query(db, q) or return
+    if not _orm_bind_query_params(stmt, q) {
+        sqlite_finalize(stmt)
+        return err(422)
+    }
+    rc := sqlite_step(stmt)
+    sqlite_finalize(stmt)
+    if rc != 101 and rc != 100 { return err(rc) }
+    return ok(sqlite_last_insert_rowid(db))
+}
+
+fn orm_query_scalar_i64(db: SqliteDb, q: OrmQuery) -> i64 ! i64 {
+    stmt := _orm_prepare_query(db, q) or return
+    if not _orm_bind_query_params(stmt, q) {
+        sqlite_finalize(stmt)
+        return err(422)
+    }
+    rc := sqlite_step(stmt)
+    if rc != 100 {
+        sqlite_finalize(stmt)
+        return err(404)
+    }
+    v := sqlite_col_i64(stmt, 0)
+    sqlite_finalize(stmt)
+    return ok(v)
+}
+
+// Zero-allocation raw SQLite UTF-8 column -> JSON-escaped string directly into `out`
+fn _orm_push_sqlite_text_json(stmt: SqliteStmt, col: i64, mut out: DynByteBuf, quote: bool) {
+    if quote { dbuf_push(mut out, 34) }
+    p := ffi_call2(stmt.api.fn_col_text, stmt.handle, col)
+    if p != 0 {
+        mut nb := 0
+        if stmt.api.fn_col_bytes != 0 {
+            nb = ffi_sext32(ffi_call2(stmt.api.fn_col_bytes, stmt.handle, col))
+        }
+        if nb > 67108864 { nb = 67108864 }
+        mut i := 0
+        while i < nb {
+            mut b := 0
+            unsafe { b = ptr_read_u8(p, i) }
+            if quote {
+                if b == 34 { dbuf_push_str(mut out, "\\\"") }
+                else if b == 92 { dbuf_push_str(mut out, "\\\\") }
+                else if b == 10 { dbuf_push_str(mut out, "\\n") }
+                else if b == 13 { dbuf_push_str(mut out, "\\r") }
+                else if b == 9 { dbuf_push_str(mut out, "\\t") }
+                else if b < 32 { dbuf_push(mut out, 32) }
+                else { dbuf_push(mut out, b) }
+            } else {
+                dbuf_push(mut out, b)
+            }
+            i += 1
+        }
+    } else if not quote {
+        dbuf_push_str(mut out, "0.0")
+    }
+    if quote { dbuf_push(mut out, 34) }
+}
+
+// Stream all rows of an already-bound `SqliteStmt` directly into JSON array `out` (0 per-row heap allocs!)
+fn orm_query_stmt_json_into(stmt: SqliteStmt, mut out: DynByteBuf) -> i64 {
+    buf_truncate(out.buf, 0)
+    dbuf_push(mut out, 91)
+    ncols := sqlite_col_count(stmt)
+    // Pre-encode JSON key prefixes ONCE: col 0 -> `{"k0":`, col c -> `,"kc":`
+    mut kpref := svec_new(ncols + 1, ncols * 32 + 64)
+    mut kb := dbuf_new(64)
+    mut c := 0
+    while c < ncols {
+        buf_truncate(kb.buf, 0)
+        dbuf_push(mut kb, if c == 0 { 123 } else { 44 })
+        _orm_push_json_str(mut kb, sqlite_col_name(stmt, c))
+        dbuf_push(mut kb, 58)
+        svec_push(mut kpref, buf_slice_str(kb.buf, 0, buf_len(kb.buf)))
+        c += 1
+    }
+    dbuf_free(move kb)
+
+    itmp := buf_new(24)
+    mut rows := 0
+    while sqlite_step(stmt) == 100 {
+        if rows > 0 { dbuf_push(mut out, 44) }
+        c = 0
+        while c < ncols {
+            dbuf_push_str(mut out, svec_get(kpref, c))
+            ct := sqlite_col_type(stmt, c)
+            if ct == 1 {
+                _orm_push_i64_buf(mut out, sqlite_col_i64(stmt, c), itmp)
+            } else if ct == 2 {
+                _orm_push_sqlite_text_json(stmt, c, mut out, false)
+            } else if ct == 5 {
+                dbuf_push_str(mut out, "null")
+            } else {
+                _orm_push_sqlite_text_json(stmt, c, mut out, true)
+            }
+            c += 1
+        }
+        dbuf_push(mut out, 125)
+        rows += 1
+    }
+    buf_free(move itmp)
+    dbuf_push(mut out, 93)
+    svec_free(move kpref)
+    return rows
+}
+
+// Execute `OrmQuery` SELECT and stream rows directly into JSON array `out` (returns row count).
+fn orm_query_json_into(db: SqliteDb, q: OrmQuery, mut out: DynByteBuf) -> i64 ! i64 {
+    stmt := _orm_prepare_query(db, q) or return
+    if not _orm_bind_query_params(stmt, q) {
+        sqlite_finalize(stmt)
+        return err(422)
+    }
+    rows := orm_query_stmt_json_into(stmt, mut out)
+    sqlite_finalize(stmt)
+    return ok(rows)
+}
+
+// =============================================================================
+// 5. `OrmSession` with Automatic Prepared-Statement Cache (SQLAlchemy/sqlite3 Parity)
+// =============================================================================
+
+struct OrmSession {
+    db: SqliteDb
+    sql_keys: StrMap
+    stmt_handles: DynIntVec
+    sql_scratch: DynByteBuf
+}
+
+fn orm_session_new(db: SqliteDb) -> OrmSession {
+    return OrmSession(
+        db = db,
+        sql_keys = smap_new(64),
+        stmt_handles = dvec_new(32),
+        sql_scratch = dbuf_new(256)
+    )
+}
+
+fn orm_session_free(move sess: OrmSession) {
+    n := dvec_len(sess.stmt_handles)
+    mut i := 0
+    while i < n {
+        h := dvec_get(sess.stmt_handles, i)
+        if h != 0 {
+            st := SqliteStmt(handle = h, api = sess.db.api)
+            sqlite_finalize(st)
+        }
+        i += 1
+    }
+    smap_free(move sess.sql_keys)
+    dvec_free(move sess.stmt_handles)
+    dbuf_free(move sess.sql_scratch)
+}
+
+fn orm_session_query_json_into(mut sess: OrmSession, q: OrmQuery, mut out: DynByteBuf) -> i64 ! i64 {
+    if not orm_build_sql_into(q, mut sess.sql_scratch) { return err(400) }
+    sql_s := buf_slice_str(sess.sql_scratch.buf, 0, buf_len(sess.sql_scratch.buf))
+    mut slot := smap_get_i64(sess.sql_keys, sql_s, -1)
+    mut sh := 0
+    if slot >= 0 {
+        sh = dvec_get(sess.stmt_handles, slot)
+    } else {
+        st_new := sqlite_prepare(sess.db, sql_s) or return
+        sh = st_new.handle
+        slot = dvec_len(sess.stmt_handles)
+        dvec_push(mut sess.stmt_handles, sh)
+        smap_set_i64(mut sess.sql_keys, sql_s, slot)
+    }
+    stmt := SqliteStmt(handle = sh, api = sess.db.api)
+    _ := sqlite_reset(stmt)
+    if not _orm_bind_query_params(stmt, q) { return err(422) }
+    return ok(orm_query_stmt_json_into(stmt, mut out))
+}
