@@ -103,13 +103,15 @@ fn fetch_response_header(resp: FetchResponse, name: str) -> str {
     return ""
 }
 
-fn _fetch_decode_chunked(raw_body: str) -> str {
+fn _fetch_decode_chunked(raw_body: str, max_bytes: i64 = 16777216) -> str ! i64 {
     n := str_len(raw_body)
     mut parts := svec_new(16, n + 16)
     mut pos := 0
+    mut total := 0
+    mut saw_zero := false
     while pos < n {
         mut nl := str_find_byte(raw_body, 10, pos)
-        if nl < 0 { break }
+        if nl < 0 { svec_free(move parts); return err(-203) }
         mut lend := nl
         if lend > pos and str_byte(raw_body, lend - 1) == 13 { lend -= 1 }
         // Parse hex chunk size (stopping at ';' extension)
@@ -123,23 +125,27 @@ fn _fetch_decode_chunked(raw_body: str) -> str {
             if b >= 48 and b <= 57 { d = b - 48 }
             else if b >= 65 and b <= 70 { d = b - 55 }
             else if b >= 97 and b <= 102 { d = b - 87 }
-            else { break }
-            if sz > 16777216 { break }
+            else { svec_free(move parts); return err(-203) }
+            if sz > 16777216 { svec_free(move parts); return err(413) }
             sz = (sz << 4) | d
             digits += 1
             k += 1
         }
         pos = nl + 1
-        if digits == 0 or sz <= 0 { break }
-        if pos + sz > n { sz = n - pos }
+        if digits == 0 { svec_free(move parts); return err(-203) }
+        if sz == 0 { saw_zero = true; break }
+        if sz > max_bytes or total > max_bytes - sz { svec_free(move parts); return err(413) }
+        if sz > n - pos { svec_free(move parts); return err(-203) }
         svec_push(mut parts, str_slice(raw_body, pos, pos + sz))
+        total += sz
         pos = pos + sz
         if pos < n and str_byte(raw_body, pos) == 13 { pos += 1 }
         if pos < n and str_byte(raw_body, pos) == 10 { pos += 1 }
     }
+    if not saw_zero { svec_free(move parts); return err(-203) }
     out := svec_join(parts, "")
     svec_free(move parts)
-    return out
+    return ok(out)
 }
 
 fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
@@ -208,7 +214,7 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     )
     te := str_to_lower(fetch_response_header(resp, "Transfer-Encoding"))
     if str_contains(te, "chunked") {
-        decoded := _fetch_decode_chunked(resp_body)
+        decoded := _fetch_decode_chunked(resp_body, max_bytes) or return
         return ok(FetchResponse(
             ok_flag = resp.ok_flag, status = status, final_url = resp.final_url,
             headers_raw = hdr_block, body = decoded, duration_us = dur_us
@@ -217,12 +223,12 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     return ok(resp)
 }
 
-fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64) -> FetchResponse ! i64 {
+fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
     t0 := clock_ns()
     wh := ffi_open_system("winhttp.dll")
     if wh == 0 {
-        // Fallback to std::tls::https_request (OpenSSL on Linux/macOS)
-        r := https_request(method, u.host, u.port, target_path, headers, body) or return
+        // Fallback to std::tls::https_request_ex (OpenSSL on Linux/macOS with SSRF-pinned IP when allow_private=false)
+        r := https_request_ex(method, u.host, u.port, target_path, headers, body, allow_private) or return
         return ok(FetchResponse(
             ok_flag = (r.status >= 200 and r.status < 400),
             status = r.status,
@@ -266,6 +272,18 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     }
     if f_tout != 0 and timeout_ms > 0 {
         _ := ffi_call5(f_tout, h_ses, timeout_ms, timeout_ms, timeout_ms, timeout_ms)
+    }
+    // Enforce TLS 1.2 / 1.3 minimum protocol floor (CWE-327)
+    if f_sopt != 0 {
+        proto_box := ffi_alloc(8)
+        if proto_box != 0 {
+            ffi_write_u32_le(proto_box, 0, 0x2800) // TLS 1.2 (0x800) | TLS 1.3 (0x2000)
+            if (ffi_call4(f_sopt, h_ses, 84, proto_box, 4) & 0xFFFFFFFF) == 0 {
+                ffi_write_u32_le(proto_box, 0, 0x0800)
+                _ := ffi_call4(f_sopt, h_ses, 84, proto_box, 4)
+            }
+            ffi_free(proto_box)
+        }
     }
     h_con := ffi_call4(f_conn, h_ses, w_ho, u.port, 0)
     mut h_rq := 0
@@ -316,22 +334,26 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
         rd_box := ffi_alloc(8)
         chunk := ffi_alloc(16384)
         mut total := 0
+        mut read_err := false
         if avl_box != 0 and rd_box != 0 and chunk != 0 {
             while total < max_bytes {
                 ffi_write_u32_le(avl_box, 0, 0)
-                if (ffi_call2(f_qavl, h_rq, avl_box) & 0xFFFFFFFF) == 0 { break }
+                if (ffi_call2(f_qavl, h_rq, avl_box) & 0xFFFFFFFF) == 0 { read_err = true; break }
                 mut avail := ffi_read_u32_le(avl_box, 0)
                 if avail <= 0 { break }
                 if avail > 16384 { avail = 16384 }
                 ffi_write_u32_le(rd_box, 0, 0)
-                if (ffi_call4(f_read, h_rq, chunk, avail, rd_box) & 0xFFFFFFFF) == 0 { break }
+                if (ffi_call4(f_read, h_rq, chunk, avail, rd_box) & 0xFFFFFFFF) == 0 { read_err = true; break }
                 got := ffi_read_u32_le(rd_box, 0)
                 if got <= 0 { break }
                 bb := ffi_read_bytes(chunk, got)
                 svec_push(mut chunks, buf_to_owned_str(move bb))
                 total += got
             }
+        } else {
+            read_err = true
         }
+        if read_err { ok_r = false }
         if avl_box != 0 { ffi_free(avl_box) }
         if rd_box != 0 { ffi_free(rd_box) }
         if chunk != 0 { ffi_free(chunk) }
@@ -374,7 +396,7 @@ fn fetch_request(url: str, method: str = "GET", headers: str = "", body: str = "
 
     if str_eq(u.scheme, "https") {
         if not allow_private and not net_host_resolves_public(u.host) { return err(403) }
-        return _fetch_https_winhttp(u, meth, target_path, headers, body, tout, lim)
+        return _fetch_https_winhttp(u, meth, target_path, headers, body, tout, lim, allow_private)
     }
     return _fetch_http_plain(u, meth, target_path, headers, body, tout, lim, allow_private)
 }

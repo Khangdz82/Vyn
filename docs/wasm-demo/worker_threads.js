@@ -1,12 +1,13 @@
 // Vyn v1.2.5 — Real Multi-Core Web Worker (`SharedArrayBuffer` + W3C `0xFE` Atomics)
+import { instantiate } from "./dist/vyn_threads.mjs";
+
 let cachedApi = null;
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
     if (!cachedApi) {
-      const mod = await import(msg.mjsUrl);
-      cachedApi = await mod.instantiate(msg.wasmModule, { memory: msg.memory });
+      cachedApi = await instantiate(msg.wasmModule, { memory: msg.memory });
     }
     const api = cachedApi;
     if (msg.task === "mandelbrot") {

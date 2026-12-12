@@ -286,6 +286,7 @@ fn h2_flag_end_headers() -> i64 { return 4 }
 
 fn h2_encode_frame(ftype: i64, flags: i64, stream_id: i64, payload: ByteBuf) -> ByteBuf {
     n := buf_len(payload)
+    if n < 0 or n > 16777215 { return buf_new(0) } // RFC 9113 24-bit max frame payload guard
     f := buf_new(n + 16)
     buf_push(f, (n >> 16) & 255)
     buf_push(f, (n >> 8) & 255)
@@ -306,6 +307,28 @@ struct H2Frame {
     flags: i64
     stream_id: i64
     payload: ByteBuf
+}
+
+// RFC 9113 §6.1 / §6.2: strips PADDED (0x08) and HEADERS PRIORITY (0x20) prefix/suffix safely.
+fn _h2_strip_pad_prio(payload: ByteBuf, flags: i64, is_headers: bool) -> ByteBuf ! i64 {
+    plen := buf_len(payload)
+    mut start := 0
+    mut pad_len := 0
+    if (flags & 0x08) != 0 {
+        if plen < 1 { return err(-516) }
+        pad_len = buf_get(payload, 0) & 255
+        start = 1
+    }
+    if is_headers and (flags & 0x20) != 0 {
+        start += 5
+    }
+    if start + pad_len > plen { return err(-516) }
+    eff_len := plen - start - pad_len
+    out := buf_new(eff_len + 4)
+    if eff_len > 0 {
+        unsafe { _grpc_append_buf(out, payload, start, eff_len) }
+    }
+    return ok(out)
 }
 
 fn h2_recv_frame(sock: TcpStream) -> H2Frame ! i64 {
@@ -673,17 +696,34 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
             _ := tcp_send_bytes(ch.sock, ack) or 0
             buf_free(move ack)
         } else if fr.ftype == h2_frame_headers() and fr.stream_id == sid {
-            gst := hpack_find_header(fr.payload, "grpc-status")
-            if str_len(gst) > 0 { st_code = parse_i64(gst) or 0 }
-            gmsg_h := hpack_find_header(fr.payload, "grpc-message")
+            hblk := _h2_strip_pad_prio(fr.payload, fr.flags, true) or buf_new(0)
+            if (fr.flags & 0x28) != 0 and buf_len(hblk) == 0 and buf_len(fr.payload) > 0 {
+                recv_err = -516
+                buf_free(move hblk); buf_free(move fr.payload)
+                break
+            }
+            gst := hpack_find_header(hblk, "grpc-status")
+            if str_len(gst) > 0 { st_code = parse_i64(gst) or 2 } // Malformed status -> GRPC_UNKNOWN (2), not OK (0)
+            gmsg_h := hpack_find_header(hblk, "grpc-message")
             if str_len(gmsg_h) > 0 { st_msg = "" + gmsg_h }
+            buf_free(move hblk)
             if (fr.flags & h2_flag_end_stream()) != 0 {
                 got_eos = true
                 buf_free(move fr.payload)
                 break
             }
         } else if fr.ftype == h2_frame_data() and fr.stream_id == sid {
-            pl := buf_len(fr.payload)
+            d_off := if (fr.flags & 0x08) != 0 { 1 } else { 0 }
+            d_pad := if (fr.flags & 0x08) != 0 {
+                if buf_len(fr.payload) < 1 { recv_err = -516; buf_free(move fr.payload); break }
+                buf_get(fr.payload, 0) & 255
+            } else { 0 }
+            if d_off + d_pad > buf_len(fr.payload) {
+                recv_err = -516
+                buf_free(move fr.payload)
+                break
+            }
+            pl := buf_len(fr.payload) - d_off - d_pad
             cur_l := buf_len(resp_raw)
             if cur_l + pl > max_grpc_msg {
                 recv_err = -514
@@ -700,7 +740,7 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
                 resp_raw = nb
                 resp_cap = nc
             }
-            unsafe { _grpc_append_buf(resp_raw, fr.payload, 0, pl) }
+            if pl > 0 { unsafe { _grpc_append_buf(resp_raw, fr.payload, d_off, pl) } }
             if (fr.flags & h2_flag_end_stream()) != 0 {
                 got_eos = true
                 buf_free(move fr.payload)
@@ -806,8 +846,15 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
             if not got_headers {
                 got_headers = true
                 req_sid = fr.stream_id
-                mp := hpack_find_header(fr.payload, ":path")
+                hblk := _h2_strip_pad_prio(fr.payload, fr.flags, true) or buf_new(0)
+                if (fr.flags & 0x28) != 0 and buf_len(hblk) == 0 and buf_len(fr.payload) > 0 {
+                    recv_err = -523
+                    buf_free(move hblk); buf_free(move fr.payload)
+                    break
+                }
+                mp := hpack_find_header(hblk, ":path")
                 if str_len(mp) > 0 { mpath = "" + mp }
+                buf_free(move hblk)
             } else if fr.stream_id != req_sid {
                 buf_free(move fr.payload)
                 continue
@@ -818,7 +865,17 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
                 break
             }
         } else if fr.ftype == h2_frame_data() and got_headers and fr.stream_id == req_sid {
-            pl := buf_len(fr.payload)
+            d_off := if (fr.flags & 0x08) != 0 { 1 } else { 0 }
+            d_pad := if (fr.flags & 0x08) != 0 {
+                if buf_len(fr.payload) < 1 { recv_err = -522; buf_free(move fr.payload); break }
+                buf_get(fr.payload, 0) & 255
+            } else { 0 }
+            if d_off + d_pad > buf_len(fr.payload) {
+                recv_err = -522
+                buf_free(move fr.payload)
+                break
+            }
+            pl := buf_len(fr.payload) - d_off - d_pad
             cur_l := buf_len(req_raw)
             if cur_l + pl > max_req_msg {
                 recv_err = -514
@@ -835,7 +892,7 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
                 req_raw = nb
                 req_cap = nc
             }
-            unsafe { _grpc_append_buf(req_raw, fr.payload, 0, pl) }
+            if pl > 0 { unsafe { _grpc_append_buf(req_raw, fr.payload, d_off, pl) } }
             if (fr.flags & h2_flag_end_stream()) != 0 {
                 got_eos = true
                 buf_free(move fr.payload)

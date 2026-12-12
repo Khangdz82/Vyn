@@ -1,13 +1,17 @@
 // Zero-dependency local HTTP server for Vyn WebAssembly 3.0 Studio
 // Sets COOP + COEP headers so SharedArrayBuffer & W3C WebAssembly Threads work on localhost.
 import http from "node:http";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const IS_WIN = process.platform === "win32";
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_REAL = await fs.realpath(ROOT);
 const ROOT_PREFIX = ROOT_REAL.endsWith(path.sep) ? ROOT_REAL : ROOT_REAL + path.sep;
+const ROOT_CMP = IS_WIN ? ROOT_REAL.toLowerCase() : ROOT_REAL;
+const ROOT_PREFIX_CMP = IS_WIN ? ROOT_PREFIX.toLowerCase() : ROOT_PREFIX;
 
 const rawPort = process.env.PORT || process.argv[2] || "8080";
 const PORT = /^\d+$/.test(String(rawPort)) ? Number(rawPort) : NaN;
@@ -36,6 +40,8 @@ const SECURITY_HEADERS = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "require-corp",
   "Cross-Origin-Resource-Policy": "same-origin",
+  "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+  "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-cache",
@@ -58,7 +64,20 @@ function sendText(res, status, text, method, extraHeaders = {}) {
 }
 
 function isWithinRoot(candidate) {
-  return candidate === ROOT_REAL || candidate.startsWith(ROOT_PREFIX);
+  const cmp = IS_WIN ? candidate.toLowerCase() : candidate;
+  return cmp === ROOT_CMP || cmp.startsWith(ROOT_PREFIX_CMP);
+}
+
+function hasUnsafePathChars(p) {
+  if (/[\x00-\x1f\x7f\\:]/.test(p)) return true;
+  for (const seg of p.split("/")) {
+    if (seg === ".." || seg.endsWith(".") || seg.endsWith(" ")) return true;
+  }
+  return false;
+}
+
+function sanitizeForLog(s) {
+  return String(s).slice(0, 256).replace(/[\r\n\x00-\x1f\x7f]/g, "?");
 }
 
 function isBlockedPath(candidate) {
@@ -80,7 +99,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   const rawPath = (req.url || "/").split("?")[0];
-  if (rawPath.includes("\0") || rawPath.includes("\\")) {
+  if (hasUnsafePathChars(rawPath)) {
     sendText(res, 400, "Bad Request", method);
     return;
   }
@@ -89,12 +108,12 @@ const server = http.createServer(async (req, res) => {
   try {
     decodedPath = decodeURIComponent(rawPath);
   } catch (err) {
-    console.warn("[serve] Rejected malformed URL encoding:", rawPath, err.message);
+    console.warn("[serve] Rejected malformed URL encoding:", sanitizeForLog(rawPath), err.message);
     sendText(res, 400, "Bad Request", method);
     return;
   }
 
-  if (decodedPath.includes("\0") || decodedPath.includes("\\")) {
+  if (hasUnsafePathChars(decodedPath)) {
     sendText(res, 400, "Bad Request", method);
     return;
   }
@@ -118,22 +137,35 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const ext = path.extname(real).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(MIME, ext)) {
+      sendText(res, 403, "Forbidden", method);
+      return;
+    }
+    const contentType = MIME[ext];
     if (method === "HEAD") {
       res.writeHead(200, {
-        "Content-Type": MIME[ext] || "application/octet-stream",
+        "Content-Type": contentType,
         "Content-Length": st.size,
         ...SECURITY_HEADERS,
       });
       res.end();
       return;
     }
-    const data = await fs.readFile(real);
     res.writeHead(200, {
-      "Content-Type": MIME[ext] || "application/octet-stream",
-      "Content-Length": data.byteLength,
+      "Content-Type": contentType,
+      "Content-Length": st.size,
       ...SECURITY_HEADERS,
     });
-    res.end(data);
+    const stream = createReadStream(real);
+    stream.on("error", (streamErr) => {
+      console.error("[serve] Stream read error:", streamErr.message);
+      if (!res.headersSent) {
+        sendText(res, 500, "Internal Server Error", method);
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   } catch (err) {
     if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
       sendText(res, 404, "Not Found", method);

@@ -76,17 +76,14 @@ def find_vcvars():
 
 
 def capture_vcvars_env(vcvars):
-    if not vcvars or not os.path.isfile(vcvars) or '"' in vcvars:
+    if not vcvars or not os.path.isfile(vcvars) or any(ch in vcvars for ch in '%"&|^!<>\r\n'):
         return None
     bat = os.path.normpath(vcvars)
-    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"vyn_b30_vc_{os.getpid()}.cmd")
-    try:
-        with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
+    with tempfile.TemporaryDirectory(prefix="vyn_b30_vc_") as tmpd:
+        tmp_wrapper = os.path.join(tmpd, "env.cmd")
+        with open(tmp_wrapper, "x", encoding="ascii", errors="strict") as wf:
             wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
         p = subprocess.run(["cmd.exe", "/d", "/c", tmp_wrapper], capture_output=True, text=True, timeout=30)
-    finally:
-        if os.path.exists(tmp_wrapper):
-            os.remove(tmp_wrapper)
     if p.returncode != 0:
         return None
     env = os.environ.copy()

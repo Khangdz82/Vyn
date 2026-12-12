@@ -11,6 +11,7 @@ Zero third-party dependencies. Verifies:
   7. Zero legacy pre-Vyn brand tokens across filenames, source, docs & dist
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,6 +19,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ERRORS = []
+PRUNE_DIRS = {".git", "node_modules", "__pycache__"}
+
+
+def walk_repo_files():
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in PRUNE_DIRS)
+        base = Path(dirpath)
+        for fn in sorted(filenames):
+            yield base / fn
 
 
 def err(msg: str) -> None:
@@ -28,8 +38,8 @@ def err(msg: str) -> None:
 def check_markdown_links() -> int:
     link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     checked = 0
-    for md in sorted(ROOT.rglob("*.md")):
-        if ".git" in md.parts:
+    for md in walk_repo_files():
+        if md.suffix.lower() != ".md":
             continue
         text = md.read_text(encoding="utf-8", errors="ignore")
         # Strip fenced code blocks and inline code spans to avoid syntax false positives
@@ -44,6 +54,12 @@ def check_markdown_links() -> int:
                 continue
             checked += 1
             resolved = (md.parent / path_part).resolve()
+            try:
+                resolved.relative_to(ROOT)
+            except ValueError:
+                rel = md.relative_to(ROOT).as_posix()
+                err(f"Escaping relative link in {rel}: {target}")
+                continue
             if not resolved.exists():
                 rel = md.relative_to(ROOT).as_posix()
                 err(f"Broken relative link in {rel}: {target}")
@@ -110,9 +126,7 @@ def check_version_parity() -> str:
 def check_public_doc_hygiene() -> None:
     personal_re = re.compile(r"C:\\Users\\Admin\b|C:/Users/Admin\b|Downloads[/\\]Languague", re.I)
     stale_slug_re = re.compile(r"Khangdz82/my_languague|khangdz82\.github\.io/my_languague", re.I)
-    for p in sorted(ROOT.rglob("*")):
-        if not p.is_file() or ".git" in p.parts:
-            continue
+    for p in walk_repo_files():
         rel = p.relative_to(ROOT).as_posix()
         if rel.startswith("docs/internal/archive/"):
             continue
@@ -165,7 +179,7 @@ def check_architecture_invariants() -> None:
     if wf_dir.is_dir():
         uses_re = re.compile(r"^\s*uses:\s*([^\s#]+)")
         pinned_re = re.compile(r"@[0-9a-f]{40}$")
-        for wf in sorted(wf_dir.glob("*.yml")):
+        for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
             rel = wf.relative_to(ROOT).as_posix()
             for lineno, line in enumerate(wf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 um = uses_re.match(line)

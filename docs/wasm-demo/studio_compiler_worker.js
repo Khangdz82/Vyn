@@ -3,8 +3,16 @@
 import { instantiate } from "./dist/vync.mjs";
 
 const WASM_MAGIC_HEX = "0061736d";
-const HEX_RE = /^[0-9a-fA-F]+$/;
 const MAX_MEMORY_PAGES = 512; // 32 MiB
+const MAX_SRC_BYTES = 1048576; // 1 MiB source cap
+const FETCH_TIMEOUT_MS = 30000;
+
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) {
+  HEX_NIBBLE[65 + i] = 10 + i;
+  HEX_NIBBLE[97 + i] = 10 + i;
+}
 
 let modulePromise = null;
 let compilerBytes = 0;
@@ -14,14 +22,19 @@ function hexToBytes(hex) {
     typeof hex !== "string" ||
     hex.length < 16 ||
     (hex.length & 1) !== 0 ||
-    !HEX_RE.test(hex) ||
-    !hex.toLowerCase().startsWith(WASM_MAGIC_HEX)
+    !hex.slice(0, 8).toLowerCase().startsWith(WASM_MAGIC_HEX)
   ) {
     return null;
   }
-  const out = new Uint8Array(hex.length >>> 1);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const n = hex.length >>> 1;
+  const out = new Uint8Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 2) {
+    const c1 = hex.charCodeAt(j);
+    const c2 = hex.charCodeAt(j + 1);
+    const hi = c1 < 128 ? HEX_NIBBLE[c1] : -1;
+    const lo = c2 < 128 ? HEX_NIBBLE[c2] : -1;
+    if ((hi | lo) < 0) return null;
+    out[i] = (hi << 4) | lo;
   }
   if (out[0] !== 0x00 || out[1] !== 0x61 || out[2] !== 0x73 || out[3] !== 0x6d) {
     return null;
@@ -33,7 +46,14 @@ async function ensureModule() {
   if (!modulePromise) {
     modulePromise = (async () => {
       const t0 = performance.now();
-      const resp = await fetch(new URL("./dist/vync.wasm", import.meta.url));
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+      let resp;
+      try {
+        resp = await fetch(new URL("./dist/vync.wasm", import.meta.url), { signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       if (!resp.ok) {
         throw new Error(`Failed to fetch vync.wasm: HTTP ${resp.status} ${resp.statusText}`);
       }
@@ -77,6 +97,10 @@ self.onmessage = async (ev) => {
     if (action === "compile") {
       if (typeof src !== "string") {
         self.postMessage({ id, ok: false, compileMs: 0, diagnostics: "Expected string source.", wit: "", wgsl: "" });
+        return;
+      }
+      if (src.length > MAX_SRC_BYTES) {
+        self.postMessage({ id, ok: false, compileMs: 0, diagnostics: `Source exceeds ${MAX_SRC_BYTES} byte limit.`, wit: "", wgsl: "" });
         return;
       }
       const t0 = performance.now();
@@ -142,6 +166,6 @@ self.onmessage = async (ev) => {
     ) {
       modulePromise = null;
     }
-    self.postMessage({ id, ok: false, diagnostics: String(err?.stack || err) });
+    self.postMessage({ id, ok: false, diagnostics: String(err && err.message ? err.message : err) });
   }
 };

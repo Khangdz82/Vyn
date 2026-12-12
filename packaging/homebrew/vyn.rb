@@ -22,6 +22,7 @@ class Vyn < Formula
 
   def install
     libexec.install "bin/vync", "std"
+    chmod 0755, libexec/"vync"
     libexec.install "VYN_LLM_SPEC.md" if File.exist?("VYN_LLM_SPEC.md")
     libexec.install "vyn_mcp.json" if File.exist?("vyn_mcp.json")
     bin.install_symlink libexec/"vync"

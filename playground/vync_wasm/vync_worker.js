@@ -7,28 +7,38 @@ const MAX_SRC_BYTES = 65536;
 const MAX_STDOUT_BYTES = 262144;
 const MAX_RANDOM_BYTES = 65536;
 const MAX_IOV_CNT = 1024;
+const FETCH_TIMEOUT_MS = 30000;
 const WASM_MAGIC_HEX = "0061736d";
-const HEX_RE = /^[0-9a-fA-F]+$/;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) {
+  HEX_NIBBLE[65 + i] = 10 + i;
+  HEX_NIBBLE[97 + i] = 10 + i;
+}
 
 let modulePromise = null;
 
 function hexToBytes(hex) {
-  if (
-    typeof hex !== "string" ||
-    hex.length < 16 ||
-    (hex.length & 1) !== 0 ||
-    !HEX_RE.test(hex)
-  ) {
+  if (typeof hex !== "string" || hex.length < 16 || (hex.length & 1) !== 0) {
     throw new Error("Invalid hex payload from vync.wasm");
   }
-  if (!hex.toLowerCase().startsWith(WASM_MAGIC_HEX)) {
+  if (!hex.slice(0, 8).toLowerCase().startsWith(WASM_MAGIC_HEX)) {
     throw new Error("Invalid WASM magic header in compiler output");
   }
-  const out = new Uint8Array(hex.length >>> 1);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const n = hex.length >>> 1;
+  const out = new Uint8Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 2) {
+    const c1 = hex.charCodeAt(j);
+    const c2 = hex.charCodeAt(j + 1);
+    const hi = c1 < 128 ? HEX_NIBBLE[c1] : -1;
+    const lo = c2 < 128 ? HEX_NIBBLE[c2] : -1;
+    if ((hi | lo) < 0) {
+      throw new Error("Invalid hex payload from vync.wasm");
+    }
+    out[i] = (hi << 4) | lo;
   }
   if (out[0] !== 0x00 || out[1] !== 0x61 || out[2] !== 0x73 || out[3] !== 0x6d) {
     throw new Error("Corrupted WASM magic header");
@@ -39,7 +49,14 @@ function hexToBytes(hex) {
 async function ensureModule() {
   if (!modulePromise) {
     modulePromise = (async () => {
-      const resp = await fetch(new URL("./vync.wasm", import.meta.url));
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+      let resp;
+      try {
+        resp = await fetch(new URL("./vync.wasm", import.meta.url), { signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       if (!resp.ok) {
         throw new Error(`Failed to fetch vync.wasm: HTTP ${resp.status} ${resp.statusText}`);
       }
@@ -93,11 +110,25 @@ async function runCompiledWasm(wasmBytes) {
     return p + l <= mem.buffer.byteLength;
   };
 
+  const appendMemSlice = (ptr, len) => {
+    const p = ptr >>> 0;
+    const l = len >>> 0;
+    const rem = MAX_STDOUT_BYTES - stdout.length;
+    if (rem <= 0) {
+      stdoutTruncated = true;
+      return;
+    }
+    const take = l > rem ? rem : l;
+    if (l > rem) stdoutTruncated = true;
+    if (take > 0) {
+      appendOut(textDecoder.decode(new Uint8Array(mem.buffer, p, take).slice()));
+    }
+  };
+
   const env = {
     vyn_log: (ptr, len) => {
       if (!inBounds(ptr, len)) return;
-      const chunk = new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice();
-      appendOut(textDecoder.decode(chunk));
+      appendMemSlice(ptr, len);
     },
     vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
     vyn_random_get: (ptr, len) => {
@@ -119,7 +150,7 @@ async function runCompiledWasm(wasmBytes) {
         const p = dv.getUint32((iovs >>> 0) + i * 8, true);
         const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
         if (!inBounds(p, l)) return 21;
-        appendOut(textDecoder.decode(new Uint8Array(mem.buffer, p, l).slice()));
+        appendMemSlice(p, l);
         total += l;
       }
       dv.setUint32(nwritten >>> 0, total, true);
@@ -150,6 +181,7 @@ async function runCompiledWasm(wasmBytes) {
 }
 
 self.addEventListener("message", async (ev) => {
+  if (ev.origin && ev.origin !== self.location.origin) return;
   const req = ev.data || {};
   const id = req.id || 0;
   const action = String(req.action || "");

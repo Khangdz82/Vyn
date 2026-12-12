@@ -2,6 +2,7 @@ import subprocess
 import json
 import os
 import sys
+import tempfile
 
 def run_command(cmd, env=None):
     res = subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -11,9 +12,14 @@ def run_command(cmd, env=None):
     return res.stdout.strip()
 
 def capture_vcvars_env(vcvars):
-    if not os.path.isfile(vcvars) or '"' in vcvars:
+    if not vcvars or not os.path.isfile(vcvars) or any(ch in vcvars for ch in '%"&|^!<>\r\n'):
         return None
-    p = subprocess.run(["cmd.exe", "/d", "/q", "/c", f'call "{vcvars}" >nul && set'], capture_output=True, text=True)
+    bat = os.path.normpath(vcvars)
+    with tempfile.TemporaryDirectory(prefix="vyn_ml_vc_") as tmpd:
+        tmp_wrapper = os.path.join(tmpd, "env.cmd")
+        with open(tmp_wrapper, "x", encoding="ascii", errors="strict") as wf:
+            wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
+        p = subprocess.run(["cmd.exe", "/d", "/c", tmp_wrapper], capture_output=True, text=True, timeout=30)
     if p.returncode != 0:
         return None
     env = os.environ.copy()

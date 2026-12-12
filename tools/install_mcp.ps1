@@ -59,7 +59,14 @@ function Register-McpConfig([string]$configPath, [string]$name) {
 
     $jsonStr = ($cfg | ConvertTo-Json -Depth 16) + "`n"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($configPath, $jsonStr, $utf8NoBom)
+    $tmpPath = "$configPath.tmp." + [Guid]::NewGuid().ToString("N")
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $jsonStr, $utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $configPath -Force
+    } catch {
+        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Write-Host "[+] Successfully registered Vyn MCP Server in $name ($configPath)" -ForegroundColor Green
 }
 

@@ -395,10 +395,16 @@ function tickRaymarch(now) {
   const hits = api.render_raymarch(BigInt(rm.fb), BigInt(rm.w), BigInt(rm.h), tSec, rm.yaw, rm.pitch, rm.pulse, BigInt(rm.preset));
   const dt = performance.now() - t0;
 
+  const rm = state.rm;
   const cvs = $("canvas-raymarch");
-  const ctx = cvs.getContext("2d");
-  const view = new Uint8ClampedArray(api.memory.buffer, rm.fb, rm.w * rm.h * 4);
-  ctx.putImageData(new ImageData(view, rm.w, rm.h), 0, 0);
+  if (!rm.ctx) rm.ctx = cvs.getContext("2d");
+  if (rm.imgBuf !== api.memory.buffer || rm.imgW !== rm.w || rm.imgH !== rm.h) {
+    rm.imgBuf = api.memory.buffer;
+    rm.imgW = rm.w;
+    rm.imgH = rm.h;
+    rm.imgData = new ImageData(new Uint8ClampedArray(api.memory.buffer, rm.fb, rm.w * rm.h * 4), rm.w, rm.h);
+  }
+  rm.ctx.putImageData(rm.imgData, 0, 0);
 
   rm.smoothMs = rm.smoothMs * 0.84 + dt * 0.16;
   rm.hist.push(dt);
@@ -484,8 +490,14 @@ function tickFluid(now) {
 
   const cvs = $("canvas-particles");
   if (cvs.width !== fl.w || cvs.height !== fl.h) { cvs.width = fl.w; cvs.height = fl.h; }
-  const view = new Uint8ClampedArray(api.memory.buffer, fl.fb, fl.w * fl.h * 4);
-  cvs.getContext("2d").putImageData(new ImageData(view, fl.w, fl.h), 0, 0);
+  if (!fl.ctx) fl.ctx = cvs.getContext("2d");
+  if (fl.imgBuf !== api.memory.buffer || fl.imgW !== fl.w || fl.imgH !== fl.h) {
+    fl.imgBuf = api.memory.buffer;
+    fl.imgW = fl.w;
+    fl.imgH = fl.h;
+    fl.imgData = new ImageData(new Uint8ClampedArray(api.memory.buffer, fl.fb, fl.w * fl.h * 4), fl.w, fl.h);
+  }
+  fl.ctx.putImageData(fl.imgData, 0, 0);
 
   fl.smoothMs = fl.smoothMs * 0.85 + dt * 0.15;
   fl.hist.push(dt);
@@ -516,8 +528,14 @@ function tickParticles(now) {
 
   const cvs = $("canvas-particles");
   if (cvs.width !== pt.w || cvs.height !== pt.h) { cvs.width = pt.w; cvs.height = pt.h; }
-  const view = new Uint8ClampedArray(api.memory.buffer, pt.fb, pt.w * pt.h * 4);
-  cvs.getContext("2d").putImageData(new ImageData(view, pt.w, pt.h), 0, 0);
+  if (!pt.ctx) pt.ctx = cvs.getContext("2d");
+  if (pt.imgBuf !== api.memory.buffer || pt.imgW !== pt.w || pt.imgH !== pt.h) {
+    pt.imgBuf = api.memory.buffer;
+    pt.imgW = pt.w;
+    pt.imgH = pt.h;
+    pt.imgData = new ImageData(new Uint8ClampedArray(api.memory.buffer, pt.fb, pt.w * pt.h * 4), pt.w, pt.h);
+  }
+  pt.ctx.putImageData(pt.imgData, 0, 0);
 
   pt.smoothMs = pt.smoothMs * 0.85 + dt * 0.15;
   pt.hist.push(dt);
@@ -552,8 +570,13 @@ function tickIdeShader(now) {
     throw new RangeError(`Shader framebuffer out of bounds after render (ptr=${ide.shaderFb}, bytes=${fbBytes})`);
   }
   const cvs = $("ide-shader-canvas");
-  const view = new Uint8ClampedArray(mem.buffer, ide.shaderFb >>> 0, fbBytes);
-  cvs.getContext("2d").putImageData(new ImageData(view, ide.shaderW, ide.shaderH), 0, 0);
+  if (!ide.shaderCtx) ide.shaderCtx = cvs.getContext("2d");
+  if (ide.shaderImgBuf !== mem.buffer || ide.shaderImgFb !== ide.shaderFb) {
+    ide.shaderImgBuf = mem.buffer;
+    ide.shaderImgFb = ide.shaderFb;
+    ide.shaderImgData = new ImageData(new Uint8ClampedArray(mem.buffer, ide.shaderFb >>> 0, fbBytes), ide.shaderW, ide.shaderH);
+  }
+  ide.shaderCtx.putImageData(ide.shaderImgData, 0, 0);
 
   ide.shaderSmoothMs = ide.shaderSmoothMs * 0.85 + dt * 0.15;
   ide.shaderFrames++;
@@ -1092,11 +1115,26 @@ self.onmessage = async (ev) => {
       }
     };
 
+    const appendMemSlice = (ptr, len) => {
+      const p = ptr >>> 0;
+      const l = len >>> 0;
+      const rem = MAX_STDOUT_BYTES - stdoutBytes;
+      if (rem <= 0) {
+        stdoutTruncated = true;
+        return;
+      }
+      const take = l > rem ? rem : l;
+      if (l > rem) stdoutTruncated = true;
+      if (take > 0) {
+        appendLog(td.decode(new Uint8Array(mem.buffer, p, take).slice()));
+      }
+    };
+
     const imports = {
       env: {
         vyn_log: (ptr, len) => {
           if (!inBounds(mem, ptr, len)) return;
-          appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
+          appendMemSlice(ptr, len);
         },
         vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
         vyn_random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
@@ -1111,7 +1149,7 @@ self.onmessage = async (ev) => {
             const p = dv.getUint32((iovs >>> 0) + i * 8, true);
             const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
             if (!inBounds(mem, p, l)) return 21;
-            appendLog(td.decode(new Uint8Array(mem.buffer, p, l).slice()));
+            appendMemSlice(p, l);
             total += l;
           }
           dv.setUint32(nwritten >>> 0, total, true);
@@ -1897,7 +1935,15 @@ function activateChapter(secId) {
 
 function initScrollObserver() {
   const sections = document.querySelectorAll(".chapter[data-section]");
-  window.addEventListener("scroll", syncActiveChapterNav, { passive: true });
+  let scrollRafPending = false;
+  window.addEventListener("scroll", () => {
+    if (scrollRafPending) return;
+    scrollRafPending = true;
+    requestAnimationFrame(() => {
+      scrollRafPending = false;
+      syncActiveChapterNav();
+    });
+  }, { passive: true });
   if (!("IntersectionObserver" in window)) {
     state.visible.add("raymarch");
     return;
