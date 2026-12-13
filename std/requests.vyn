@@ -110,12 +110,56 @@ fn requests_bearer_auth(token: str) -> str {
     return "Bearer " + token
 }
 
+fn _req_gen_boundary(attempt: i64) -> str {
+    tok := secrets_token_hex(12) or ""
+    if str_len(tok) == 24 { return "----VynFormBoundary" + tok }
+    // Entropy-mixed fallback if OS CSPRNG unavailable (never static predictable string CWE-330)
+    mut x := (clock_ns() +% (attempt *% 0x9E3779B97F4A7C15)) ^ 0xBF58476D1CE4E5B9
+    x = (x ^ ushr64(x, 30)) *% 0xBF58476D1CE4E5B9
+    x = (x ^ ushr64(x, 27)) *% 0x94D049BB133111EB
+    x = x ^ ushr64(x, 31)
+    mut y := (x +% 0x9E3779B97F4A7C15) ^ clock_ns()
+    y = (y ^ ushr64(y, 30)) *% 0xBF58476D1CE4E5B9
+    y = y ^ ushr64(y, 31)
+    hex := "0123456789abcdef"
+    b := buf_new(56)
+    buf_push_str(b, "----VynFormBoundary")
+    mut k := 0
+    while k < 16 {
+        buf_push(b, str_byte(hex, ushr64(x, (15 - k) * 4) & 15))
+        k += 1
+    }
+    k = 0
+    while k < 8 {
+        buf_push(b, str_byte(hex, ushr64(y, (15 - k) * 4) & 15))
+        k += 1
+    }
+    return buf_to_owned_str(move b)
+}
+
 fn requests_multipart_build(fields: StrMap, file_field: str, filename: str, content_type: str, file_bytes: str) -> MultipartPayload {
-    tok := secrets_token_hex(12) or "7f8e9d0c1b2a3f4e5d6c7b8a"
-    boundary := "----VynFormBoundary" + tok
     keys := smap_keys(fields)
     svec_sort(keys)
     nk := svec_len(keys)
+    // Generate CSPRNG boundary guaranteed not to collide with any field value or file payload
+    mut boundary := _req_gen_boundary(0)
+    mut attempt := 1
+    while attempt <= 8 {
+        mut collided := str_contains(file_bytes, boundary)
+        if not collided {
+            mut ci := 0
+            while ci < nk {
+                if str_contains(smap_get_str(fields, svec_get(keys, ci), ""), boundary) {
+                    collided = true
+                    break
+                }
+                ci += 1
+            }
+        }
+        if not collided { break }
+        boundary = _req_gen_boundary(attempt)
+        attempt += 1
+    }
     mut parts := svec_new(nk * 4 + 16, str_len(file_bytes) + 512)
     mut i := 0
     while i < nk {
@@ -657,9 +701,10 @@ fn _req_http1_hop(
     mut is_chunked := false
     mut conn_close := is_http10
     mut hcount := 0
+    mut hdr_terminated := false
     while hcount < 256 {
         line := sock_reader_readline(mut rdr, 16384) or ""
-        if str_len(line) == 0 { break }
+        if str_len(line) == 0 { hdr_terminated = true; break }
         svec_push(mut raw_hparts, line)
         col := str_find_byte(line, 58, 0)
         if col > 0 {
@@ -687,7 +732,8 @@ fn _req_http1_hop(
     }
     headers_raw := svec_join(raw_hparts, "\r\n")
     svec_free(move raw_hparts)
-    if cl_conflict {
+    // RFC 9112 §6.3 / CWE-444: reject unterminated >256 header blocks and simultaneous TE+CL smuggling
+    if cl_conflict or not hdr_terminated or (is_chunked and content_len >= 0) {
         sock_reader_free(move rdr)
         socket_close(mut sock)
         smap_free(move resp_hdrs)
@@ -722,7 +768,8 @@ fn _req_http1_hop(
                 if str_len(piece) != csz { chunk_ok = false; break }
                 svec_push(mut cparts, piece)
                 total += csz
-                _ := sock_reader_readline(mut rdr, 16) or "" // consume trailing CRLF
+                crlf_term := sock_reader_readline(mut rdr, 16) or "X"
+                if str_len(crlf_term) != 0 { chunk_ok = false; break }
             }
             resp_body = svec_join(cparts, "")
             svec_free(move cparts)
@@ -930,17 +977,20 @@ fn _req_https_hop(
     }
     // Disable WinHTTP automatic redirects (WINHTTP_OPTION_DISABLE_FEATURE=63, WINHTTP_DISABLE_REDIRECTS=2)
     // so our redirect engine validates SSRF & CWE-200 auth stripping on every hop!
+    mut redir_disabled := false
     if h_rq != 0 and f_opt != 0 {
         dis := ffi_alloc(8)
         if dis != 0 {
             ffi_write_u32_le(dis, 0, 2)
-            _ := ffi_call4(f_opt, h_rq, 63, dis, 4)
+            if (ffi_call4(f_opt, h_rq, 63, dis, 4) & 0xFFFFFFFF) != 0 {
+                redir_disabled = true
+            }
             ffi_free(dis)
         }
     }
 
     mut ok_r := false
-    if h_rq != 0 {
+    if h_rq != 0 and (s.allow_private or redir_disabled) {
         if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, 0) & 0xFFFFFFFF) != 0 {
             ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
         }
@@ -949,6 +999,7 @@ fn _req_https_hop(
     mut status := 0
     mut hdrs_raw := ""
     mut chunks := svec_new(16, 4096)
+    mut too_large := false
     if ok_r {
         st_box := ffi_alloc(8)
         sz_box := ffi_alloc(8)
@@ -975,7 +1026,7 @@ fn _req_https_hop(
         mut total := 0
         mut read_err := false
         if avl_box != 0 and rd_box != 0 and chunk != 0 {
-            while total < s.max_bytes {
+            while true {
                 ffi_write_u32_le(avl_box, 0, 0)
                 if (ffi_call2(f_qavl, h_rq, avl_box) & 0xFFFFFFFF) == 0 { read_err = true; break }
                 mut avail := ffi_read_u32_le(avl_box, 0)
@@ -985,6 +1036,7 @@ fn _req_https_hop(
                 if (ffi_call4(f_read, h_rq, chunk, avail, rd_box) & 0xFFFFFFFF) == 0 { read_err = true; break }
                 got := ffi_read_u32_le(rd_box, 0)
                 if got <= 0 { break }
+                if got > s.max_bytes - total { too_large = true; break }
                 bb := ffi_read_bytes(chunk, got)
                 svec_push(mut chunks, buf_to_owned_str(move bb))
                 total += got
@@ -1005,6 +1057,7 @@ fn _req_https_hop(
 
     resp_body := svec_join(chunks, "")
     svec_free(move chunks)
+    if too_large { return err(-204) }
     if not ok_r { return err(-212) }
 
     // Parse raw WinHTTP headers into `StrMap` and ingest `Set-Cookie`

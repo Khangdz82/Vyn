@@ -46,6 +46,7 @@ const NATIVE_ONLY = new Set([
   "arena_codegen_taskgroup_compiled_suite.vyn",
   "mcp_schema_and_test_suite.vyn",
   "py_wave3_orm_soup_rich_aws_suite.vyn",
+  "sec_audit_vibe_deep.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
