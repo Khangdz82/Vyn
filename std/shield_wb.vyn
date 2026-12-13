@@ -26,7 +26,7 @@ fn _wb_feistel_f(x: i64, rk: i64) -> i64 {
     s2 := whitebox_sbox(0x94D049BB133111EB, (m >> 16) & 255)
     s3 := whitebox_sbox(0x6A09E667F3BCC909, (m >> 24) & 255)
     sub := s0 | (s1 << 8) | (s2 << 16) | (s3 << 24)
-    return rotl64((sub ^ (m & 0xFFFFFFFF)) *% ((rk | 1) ^ 0xBF58476D1CE4E5B9), 13) & 0xFFFFFFFF
+    return rotl64((sub ^ (m & 0xFFFFFFFF)) *% ((rk ^ 0xBF58476D1CE4E5B9) | 1), 13) & 0xFFFFFFFF
 }
 
 // 4-round `@whitebox` GF(2^8) + MBA Feistel 64-bit PRF (zero plaintext round keys in `.rdata`).
@@ -67,6 +67,7 @@ fn shield_challenge_verify(challenge: i64, hwid_tag: i64, cfi_token: i64, secret
 
 struct ShieldNonceGuard {
     ring: IntBuf
+    ring_ts: IntBuf
     head: i64
     count: i64
     cap: i64
@@ -76,15 +77,20 @@ struct ShieldNonceGuard {
 fn shield_nonce_guard_new(max_nonces: i64 = 512, min_ts: i64 = 1) -> ShieldNonceGuard {
     c := if max_nonces < 16 { 16 } else if max_nonces > 16384 { 16384 } else { max_nonces }
     r := ibuf_new(c)
+    rt := ibuf_new(c)
     mut i := 0
-    while i < c { ibuf_push(r, 0); i += 1 }
-    return ShieldNonceGuard(ring = r, head = 0, count = 0, cap = c, min_ts = min_ts)
+    while i < c { ibuf_push(r, 0); ibuf_push(rt, 0); i += 1 }
+    return ShieldNonceGuard(ring = r, ring_ts = rt, head = 0, count = 0, cap = c, min_ts = min_ts)
 }
 
 // Accepts `(nonce, ts)` iff timestamp is inside `[now - max_age, now + 60]`, `>= min_ts`, and nonce not replayed!
 fn shield_nonce_guard_accept(mut g: ShieldNonceGuard, nonce: i64, ts: i64, now_unix: i64, max_age_sec: i64 = 300) -> bool {
-    if nonce == 0 or ts < g.min_ts or now_unix <= 0 or max_age_sec < 0 { return false }
-    if ts + max_age_sec < now_unix or ts > now_unix + 60 { return false }
+    if nonce == 0 or ts <= 0 or ts < g.min_ts or now_unix <= 0 or max_age_sec < 0 { return false }
+    if ts > now_unix {
+        if ts - now_unix > 60 { return false }
+    } else {
+        if now_unix - ts > max_age_sec { return false }
+    }
     // Constant-time duplicate scan over all active entries
     mut dup := 0
     mut i := 0
@@ -93,7 +99,14 @@ fn shield_nonce_guard_accept(mut g: ShieldNonceGuard, nonce: i64, ts: i64, now_u
         i += 1
     }
     if dup != 0 { return false }
+    if g.count == g.cap {
+        evicted_ts := ibuf_get(g.ring_ts, g.head)
+        if evicted_ts < 0x7FFFFFFFFFFFFFFF and evicted_ts + 1 > g.min_ts {
+            g.min_ts = evicted_ts + 1
+        }
+    }
     ibuf_set(g.ring, g.head, nonce)
+    ibuf_set(g.ring_ts, g.head, ts)
     g.head = (g.head + 1) % g.cap
     if g.count < g.cap { g.count += 1 }
     return true
@@ -101,6 +114,7 @@ fn shield_nonce_guard_accept(mut g: ShieldNonceGuard, nonce: i64, ts: i64, now_u
 
 fn shield_nonce_guard_free(move g: ShieldNonceGuard) {
     _aead_wipe_words(g.ring); buf_free(move g.ring)
+    _aead_wipe_words(g.ring_ts); buf_free(move g.ring_ts)
 }
 
 // ============================================================================
@@ -135,6 +149,28 @@ fn _strtab_key_and_aad(t: ShieldStrTable, idx: i64) -> ByteBuf ! i64 {
     return ok(k)
 }
 
+fn _strtab_ensure_data(mut data: ByteBuf, add: i64) -> bool {
+    cur := buf_len(data)
+    cap := unsafe { ptr_read_i64(data as i64, 1) }
+    if add < 0 or cur > 33554432 - add { return false }
+    if cur + add <= cap { return true }
+    mut nc := if cap > 0 { cap * 2 } else { 256 }
+    while nc < cur + add { nc = nc * 2 }
+    if nc > 33554432 { nc = 33554432 }
+    if nc < cur + add { return false }
+    nb := buf_new(nc)
+    if cur > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (data as i64) + 16, cur)
+            ptr_write_i64(nb as i64, 0, cur)
+            mem_set((data as i64) + 16, 0, cur)
+        }
+    }
+    buf_free(move data)
+    data = nb
+    return true
+}
+
 fn shield_strtab_add(mut t: ShieldStrTable, s: str) -> i64 ! i64 {
     slen := str_len(s)
     if t.count >= t.cap or slen <= 0 or slen > 8192 { return err(400) }
@@ -149,6 +185,10 @@ fn shield_strtab_add(mut t: ShieldStrTable, s: str) -> i64 ! i64 {
     buf_free(move aad)
     elen := buf_len(env)
     if elen <= 40 { buf_free(move env); return err(500) }
+    if not _strtab_ensure_data(mut t.data, elen) {
+        _aead_wipe_bytes(env); buf_free(move env)
+        return err(500)
+    }
     off := buf_len(t.data)
     mut i := 0
     while i < elen { buf_push(t.data, buf_get(env, i) & 255); i += 1 }
@@ -195,13 +235,13 @@ fn shield_strtab_free(move t: ShieldStrTable) {
 fn shield_os_self_exe_path() -> str {
     k32 := ffi_open_system("kernel32.dll")
     if k32 != 0 {
-        f_gmf := ffi_sym(k32, "GetModuleFileNameA")
+        f_gmf := ffi_sym(k32, "GetModuleFileNameW")
         mut out := ""
         if f_gmf != 0 {
-            buf := ffi_alloc(4096)
+            buf := ffi_alloc(8192)
             if buf != 0 {
                 n := ffi_call3(f_gmf, 0, buf, 4095) & 0xFFFFFFFF
-                if n > 0 and n < 4096 { out = ffi_read_cstr(buf, n) }
+                if n > 0 and n < 4095 { out = ffi_read_wstr(buf, n) }
                 ffi_free(buf)
             }
         }
@@ -210,17 +250,34 @@ fn shield_os_self_exe_path() -> str {
     }
     lc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
     if lc != 0 {
-        f_rl := ffi_sym(lc, "readlink")
         mut out := ""
-        if f_rl != 0 {
-            p := ffi_cstr("/proc/self/exe")
-            buf := ffi_alloc(4096)
-            if p != 0 and buf != 0 {
-                n := ffi_call3(f_rl, p, buf, 4095)
-                if n > 0 and n < 4096 { out = ffi_read_cstr(buf, n) }
+        os := sys_target_os()
+        if os == 3 or os == 5 {
+            f_ns := ffi_sym(lc, "_NSGetExecutablePath")
+            if f_ns != 0 {
+                buf := ffi_alloc(4096)
+                szp := ffi_alloc(8)
+                if buf != 0 and szp != 0 {
+                    ffi_write_u32_le(szp, 0, 4095)
+                    if ffi_sext32(ffi_call2(f_ns, buf, szp)) == 0 {
+                        out = ffi_read_cstr(buf, 4095)
+                    }
+                }
+                if buf != 0 { ffi_free(buf) }
+                if szp != 0 { ffi_free(szp) }
             }
-            if p != 0 { ffi_free(p) }
-            if buf != 0 { ffi_free(buf) }
+        } else {
+            f_rl := ffi_sym(lc, "readlink")
+            if f_rl != 0 {
+                p := ffi_cstr("/proc/self/exe")
+                buf := ffi_alloc(4096)
+                if p != 0 and buf != 0 {
+                    n := ffi_call3(f_rl, p, buf, 4095)
+                    if n > 0 and n < 4096 { out = ffi_read_cstr(buf, n) }
+                }
+                if p != 0 { ffi_free(p) }
+                if buf != 0 { ffi_free(buf) }
+            }
         }
         ffi_close(lc)
         return out
@@ -297,8 +354,16 @@ fn shield_live_pe_text_hash_exact() -> ByteBuf ! i64 {
     if ffi_read_u32_le(pe, 0) != 0x00004550 { return err(498) }
     nsec := ffi_read_u16_le(pe, 6)
     opt_sz := ffi_read_u16_le(pe, 20)
-    if nsec <= 0 or nsec > 96 or opt_sz > 4096 { return err(498) }
-    sec_tbl := pe + 24 + opt_sz
+    if nsec <= 0 or nsec > 96 or opt_sz < 64 or opt_sz > 4096 { return err(498) }
+    opt := pe + 24
+    magic := ffi_read_u16_le(opt, 0)
+    if magic != 0x020B and magic != 0x010B { return err(498) }
+    img_sz := ffi_read_u32_le(opt, 56)
+    hdr_sz := ffi_read_u32_le(opt, 60)
+    if hdr_sz <= 0 or img_sz <= 0 or hdr_sz > img_sz or img_sz > 536870912 { return err(498) }
+    sec_off := lfanew + 24 + opt_sz
+    if sec_off + nsec * 40 > hdr_sz { return err(498) }
+    sec_tbl := base + sec_off
 
     mut si := 0
     while si < nsec {
@@ -308,7 +373,7 @@ fn shield_live_pe_text_hash_exact() -> ByteBuf ! i64 {
             vaddr := ffi_read_u32_le(sh, 12)
             raw_sz := ffi_read_u32_le(sh, 16)
             cmp_len := if vsize < raw_sz { vsize } else { raw_sz }
-            if cmp_len <= 0 or cmp_len > 67108864 or vaddr <= 0 { return err(498) }
+            if cmp_len <= 0 or cmp_len > 67108864 or vsize <= 0 or vaddr <= 0 or vaddr > img_sz or vsize > img_sz - vaddr or cmp_len > img_sz - vaddr { return err(498) }
             snap := buf_new(cmp_len + 8)
             unsafe {
                 mem_copy((snap as i64) + 16, base + vaddr, cmp_len)

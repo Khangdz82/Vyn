@@ -9,6 +9,7 @@
 
 use std::aead
 use std::crypto
+use std::secrets
 use std::shield_mba
 
 // ============================================================================
@@ -65,7 +66,8 @@ fn _cfi_update_state(mut c: ShieldCfiChain, msg: ByteBuf) -> bool {
 }
 
 fn shield_cfi_step_u64(mut c: ShieldCfiChain, checkpoint_id: i64, proof_val: i64) -> bool {
-    msg := buf_new(24)
+    msg := buf_new(25)
+    buf_push(msg, 1)
     buf_push_u64(msg, checkpoint_id)
     buf_push_u64(msg, c.steps)
     buf_push_u64(msg, proof_val)
@@ -77,7 +79,8 @@ fn shield_cfi_step_u64(mut c: ShieldCfiChain, checkpoint_id: i64, proof_val: i64
 fn shield_cfi_step_bytes(mut c: ShieldCfiChain, checkpoint_id: i64, proof: ByteBuf) -> bool {
     plen := buf_len(proof)
     if plen < 0 or plen > 1048576 { return false }
-    msg := buf_new(24 + plen)
+    msg := buf_new(25 + plen)
+    buf_push(msg, 2)
     buf_push_u64(msg, checkpoint_id)
     buf_push_u64(msg, c.steps)
     buf_push_u64(msg, plen)
@@ -136,6 +139,7 @@ fn VM_OP_HALT() -> i64     { return 19 }
 struct ShieldVmBuilder {
     raw_ops: ByteBuf
     insn_count: i64
+    cap: i64
 }
 
 struct ShieldVmProg {
@@ -152,12 +156,33 @@ struct ShieldVmResult {
 
 fn shield_vm_builder_new(cap_insns: i64 = 64) -> ShieldVmBuilder {
     c := if cap_insns < 8 { 8 } else if cap_insns > 4096 { 4096 } else { cap_insns }
-    return ShieldVmBuilder(raw_ops = buf_new(c * 16 + 16), insn_count = 0)
+    return ShieldVmBuilder(raw_ops = buf_new(c * 16 + 16), insn_count = 0, cap = c)
+}
+
+fn _vm_grow_raw_ops(mut raw: ByteBuf, cur_insns: i64, new_cap: i64) {
+    nb := buf_new(new_cap * 16 + 16)
+    cur_bytes := cur_insns * 16
+    if cur_bytes > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (raw as i64) + 16, cur_bytes)
+            ptr_write_i64(nb as i64, 0, cur_bytes)
+            mem_set((raw as i64) + 16, 0, cur_bytes)
+        }
+    }
+    buf_free(move raw)
+    raw = nb
 }
 
 fn shield_vm_emit(mut b: ShieldVmBuilder, op: i64, dst: i64, src_a: i64, src_b: i64, imm: i64) -> bool {
     if b.insn_count >= 4096 or op < 0 or op >= 20 { return false }
     if dst < 0 or dst >= 8 or src_a < 0 or src_a >= 8 or src_b < 0 or src_b >= 8 { return false }
+    if b.insn_count >= b.cap {
+        mut nc := b.cap * 2
+        if nc < b.insn_count + 1 { nc = b.insn_count + 1 }
+        if nc > 4096 { nc = 4096 }
+        _vm_grow_raw_ops(mut b.raw_ops, b.insn_count, nc)
+        b.cap = nc
+    }
     buf_push(b.raw_ops, op & 255)
     buf_push(b.raw_ops, dst & 7)
     buf_push(b.raw_ops, src_a & 7)
@@ -187,37 +212,51 @@ fn _vm_build_op_perm(vm_key32: ByteBuf) -> IntBuf ! i64 {
     return ok(perm)
 }
 
-fn _vm_pc_mask16(vm_key32: ByteBuf, pc: i64) -> ByteBuf ! i64 {
-    inp := buf_new(16)
+fn _vm_pc_mask16(enc_key32: ByteBuf, prog_nonce16: ByteBuf, pc: i64) -> ByteBuf ! i64 {
+    inp := buf_new(32)
     buf_push_str(inp, "VYNVM1")
+    mut i := 0
+    while i < 16 { buf_push(inp, buf_get(prog_nonce16, i) & 255); i += 1 }
     buf_push_u64(inp, pc)
-    ks := blake3_keyed_mac(vm_key32, inp, 16) or buf_new(0)
+    ks := blake3_keyed_mac(enc_key32, inp, 16) or buf_new(0)
     buf_free(move inp)
     if buf_len(ks) != 16 { buf_free(move ks); return err(500) }
     return ok(ks)
 }
 
-// Seals plaintext VM instructions with per-key opcode permutation, PC-entangled encryption, and BLAKE3-256 MAC.
+// Seals plaintext VM instructions with per-program CSPRNG nonce, derived enc/MAC subkeys, opcode permutation & BLAKE3-256 MAC.
+// Wire format: `["VVM1" (4B) || insn_count_u32 (4B) || prog_nonce16 (16B) || enc_insns (N*16B) || blake3_mac (32B)]`
 fn shield_vm_seal(move b: ShieldVmBuilder, vm_key32: ByteBuf) -> ShieldVmProg ! i64 {
     if buf_len(vm_key32) != 32 or b.insn_count <= 0 or b.insn_count > 4096 {
         _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
         return err(400)
     }
-    perm := _vm_build_op_perm(vm_key32) or ibuf_new(0)
-    if ibuf_len(perm) != 20 {
-        buf_free(move perm); _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
+    prog_nonce := secrets_urandom(16) or buf_new(0)
+    enc_k := if buf_len(prog_nonce) == 16 { blake3_derive_key("vyn-shield-vm-enc-v1", vm_key32, 32) or buf_new(0) } else { buf_new(0) }
+    mac_k := if buf_len(enc_k) == 32 { blake3_derive_key("vyn-shield-vm-mac-v1", vm_key32, 32) or buf_new(0) } else { buf_new(0) }
+    perm := if buf_len(mac_k) == 32 { _vm_build_op_perm(vm_key32) or ibuf_new(0) } else { ibuf_new(0) }
+    if buf_len(prog_nonce) != 16 or buf_len(enc_k) != 32 or buf_len(mac_k) != 32 or ibuf_len(perm) != 20 {
+        buf_free(move prog_nonce); _aead_wipe_bytes(enc_k); buf_free(move enc_k)
+        _aead_wipe_bytes(mac_k); buf_free(move mac_k)
+        _aead_wipe_words(perm); buf_free(move perm)
+        _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
         return err(500)
     }
     n_bytes := b.insn_count * 16
-    enc := buf_new(8 + n_bytes + 32)
+    enc := buf_new(24 + n_bytes + 32)
     buf_push_str(enc, "VVM1")
     buf_push_u32(enc, b.insn_count)
+    mut ni := 0
+    while ni < 16 { buf_push(enc, buf_get(prog_nonce, ni) & 255); ni += 1 }
 
     mut pc := 0
     while pc < b.insn_count {
-        ks := _vm_pc_mask16(vm_key32, pc) or buf_new(0)
+        ks := _vm_pc_mask16(enc_k, prog_nonce, pc) or buf_new(0)
         if buf_len(ks) != 16 {
-            buf_free(move ks); _aead_wipe_words(perm); buf_free(move perm)
+            buf_free(move ks); buf_free(move prog_nonce)
+            _aead_wipe_bytes(enc_k); buf_free(move enc_k)
+            _aead_wipe_bytes(mac_k); buf_free(move mac_k)
+            _aead_wipe_words(perm); buf_free(move perm)
             _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
             _aead_wipe_bytes(enc); buf_free(move enc)
             return err(500)
@@ -234,10 +273,13 @@ fn shield_vm_seal(move b: ShieldVmBuilder, vm_key32: ByteBuf) -> ShieldVmProg ! 
         _aead_wipe_bytes(ks); buf_free(move ks)
         pc += 1
     }
+    buf_free(move prog_nonce)
+    _aead_wipe_bytes(enc_k); buf_free(move enc_k)
     _aead_wipe_words(perm); buf_free(move perm)
     _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
 
-    mac := blake3_keyed_mac(vm_key32, enc, 32) or buf_new(0)
+    mac := blake3_keyed_mac(mac_k, enc, 32) or buf_new(0)
+    _aead_wipe_bytes(mac_k); buf_free(move mac_k)
     if buf_len(mac) != 32 {
         buf_free(move mac); _aead_wipe_bytes(enc); buf_free(move enc)
         return err(500)
@@ -252,21 +294,21 @@ fn shield_vm_prog_free(move p: ShieldVmProg) {
     _aead_wipe_bytes(p.blob); buf_free(move p.blob)
 }
 
-fn _vm_verify_prog_mac(prog: ShieldVmProg, vm_key32: ByteBuf) -> bool {
+fn _vm_verify_prog_mac(prog: ShieldVmProg, mac_key32: ByteBuf) -> bool {
     blen := buf_len(prog.blob)
-    if buf_len(vm_key32) != 32 or blen < 56 { return false }
+    if buf_len(mac_key32) != 32 or blen < 72 { return false }
     if buf_get(prog.blob, 0) != 86 or buf_get(prog.blob, 1) != 86 or buf_get(prog.blob, 2) != 77 or buf_get(prog.blob, 3) != 49 {
         return false
     }
     cnt := unsafe { ptr_read_u32((prog.blob as i64) + 16 + 4, 0) }
-    if cnt <= 0 or cnt > 4096 or cnt != prog.insn_count or 8 + cnt * 16 + 32 != blen { return false }
+    if cnt <= 0 or cnt > 4096 or cnt != prog.insn_count or 24 + cnt * 16 + 32 != blen { return false }
     body_len := blen - 32
     body := buf_new(body_len + 4)
     unsafe {
         mem_copy((body as i64) + 16, (prog.blob as i64) + 16, body_len)
         ptr_write_i64(body as i64, 0, body_len)
     }
-    mac := blake3_keyed_mac(vm_key32, body, 32) or buf_new(0)
+    mac := blake3_keyed_mac(mac_key32, body, 32) or buf_new(0)
     buf_free(move body)
     ok_m := buf_len(mac) == 32 and aead_ct_eq_bytes(mac, 0, prog.blob, body_len, 32)
     _aead_wipe_bytes(mac); buf_free(move mac)
@@ -315,8 +357,23 @@ fn _vm_build_inv_perm(vm_key32: ByteBuf) -> IntBuf ! i64 {
 
 // Authenticates bytecode MAC, builds inverse per-key opcode map, executes with MBA ALU & step cap, wipes regs!
 fn shield_vm_exec(prog: ShieldVmProg, vm_key32: ByteBuf, in_r0: i64, in_r1: i64, in_r2: i64, max_steps: i64 = 8192) -> ShieldVmResult ! i64 {
-    if not _vm_verify_prog_mac(prog, vm_key32) { return err(498) }
-    inv_perm := _vm_build_inv_perm(vm_key32) or return err(500)
+    if buf_len(vm_key32) != 32 { return err(400) }
+    mac_k := blake3_derive_key("vyn-shield-vm-mac-v1", vm_key32, 32) or return err(500)
+    mac_ok := _vm_verify_prog_mac(prog, mac_k)
+    _aead_wipe_bytes(mac_k); buf_free(move mac_k)
+    if not mac_ok { return err(498) }
+
+    enc_k := blake3_derive_key("vyn-shield-vm-enc-v1", vm_key32, 32) or return err(500)
+    inv_perm := _vm_build_inv_perm(vm_key32) or ibuf_new(0)
+    if ibuf_len(inv_perm) != 20 {
+        _aead_wipe_bytes(enc_k); buf_free(move enc_k)
+        buf_free(move inv_perm)
+        return err(500)
+    }
+    prog_nonce := buf_new(16)
+    mut ni := 0
+    while ni < 16 { buf_push(prog_nonce, buf_get(prog.blob, 8 + ni) & 255); ni += 1 }
+
     regs := ibuf_new(8)
     ibuf_push(regs, in_r0); ibuf_push(regs, in_r1); ibuf_push(regs, in_r2)
     mut i := 3
@@ -328,9 +385,9 @@ fn shield_vm_exec(prog: ShieldVmProg, vm_key32: ByteBuf, in_r0: i64, in_r1: i64,
     mut halted := false; mut bad_op := false
 
     while steps < lim and pc >= 0 and pc < prog.insn_count {
-        ks := _vm_pc_mask16(vm_key32, pc) or buf_new(0)
+        ks := _vm_pc_mask16(enc_k, prog_nonce, pc) or buf_new(0)
         if buf_len(ks) != 16 { buf_free(move ks); bad_op = true; break }
-        base := 8 + pc * 16
+        base := 24 + pc * 16
         enc_op := (buf_get(prog.blob, base) ^ buf_get(ks, 0)) & 255
         if enc_op >= 20 { _aead_wipe_bytes(ks); buf_free(move ks); bad_op = true; break }
         op := ibuf_get(inv_perm, enc_op)
@@ -357,6 +414,8 @@ fn shield_vm_exec(prog: ShieldVmProg, vm_key32: ByteBuf, in_r0: i64, in_r1: i64,
     }
 
     r0 := ibuf_get(regs, 0); r1 := ibuf_get(regs, 1)
+    _aead_wipe_bytes(enc_k); buf_free(move enc_k)
+    buf_free(move prog_nonce)
     _aead_wipe_words(regs); buf_free(move regs)
     _aead_wipe_words(inv_perm); buf_free(move inv_perm)
     if bad_op or not halted { return err(498) }

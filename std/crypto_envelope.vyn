@@ -15,6 +15,13 @@ use std::crypto
 // ============================================================================
 // Wire format: `["VKC1" (4B) || nonce24 (24B) || commit_tag (32B) || ciphertext || poly1305_tag (16B)]`
 
+fn _ce_aead_open_checked(key32: ByteBuf, nonce24: ByteBuf, aad: ByteBuf, ct: ByteBuf, mut ok_flag: IntBuf) -> ByteBuf {
+    ibuf_set(ok_flag, 0, 0)
+    pt := xchacha20_poly1305_open(key32, nonce24, aad, ct) or return buf_new(0)
+    ibuf_set(ok_flag, 0, 1)
+    return pt
+}
+
 fn _kc_derive_material(master_key32: ByteBuf, nonce24: ByteBuf, aad: ByteBuf) -> ByteBuf ! i64 {
     alen := buf_len(aad)
     inp := buf_new(64 + alen)
@@ -95,13 +102,15 @@ fn kc_aead_open(master_key32: ByteBuf, aad: ByteBuf, envelope: ByteBuf) -> ByteB
         ptr_write_i64(ct as i64, 0, ct_len)
     }
     baad := _kc_make_bound_aad(ctag, aad)
-    mut ok_p := true
-    plain := xchacha20_poly1305_open(enc_k, nonce, baad, ct) or buf_new(0)
-    if buf_len(plain) == 0 and ct_len != 16 { ok_p = false }
+    mut ok_flag := ibuf_new(1)
+    ibuf_push(ok_flag, 0)
+    plain := _ce_aead_open_checked(enc_k, nonce, baad, ct, mut ok_flag)
+    ok_p := ibuf_get(ok_flag, 0) == 1 and buf_len(plain) == ct_len - 16
+    buf_free(move ok_flag)
     _aead_wipe_bytes(enc_k); buf_free(move enc_k)
     _aead_wipe_bytes(ctag); buf_free(move ctag)
     buf_free(move baad); buf_free(move nonce); buf_free(move ct)
-    if not ok_p { buf_free(move plain); return err(401) }
+    if not ok_p { _aead_wipe_bytes(plain); buf_free(move plain); return err(401) }
     return ok(plain)
 }
 
@@ -181,6 +190,8 @@ fn stream_aead_open(key32: ByteBuf, user_aad: ByteBuf, stream: ByteBuf) -> ByteB
     while i < 16 { buf_push(base16, buf_get(stream, 9 + i) & 255); i += 1 }
 
     out := buf_new(slen + 8)
+    mut ok_flag := ibuf_new(1)
+    ibuf_push(ok_flag, 0)
     mut pos := 25
     mut cidx := 0
     mut saw_final := false
@@ -200,10 +211,10 @@ fn stream_aead_open(key32: ByteBuf, user_aad: ByteBuf, stream: ByteBuf) -> ByteB
         }
         cn := _stream_chunk_nonce(base16, cidx)
         ca := _stream_chunk_aad(user_aad, cidx, is_fin)
-        pt := xchacha20_poly1305_open(key32, cn, ca, ct) or buf_new(0)
+        pt := _ce_aead_open_checked(key32, cn, ca, ct, mut ok_flag)
         buf_free(move ct); buf_free(move cn); buf_free(move ca)
-        if buf_len(pt) != clen - 16 {
-            buf_free(move pt); failed = true; break
+        if ibuf_get(ok_flag, 0) == 0 or buf_len(pt) != clen - 16 {
+            _aead_wipe_bytes(pt); buf_free(move pt); failed = true; break
         }
         mut k := 0
         while k < buf_len(pt) { buf_push(out, buf_get(pt, k) & 255); k += 1 }
@@ -211,6 +222,7 @@ fn stream_aead_open(key32: ByteBuf, user_aad: ByteBuf, stream: ByteBuf) -> ByteB
         if is_fin == 1 { saw_final = true }
         pos += clen; cidx += 1
     }
+    buf_free(move ok_flag)
     buf_free(move base16)
     if failed or not saw_final {
         _aead_wipe_bytes(out); buf_free(move out)
@@ -226,6 +238,7 @@ fn stream_aead_open(key32: ByteBuf, user_aad: ByteBuf, stream: ByteBuf) -> ByteB
 struct KxClientState {
     eph_sk32: ByteBuf
     eph_pk32: ByteBuf
+    client_ed_pk32: ByteBuf
     hello96: ByteBuf
 }
 
@@ -235,18 +248,34 @@ struct KxSession {
     server_hello96: ByteBuf
 }
 
-fn _kx_build_signed_msg(tag: str, ctx: str, pk_a: ByteBuf, pk_b: ByteBuf) -> ByteBuf {
-    m := buf_new(str_len(tag) + str_len(ctx) + buf_len(pk_a) + buf_len(pk_b) + 64)
-    buf_push_str(m, tag); buf_push(m, 124); buf_push_str(m, ctx); buf_push(m, 124)
+fn _kx_extract_ed_pk(ed_sk64: ByteBuf) -> ByteBuf {
+    pk := buf_new(32)
     mut i := 0
-    while i < buf_len(pk_a) { buf_push(m, buf_get(pk_a, i) & 255); i += 1 }
-    i = 0
-    while i < buf_len(pk_b) { buf_push(m, buf_get(pk_b, i) & 255); i += 1 }
+    while i < 32 { buf_push(pk, buf_get(ed_sk64, 32 + i) & 255); i += 1 }
+    return pk
+}
+
+fn _kx_push_bytes(dst: ByteBuf, src: ByteBuf) {
+    n := buf_len(src)
+    mut i := 0
+    while i < n { buf_push(dst, buf_get(src, i) & 255); i += 1 }
+}
+
+// Length-prefixed canonical transcript builder (eliminates `|` delimiter ambiguity and binds identities against UKS attacks).
+fn _kx_build_signed_msg(tag: str, ctx: str, id_a: ByteBuf, id_b: ByteBuf, pk_a: ByteBuf, pk_b: ByteBuf) -> ByteBuf {
+    tl := str_len(tag); cl := str_len(ctx)
+    m := buf_new(tl + cl + buf_len(id_a) + buf_len(id_b) + buf_len(pk_a) + buf_len(pk_b) + 64)
+    buf_push_u32(m, tl); if tl > 0 { buf_push_str(m, tag) }
+    buf_push_u32(m, cl); if cl > 0 { buf_push_str(m, ctx) }
+    buf_push_u32(m, buf_len(id_a)); _kx_push_bytes(m, id_a)
+    buf_push_u32(m, buf_len(id_b)); _kx_push_bytes(m, id_b)
+    buf_push_u32(m, buf_len(pk_a)); _kx_push_bytes(m, pk_a)
+    buf_push_u32(m, buf_len(pk_b)); _kx_push_bytes(m, pk_b)
     return m
 }
 
-fn _kx_derive_dir_keys(shared32: ByteBuf, cli_pk: ByteBuf, srv_pk: ByteBuf, ctx: str, is_client: bool) -> ByteBuf ! i64 {
-    tr := _kx_build_signed_msg("VYNKX1-KEYS", ctx, cli_pk, srv_pk)
+fn _kx_derive_dir_keys(shared32: ByteBuf, cli_ed_pk: ByteBuf, srv_ed_pk: ByteBuf, cli_pk: ByteBuf, srv_pk: ByteBuf, ctx: str, is_client: bool) -> ByteBuf ! i64 {
+    tr := _kx_build_signed_msg("VYNKX1-KEYS", ctx, cli_ed_pk, srv_ed_pk, cli_pk, srv_pk)
     mut i := 0
     while i < 32 { buf_push(tr, buf_get(shared32, i) & 255); i += 1 }
     k64 := blake3_derive_key("vyn-kx-session-v1", tr, 64) or buf_new(0)
@@ -268,19 +297,27 @@ fn kx_client_init(client_ed_sk64: ByteBuf, context: str) -> KxClientState ! i64 
     esk := secrets_urandom(32) or return err(503)
     epk := x25519_public_key(esk) or buf_new(0)
     if buf_len(epk) != 32 { _aead_wipe_bytes(esk); buf_free(move esk); buf_free(move epk); return err(500) }
+    ced_pk := _kx_extract_ed_pk(client_ed_sk64)
     empty := buf_new(0)
-    msg := _kx_build_signed_msg("VYNKX1-C", context, epk, empty)
+    msg := _kx_build_signed_msg("VYNKX1-C", context, ced_pk, empty, epk, empty)
     buf_free(move empty)
     sig := ed25519_sign(client_ed_sk64, msg) or buf_new(0)
     buf_free(move msg)
-    if buf_len(sig) != 64 { _aead_wipe_bytes(esk); buf_free(move esk); buf_free(move epk); buf_free(move sig); return err(500) }
+    if buf_len(sig) != 64 { _aead_wipe_bytes(esk); buf_free(move esk); buf_free(move epk); buf_free(move ced_pk); buf_free(move sig); return err(500) }
     hello := buf_new(96)
     mut i := 0
     while i < 32 { buf_push(hello, buf_get(epk, i) & 255); i += 1 }
     i = 0
     while i < 64 { buf_push(hello, buf_get(sig, i) & 255); i += 1 }
     buf_free(move sig)
-    return ok(KxClientState(eph_sk32 = esk, eph_pk32 = epk, hello96 = hello))
+    return ok(KxClientState(eph_sk32 = esk, eph_pk32 = epk, client_ed_pk32 = ced_pk, hello96 = hello))
+}
+
+fn kx_client_state_free(move st: KxClientState) {
+    _aead_wipe_bytes(st.eph_sk32); buf_free(move st.eph_sk32)
+    buf_free(move st.eph_pk32)
+    buf_free(move st.client_ed_pk32)
+    buf_free(move st.hello96)
 }
 
 fn _kx_split_hello(hello96: ByteBuf, out_pk: ByteBuf, out_sig: ByteBuf) -> bool {
@@ -297,7 +334,7 @@ fn kx_server_respond(server_ed_sk64: ByteBuf, client_ed_pk32: ByteBuf, cli_hello
     cpk := buf_new(32); csig := buf_new(64)
     if not _kx_split_hello(cli_hello96, cpk, csig) { buf_free(move cpk); buf_free(move csig); return err(400) }
     empty := buf_new(0)
-    cmsg := _kx_build_signed_msg("VYNKX1-C", context, cpk, empty)
+    cmsg := _kx_build_signed_msg("VYNKX1-C", context, client_ed_pk32, empty, cpk, empty)
     buf_free(move empty)
     ok_c := ed25519_verify(client_ed_pk32, cmsg, csig)
     buf_free(move cmsg); buf_free(move csig)
@@ -309,10 +346,12 @@ fn kx_server_respond(server_ed_sk64: ByteBuf, client_ed_pk32: ByteBuf, cli_hello
     _aead_wipe_bytes(ssk); buf_free(move ssk)
     if buf_len(sh) != 32 { buf_free(move cpk); buf_free(move spk); buf_free(move sh); return err(401) }
 
-    smsg := _kx_build_signed_msg("VYNKX1-S", context, cpk, spk)
+    sed_pk := _kx_extract_ed_pk(server_ed_sk64)
+    smsg := _kx_build_signed_msg("VYNKX1-S", context, client_ed_pk32, sed_pk, cpk, spk)
     ssig := ed25519_sign(server_ed_sk64, smsg) or buf_new(0)
     buf_free(move smsg)
-    k64 := _kx_derive_dir_keys(sh, cpk, spk, context, false) or buf_new(0)
+    k64 := _kx_derive_dir_keys(sh, client_ed_pk32, sed_pk, cpk, spk, context, false) or buf_new(0)
+    buf_free(move sed_pk)
     _aead_wipe_bytes(sh); buf_free(move sh); buf_free(move cpk)
     if buf_len(ssig) != 64 or buf_len(k64) != 64 {
         buf_free(move spk); buf_free(move ssig); _aead_wipe_bytes(k64); buf_free(move k64)
@@ -329,17 +368,17 @@ fn kx_server_respond(server_ed_sk64: ByteBuf, client_ed_pk32: ByteBuf, cli_hello
 
 fn kx_client_finish(move st: KxClientState, server_ed_pk32: ByteBuf, srv_hello96: ByteBuf, context: str) -> KxSession ! i64 {
     spk := buf_new(32); ssig := buf_new(64)
-    mut ok_s := buf_len(server_ed_pk32) == 32 and _kx_split_hello(srv_hello96, spk, ssig)
+    mut ok_s := buf_len(server_ed_pk32) == 32 and buf_len(st.client_ed_pk32) == 32 and _kx_split_hello(srv_hello96, spk, ssig)
     if ok_s {
-        smsg := _kx_build_signed_msg("VYNKX1-S", context, st.eph_pk32, spk)
+        smsg := _kx_build_signed_msg("VYNKX1-S", context, st.client_ed_pk32, server_ed_pk32, st.eph_pk32, spk)
         ok_s = ed25519_verify(server_ed_pk32, smsg, ssig)
         buf_free(move smsg)
     }
     buf_free(move ssig)
     sh := if ok_s { x25519_shared_secret(st.eph_sk32, spk) or buf_new(0) } else { buf_new(0) }
-    k64 := if buf_len(sh) == 32 { _kx_derive_dir_keys(sh, st.eph_pk32, spk, context, true) or buf_new(0) } else { buf_new(0) }
+    k64 := if buf_len(sh) == 32 { _kx_derive_dir_keys(sh, st.client_ed_pk32, server_ed_pk32, st.eph_pk32, spk, context, true) or buf_new(0) } else { buf_new(0) }
     _aead_wipe_bytes(st.eph_sk32); buf_free(move st.eph_sk32)
-    buf_free(move st.eph_pk32); buf_free(move st.hello96)
+    buf_free(move st.eph_pk32); buf_free(move st.client_ed_pk32); buf_free(move st.hello96)
     buf_free(move spk); _aead_wipe_bytes(sh); buf_free(move sh)
     if buf_len(k64) != 64 { _aead_wipe_bytes(k64); buf_free(move k64); return err(401) }
     rx := buf_new(32); tx := buf_new(32)
