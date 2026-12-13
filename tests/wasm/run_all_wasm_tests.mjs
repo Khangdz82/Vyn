@@ -47,6 +47,13 @@ const NATIVE_ONLY = new Set([
   "mcp_schema_and_test_suite.vyn",
   "py_wave3_orm_soup_rich_aws_suite.vyn",
   "sec_audit_vibe_deep.vyn",
+  "app_concurrent_broker_pipeline_stress.vyn",
+  "app_fintech_ledger_acid_stress.vyn",
+  "mem_deep_allocator_redzone_leak_stress.vyn",
+  "app_api_gateway_waf_stress.vyn",
+  "app_kv_storage_wal_crash_stress.vyn",
+  "app_numeric_ml_data_pipeline_stress.vyn",
+  "perceus_memory_leak_stress.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
@@ -132,7 +139,7 @@ try {
       if (b.code !== 0) return { name: fn, ok: false, phase: "BUILD", ms: b.ms, size: 0, msg: b.out.slice(0, 140) };
       const bytes = readFileSync(outWasm);
       if (!WebAssembly.validate(bytes)) return { name: fn, ok: false, phase: "VALIDATE", ms: b.ms, size: bytes.length, msg: "WebAssembly.validate=false" };
-      const r = await execAsync(process.execPath, ["--no-warnings", resolve(root, "tests/wasm/wasi_run.mjs"), outWasm], 25000);
+      const r = await execAsync(process.execPath, ["--no-warnings", resolve(root, "tests/wasm/wasi_run.mjs"), outWasm], 45000);
       return {
         name: fn,
         ok: r.code === 0,

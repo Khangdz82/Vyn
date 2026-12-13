@@ -8,6 +8,7 @@
 
 use compiler::frontend::ast
 use compiler::sema::pass_registry
+use compiler::security::sha256
 
 // 256-bit rolling sponge mixer (4 x 64-bit lanes `s[0..3]` using wrapping `+%`/`*%`/`ushr64` for `--shield` safety)
 fn mk_mix64(s: IntBuf, lane: i64, val: i64) {
@@ -242,6 +243,47 @@ fn bt_merkle_compute_layout_salt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
         fni += 1
     }
 
+    // Include top-level `const` / `comptime` declarations (`sym[20..21]`) so editing any const invalidates stale code!
+    c_base := ibuf_get(sym, 20)
+    c_cnt := ibuf_get(sym, 21)
+    mk_mix64(s, 1, c_cnt)
+    if c_base > 0 and c_cnt > 0 and c_base + c_cnt * 6 <= ibuf_len(sym) {
+        mut ci := 0
+        while ci < c_cnt {
+            co := c_base + ci * 6
+            mk_hash_bytes(s, pool, ibuf_get(sym, co), ibuf_get(sym, co + 1))
+            cty := ibuf_get(sym, co + 2)
+            cv1 := ibuf_get(sym, co + 3)
+            cv2 := ibuf_get(sym, co + 4)
+            clut := ibuf_get(sym, co + 5)
+            mk_mix64(s, 0, cty)
+            if cty == ty_str() {
+                mk_mix64(s, 1, cv2)
+                if cv1 >= 0 and cv2 >= 0 and cv1 + cv2 <= buf_len(pool) {
+                    mk_hash_bytes(s, pool, cv1, cv2)
+                }
+            } else if cty == ty_intbuf() {
+                mk_mix64(s, 1, cv1)
+                if clut >= 0 and cv1 >= 0 and clut + cv1 <= ibuf_len(sym) {
+                    mut li := 0
+                    while li < cv1 {
+                        mk_mix64(s, li & 3, ibuf_get(sym, clut + li))
+                        li += 1
+                    }
+                }
+            } else if cty == ty_bytebuf() {
+                mk_mix64(s, 1, cv1)
+                if clut >= 0 and cv1 >= 0 and clut + cv1 <= buf_len(pool) {
+                    mk_hash_bytes(s, pool, clut, cv1)
+                }
+            } else {
+                mk_mix64(s, 2, cv1)
+                mk_mix64(s, 3, cv2)
+            }
+            ci += 1
+        }
+    }
+
     res := ibuf_get(s, 0) ^ ibuf_get(s, 1) ^ ibuf_get(s, 2) ^ ibuf_get(s, 3)
     buf_free(move s)
     return res
@@ -290,50 +332,133 @@ fn mk_fnv64(b: ByteBuf, start: i64, n: i64) -> i64 {
     return h
 }
 
-// Encode Merkle table `[name_hash, h0, h1, h2, h3]` * N into integrity-checked `.vyncache` binary blob
+fn mk_append_sha256_trailer(out: ByteBuf, start_off: i64) {
+    dig := buf_new(32)
+    sec_sha256_slice_raw(out, start_off, buf_len(out) - start_off, dig)
+    mut i := 0
+    while i < 32 { buf_push(out, buf_get(dig, i)); i += 1 }
+    buf_free(move dig)
+}
+
+fn mk_verify_sha256_trailer(raw: ByteBuf) -> bool {
+    rlen := buf_len(raw)
+    if rlen < 44 { return false }
+    dig := buf_new(32)
+    sec_sha256_slice_raw(raw, 0, rlen - 32, dig)
+    mut diff := 0
+    mut i := 0
+    while i < 32 {
+        diff = diff | (buf_get(dig, i) ^ buf_get(raw, rlen - 32 + i))
+        i += 1
+    }
+    buf_free(move dig)
+    return diff == 0
+}
+
+fn mk_atomic_write_file(cache_path: str, data: ByteBuf) -> bool {
+    tmp_path := f"{cache_path}.{clock_ns()}.tmp"
+    w := fs_write_file(tmp_path, data) or -1
+    if w < 0 { return false }
+    mut moved := false
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_mv := dll_sym(k32, "MoveFileExA")
+            if fn_mv != 0 {
+                slen := str_len(tmp_path)
+                dlen := str_len(cache_path)
+                sp := mem_alloc_aligned(slen + 8)
+                dp := mem_alloc_aligned(dlen + 8)
+                av := mem_alloc_aligned(32)
+                if sp != 0 and dp != 0 and av != 0 {
+                    mut i := 0
+                    while i < slen { ptr_write_u8(sp, i, str_byte(tmp_path, i)); i += 1 }
+                    ptr_write_u8(sp, slen, 0)
+                    i = 0
+                    while i < dlen { ptr_write_u8(dp, i, str_byte(cache_path, i)); i += 1 }
+                    ptr_write_u8(dp, dlen, 0)
+                    ptr_write_i64(av, 0, sp)
+                    ptr_write_i64(av, 1, dp)
+                    ptr_write_i64(av, 2, 3) // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+                    if (c_call_v(fn_mv, 3, av) & 0xFFFFFFFF) != 0 { moved = true }
+                }
+                if av != 0 { mem_free_aligned(av) }
+                if dp != 0 { mem_free_aligned(dp) }
+                if sp != 0 { mem_free_aligned(sp) }
+            }
+        }
+        if not moved {
+            mut libc := dll_load("libc.so.6")
+            if libc == 0 { libc = dll_load("libSystem.B.dylib") }
+            if libc != 0 {
+                fn_rn := dll_sym(libc, "rename")
+                if fn_rn != 0 {
+                    slen := str_len(tmp_path)
+                    dlen := str_len(cache_path)
+                    sp := mem_alloc_aligned(slen + 8)
+                    dp := mem_alloc_aligned(dlen + 8)
+                    av := mem_alloc_aligned(24)
+                    if sp != 0 and dp != 0 and av != 0 {
+                        mut i := 0
+                        while i < slen { ptr_write_u8(sp, i, str_byte(tmp_path, i)); i += 1 }
+                        ptr_write_u8(sp, slen, 0)
+                        i = 0
+                        while i < dlen { ptr_write_u8(dp, i, str_byte(cache_path, i)); i += 1 }
+                        ptr_write_u8(dp, dlen, 0)
+                        ptr_write_i64(av, 0, sp)
+                        ptr_write_i64(av, 1, dp)
+                        if (c_call_v(fn_rn, 2, av) & 0xFFFFFFFF) == 0 { moved = true }
+                    }
+                    if av != 0 { mem_free_aligned(av) }
+                    if dp != 0 { mem_free_aligned(dp) }
+                    if sp != 0 { mem_free_aligned(sp) }
+                }
+            }
+        }
+    }
+    if moved { return true }
+    w2 := fs_write_file(cache_path, data) or -1
+    return w2 >= 0
+}
+
+// Encode Merkle table `[name_hash, h0, h1, h2, h3]` * N into SHA-256 integrity-checked `.vyncache` v3 binary blob
 fn bt_merkle_encode_cache(entries: IntBuf, out: ByteBuf) -> bool {
     cnt := ibuf_len(entries) / 5
     if cnt < 0 or cnt > 65536 { return false }
-    body := buf_new(cnt * 40 + 16)
+    start_off := buf_len(out)
+    buf_push(out, 65); buf_push(out, 88); buf_push(out, 77); buf_push(out, 75) // "AXMK"
+    buf_push_u32(out, 3) // format v3: SHA-256 authenticated AST Merkle hash table
+    buf_push_u32(out, cnt)
     mut i := 0
     while i < cnt {
         b := i * 5
-        buf_push_u64(body, ibuf_get(entries, b))
-        buf_push_u64(body, ibuf_get(entries, b + 1))
-        buf_push_u64(body, ibuf_get(entries, b + 2))
-        buf_push_u64(body, ibuf_get(entries, b + 3))
-        buf_push_u64(body, ibuf_get(entries, b + 4))
+        buf_push_u64(out, ibuf_get(entries, b))
+        buf_push_u64(out, ibuf_get(entries, b + 1))
+        buf_push_u64(out, ibuf_get(entries, b + 2))
+        buf_push_u64(out, ibuf_get(entries, b + 3))
+        buf_push_u64(out, ibuf_get(entries, b + 4))
         i += 1
     }
-    chk := mk_fnv64(body, 0, buf_len(body))
-    buf_push(out, 65); buf_push(out, 88); buf_push(out, 77); buf_push(out, 75) // "AXMK"
-    buf_push_u32(out, 1)
-    buf_push_u32(out, cnt)
-    buf_push_u64(out, chk)
-    mut k := 0
-    blen := buf_len(body)
-    while k < blen { buf_push(out, buf_get(body, k)); k += 1 }
-    buf_free(move body)
+    mk_append_sha256_trailer(out, start_off)
     return true
 }
 
-// Decode & integrity-verify `.vyncache` blob (supports v1 hash-only AND v2 hash + native machine code; fail-closed -> `false` triggers `E0719`)
+// Decode & SHA-256 integrity-verify `.vyncache` blob (v3 hash-only AND v4 hash + native machine code; fail-closed -> `false` triggers `E0719`)
 fn bt_merkle_decode_cache(raw: ByteBuf, out_entries: IntBuf) -> bool {
     rlen := buf_len(raw)
-    if rlen < 20 { return false }
+    if rlen < 44 { return false }
     if buf_get(raw, 0) != 65 or buf_get(raw, 1) != 88 or buf_get(raw, 2) != 77 or buf_get(raw, 3) != 75 {
         return false
     }
     ver := mk_read_u32(raw, 4)
     cnt := mk_read_u32(raw, 8)
-    if (ver != 1 and ver != 2) or cnt < 0 or cnt > 65536 { return false }
-    stored_chk := mk_read_u64(raw, 12)
-    if stored_chk != mk_fnv64(raw, 20, rlen - 20) { return false }
-    if ver == 1 {
-        if 20 + cnt * 40 != rlen { return false }
+    if (ver != 3 and ver != 4) or cnt < 0 or cnt > 65536 { return false }
+    if not mk_verify_sha256_trailer(raw) { return false }
+    if ver == 3 {
+        if 44 + cnt * 40 != rlen { return false }
         mut i := 0
         while i < cnt {
-            off := 20 + i * 40
+            off := 12 + i * 40
             ibuf_push(out_entries, mk_read_u64(raw, off))
             ibuf_push(out_entries, mk_read_u64(raw, off + 8))
             ibuf_push(out_entries, mk_read_u64(raw, off + 16))
@@ -343,14 +468,14 @@ fn bt_merkle_decode_cache(raw: ByteBuf, out_entries: IntBuf) -> bool {
         }
         return true
     }
-    // v2 format: `[magic(4), ver=2(4), cnt(4), chk(8), code_sz(4), fix_cnt(4), entries(cnt*56), code_blob, fix_blob]`
-    if rlen < 28 { return false }
-    code_sz := mk_read_u32(raw, 20)
-    fix_tot := mk_read_u32(raw, 24)
-    if code_sz < 0 or fix_tot < 0 or 28 + cnt * 56 + code_sz + fix_tot * 16 != rlen { return false }
+    // v4 format: `[magic(4), ver=4(4), cnt(4), code_sz(4), fix_cnt(4), entries(cnt*56), code_blob, fix_blob, sha256(32)]`
+    if rlen < 52 { return false }
+    code_sz := mk_read_u32(raw, 12)
+    fix_tot := mk_read_u32(raw, 16)
+    if code_sz < 0 or fix_tot < 0 or code_sz > rlen or fix_tot > rlen / 16 or 52 + cnt * 56 + code_sz + fix_tot * 16 != rlen { return false }
     mut i := 0
     while i < cnt {
-        off := 28 + i * 56
+        off := 20 + i * 56
         ibuf_push(out_entries, mk_read_u64(raw, off))
         ibuf_push(out_entries, mk_read_u64(raw, off + 8))
         ibuf_push(out_entries, mk_read_u64(raw, off + 16))
@@ -387,27 +512,27 @@ fn bt_merkle_load_code_cache(cache_path: str, pool: ByteBuf, nodes: IntBuf, extr
 
     raw := fs_read_file(cache_path) or return false
     rlen := buf_len(raw)
-    if rlen < 28 or buf_get(raw, 0) != 65 or buf_get(raw, 1) != 88 or buf_get(raw, 2) != 77 or buf_get(raw, 3) != 75 {
+    if rlen < 52 or buf_get(raw, 0) != 65 or buf_get(raw, 1) != 88 or buf_get(raw, 2) != 77 or buf_get(raw, 3) != 75 {
         buf_free(move raw)
         return false
     }
     ver := mk_read_u32(raw, 4)
     cnt := mk_read_u32(raw, 8)
-    if ver != 2 or cnt <= 0 or cnt > 65536 {
+    if ver != 4 or cnt <= 0 or cnt > 65536 {
         buf_free(move raw)
         return false
     }
-    if mk_read_u64(raw, 12) != mk_fnv64(raw, 20, rlen - 20) {
+    if not mk_verify_sha256_trailer(raw) {
         buf_free(move raw)
         return false
     }
-    code_sz := mk_read_u32(raw, 20)
-    fix_tot := mk_read_u32(raw, 24)
-    if code_sz < 0 or fix_tot < 0 or 28 + cnt * 56 + code_sz + fix_tot * 16 != rlen {
+    code_sz := mk_read_u32(raw, 12)
+    fix_tot := mk_read_u32(raw, 16)
+    if code_sz < 0 or fix_tot < 0 or code_sz > rlen or fix_tot > rlen / 16 or 52 + cnt * 56 + code_sz + fix_tot * 16 != rlen {
         buf_free(move raw)
         return false
     }
-    code_base := 28 + cnt * 56
+    code_base := 20 + cnt * 56
     fix_base := code_base + code_sz
     // O(1) open-addressed hash table mapping cached `name_hash -> entry_idx` (replaces O(N^2) scan!)
     mut ht_cap := 16
@@ -418,7 +543,7 @@ fn bt_merkle_load_code_cache(cache_path: str, pool: ByteBuf, nodes: IntBuf, extr
     while hzi < ht_cap { ibuf_push(ht, -1); hzi += 1 }
     mut ei := 0
     while ei < cnt {
-        enh := mk_read_u64(raw, 28 + ei * 56)
+        enh := mk_read_u64(raw, 20 + ei * 56)
         mut slot := (enh ^ ushr64(enh, 17)) & ht_mask
         mut probes := 0
         while probes < ht_cap {
@@ -455,7 +580,7 @@ fn bt_merkle_load_code_cache(cache_path: str, pool: ByteBuf, nodes: IntBuf, extr
             while probes < ht_cap {
                 cei := ibuf_get(ht, slot)
                 if cei < 0 { break }
-                eoff := 28 + cei * 56
+                eoff := 20 + cei * 56
                 if mk_read_u64(raw, eoff) == nh and mk_read_u64(raw, eoff + 8) == h0 and mk_read_u64(raw, eoff + 16) == h1 and mk_read_u64(raw, eoff + 24) == h2 and mk_read_u64(raw, eoff + 32) == h3 {
                     clen := mk_read_u32(raw, eoff + 44)
                     if clen > 0 {
@@ -522,26 +647,50 @@ fn bt_merkle_try_replay_fn(cur_hashes: IntBuf, nh_ht: IntBuf, nh_mask: i64, fidx
     foff := ibuf_get(mc_idx, fidx * 4 + 2)
     fcnt := ibuf_get(mc_idx, fidx * 4 + 3)
     if clen <= 0 or coff < 0 or coff + clen > buf_len(mc_code) { return false }
-    if fcnt < 0 or (foff + fcnt) * 3 > ibuf_len(mc_fix) { return false }
+    if foff < 0 or fcnt < 0 or (foff + fcnt) * 3 > ibuf_len(mc_fix) { return false }
+    if buf_len(cg_code) + clen > unsafe { ptr_read_i64(cg_code as i64, 1) } { return false }
+    if ibuf_len(cg_fixups) + fcnt * 4 > unsafe { ptr_read_i64(cg_fixups as i64, 1) } { return false }
 
-    // Pre-verify every user callee name-hash resolves cleanly in O(1) before emitting any bytes
+    // Pre-verify every fixup's relative bounds, callee resolution, and deduplicated runtime helper list BEFORE emitting bytes
     callees := ibuf_new(fcnt + 2)
+    hcap := unsafe { ptr_read_i64(out_helpers as i64, 1) }
     mut ok_all := true
     mut i := 0
     while i < fcnt {
         fb := (foff + i) * 3
-        fkind := ushr64(ibuf_get(mc_fix, fb + 1), 24) & 3
+        d_rel := ibuf_get(mc_fix, fb)
+        n_pk := ibuf_get(mc_fix, fb + 1)
+        fkind := ushr64(n_pk, 24) & 3
+        n_rel := n_pk & 0xFFFFFF
+        if d_rel < 0 or d_rel + 4 > clen or n_rel < d_rel + 4 or n_rel > clen {
+            ok_all = false
+            break
+        }
         tval := ibuf_get(mc_fix, fb + 2)
         if fkind == 0 {
             cf := bt_merkle_find_fn_by_nh_fast(cur_hashes, nh_ht, nh_mask, tval)
             if cf < 0 { ok_all = false; break }
             ibuf_push(callees, cf)
         } else {
+            if fkind == 1 and tval >= 10000000 {
+                mut seen_h := false
+                mut hi := 0
+                hlen := ibuf_len(out_helpers)
+                while hi < hlen {
+                    if ibuf_get(out_helpers, hi) == tval { seen_h = true; break }
+                    hi += 1
+                }
+                if not seen_h {
+                    if hlen >= hcap { ok_all = false; break }
+                    ibuf_push(out_helpers, tval)
+                }
+            }
             ibuf_push(callees, tval)
         }
         i += 1
     }
     if not ok_all {
+        ibuf_truncate(out_helpers, 0)
         buf_free(move callees)
         return false
     }
@@ -564,17 +713,16 @@ fn bt_merkle_try_replay_fn(cur_hashes: IntBuf, nh_ht: IntBuf, nh_mask: i64, fidx
         n_pk := ibuf_get(mc_fix, fb + 1)
         fkind := ushr64(n_pk, 24) & 3
         n_rel := n_pk & 0xFFFFFF
-        t_res := ibuf_get(callees, i)
-        ibuf_push(cg_fixups, fn_start + d_rel)
-        ibuf_push(cg_fixups, fn_start + n_rel)
-        if fkind == 2 {
-            ibuf_push(cg_fixups, fx_shd_tag)
-            ibuf_push(cg_fixups, 0)
-        } else {
-            ibuf_push(cg_fixups, fx_fn_tag)
-            ibuf_push(cg_fixups, t_res)
-            if fkind == 1 and t_res >= 10000000 and ibuf_len(out_helpers) < 510 {
-                ibuf_push(out_helpers, t_res)
+        if d_rel >= 0 and d_rel + 4 <= clen and n_rel >= d_rel + 4 and n_rel <= clen {
+            t_res := ibuf_get(callees, i)
+            ibuf_push(cg_fixups, fn_start + d_rel)
+            ibuf_push(cg_fixups, fn_start + n_rel)
+            if fkind == 2 {
+                ibuf_push(cg_fixups, fx_shd_tag)
+                ibuf_push(cg_fixups, 0)
+            } else {
+                ibuf_push(cg_fixups, fx_fn_tag)
+                ibuf_push(cg_fixups, t_res)
             }
         }
         i += 1
@@ -583,54 +731,48 @@ fn bt_merkle_try_replay_fn(cur_hashes: IntBuf, nh_ht: IntBuf, nh_mask: i64, fidx
     return true
 }
 
-// Save updated `AXMK` v2 `.vyncache` containing Merkle hashes + real native machine code + relocatable fixups
+// Save updated `AXMK` v4 `.vyncache` containing SHA-256 authenticated Merkle hashes + real native machine code + relocatable fixups
 fn bt_merkle_save_code_cache(cache_path: str, cur_hashes: IntBuf, save_idx: IntBuf, save_code: ByteBuf, save_fix: IntBuf) -> bool {
     cnt := ibuf_len(cur_hashes) / 5
     if cnt <= 0 or cnt > 65536 { return false }
     code_sz := buf_len(save_code)
     fix_tot := ibuf_len(save_fix) / 3
-    body_sz := 8 + cnt * 56 + code_sz + fix_tot * 16
-    body := buf_new(body_sz + 32)
-    buf_push_u32(body, code_sz)
-    buf_push_u32(body, fix_tot)
+    tot_sz := 52 + cnt * 56 + code_sz + fix_tot * 16
+    out := buf_new(tot_sz + 32)
+    buf_push(out, 65); buf_push(out, 88); buf_push(out, 77); buf_push(out, 75) // "AXMK"
+    buf_push_u32(out, 4) // format v4: SHA-256 authenticated AST Merkle hashes + cached native machine code
+    buf_push_u32(out, cnt)
+    buf_push_u32(out, code_sz)
+    buf_push_u32(out, fix_tot)
     mut i := 0
     while i < cnt {
         hb := i * 5
-        buf_push_u64(body, ibuf_get(cur_hashes, hb))
-        buf_push_u64(body, ibuf_get(cur_hashes, hb + 1))
-        buf_push_u64(body, ibuf_get(cur_hashes, hb + 2))
-        buf_push_u64(body, ibuf_get(cur_hashes, hb + 3))
-        buf_push_u64(body, ibuf_get(cur_hashes, hb + 4))
+        buf_push_u64(out, ibuf_get(cur_hashes, hb))
+        buf_push_u64(out, ibuf_get(cur_hashes, hb + 1))
+        buf_push_u64(out, ibuf_get(cur_hashes, hb + 2))
+        buf_push_u64(out, ibuf_get(cur_hashes, hb + 3))
+        buf_push_u64(out, ibuf_get(cur_hashes, hb + 4))
         sb := i * 4
-        buf_push_u32(body, ibuf_get(save_idx, sb))
-        buf_push_u32(body, ibuf_get(save_idx, sb + 1))
-        buf_push_u32(body, ibuf_get(save_idx, sb + 2))
-        buf_push_u32(body, ibuf_get(save_idx, sb + 3))
+        buf_push_u32(out, ibuf_get(save_idx, sb))
+        buf_push_u32(out, ibuf_get(save_idx, sb + 1))
+        buf_push_u32(out, ibuf_get(save_idx, sb + 2))
+        buf_push_u32(out, ibuf_get(save_idx, sb + 3))
         i += 1
     }
     mut bi := 0
-    while bi < code_sz { buf_push(body, buf_get(save_code, bi)); bi += 1 }
+    while bi < code_sz { buf_push(out, buf_get(save_code, bi)); bi += 1 }
     mut fi := 0
     while fi < fix_tot {
         fb := fi * 3
-        buf_push_u32(body, ibuf_get(save_fix, fb))
-        buf_push_u32(body, ibuf_get(save_fix, fb + 1))
-        buf_push_u64(body, ibuf_get(save_fix, fb + 2))
+        buf_push_u32(out, ibuf_get(save_fix, fb))
+        buf_push_u32(out, ibuf_get(save_fix, fb + 1))
+        buf_push_u64(out, ibuf_get(save_fix, fb + 2))
         fi += 1
     }
-    chk := mk_fnv64(body, 0, buf_len(body))
-    out := buf_new(20 + buf_len(body) + 16)
-    buf_push(out, 65); buf_push(out, 88); buf_push(out, 77); buf_push(out, 75) // "AXMK"
-    buf_push_u32(out, 2) // format v2: AST Merkle hashes + cached native machine code!
-    buf_push_u32(out, cnt)
-    buf_push_u64(out, chk)
-    bi = 0
-    blen := buf_len(body)
-    while bi < blen { buf_push(out, buf_get(body, bi)); bi += 1 }
-    w := fs_write_file(cache_path, out) or -1
+    mk_append_sha256_trailer(out, 0)
+    ok_w := mk_atomic_write_file(cache_path, out)
     buf_free(move out)
-    buf_free(move body)
-    return w >= 0
+    return ok_w
 }
 
 fn bt_merkle_file_exists(cache_path: str) -> bool {
@@ -652,20 +794,20 @@ fn bt_merkle_incremental_sync(cache_path: str, pool: ByteBuf, nodes: IntBuf, ext
     raw := fs_read_file(cache_path) or buf_new(0)
     if file_exists {
         rlen := buf_len(raw)
-        if rlen < 20 {
+        if rlen < 44 {
             buf_free(move raw); buf_free(move prev)
             bt_record_err(sym, 0, 719)
             return false
         }
         hdr_ver := mk_read_u32(raw, 4)
         hdr_cnt := mk_read_u32(raw, 8)
-        if (hdr_ver != 1 and hdr_ver != 2) or hdr_cnt < 0 or hdr_cnt > 65536 {
+        if (hdr_ver != 3 and hdr_ver != 4) or hdr_cnt < 0 or hdr_cnt > 65536 {
             buf_free(move raw); buf_free(move prev)
             bt_record_err(sym, 0, 719)
             return false
         }
-        if hdr_ver == 2 { had_v2 = true }
-        if hdr_ver == 1 and 20 + hdr_cnt * 40 != rlen {
+        if hdr_ver == 4 { had_v2 = true }
+        if hdr_ver == 3 and 44 + hdr_cnt * 40 != rlen {
             buf_free(move raw); buf_free(move prev)
             bt_record_err(sym, 0, 719)
             return false
@@ -740,7 +882,7 @@ fn bt_merkle_incremental_sync(cache_path: str, pool: ByteBuf, nodes: IntBuf, ext
     if not had_v2 {
         out := buf_new(f_cnt * 40 + 64)
         _ := bt_merkle_encode_cache(cur, out)
-        _ := fs_write_file(cache_path, out) or -1
+        _ := mk_atomic_write_file(cache_path, out)
         buf_free(move out)
     }
     buf_free(move h4)
