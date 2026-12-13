@@ -14,6 +14,7 @@
 | `std::shield_vm` | Polymorphic encrypted bytecode VM (per-key Fisher-Yates opcode map + PC-entangled stream + BLAKE3 MAC), opaque predicates & key-entangled CFI chain | `ShieldVmBuilder`, `shield_vm_seal`, `shield_vm_exec`, `ShieldCfiChain` (`shield_cfi_*`), `shield_opaque_true`, `shield_opaque_false` |
 | `std::shield_drm` | Strict Ed25519 offline licenses (`VYNLIC1`), Shamir-protected pubkey verify, salted HWID, AEAD anti-rollback & branchless silent key poisoning | `shield_hwid_compute`, `shield_license_issue`, `shield_license_verify`, `shield_license_verify_shamir_pk`, `shield_rollback_seal`/`verify`, `shield_entangle_secret_key`, `shield_entitlement_seal`/`open` |
 | `std::shield_wb` | `@whitebox` GF(2^8)+MBA 4-round Feistel PRF, anti-replay nonce gate, split-key encrypted string table & live-memory vs on-disk PE `.text` cross-check | `shield_wb_prf64`, `shield_challenge_answer`/`verify`, `ShieldNonceGuard`, `ShieldStrTable`, `shield_verify_mem_vs_disk_text`, `shield_verify_live_text_sig` |
+| `std::shield_unix` | Unix/Linux/macOS core-dump & ptrace hardening (`PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, `PT_DENY_ATTACH`, `PR_SET_NO_NEW_PRIVS`), `/proc/self/maps` Frida/RWX scanner & ELF64 `.text` BLAKE3+Ed25519 attestation | `shield_unix_disable_core_dumps`, `shield_unix_no_new_privs`, `shield_unix_check_proc_maps`, `shield_elf_text_hash`, `shield_unix_self_elf_text_hash`, `shield_unix_verify_elf_sig` |
 
 ## 2. Production Build Command
 

@@ -5,6 +5,7 @@
 use std::str
 use std::mysql
 use std::secrets
+use std::crypto
 
 fn ws_op_cont() -> i64  { return 0 }
 fn ws_op_text() -> i64  { return 1 }
@@ -229,4 +230,103 @@ fn ws_decode_frame(raw: ByteBuf, offset: i64 = 0, max_payload: i64 = 16777216) -
     ptr_write_i64(pb as i64, 0, plen)
     }
     return ok(WsFrame(fin = fin, opcode = opcode, masked = true, payload = buf_to_owned_str(move pb), next_off = pos + plen))
+}
+
+// ============================================================================
+// RFC-6455 Security Hardening: CSPRNG Key, CT Accept Verify, CSWSH Origin Guard,
+// Strict UTF-8 / Close-Code Validation & Role-Enforced Frame Decoders
+// ============================================================================
+
+// Generates a cryptographically random 16-byte Base64 `Sec-WebSocket-Key` (24 chars, fail-closed CWE-330).
+fn ws_generate_key() -> str ! i64 {
+    rnd := secrets_urandom(16) or return err(503)
+    raw16 := buf_to_owned_str(move rnd)
+    return ok(base64_encode(raw16))
+}
+
+// Constant-time RFC-6455 `Sec-WebSocket-Accept` verification (blocks timing side channels CWE-208).
+fn ws_verify_accept_key(client_key: str, server_accept: str) -> bool {
+    ck := str_trim(client_key)
+    sa := str_trim(server_accept)
+    if str_len(ck) != 24 or str_len(sa) != 28 { return false }
+    return ct_eq_str(ws_accept_key(ck), sa)
+}
+
+// Strict Cross-Site WebSocket Hijacking (CSWSH, CWE-346) Origin header verification.
+fn ws_verify_origin(origin_hdr: str, allowed_origin: str) -> bool {
+    o := str_to_lower(str_trim(origin_hdr))
+    a := str_to_lower(str_trim(allowed_origin))
+    ol := str_len(o); al := str_len(a)
+    if ol == 0 or al == 0 or ol > 512 or al > 512 { return false }
+    if not (str_starts_with(o, "https://") or str_starts_with(o, "http://")) { return false }
+    mut i := 0
+    while i < ol {
+        b := str_byte(o, i)
+        if b <= 32 or b == 127 or b == 92 { return false }
+        i += 1
+    }
+    return ct_eq_str(o, a)
+}
+
+// Strict RFC-3629 UTF-8 validation (rejects overlong sequences, UTF-16 surrogates, > U+10FFFF, truncated bytes).
+fn ws_is_valid_utf8(s: str) -> bool {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b0 := str_byte(s, i) & 255
+        if b0 < 0x80 { i += 1; continue }
+        if b0 >= 0xC2 and b0 <= 0xDF {
+            if i + 1 >= n { return false }
+            b1 := str_byte(s, i + 1) & 255
+            if (b1 & 0xC0) != 0x80 { return false }
+            i += 2; continue
+        }
+        if b0 >= 0xE0 and b0 <= 0xEF {
+            if i + 2 >= n { return false }
+            b1 := str_byte(s, i + 1) & 255; b2 := str_byte(s, i + 2) & 255
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 { return false }
+            if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 >= 0xA0) { return false }
+            i += 3; continue
+        }
+        if b0 >= 0xF0 and b0 <= 0xF4 {
+            if i + 3 >= n { return false }
+            b1 := str_byte(s, i + 1) & 255; b2 := str_byte(s, i + 2) & 255; b3 := str_byte(s, i + 3) & 255
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { return false }
+            if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 >= 0x90) { return false }
+            i += 4; continue
+        }
+        return false
+    }
+    return true
+}
+
+// Validates RFC-6455 §7.4 CLOSE payload: rejects 1-byte close, reserved codes (0..999, 1004..1006, 1015, >=5000) & bad UTF-8.
+fn ws_validate_close_payload(payload: str) -> i64 ! i64 {
+    n := str_len(payload)
+    if n == 0 { return ok(1005) }
+    if n == 1 or n > 125 { return err(1002) }
+    code := ((str_byte(payload, 0) & 255) << 8) | (str_byte(payload, 1) & 255)
+    bad_code := code < 1000 or code >= 5000 or (code >= 1004 and code <= 1006) or code == 1015 or (code >= 1016 and code <= 2999)
+    if bad_code { return err(1002) }
+    if n > 2 and not ws_is_valid_utf8(str_slice(payload, 2, n)) { return err(1007) }
+    return ok(code)
+}
+
+fn _ws_validate_frame_semantics(f: WsFrame, require_masked: bool) -> WsFrame ! i64 {
+    if f.masked != require_masked { return err(1002) }
+    if f.opcode == ws_op_text() and f.fin and not ws_is_valid_utf8(f.payload) { return err(1007) }
+    if f.opcode == ws_op_close() { _ := ws_validate_close_payload(f.payload) or return err(1002) }
+    return ok(f)
+}
+
+// Strict RFC-6455 server-side frame decoder: enforces client masking (anti-proxy cache poisoning), UTF-8 & close codes!
+fn ws_decode_client_frame(raw: ByteBuf, offset: i64 = 0, max_payload: i64 = 16777216) -> WsFrame ! i64 {
+    f := ws_decode_frame(raw, offset, max_payload) or return
+    return _ws_validate_frame_semantics(f, true)
+}
+
+// Strict RFC-6455 client-side frame decoder: rejects masked server frames, enforces UTF-8 & close codes!
+fn ws_decode_server_frame(raw: ByteBuf, offset: i64 = 0, max_payload: i64 = 16777216) -> WsFrame ! i64 {
+    f := ws_decode_frame(raw, offset, max_payload) or return
+    return _ws_validate_frame_semantics(f, false)
 }

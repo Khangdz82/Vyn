@@ -1,0 +1,356 @@
+// Vyn Standard Library — Advanced Cryptographic Protocols (`std/crypto_envelope.vyn`)
+// 100% Pure Vyn, Zero External Dependencies, Constant-Time, Forward-Secrecy & Key-Committing.
+// Protocols:
+//   1. Key-Committing AEAD (`kc_aead_seal` / `kc_aead_open`): defeats Invisible Salamander / multi-key AEAD attacks
+//   2. Chunked Streaming AEAD (`stream_aead_seal` / `stream_aead_open`): defeats stream truncation, chunk reordering & duplication
+//   3. Forward-Secrecy Authenticated Key Exchange (`kx_*`): Ephemeral X25519 ECDH + Ed25519 identity auth + TX/RX BLAKE3 keys
+
+use std::secrets
+use std::aead
+use std::sign
+use std::crypto
+
+// ============================================================================
+// 1. Key-Committing XChaCha20-Poly1305 AEAD (`VKC1`, Anti-Multi-Key Collision)
+// ============================================================================
+// Wire format: `["VKC1" (4B) || nonce24 (24B) || commit_tag (32B) || ciphertext || poly1305_tag (16B)]`
+
+fn _kc_derive_material(master_key32: ByteBuf, nonce24: ByteBuf, aad: ByteBuf) -> ByteBuf ! i64 {
+    alen := buf_len(aad)
+    inp := buf_new(64 + alen)
+    buf_push_str(inp, "VKC1-KDF")
+    mut i := 0
+    while i < 24 { buf_push(inp, buf_get(nonce24, i) & 255); i += 1 }
+    buf_push_u64(inp, alen)
+    i = 0
+    while i < alen { buf_push(inp, buf_get(aad, i) & 255); i += 1 }
+    kmat := blake3_keyed_mac(master_key32, inp, 64) or buf_new(0)
+    _aead_wipe_bytes(inp); buf_free(move inp)
+    if buf_len(kmat) != 64 { buf_free(move kmat); return err(500) }
+    return ok(kmat)
+}
+
+fn _kc_make_bound_aad(commit32: ByteBuf, aad: ByteBuf) -> ByteBuf {
+    alen := buf_len(aad)
+    out := buf_new(32 + alen + 4)
+    mut i := 0
+    while i < 32 { buf_push(out, buf_get(commit32, i) & 255); i += 1 }
+    i = 0
+    while i < alen { buf_push(out, buf_get(aad, i) & 255); i += 1 }
+    return out
+}
+
+fn kc_aead_seal(master_key32: ByteBuf, aad: ByteBuf, plaintext: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(master_key32) != 32 { return err(400) }
+    nonce := secrets_urandom(24) or return err(503)
+    kmat := _kc_derive_material(master_key32, nonce, aad) or buf_new(0)
+    if buf_len(kmat) != 64 { buf_free(move nonce); buf_free(move kmat); return err(500) }
+    enc_k := buf_new(32); ctag := buf_new(32)
+    mut i := 0
+    while i < 32 { buf_push(enc_k, buf_get(kmat, i) & 255); buf_push(ctag, buf_get(kmat, 32 + i) & 255); i += 1 }
+    _aead_wipe_bytes(kmat); buf_free(move kmat)
+
+    baad := _kc_make_bound_aad(ctag, aad)
+    ct := xchacha20_poly1305_seal(enc_k, nonce, baad, plaintext) or buf_new(0)
+    _aead_wipe_bytes(enc_k); buf_free(move enc_k); buf_free(move baad)
+    if buf_len(ct) < 16 {
+        buf_free(move nonce); buf_free(move ctag); buf_free(move ct)
+        return err(500)
+    }
+    env := buf_new(60 + buf_len(ct) + 8)
+    buf_push_str(env, "VKC1")
+    i = 0
+    while i < 24 { buf_push(env, buf_get(nonce, i) & 255); i += 1 }
+    i = 0
+    while i < 32 { buf_push(env, buf_get(ctag, i) & 255); i += 1 }
+    i = 0
+    while i < buf_len(ct) { buf_push(env, buf_get(ct, i) & 255); i += 1 }
+    buf_free(move nonce); _aead_wipe_bytes(ctag); buf_free(move ctag); buf_free(move ct)
+    return ok(env)
+}
+
+fn kc_aead_open(master_key32: ByteBuf, aad: ByteBuf, envelope: ByteBuf) -> ByteBuf ! i64 {
+    elen := buf_len(envelope)
+    if buf_len(master_key32) != 32 or elen < 76 { return err(400) }
+    if not str_eq(buf_slice_str(envelope, 0, 4), "VKC1") { return err(400) }
+    nonce := buf_new(24)
+    mut i := 0
+    while i < 24 { buf_push(nonce, buf_get(envelope, 4 + i) & 255); i += 1 }
+    kmat := _kc_derive_material(master_key32, nonce, aad) or buf_new(0)
+    if buf_len(kmat) != 64 { buf_free(move nonce); buf_free(move kmat); return err(500) }
+    // Constant-time key-commitment tag verification BEFORE decrypting!
+    if not aead_ct_eq_bytes(kmat, 32, envelope, 28, 32) {
+        _aead_wipe_bytes(kmat); buf_free(move kmat); buf_free(move nonce)
+        return err(401)
+    }
+    enc_k := buf_new(32); ctag := buf_new(32)
+    i = 0
+    while i < 32 { buf_push(enc_k, buf_get(kmat, i) & 255); buf_push(ctag, buf_get(kmat, 32 + i) & 255); i += 1 }
+    _aead_wipe_bytes(kmat); buf_free(move kmat)
+
+    ct_len := elen - 60
+    ct := buf_new(ct_len + 4)
+    unsafe {
+        mem_copy((ct as i64) + 16, (envelope as i64) + 16 + 60, ct_len)
+        ptr_write_i64(ct as i64, 0, ct_len)
+    }
+    baad := _kc_make_bound_aad(ctag, aad)
+    mut ok_p := true
+    plain := xchacha20_poly1305_open(enc_k, nonce, baad, ct) or buf_new(0)
+    if buf_len(plain) == 0 and ct_len != 16 { ok_p = false }
+    _aead_wipe_bytes(enc_k); buf_free(move enc_k)
+    _aead_wipe_bytes(ctag); buf_free(move ctag)
+    buf_free(move baad); buf_free(move nonce); buf_free(move ct)
+    if not ok_p { buf_free(move plain); return err(401) }
+    return ok(plain)
+}
+
+// ============================================================================
+// 2. Chunked Streaming AEAD (`VSTR1`, Anti-Truncation / Anti-Reorder)
+// ============================================================================
+// Header: `["VSTR1" (5B) || chunk_size_u32 (4B) || base_nonce16 (16B)]`
+// Per chunk i: `[ct_len_u32 (4B) || xchacha20_poly1305_seal(key, base16||i_u64, "VSTR1"||i_u64||final||aad, pt_i)]`
+
+fn _stream_chunk_nonce(base16: ByteBuf, idx: i64) -> ByteBuf {
+    n := buf_new(24)
+    mut i := 0
+    while i < 16 { buf_push(n, buf_get(base16, i) & 255); i += 1 }
+    buf_push_u64(n, idx)
+    return n
+}
+
+fn _stream_chunk_aad(user_aad: ByteBuf, idx: i64, is_final: i64) -> ByteBuf {
+    ul := buf_len(user_aad)
+    a := buf_new(20 + ul)
+    buf_push_str(a, "VSTR1")
+    buf_push_u64(a, idx)
+    buf_push(a, is_final & 1)
+    mut i := 0
+    while i < ul { buf_push(a, buf_get(user_aad, i) & 255); i += 1 }
+    return a
+}
+
+fn stream_aead_seal(key32: ByteBuf, user_aad: ByteBuf, plaintext: ByteBuf, chunk_size: i64 = 4096) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or chunk_size < 64 or chunk_size > 1048576 { return err(400) }
+    plen := buf_len(plaintext)
+    base16 := secrets_urandom(16) or return err(503)
+    n_chunks := if plen == 0 { 1 } else { (plen + chunk_size - 1) / chunk_size }
+    out := buf_new(25 + plen + n_chunks * 24 + 32)
+    buf_push_str(out, "VSTR1")
+    buf_push_u32(out, chunk_size)
+    mut i := 0
+    while i < 16 { buf_push(out, buf_get(base16, i) & 255); i += 1 }
+
+    mut cidx := 0
+    mut off := 0
+    while cidx < n_chunks {
+        take := if plen - off > chunk_size { chunk_size } else { plen - off }
+        is_fin := if cidx + 1 == n_chunks { 1 } else { 0 }
+        chunk := buf_new(take + 4)
+        if take > 0 {
+            unsafe {
+                mem_copy((chunk as i64) + 16, (plaintext as i64) + 16 + off, take)
+                ptr_write_i64(chunk as i64, 0, take)
+            }
+        }
+        cn := _stream_chunk_nonce(base16, cidx)
+        ca := _stream_chunk_aad(user_aad, cidx, is_fin)
+        ct := xchacha20_poly1305_seal(key32, cn, ca, chunk) or buf_new(0)
+        buf_free(move chunk); buf_free(move cn); buf_free(move ca)
+        if buf_len(ct) != take + 16 {
+            buf_free(move ct); buf_free(move base16); buf_free(move out)
+            return err(500)
+        }
+        buf_push_u32(out, buf_len(ct))
+        mut k := 0
+        while k < buf_len(ct) { buf_push(out, buf_get(ct, k) & 255); k += 1 }
+        buf_free(move ct)
+        off += take; cidx += 1
+    }
+    buf_free(move base16)
+    return ok(out)
+}
+
+fn stream_aead_open(key32: ByteBuf, user_aad: ByteBuf, stream: ByteBuf) -> ByteBuf ! i64 {
+    slen := buf_len(stream)
+    if buf_len(key32) != 32 or slen < 45 or not str_eq(buf_slice_str(stream, 0, 5), "VSTR1") { return err(400) }
+    csz := unsafe { ptr_read_u32((stream as i64) + 16 + 5, 0) }
+    if csz < 64 or csz > 1048576 { return err(400) }
+    base16 := buf_new(16)
+    mut i := 0
+    while i < 16 { buf_push(base16, buf_get(stream, 9 + i) & 255); i += 1 }
+
+    out := buf_new(slen + 8)
+    mut pos := 25
+    mut cidx := 0
+    mut saw_final := false
+    mut failed := false
+
+    while pos < slen {
+        if slen - pos < 4 { failed = true; break }
+        clen := unsafe { ptr_read_u32((stream as i64) + 16 + pos, 0) }
+        pos += 4
+        if clen < 16 or clen > csz + 16 or clen > slen - pos { failed = true; break }
+        is_fin := if pos + clen == slen { 1 } else { 0 }
+        if is_fin == 0 and clen != csz + 16 { failed = true; break }
+        ct := buf_new(clen + 4)
+        unsafe {
+            mem_copy((ct as i64) + 16, (stream as i64) + 16 + pos, clen)
+            ptr_write_i64(ct as i64, 0, clen)
+        }
+        cn := _stream_chunk_nonce(base16, cidx)
+        ca := _stream_chunk_aad(user_aad, cidx, is_fin)
+        pt := xchacha20_poly1305_open(key32, cn, ca, ct) or buf_new(0)
+        buf_free(move ct); buf_free(move cn); buf_free(move ca)
+        if buf_len(pt) != clen - 16 {
+            buf_free(move pt); failed = true; break
+        }
+        mut k := 0
+        while k < buf_len(pt) { buf_push(out, buf_get(pt, k) & 255); k += 1 }
+        _aead_wipe_bytes(pt); buf_free(move pt)
+        if is_fin == 1 { saw_final = true }
+        pos += clen; cidx += 1
+    }
+    buf_free(move base16)
+    if failed or not saw_final {
+        _aead_wipe_bytes(out); buf_free(move out)
+        return err(401)
+    }
+    return ok(out)
+}
+
+// ============================================================================
+// 3. Forward-Secrecy Ephemeral X25519 + Ed25519 Authenticated Key Exchange (`VYNKX1`)
+// ============================================================================
+
+struct KxClientState {
+    eph_sk32: ByteBuf
+    eph_pk32: ByteBuf
+    hello96: ByteBuf
+}
+
+struct KxSession {
+    rx_key32: ByteBuf
+    tx_key32: ByteBuf
+    server_hello96: ByteBuf
+}
+
+fn _kx_build_signed_msg(tag: str, ctx: str, pk_a: ByteBuf, pk_b: ByteBuf) -> ByteBuf {
+    m := buf_new(str_len(tag) + str_len(ctx) + buf_len(pk_a) + buf_len(pk_b) + 64)
+    buf_push_str(m, tag); buf_push(m, 124); buf_push_str(m, ctx); buf_push(m, 124)
+    mut i := 0
+    while i < buf_len(pk_a) { buf_push(m, buf_get(pk_a, i) & 255); i += 1 }
+    i = 0
+    while i < buf_len(pk_b) { buf_push(m, buf_get(pk_b, i) & 255); i += 1 }
+    return m
+}
+
+fn _kx_derive_dir_keys(shared32: ByteBuf, cli_pk: ByteBuf, srv_pk: ByteBuf, ctx: str, is_client: bool) -> ByteBuf ! i64 {
+    tr := _kx_build_signed_msg("VYNKX1-KEYS", ctx, cli_pk, srv_pk)
+    mut i := 0
+    while i < 32 { buf_push(tr, buf_get(shared32, i) & 255); i += 1 }
+    k64 := blake3_derive_key("vyn-kx-session-v1", tr, 64) or buf_new(0)
+    _aead_wipe_bytes(tr); buf_free(move tr)
+    if buf_len(k64) != 64 { buf_free(move k64); return err(500) }
+    if is_client { return ok(k64) }
+    // Swap halves symmetrically for server so `client.tx == server.rx` and `client.rx == server.tx`
+    sw := buf_new(64)
+    i = 0
+    while i < 32 { buf_push(sw, buf_get(k64, 32 + i) & 255); i += 1 }
+    i = 0
+    while i < 32 { buf_push(sw, buf_get(k64, i) & 255); i += 1 }
+    _aead_wipe_bytes(k64); buf_free(move k64)
+    return ok(sw)
+}
+
+fn kx_client_init(client_ed_sk64: ByteBuf, context: str) -> KxClientState ! i64 {
+    if buf_len(client_ed_sk64) != 64 { return err(400) }
+    esk := secrets_urandom(32) or return err(503)
+    epk := x25519_public_key(esk) or buf_new(0)
+    if buf_len(epk) != 32 { _aead_wipe_bytes(esk); buf_free(move esk); buf_free(move epk); return err(500) }
+    empty := buf_new(0)
+    msg := _kx_build_signed_msg("VYNKX1-C", context, epk, empty)
+    buf_free(move empty)
+    sig := ed25519_sign(client_ed_sk64, msg) or buf_new(0)
+    buf_free(move msg)
+    if buf_len(sig) != 64 { _aead_wipe_bytes(esk); buf_free(move esk); buf_free(move epk); buf_free(move sig); return err(500) }
+    hello := buf_new(96)
+    mut i := 0
+    while i < 32 { buf_push(hello, buf_get(epk, i) & 255); i += 1 }
+    i = 0
+    while i < 64 { buf_push(hello, buf_get(sig, i) & 255); i += 1 }
+    buf_free(move sig)
+    return ok(KxClientState(eph_sk32 = esk, eph_pk32 = epk, hello96 = hello))
+}
+
+fn _kx_split_hello(hello96: ByteBuf, out_pk: ByteBuf, out_sig: ByteBuf) -> bool {
+    if buf_len(hello96) != 96 { return false }
+    mut i := 0
+    while i < 32 { buf_push(out_pk, buf_get(hello96, i) & 255); i += 1 }
+    i = 0
+    while i < 64 { buf_push(out_sig, buf_get(hello96, 32 + i) & 255); i += 1 }
+    return true
+}
+
+fn kx_server_respond(server_ed_sk64: ByteBuf, client_ed_pk32: ByteBuf, cli_hello96: ByteBuf, context: str) -> KxSession ! i64 {
+    if buf_len(server_ed_sk64) != 64 or buf_len(client_ed_pk32) != 32 { return err(400) }
+    cpk := buf_new(32); csig := buf_new(64)
+    if not _kx_split_hello(cli_hello96, cpk, csig) { buf_free(move cpk); buf_free(move csig); return err(400) }
+    empty := buf_new(0)
+    cmsg := _kx_build_signed_msg("VYNKX1-C", context, cpk, empty)
+    buf_free(move empty)
+    ok_c := ed25519_verify(client_ed_pk32, cmsg, csig)
+    buf_free(move cmsg); buf_free(move csig)
+    if not ok_c { buf_free(move cpk); return err(401) }
+
+    ssk := secrets_urandom(32) or buf_new(0)
+    spk := if buf_len(ssk) == 32 { x25519_public_key(ssk) or buf_new(0) } else { buf_new(0) }
+    sh := if buf_len(spk) == 32 { x25519_shared_secret(ssk, cpk) or buf_new(0) } else { buf_new(0) }
+    _aead_wipe_bytes(ssk); buf_free(move ssk)
+    if buf_len(sh) != 32 { buf_free(move cpk); buf_free(move spk); buf_free(move sh); return err(401) }
+
+    smsg := _kx_build_signed_msg("VYNKX1-S", context, cpk, spk)
+    ssig := ed25519_sign(server_ed_sk64, smsg) or buf_new(0)
+    buf_free(move smsg)
+    k64 := _kx_derive_dir_keys(sh, cpk, spk, context, false) or buf_new(0)
+    _aead_wipe_bytes(sh); buf_free(move sh); buf_free(move cpk)
+    if buf_len(ssig) != 64 or buf_len(k64) != 64 {
+        buf_free(move spk); buf_free(move ssig); _aead_wipe_bytes(k64); buf_free(move k64)
+        return err(500)
+    }
+    shello := buf_new(96); rx := buf_new(32); tx := buf_new(32)
+    mut i := 0
+    while i < 32 { buf_push(shello, buf_get(spk, i) & 255); buf_push(rx, buf_get(k64, i) & 255); buf_push(tx, buf_get(k64, 32 + i) & 255); i += 1 }
+    i = 0
+    while i < 64 { buf_push(shello, buf_get(ssig, i) & 255); i += 1 }
+    buf_free(move spk); buf_free(move ssig); _aead_wipe_bytes(k64); buf_free(move k64)
+    return ok(KxSession(rx_key32 = rx, tx_key32 = tx, server_hello96 = shello))
+}
+
+fn kx_client_finish(move st: KxClientState, server_ed_pk32: ByteBuf, srv_hello96: ByteBuf, context: str) -> KxSession ! i64 {
+    spk := buf_new(32); ssig := buf_new(64)
+    mut ok_s := buf_len(server_ed_pk32) == 32 and _kx_split_hello(srv_hello96, spk, ssig)
+    if ok_s {
+        smsg := _kx_build_signed_msg("VYNKX1-S", context, st.eph_pk32, spk)
+        ok_s = ed25519_verify(server_ed_pk32, smsg, ssig)
+        buf_free(move smsg)
+    }
+    buf_free(move ssig)
+    sh := if ok_s { x25519_shared_secret(st.eph_sk32, spk) or buf_new(0) } else { buf_new(0) }
+    k64 := if buf_len(sh) == 32 { _kx_derive_dir_keys(sh, st.eph_pk32, spk, context, true) or buf_new(0) } else { buf_new(0) }
+    _aead_wipe_bytes(st.eph_sk32); buf_free(move st.eph_sk32)
+    buf_free(move st.eph_pk32); buf_free(move st.hello96)
+    buf_free(move spk); _aead_wipe_bytes(sh); buf_free(move sh)
+    if buf_len(k64) != 64 { _aead_wipe_bytes(k64); buf_free(move k64); return err(401) }
+    rx := buf_new(32); tx := buf_new(32)
+    mut i := 0
+    while i < 32 { buf_push(rx, buf_get(k64, i) & 255); buf_push(tx, buf_get(k64, 32 + i) & 255); i += 1 }
+    _aead_wipe_bytes(k64); buf_free(move k64)
+    return ok(KxSession(rx_key32 = rx, tx_key32 = tx, server_hello96 = buf_new(0)))
+}
+
+fn kx_session_free(move s: KxSession) {
+    _aead_wipe_bytes(s.rx_key32); buf_free(move s.rx_key32)
+    _aead_wipe_bytes(s.tx_key32); buf_free(move s.tx_key32)
+    buf_free(move s.server_hello96)
+}
