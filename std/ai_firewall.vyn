@@ -527,28 +527,56 @@ fn _aifw_hex_nibble(b: i64) -> i64 {
     return -1
 }
 
-// Decodes JSON string escapes (`\uXXXX`, `\"`, `\/`, `\\`, `\n`, `\r`, `\t`) so escaped tool payloads cannot evade firewall scanning.
-fn _aifw_json_unescape(s: str) -> str {
+// Decodes JSON string escapes (`\uXXXX`, `\"`, `\/`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`) so escaped tool payloads cannot evade firewall scanning.
+// Returns `(decoded, had_nul_or_oversize)` so callers can fail-closed on `\u0000` NUL-truncation or >64 KiB payloads.
+fn _aifw_json_unescape_checked(s: str) -> (str, bool) {
     n := str_len(s)
-    if n <= 0 or str_find_byte(s, 92, 0) < 0 { return s }
-    lim := if n > 65536 { 65536 } else { n }
-    out := buf_new(lim + 8)
+    if n > 65536 { return ("", true) }
+    if n <= 0 or str_find_byte(s, 92, 0) < 0 { return (s, false) }
+    out := buf_new(n + 8)
+    mut had_nul := false
     mut i := 0
-    while i < lim {
+    while i < n {
         b := str_byte(s, i)
-        if b == 92 and i + 1 < lim {
+        if b == 92 and i + 1 < n {
             e := str_byte(s, i + 1)
             if e == 34 or e == 92 or e == 47 { buf_push(out, e); i += 2; continue }
-            if e == 110 { buf_push(out, 10); i += 2; continue }
-            if e == 114 { buf_push(out, 13); i += 2; continue }
-            if e == 116 { buf_push(out, 9); i += 2; continue }
-            if e == 117 and i + 5 < lim {
+            if e == 98  { buf_push(out, 8);  i += 2; continue } // \b
+            if e == 102 { buf_push(out, 12); i += 2; continue } // \f
+            if e == 110 { buf_push(out, 10); i += 2; continue } // \n
+            if e == 114 { buf_push(out, 13); i += 2; continue } // \r
+            if e == 116 { buf_push(out, 9);  i += 2; continue } // \t
+            if e == 117 and i + 5 < n {
                 d0 := _aifw_hex_nibble(str_byte(s, i + 2))
                 d1 := _aifw_hex_nibble(str_byte(s, i + 3))
                 d2 := _aifw_hex_nibble(str_byte(s, i + 4))
                 d3 := _aifw_hex_nibble(str_byte(s, i + 5))
                 if d0 >= 0 and d1 >= 0 and d2 >= 0 and d3 >= 0 {
                     cp := (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+                    if cp == 0 {
+                        had_nul = true
+                        i += 6
+                        continue
+                    }
+                    // Decode UTF-16 surrogate pairs (e.g. \uDB40\uDC01 Unicode Tag block U+E0001) to 4-byte UTF-8
+                    if cp >= 0xD800 and cp <= 0xDBFF and i + 11 < n and str_byte(s, i + 6) == 92 and str_byte(s, i + 7) == 117 {
+                        l0 := _aifw_hex_nibble(str_byte(s, i + 8))
+                        l1 := _aifw_hex_nibble(str_byte(s, i + 9))
+                        l2 := _aifw_hex_nibble(str_byte(s, i + 10))
+                        l3 := _aifw_hex_nibble(str_byte(s, i + 11))
+                        if l0 >= 0 and l1 >= 0 and l2 >= 0 and l3 >= 0 {
+                            lo := (l0 << 12) | (l1 << 8) | (l2 << 4) | l3
+                            if lo >= 0xDC00 and lo <= 0xDFFF {
+                                full := 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
+                                buf_push(out, 0xF0 | (full >> 18))
+                                buf_push(out, 0x80 | ((full >> 12) & 0x3F))
+                                buf_push(out, 0x80 | ((full >> 6) & 0x3F))
+                                buf_push(out, 0x80 | (full & 0x3F))
+                                i += 12
+                                continue
+                            }
+                        }
+                    }
                     if cp < 0x80 {
                         buf_push(out, cp)
                     } else if cp < 0x800 {
@@ -567,7 +595,12 @@ fn _aifw_json_unescape(s: str) -> str {
         buf_push(out, b)
         i += 1
     }
-    return buf_to_owned_str(move out)
+    return (buf_to_owned_str(move out), had_nul)
+}
+
+fn _aifw_json_unescape(s: str) -> str {
+    (out, _) := _aifw_json_unescape_checked(s)
+    return out
 }
 
 // Evaluates a tool call against: allowlist, call budget, taint-to-privileged barrier, prompt-injection scan, and path jail.
@@ -580,10 +613,16 @@ fn ai_fw_authorize_tool_call(mut pol: AiToolPolicy, tool_name: str, arg_payload:
     mode := smap_get_str(pol.allowed_tools, tool_name, "")
     is_priv := str_eq(mode, "approve")
 
+    // Fail-closed on oversized (>64 KiB) or embedded-NUL payloads so malicious tails cannot bypass JSON unescape scanning
+    if str_len(arg_payload) > 65536 or str_find_byte(arg_payload, 0, 0) >= 0 {
+        return AI_FW_DENY()
+    }
+
     // Scan BOTH raw and JSON-unescaped arguments for injection/shell/unicode-smuggling attacks
     scan := ai_fw_scan_untrusted(arg_payload, 50)
     if scan.blocked { return AI_FW_DENY() }
-    unesc := _aifw_json_unescape(arg_payload)
+    (unesc, had_nul) := _aifw_json_unescape_checked(arg_payload)
+    if had_nul { return AI_FW_DENY() }
     if not str_eq(unesc, arg_payload) {
         scan_u := ai_fw_scan_untrusted(unesc, 50)
         if scan_u.blocked { return AI_FW_DENY() }

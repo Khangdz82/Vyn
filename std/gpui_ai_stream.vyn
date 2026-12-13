@@ -57,6 +57,8 @@ const GAIS_TOOL_ERR: i64 = 2
 const GAIS_BLK_STRIDE: i64 = 10 // [kind, start, end, aux, flags, h_256, w_q, reveal_ms, meta_off, meta_len]
 const GAIS_FADE_SLOTS: i64 = 64
 const GAIS_FADE_STRIDE: i64 = 3 // [byte_start, byte_end, reveal_ms]
+const GAIS_MAX_BUF_BYTES: i64 = 16777216       // 16 MB total stream cap (CWE-400 OOM defense)
+const GAIS_MAX_SSE_LINE_BYTES: i64 = 1048576   // 1 MB max single SSE line cap (CWE-400)
 
 // Flags bitmask on block[4]:
 //   bit 0 (1): sealed (closed/immutable)
@@ -426,6 +428,9 @@ fn gpui_ai_stream_begin(mut s: GpuiAiStream, now_ms: i64 = 0) {
 fn gpui_ai_stream_push_token(mut s: GpuiAiStream, chunk: str) {
     n := str_len(chunk)
     if n <= 0 { return }
+    // CWE-400: bound total buffered/revealed stream bytes so runaway LLM responses never OOM!
+    cur_used := s.doc_len + (s.pend_tail - s.pend_head)
+    if cur_used + n > GAIS_MAX_BUF_BYTES { return }
     if not s.is_streaming and not s.stream_finished_input {
         gpui_ai_stream_begin(mut s, s.now_ms)
     }
@@ -677,7 +682,13 @@ fn _gais_process_sse_line(mut s: GpuiAiStream, raw_line: str) -> i64 {
 // Feed raw network SSE / NDJSON chunk directly from HTTP/TLS socket -> parses lines across packet splits!
 fn gpui_ai_stream_push_sse_chunk(mut s: GpuiAiStream, raw_chunk: str) -> i64 {
     n := str_len(raw_chunk)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > GAIS_MAX_SSE_LINE_BYTES { return 0 }
+    // CWE-400: prevent unbounded sse_buf growth if hostile server never sends '\n'
+    if s.sse_len + n > GAIS_MAX_SSE_LINE_BYTES {
+        s.sse_len = 0
+        unsafe { ptr_write_i64(s.sse_buf as i64, 0, 0) }
+        return 0
+    }
     (nb, ncap) := _gais_ensure_bytebuf(move s.sse_buf, s.sse_len, s.sse_cap, n)
     s.sse_buf = nb; s.sse_cap = ncap
     unsafe {
@@ -1247,6 +1258,42 @@ struct _GaisInlineSpans {
     count: i64
 }
 
+// CWE-79 / CWE-88: Strict RFC-3986 allowlist for Markdown link URLs (`http://`, `https://`, `mailto:`, `#anchor`).
+// Explicitly blocks `javascript:`, `vbscript:`, `file:`, `data:`, `ms-msdt:`, UNC `\\`, and ASCII control chars!
+fn _gais_ascii_lower(c: i64) -> i64 {
+    return if c >= 65 and c <= 90 { c + 32 } else { c }
+}
+
+fn _gais_has_prefix_ci(s: str, off: i64, pref: str) -> bool {
+    sn := str_len(s); pn := str_len(pref)
+    if off + pn > sn { return false }
+    mut k := 0
+    while k < pn {
+        if _gais_ascii_lower(str_byte(s, off + k) & 255) != (str_byte(pref, k) & 255) { return false }
+        k += 1
+    }
+    return true
+}
+
+fn gpui_url_is_safe_href(url: str) -> bool {
+    n := str_len(url)
+    mut s := 0
+    while s < n and (str_byte(url, s) & 255) == 32 { s += 1 }
+    if s >= n { return false }
+    // Reject ASCII control characters (0x00..0x1F, 0x7F) anywhere in URL (blocks `\t`/`\n` scheme obfuscation!)
+    mut i := s
+    while i < n {
+        ch := str_byte(url, i) & 255
+        if ch < 32 or ch == 127 { return false }
+        i += 1
+    }
+    if (str_byte(url, s) & 255) == 35 { return true } // safe local `#anchor`
+    if _gais_has_prefix_ci(url, s, "https://") { return true }
+    if _gais_has_prefix_ci(url, s, "http://") { return true }
+    if _gais_has_prefix_ci(url, s, "mailto:") { return true }
+    return false
+}
+
 // style_bits: 1=bold, 2=italic, 4=code, 8=strike, 16=link
 fn _gais_parse_inline_markdown(raw: str, th: GpuiAiStreamTheme) -> _GaisInlineSpans {
     n := str_len(raw)
@@ -1344,6 +1391,8 @@ fn _gais_parse_inline_markdown(raw: str, th: GpuiAiStreamTheme) -> _GaisInlineSp
             if cb + 1 < n and (str_byte(raw, cb) & 255) == 93 and (str_byte(raw, cb + 1) & 255) == 40 {
                 mut cp := cb + 2
                 while cp < n and (str_byte(raw, cp) & 255) != 41 { cp += 1 }
+                url_str := if cp > cb + 2 { str_slice(raw, cb + 2, cp) } else { "" }
+                url_safe := gpui_url_is_safe_href(url_str)
                 s_u16 := u16_pos
                 mut k := i + 1
                 while k < cb {
@@ -1352,7 +1401,8 @@ fn _gais_parse_inline_markdown(raw: str, th: GpuiAiStreamTheme) -> _GaisInlineSp
                     if (ch & 0xC0) != 0x80 { u16_pos += if ch >= 0xF0 { 2 } else { 1 } }
                     k += 1
                 }
-                if u16_pos > s_u16 and sp_cnt < 64 {
+                // CWE-79/88: only style as clickable link if URL passes strict safe-scheme allowlist!
+                if url_safe and u16_pos > s_u16 and sp_cnt < 64 {
                     ibuf_push(sp, s_u16); ibuf_push(sp, u16_pos - s_u16); ibuf_push(sp, 16); ibuf_push(sp, th.link_fg)
                     sp_cnt += 1
                 }
