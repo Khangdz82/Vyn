@@ -130,6 +130,28 @@ fn asm_expr_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64,
     return false
 }
 
+fn asm_expr_has_call(nodes: IntBuf, extra: IntBuf, enid: i64, depth: i64) -> bool {
+    if enid <= 0 or depth > 32 { return false }
+    k := ast_kind(nodes, enid)
+    if k == nk_call() { return true }
+    if k == nk_await() { return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 1), depth + 1) }
+    if k == nk_unary() { return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 2), depth + 1) }
+    if k == nk_binary() {
+        return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 2), depth + 1) or asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 3), depth + 1)
+    }
+    return false
+}
+
+fn asm_fvars_has(pool: ByteBuf, fvars: IntBuf, soff: i64, slen: i64) -> bool {
+    vcnt := ibuf_len(fvars) / 2
+    mut i := 0
+    while i < vcnt {
+        if ibuf_get(fvars, i * 2 + 1) == slen and pool_str_eq2(pool, ibuf_get(fvars, i * 2), slen, soff) { return true }
+        i += 1
+    }
+    return false
+}
+
 fn asm_body_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64) -> bool {
     if body <= 0 or ast_kind(nodes, body) != nk_block() { return false }
     if ast_get(nodes, body, 3) > 0 { return false } // block tail expr not lowered
@@ -139,11 +161,16 @@ fn asm_body_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64)
         st := ibuf_get(extra, boff + si)
         sk := ast_kind(nodes, st)
         if sk == nk_var_decl() {
+            vs := ast_get(nodes, st, 1); vl := ast_get(nodes, st, 2)
+            if pool_str_eq_lit(pool, vs, vl, "__state") or pool_str_eq_lit(pool, vs, vl, "__result") { return false }
             tn := ast_get(nodes, st, 4)
+            ie := ast_get(nodes, st, 5)
             if tn > 0 and (ast_kind(nodes, tn) != nk_ty_named() or not (pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "i64") or pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "int"))) {
                 return false
             }
-            if not asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, st, 5), 0) { return false }
+            // Untyped `var_decl` with a call could return non-i64 -> require explicit `: i64` annotation
+            if tn == 0 and asm_expr_has_call(nodes, extra, ie, 0) { return false }
+            if not asm_expr_is_supported(pool, nodes, extra, ie, 0) { return false }
         } else if sk == nk_assign() {
             aop := ast_get(nodes, st, 1)
             if aop != aop_eq() and aop != aop_add() and aop != aop_sub() and aop != aop_mul() and aop != aop_div() { return false }
@@ -183,20 +210,33 @@ fn asm_synthesize_fn(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, 
     }
     if not asm_body_is_supported(pool, nodes, extra, body) { return false }
 
-    // Collect all frame variables (params + top-level local `var_decl`s inside `body`)
+    // Collect all frame variables (params + top-level local `var_decl`s inside `body`), rejecting duplicates / reserved names!
     boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
     fvars := ibuf_new((p_cnt + bcnt) * 2 + 16)
+    mut has_user_call := false
     pi = 0
     while pi < p_cnt {
         pn := ibuf_get(extra, p_off + pi)
-        ibuf_push(fvars, ast_get(nodes, pn, 1)); ibuf_push(fvars, ast_get(nodes, pn, 2))
+        ps := ast_get(nodes, pn, 1); pl := ast_get(nodes, pn, 2)
+        if pool_str_eq_lit(pool, ps, pl, "__state") or pool_str_eq_lit(pool, ps, pl, "__result") or asm_fvars_has(pool, fvars, ps, pl) {
+            buf_free(move fvars); return false
+        }
+        ibuf_push(fvars, ps); ibuf_push(fvars, pl)
         pi += 1
     }
     mut si := 0
     while si < bcnt {
         st := ibuf_get(extra, boff + si)
-        if ast_kind(nodes, st) == nk_var_decl() {
-            ibuf_push(fvars, ast_get(nodes, st, 1)); ibuf_push(fvars, ast_get(nodes, st, 2))
+        sk_v := ast_kind(nodes, st)
+        if sk_v == nk_var_decl() {
+            vs := ast_get(nodes, st, 1); vl := ast_get(nodes, st, 2)
+            if asm_fvars_has(pool, fvars, vs, vl) { buf_free(move fvars); return false }
+            ibuf_push(fvars, vs); ibuf_push(fvars, vl)
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 5), 0) { has_user_call = true }
+        } else if sk_v == nk_assign() {
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 3), 0) { has_user_call = true }
+        } else if sk_v == nk_return() {
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 1), 0) { has_user_call = true }
         }
         si += 1
     }
@@ -246,8 +286,9 @@ fn asm_synthesize_fn(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, 
     }
     buf_push_str(src, ")\n}\n")
 
-    // 3. Emit `@no_alloc fn ax_sm_poll_<fn>(mut f: AxFrame_<fn>) -> i64` (`0=Pending`, `1=Ready`, `-1=Cancelled`)
-    buf_push_str(src, "@no_alloc\nfn ax_sm_poll_")
+    // 3. Emit `fn ax_sm_poll_<fn>(mut f: AxFrame_<fn>) -> i64` (`@no_alloc` whenever body contains no arbitrary user calls!)
+    if not has_user_call { buf_push_str(src, "@no_alloc\n") }
+    buf_push_str(src, "fn ax_sm_poll_")
     ast_push_pool_slice(src, pool, fso, fsl)
     buf_push_str(src, "(mut f: AxFrame_")
     ast_push_pool_slice(src, pool, fso, fsl)
@@ -290,9 +331,16 @@ fn asm_synthesize_fn(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, 
                 buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
             }
         } else if sk == nk_return() {
+            ret_e := ast_get(nodes, st, 1)
+            has_aw_r := asm_node_has_await(nodes, extra, ret_e, 0)
             buf_push_str(src, "        f.__result = ")
-            asm_emit_expr(src, pool, nodes, extra, fvars, ast_get(nodes, st, 1), 0)
-            buf_push_str(src, f"\n        f.__state = {cur_st + 100}\n        return 1\n")
+            asm_emit_expr(src, pool, nodes, extra, fvars, ret_e, 0)
+            if has_aw_r {
+                cur_st += 1
+                buf_push_str(src, f"\n        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n        f.__state = {cur_st + 100}\n        return 1\n")
+            } else {
+                buf_push_str(src, f"\n        f.__state = {cur_st + 100}\n        return 1\n")
+            }
         }
         si += 1
     }

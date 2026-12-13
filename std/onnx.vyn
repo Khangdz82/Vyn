@@ -27,9 +27,10 @@ struct OnnxNode {
 }
 
 struct OnnxSession {
-    nodes_buf: IntBuf     // 4 i64s per node: [op_type, in_a, in_b, out]
+    nodes_buf: IntBuf     // 5 i64s per node: [op_type, in_a, in_b, out, in_c]
     node_count: i64
     tensors_ptr: i64      // 5 i64s per slot: [data_ptr, rows, cols, size, owned_flag]
+    gemm_bias_ptr: i64    // 4 i64s per node: saved legacy pre-bound bias [data_ptr, rows, cols, size]
     max_slots: i64
 }
 
@@ -38,18 +39,23 @@ fn onnx_session_new(max_tensors: i64 = 64) -> OnnxSession {
     mut cap := max_tensors
     if cap < 16 { cap = 16 }
     if cap > 16777216 {
-        return OnnxSession(nodes_buf = ibuf_new(16), node_count = 0, tensors_ptr = 0, max_slots = 0)
+        return OnnxSession(nodes_buf = ibuf_new(16), node_count = 0, tensors_ptr = 0, gemm_bias_ptr = 0, max_slots = 0)
     }
     pool := mem_alloc_aligned(cap * 40 + 64)
-    if pool == 0 {
-        return OnnxSession(nodes_buf = ibuf_new(16), node_count = 0, tensors_ptr = 0, max_slots = 0)
+    gbias := mem_alloc_aligned(32 * 32 + 64)
+    if pool == 0 or gbias == 0 {
+        if pool != 0 { mem_free_aligned(pool) }
+        if gbias != 0 { mem_free_aligned(gbias) }
+        return OnnxSession(nodes_buf = ibuf_new(16), node_count = 0, tensors_ptr = 0, gemm_bias_ptr = 0, max_slots = 0)
     }
     mem_set(pool, 0, cap * 40)
+    mem_set(gbias, 0, 32 * 32)
 
     return OnnxSession(
-        nodes_buf = ibuf_new(128),
+        nodes_buf = ibuf_new(160),
         node_count = 0,
         tensors_ptr = pool,
+        gemm_bias_ptr = gbias,
         max_slots = cap
     )
     }
@@ -111,30 +117,34 @@ fn onnx_get_tensor_slot(sess: OnnxSession, slot: i64) -> NdArray {
     }
 }
 
-// Add computational node to ONNX execution graph
-fn onnx_add_node(mut sess: OnnxSession, op_type: i64, in_a: i64, in_b: i64, out_slot: i64) {
+// Add computational node to ONNX execution graph (`in_c >= 0` binds a dedicated bias slot for Gemm)
+fn onnx_add_node(mut sess: OnnxSession, op_type: i64, in_a: i64, in_b: i64, out_slot: i64, in_c: i64 = -1) {
     if sess.node_count >= 32 or sess.max_slots <= 0 { return }
     if in_a < 0 or in_a >= sess.max_slots or out_slot < 0 or out_slot >= sess.max_slots { return }
-    if in_b >= sess.max_slots { return }
+    if in_b >= sess.max_slots or in_c >= sess.max_slots { return }
     ibuf_push(sess.nodes_buf, op_type)
     ibuf_push(sess.nodes_buf, in_a)
     ibuf_push(sess.nodes_buf, in_b)
     ibuf_push(sess.nodes_buf, out_slot)
+    ibuf_push(sess.nodes_buf, in_c)
     sess.node_count = sess.node_count + 1
 }
 
-// Execute the full ONNX graph inference pass
+// Execute the full ONNX graph inference pass.
+// Returns a borrowed session view owned by `sess` (valid until next `onnx_session_run` or `onnx_session_free`).
+// Do NOT pass the returned view to `np_free`; call `onnx_session_run_clone` if an independent owned copy is needed.
 fn onnx_session_run(mut sess: OnnxSession, input_slot: i64, input_arr: NdArray, output_slot: i64) -> NdArray {
     unsafe {
     onnx_set_tensor_slot(sess, input_slot, input_arr)
 
     mut ni := 0
     while ni < sess.node_count {
-        base := ni * 4
+        base := ni * 5
         op := ibuf_get(sess.nodes_buf, base)
         in_a := ibuf_get(sess.nodes_buf, base + 1)
         in_b := ibuf_get(sess.nodes_buf, base + 2)
         out_s := ibuf_get(sess.nodes_buf, base + 3)
+        in_c := ibuf_get(sess.nodes_buf, base + 4)
 
         arr_a := onnx_get_tensor_slot(sess, in_a)
 
@@ -147,13 +157,37 @@ fn onnx_session_run(mut sess: OnnxSession, input_slot: i64, input_arr: NdArray, 
             c := np_add(arr_a, arr_b)
             onnx_set_owned_slot(sess, out_s, c)
         } else if op == onnx_op_gemm() {
-            // Gemm: Y = A * B (+ optional pre-bound bias initializer in out_s)
+            // Gemm: Y = A * B (+ dedicated bias slot `in_c`, or preserved legacy pre-bound initializer in `out_s`)
             arr_b := onnx_get_tensor_slot(sess, in_b)
             c := np_matmul(arr_a, arr_b)
             if c.data_ptr != 0 {
-                bias := onnx_get_tensor_slot(sess, out_s)
-                out_owned := if sess.tensors_ptr != 0 and out_s >= 0 and out_s < sess.max_slots { ptr_read_i64(sess.tensors_ptr, out_s * 5 + 4) } else { 1 }
-                if out_owned == 0 and bias.data_ptr != 0 {
+                mut bias := NdArray(data_ptr = 0, rows = 0, cols = 0, size = 0)
+                if in_c >= 0 {
+                    bias = onnx_get_tensor_slot(sess, in_c)
+                } else {
+                    out_owned := if sess.tensors_ptr != 0 and out_s >= 0 and out_s < sess.max_slots { ptr_read_i64(sess.tensors_ptr, out_s * 5 + 4) } else { 1 }
+                    cur_slot := onnx_get_tensor_slot(sess, out_s)
+                    if out_owned == 0 and cur_slot.data_ptr != 0 {
+                        bias = cur_slot
+                        if sess.gemm_bias_ptr != 0 {
+                            ptr_write_i64(sess.gemm_bias_ptr, ni * 4, bias.data_ptr)
+                            ptr_write_i64(sess.gemm_bias_ptr, ni * 4 + 1, bias.rows)
+                            ptr_write_i64(sess.gemm_bias_ptr, ni * 4 + 2, bias.cols)
+                            ptr_write_i64(sess.gemm_bias_ptr, ni * 4 + 3, bias.size)
+                        }
+                    } else if sess.gemm_bias_ptr != 0 {
+                        bdp := ptr_read_i64(sess.gemm_bias_ptr, ni * 4)
+                        if bdp != 0 {
+                            bias = NdArray(
+                                data_ptr = bdp,
+                                rows = ptr_read_i64(sess.gemm_bias_ptr, ni * 4 + 1),
+                                cols = ptr_read_i64(sess.gemm_bias_ptr, ni * 4 + 2),
+                                size = ptr_read_i64(sess.gemm_bias_ptr, ni * 4 + 3)
+                            )
+                        }
+                    }
+                }
+                if bias.data_ptr != 0 {
                     if bias.size == c.size {
                         dlpack_scale_add_f32(c.data_ptr, bias.data_ptr, 1.0, c.size)
                     } else if bias.rows == 1 and bias.cols == c.cols {
@@ -291,6 +325,19 @@ fn onnx_session_run(mut sess: OnnxSession, input_slot: i64, input_arr: NdArray, 
     }
 }
 
+// Execute the full ONNX graph and return a caller-owned cloned NdArray (safe to pass to `np_free`).
+fn onnx_session_run_clone(mut sess: OnnxSession, input_slot: i64, input_arr: NdArray, output_slot: i64) -> NdArray {
+    view := onnx_session_run(mut sess, input_slot, input_arr, output_slot)
+    if view.data_ptr == 0 or view.rows <= 0 or view.cols <= 0 or view.size <= 0 {
+        return NdArray(data_ptr = 0, rows = 0, cols = 0, size = 0)
+    }
+    cloned := _np_alloc_uninit(view.rows, view.cols)
+    if cloned.data_ptr != 0 {
+        unsafe { mem_copy(cloned.data_ptr, view.data_ptr, view.size * 4) }
+    }
+    return cloned
+}
+
 fn onnx_session_free(move sess: OnnxSession) {
     unsafe {
     if sess.tensors_ptr != 0 {
@@ -300,6 +347,9 @@ fn onnx_session_free(move sess: OnnxSession) {
             s += 1
         }
         mem_free_aligned(sess.tensors_ptr)
+    }
+    if sess.gemm_bias_ptr != 0 {
+        mem_free_aligned(sess.gemm_bias_ptr)
     }
     buf_free(move sess.nodes_buf)
     }

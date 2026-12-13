@@ -14,6 +14,9 @@ use std::ds
 struct StrArena {
     buf: ByteBuf
     cap: i64
+    slabs: DynIntVec
+    slab_base_marks: DynIntVec
+    total_used: i64
     alloc_count: i64
     peak_bytes: i64
 }
@@ -21,155 +24,239 @@ struct StrArena {
 fn ar_new(init_cap: i64 = 4096) -> StrArena {
     mut c := if init_cap < 256 { 256 } else { init_cap }
     if c > 33554432 { c = 33554432 }
-    return StrArena(buf = buf_new(c), cap = c, alloc_count = 0, peak_bytes = 0)
+    return StrArena(
+        buf = buf_new(c),
+        cap = c,
+        slabs = dvec_new(4),
+        slab_base_marks = dvec_new(4),
+        total_used = 0,
+        alloc_count = 0,
+        peak_bytes = 0
+    )
 }
 
 fn ar_free(move a: StrArena) {
+    n := dvec_len(a.slabs)
+    mut i := 0
+    while i < n {
+        bp := dvec_get(a.slabs, i)
+        if bp != 0 { unsafe { mem_free_aligned(bp) } }
+        i += 1
+    }
+    dvec_free(move a.slabs)
+    dvec_free(move a.slab_base_marks)
     buf_free(move a.buf)
 }
 
 // Save O(1) lexical scope mark (use with `ar_reset(mut a, mark)` at scope exit)
 fn ar_mark(a: StrArena) -> i64 {
-    return buf_len(a.buf)
+    return a.total_used
 }
 
 // O(1) instant bulk reclamation of all strings allocated after `mark`!
 fn ar_reset(mut a: StrArena, mark: i64) {
-    cur := buf_len(a.buf)
-    if cur > a.peak_bytes { a.peak_bytes = cur }
-    if mark >= 0 and mark <= cur {
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    if mark < 0 or mark > a.total_used { return }
+    while dvec_len(a.slabs) > 0 {
+        last_i := dvec_len(a.slabs) - 1
+        base_m := dvec_get(a.slab_base_marks, last_i)
+        bp := dvec_get(a.slabs, last_i)
+        if mark <= base_m {
+            if bp != 0 { unsafe { mem_free_aligned(bp) } }
+            dvec_pop(mut a.slabs)
+            dvec_pop(mut a.slab_base_marks)
+        } else {
+            rem := mark - base_m
+            if bp != 0 and rem >= 0 {
+                unsafe { ptr_write_i64(bp, 0, rem) }
+            }
+            a.total_used = mark
+            return
+        }
+    }
+    if mark <= buf_len(a.buf) {
         buf_truncate(a.buf, mark)
     }
+    a.total_used = mark
 }
 
 fn ar_clear(mut a: StrArena) {
-    cur := buf_len(a.buf)
-    if cur > a.peak_bytes { a.peak_bytes = cur }
-    buf_truncate(a.buf, 0)
+    ar_reset(mut a, 0)
 }
 
 fn ar_used(a: StrArena) -> i64 {
-    return buf_len(a.buf)
+    return a.total_used
 }
 
-fn _ar_ensure(mut a: StrArena, extra: i64) -> bool {
-    cur := buf_len(a.buf)
-    if extra < 0 or cur > 33554432 or extra > 33554432 - cur { return false }
-    if cur + extra + 16 <= a.cap { return true }
-    mut nc := a.cap * 2
-    while nc < cur + extra + 16 { nc = nc * 2 }
-    if nc > 33554432 + 16 { nc = 33554432 + 16 }
-    nb := buf_new(nc)
-    if cur > 0 {
-        buf_push_str(nb, buf_slice_str(a.buf, 0, cur))
+// Returns raw ByteBuf-header-compatible pointer (`0` on OOM/limit) without ever freeing active slabs (no CWE-416 UAF).
+fn _ar_acquire_slab(mut a: StrArena, extra: i64) -> i64 {
+    if extra < 0 or a.total_used > 33554432 or extra > 33554432 - a.total_used { return 0 }
+    ns := dvec_len(a.slabs)
+    if ns == 0 {
+        if buf_len(a.buf) + extra + 16 <= a.cap {
+            return a.buf as i64
+        }
+    } else {
+        last_bp := dvec_get(a.slabs, ns - 1)
+        if last_bp != 0 {
+            cur_l := unsafe { ptr_read_i64(last_bp, 0) }
+            cur_c := unsafe { ptr_read_i64(last_bp, 1) }
+            if cur_l + extra + 16 <= cur_c {
+                return last_bp
+            }
+        }
     }
-    old := a.buf
-    a.buf = nb
-    a.cap = nc
-    buf_free(move old)
-    return true
+    mut nc := a.cap * 2
+    if ns > 0 {
+        last_bp := dvec_get(a.slabs, ns - 1)
+        if last_bp != 0 {
+            nc = unsafe { ptr_read_i64(last_bp, 1) } * 2
+        }
+    }
+    while nc < extra + 32 { nc = nc * 2 }
+    if nc > 33554432 + 32 { nc = 33554432 + 32 }
+    if extra + 16 > nc { return 0 }
+    bp := unsafe { mem_alloc_aligned(16 + nc + 16) }
+    if bp == 0 { return 0 }
+    unsafe {
+        ptr_write_i64(bp, 0, 0)
+        ptr_write_i64(bp, 1, nc)
+        ptr_write_u8(bp, 16, 0)
+    }
+    dvec_push(mut a.slab_base_marks, a.total_used)
+    dvec_push(mut a.slabs, bp)
+    return bp
+}
+
+fn _ar_slice_raw(bp: i64, st: i64, en: i64) -> str {
+    return unsafe { buf_slice_str(bp as ByteBuf, st, en) }
 }
 
 // Allocate copy of string inside arena; returns zero-copy slice valid until `ar_reset`/`ar_clear`/`ar_free`
 fn ar_str(mut a: StrArena, s: str) -> str {
     n := str_len(s)
     if n == 0 { return "" }
-    if not _ar_ensure(mut a, n) { return "" }
-    st := buf_len(a.buf)
-    buf_push_str(a.buf, s)
-    en := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, n)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    unsafe { buf_push_str(bp as ByteBuf, s) }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_concat2(mut a: StrArena, s1: str, s2: str) -> str {
     n := str_len(s1) + str_len(s2)
     if n == 0 { return "" }
-    if not _ar_ensure(mut a, n) { return "" }
-    st := buf_len(a.buf)
-    if str_len(s1) > 0 { buf_push_str(a.buf, s1) }
-    if str_len(s2) > 0 { buf_push_str(a.buf, s2) }
-    en := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, n)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    if str_len(s1) > 0 { unsafe { buf_push_str(bp as ByteBuf, s1) } }
+    if str_len(s2) > 0 { unsafe { buf_push_str(bp as ByteBuf, s2) } }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_concat3(mut a: StrArena, s1: str, s2: str, s3: str) -> str {
     n := str_len(s1) + str_len(s2) + str_len(s3)
     if n == 0 { return "" }
-    if not _ar_ensure(mut a, n) { return "" }
-    st := buf_len(a.buf)
-    if str_len(s1) > 0 { buf_push_str(a.buf, s1) }
-    if str_len(s2) > 0 { buf_push_str(a.buf, s2) }
-    if str_len(s3) > 0 { buf_push_str(a.buf, s3) }
-    en := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, n)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    if str_len(s1) > 0 { unsafe { buf_push_str(bp as ByteBuf, s1) } }
+    if str_len(s2) > 0 { unsafe { buf_push_str(bp as ByteBuf, s2) } }
+    if str_len(s3) > 0 { unsafe { buf_push_str(bp as ByteBuf, s3) } }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_i64(mut a: StrArena, v: i64) -> str {
-    if not _ar_ensure(mut a, 24) { return "" }
-    st := buf_len(a.buf)
-    buf_append_i64(a.buf, v)
-    en := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, 24)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    unsafe { buf_append_i64(bp as ByteBuf, v) }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_prefix_i64(mut a: StrArena, prefix: str, v: i64) -> str {
-    if not _ar_ensure(mut a, str_len(prefix) + 24) { return "" }
-    st := buf_len(a.buf)
-    if str_len(prefix) > 0 { buf_push_str(a.buf, prefix) }
-    buf_append_i64(a.buf, v)
-    en := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, str_len(prefix) + 24)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    if str_len(prefix) > 0 { unsafe { buf_push_str(bp as ByteBuf, prefix) } }
+    unsafe { buf_append_i64(bp as ByteBuf, v) }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_lower(mut a: StrArena, s: str) -> str {
     n := str_len(s)
     if n == 0 { return "" }
-    if not _ar_ensure(mut a, n) { return "" }
-    st := buf_len(a.buf)
+    bp := _ar_acquire_slab(mut a, n)
+    if bp == 0 { return "" }
+    st := unsafe { buf_len(bp as ByteBuf) }
     mut i := 0
     while i < n {
         b := str_byte(s, i)
-        if b >= 65 and b <= 90 { buf_push(a.buf, b + 32) } else { buf_push(a.buf, b) }
+        if b >= 65 and b <= 90 { unsafe { buf_push(bp as ByteBuf, b + 32) } } else { unsafe { buf_push(bp as ByteBuf, b) } }
         i += 1
     }
-    en := buf_len(a.buf)
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 fn ar_json_escaped(mut a: StrArena, s: str) -> str {
     n := str_len(s)
-    if not _ar_ensure(mut a, n * 2 + 4) { return "\"\"" }
-    st := buf_len(a.buf)
-    buf_push(a.buf, 34)
+    if n > 5500000 { return "\"\"" }
+    bp := _ar_acquire_slab(mut a, n * 6 + 4)
+    if bp == 0 { return "\"\"" }
+    st := unsafe { buf_len(bp as ByteBuf) }
+    unsafe { buf_push(bp as ByteBuf, 34) }
     mut i := 0
     while i < n {
         b := str_byte(s, i)
-        if b == 34 { buf_push_str(a.buf, "\\\"") }
-        else if b == 92 { buf_push_str(a.buf, "\\\\") }
-        else if b == 10 { buf_push_str(a.buf, "\\n") }
-        else if b == 13 { buf_push_str(a.buf, "\\r") }
-        else if b == 9 { buf_push_str(a.buf, "\\t") }
-        else if b < 32 { buf_push_str(a.buf, "\\u0020") }
-        else { buf_push(a.buf, b) }
+        if b == 34 { unsafe { buf_push_str(bp as ByteBuf, "\\\"") } }
+        else if b == 92 { unsafe { buf_push_str(bp as ByteBuf, "\\\\") } }
+        else if b == 8 { unsafe { buf_push_str(bp as ByteBuf, "\\b") } }
+        else if b == 12 { unsafe { buf_push_str(bp as ByteBuf, "\\f") } }
+        else if b == 10 { unsafe { buf_push_str(bp as ByteBuf, "\\n") } }
+        else if b == 13 { unsafe { buf_push_str(bp as ByteBuf, "\\r") } }
+        else if b == 9 { unsafe { buf_push_str(bp as ByteBuf, "\\t") } }
+        else if b < 32 {
+            unsafe { buf_push_str(bp as ByteBuf, "\\u00") }
+            hi := (b >> 4) & 15
+            lo := b & 15
+            unsafe {
+                buf_push(bp as ByteBuf, if hi < 10 { 48 + hi } else { 87 + hi })
+                buf_push(bp as ByteBuf, if lo < 10 { 48 + lo } else { 87 + lo })
+            }
+        }
+        else { unsafe { buf_push(bp as ByteBuf, b) } }
         i += 1
     }
-    buf_push(a.buf, 34)
-    en := buf_len(a.buf)
+    unsafe { buf_push(bp as ByteBuf, 34) }
+    en := unsafe { buf_len(bp as ByteBuf) }
+    a.total_used += (en - st)
     a.alloc_count += 1
-    if en > a.peak_bytes { a.peak_bytes = en }
-    return buf_slice_str(a.buf, st, en)
+    if a.total_used > a.peak_bytes { a.peak_bytes = a.total_used }
+    return _ar_slice_raw(bp, st, en)
 }
 
 // Materialize an owned copy when a value MUST escape the arena's lifetime

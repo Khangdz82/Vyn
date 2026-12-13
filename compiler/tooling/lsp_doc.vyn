@@ -61,6 +61,7 @@ fn lsp_stdin_read_exact(out: ByteBuf, count: i64) -> i64 {
                 if av5 != 0 { mem_free_aligned(av5) }
                 if av1 != 0 { mem_free_aligned(av1) }
             }
+            _ := dll_close(k)
         }
     }
     if got_win32 {
@@ -94,11 +95,30 @@ fn lsp_stdin_read_exact(out: ByteBuf, count: i64) -> i64 {
                 }
                 if chunk != 0 { mem_free_aligned(chunk) }
                 if av3 != 0 { mem_free_aligned(av3) }
+                _ := dll_close(libc)
                 return total
             }
+            _ := dll_close(libc)
         }
     }
     return ax_stdin_line(out)
+}
+
+// Drains `count` bytes from stdin using `scratch` chunks so oversized LSP frames never desynchronize the stream.
+fn lsp_stdin_drain_exact(scratch: ByteBuf, count: i64) -> bool {
+    if count <= 0 or count > 16777216 { return false }
+    cap := mcp_buf_cap(scratch)
+    mut chunk_max := cap - 16
+    if chunk_max > 65536 { chunk_max = 65536 }
+    if chunk_max <= 0 { return false }
+    mut rem := count
+    while rem > 0 {
+        want := if rem > chunk_max { chunk_max } else { rem }
+        got := lsp_stdin_read_exact(scratch, want)
+        if got <= 0 { return false }
+        rem -= got
+    }
+    return true
 }
 
 fn lsp_parse_i64(s: str) -> i64 {
@@ -239,6 +259,9 @@ fn lsp_word_at_pos(doc_text: str, target_line: i64, target_col: i64, out: ByteBu
     while ws > lstart and lsp_is_ident_ch(str_byte(doc_text, ws - 1)) { ws -= 1 }
     mut we := pos + 1
     while we < lend and lsp_is_ident_ch(str_byte(doc_text, we)) { we += 1 }
+    if we - ws > 240 { we = ws + 240 }
+    out_cap := mcp_buf_cap(out)
+    if buf_len(out) + (we - ws) + 2 >= out_cap { return "" }
     s0 := buf_len(out)
     buf_push_str(out, str_slice(doc_text, ws, we))
     s1 := buf_len(out)
@@ -575,6 +598,7 @@ fn run_lsp_server_v2() -> i32 {
     // Active open document state (fast single-buffer + URI tracker for low-RAM responsiveness)
     doc_uri_buf := buf_new(4096)
     doc_text_buf := buf_new(524288)
+    mut doc_truncated := false
     lsp_nonce := (clock_ns() ^ cpu_rdtsc()) & 0x7FFFFFFF
 
     while true {
@@ -606,6 +630,10 @@ fn run_lsp_server_v2() -> i32 {
                 got := lsp_stdin_read_exact(body_buf, clen)
                 if got <= 0 { break }
                 payload = buf_slice_str(body_buf, 0, got)
+            } else if clen >= 520000 {
+                // Drain oversized body so stdin stays synchronized (refuse >16MB frames cleanly)
+                if not lsp_stdin_drain_exact(body_buf, clen) { break }
+                continue
             }
         } else {
             mut fc := 0
@@ -622,7 +650,7 @@ fn run_lsp_server_v2() -> i32 {
 
         if str_len(payload) == 0 { continue }
 
-        scratch := buf_new(65536)
+        scratch := buf_new(524288)
         method := mcp_json_get_str(payload, "method", scratch)
         raw_id := mcp_json_get_raw_id(payload, scratch)
 
@@ -631,20 +659,32 @@ fn run_lsp_server_v2() -> i32 {
             lsp_emit_response(raw_id, res)
         } else if method == "textDocument/didOpen" or method == "textDocument/didChange" or method == "textDocument/didSave" {
             uri := mcp_json_get_str(payload, "uri", scratch)
-            txt := mcp_json_get_str(payload, "text", scratch)
+            has_txt := mcp_json_has_key(payload, "text")
+            txt_buf := buf_new(524288)
+            txt := if has_txt { mcp_json_get_str(payload, "text", txt_buf) } else { "" }
             if str_len(uri) > 0 and str_len(uri) < 4000 {
                 buf_truncate(doc_uri_buf, 0)
                 buf_push_str(doc_uri_buf, uri)
             }
-            if str_len(txt) > 0 and str_len(txt) < 520000 {
-                buf_truncate(doc_text_buf, 0)
-                buf_push_str(doc_text_buf, txt)
+            if has_txt {
+                if str_len(txt) >= 520000 {
+                    doc_truncated = true
+                } else {
+                    doc_truncated = false
+                    buf_truncate(doc_text_buf, 0)
+                    if str_len(txt) > 0 {
+                        buf_push_str(doc_text_buf, txt)
+                    }
+                }
             } else if method == "textDocument/didSave" and str_len(uri) > 0 and str_len(uri) < 1000 {
                 pbuf := buf_new(1024)
                 lpath := lsp_uri_to_path(uri, pbuf)
                 if lsp_is_safe_ax_path(lpath) {
                     fsrc := fs_read_file(lpath) or buf_new(0)
-                    if buf_len(fsrc) > 0 and buf_len(fsrc) < 520000 {
+                    if buf_len(fsrc) >= 520000 {
+                        doc_truncated = true
+                    } else if buf_len(fsrc) > 0 {
+                        doc_truncated = false
                         buf_truncate(doc_text_buf, 0)
                         buf_push_str(doc_text_buf, buf_slice_str(fsrc, 0, buf_len(fsrc)))
                     }
@@ -652,10 +692,20 @@ fn run_lsp_server_v2() -> i32 {
                 }
                 buf_free(move pbuf)
             }
+            buf_free(move txt_buf)
             cur_uri := buf_slice_str(doc_uri_buf, 0, buf_len(doc_uri_buf))
             cur_txt := buf_slice_str(doc_text_buf, 0, buf_len(doc_text_buf))
-            if str_len(cur_uri) > 0 and str_len(cur_txt) > 0 {
-                lsp_publish_diags_for_doc(cur_uri, cur_txt, lsp_nonce)
+            if str_len(cur_uri) > 0 and not doc_truncated {
+                if str_len(cur_txt) > 0 {
+                    lsp_publish_diags_for_doc(cur_uri, cur_txt, lsp_nonce)
+                } else if has_txt {
+                    pout := buf_new(str_len(cur_uri) * 6 + 64)
+                    buf_push_str(pout, "{\"uri\":\"")
+                    diag_push_json_escaped(pout, cur_uri)
+                    buf_push_str(pout, "\",\"diagnostics\":[]}")
+                    lsp_emit_notif("textDocument/publishDiagnostics", buf_slice_str(pout, 0, buf_len(pout)))
+                    buf_free(move pout)
+                }
             }
         } else if method == "textDocument/didClose" {
             uri := mcp_json_get_str(payload, "uri", scratch)
@@ -726,7 +776,7 @@ fn run_lsp_server_v2() -> i32 {
             buf_free(move wbuf)
         } else if method == "textDocument/formatting" {
             cur_txt := buf_slice_str(doc_text_buf, 0, buf_len(doc_text_buf))
-            if str_len(cur_txt) > 0 {
+            if str_len(cur_txt) > 0 and not doc_truncated {
                 fout := buf_new(str_len(cur_txt) * 4 + 4096)
                 if vyn_format_code(cur_txt, fout) {
                     res := buf_new(buf_len(fout) * 6 + 512)
@@ -940,23 +990,26 @@ fn doc_extract_file_markdown(fpath: str, src_text: str, out: ByteBuf) {
                         sig_end -= 1
                     }
                     sig := str_slice(trimmed, 0, sig_end)
-                    buf_push_str(out, "### `")
-                    buf_push_str(out, sig)
-                    buf_push_str(out, "`\n\n")
-                    if ibuf_len(comm_starts) > 0 {
-                        mut ci := 0
-                        while ci < ibuf_len(comm_starts) {
-                            mut c0 := ibuf_get(comm_starts, ci)
-                            ce := ibuf_get(comm_ends, ci)
-                            while c0 < ce and str_byte(src_text, c0) == 47 { c0 += 1 }
-                            if c0 < ce and str_byte(src_text, c0) == 32 { c0 += 1 }
-                            buf_push_str(out, str_slice(src_text, c0, ce))
-                            buf_push_str(out, "\n")
-                            ci += 1
+                    if buf_len(out) + str_len(sig) + 128 < cap {
+                        buf_push_str(out, "### `")
+                        buf_push_str(out, sig)
+                        buf_push_str(out, "`\n\n")
+                        if ibuf_len(comm_starts) > 0 {
+                            mut ci := 0
+                            while ci < ibuf_len(comm_starts) {
+                                mut c0 := ibuf_get(comm_starts, ci)
+                                ce := ibuf_get(comm_ends, ci)
+                                while c0 < ce and str_byte(src_text, c0) == 47 { c0 += 1 }
+                                if c0 < ce and str_byte(src_text, c0) == 32 { c0 += 1 }
+                                if buf_len(out) + (ce - c0) + 96 >= cap { break }
+                                buf_push_str(out, str_slice(src_text, c0, ce))
+                                buf_push_str(out, "\n")
+                                ci += 1
+                            }
+                            if buf_len(out) + 64 < cap { buf_push_str(out, "\n") }
                         }
-                        buf_push_str(out, "\n")
+                        items += 1
                     }
-                    items += 1
                 }
                 if not str_starts_with_tok(trimmed, "@") {
                     ibuf_truncate(comm_starts, 0)

@@ -1,8 +1,6 @@
 // Vyn BT-10a Self-Hosted Browser Compiler Web Worker (`playground/vync_wasm/vync_worker.js`)
 // Runs `vync.wasm` off the main thread with zero DOM access, bounded memory/output, and sandboxed inner WASM execution.
 
-import { instantiate } from "./vync.mjs";
-
 const MAX_SRC_BYTES = 65536;
 const MAX_STDOUT_BYTES = 262144;
 const MAX_RANDOM_BYTES = 65536;
@@ -11,6 +9,12 @@ const FETCH_TIMEOUT_MS = 30000;
 const WASM_MAGIC_HEX = "0061736d";
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+
+class WasiExit {
+  constructor(code) {
+    this.code = code | 0;
+  }
+}
 
 const HEX_NIBBLE = new Int8Array(128).fill(-1);
 for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
@@ -49,6 +53,15 @@ function hexToBytes(hex) {
 async function ensureModule() {
   if (!modulePromise) {
     modulePromise = (async () => {
+      let glue;
+      try {
+        glue = await import("./vync.mjs");
+      } catch (err) {
+        throw new Error(`Failed to load ./vync.mjs: ${err && err.message ? err.message : err}`);
+      }
+      if (typeof glue.instantiate !== "function") {
+        throw new Error("./vync.mjs does not export instantiate()");
+      }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
       let resp;
@@ -61,7 +74,8 @@ async function ensureModule() {
         throw new Error(`Failed to fetch vync.wasm: HTTP ${resp.status} ${resp.statusText}`);
       }
       const buf = new Uint8Array(await resp.arrayBuffer());
-      return WebAssembly.compile(buf);
+      const mod = await WebAssembly.compile(buf);
+      return { mod, instantiate: glue.instantiate };
     })().catch((err) => {
       modulePromise = null;
       throw err;
@@ -71,7 +85,7 @@ async function ensureModule() {
 }
 
 async function createCompilerInstance() {
-  const mod = await ensureModule();
+  const { mod, instantiate } = await ensureModule();
   try {
     return await instantiate(mod);
   } catch (err) {
@@ -157,7 +171,7 @@ async function runCompiledWasm(wasmBytes) {
       return 0;
     },
     proc_exit: (code) => {
-      if (code !== 0) throw new Error(`Exit status ${code}`);
+      throw new WasiExit(code);
     },
     clock_time_get: (_id, _prec, out) => {
       if (!inBounds(out, 8)) return 21;
@@ -171,10 +185,18 @@ async function runCompiledWasm(wasmBytes) {
   const inst = await WebAssembly.instantiate(mod, { env, wasi_snapshot_preview1: wasi });
   mem = inst.exports.memory || null;
   let exitCode = 0;
-  if (typeof inst.exports.main === "function") {
-    exitCode = Number(inst.exports.main()) | 0;
-  } else if (typeof inst.exports._start === "function") {
-    inst.exports._start();
+  try {
+    if (typeof inst.exports.main === "function") {
+      exitCode = Number(inst.exports.main()) | 0;
+    } else if (typeof inst.exports._start === "function") {
+      inst.exports._start();
+    }
+  } catch (e) {
+    if (e instanceof WasiExit) {
+      exitCode = e.code;
+    } else {
+      throw e;
+    }
   }
   if (stdoutTruncated) stdout += "\n[truncated at 256 KB]";
   return { exitCode, stdout };
@@ -243,7 +265,21 @@ self.addEventListener("message", async (ev) => {
       }
       const bytes = hexToBytes(hex);
       const t1 = performance.now();
-      const exec = await runCompiledWasm(bytes);
+      let exec;
+      try {
+        exec = await runCompiledWasm(bytes);
+      } catch (userErr) {
+        const runMs = (performance.now() - t1).toFixed(2);
+        const detail = String(userErr && userErr.message ? userErr.message : userErr);
+        self.postMessage({
+          id,
+          ok: false,
+          action,
+          ms: compileMs,
+          text: `[vync.wasm v1.2.6] Compiled ${bytes.length} bytes in ${compileMs} ms\n[sandbox]         Trapped after ${runMs} ms: ${detail}`,
+        });
+        return;
+      }
       const runMs = (performance.now() - t1).toFixed(2);
       const summary = [
         `[vync.wasm v1.2.6] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,

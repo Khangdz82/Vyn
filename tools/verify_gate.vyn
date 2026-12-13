@@ -8,6 +8,7 @@
 use std::subprocess
 use std::ds
 use std::fs
+use std::path
 use std::shutil
 use std::str
 use std::sys
@@ -27,13 +28,10 @@ fn pe_rva_to_off(b: ByteBuf, nsec: i64, sec_off: i64, rva: i64) -> i64 {
     mut i := 0
     while i < nsec {
         o := sec_off + i * 40
-        vsz := pe_u32(b, o + 8)
         va := pe_u32(b, o + 12)
         rsz := pe_u32(b, o + 16)
         rptr := pe_u32(b, o + 20)
-        mut span := vsz
-        if rsz > span { span = rsz }
-        if rva >= va and rva < va + span {
+        if rsz > 0 and rva >= va and rva < va + rsz {
             return rptr + (rva - va)
         }
         i += 1
@@ -79,41 +77,93 @@ fn audit_pe_seh(exe_path: str, strict: bool) -> bool {
     fn_cnt := pdata_sz / 12
     mut unique_unwind := dmap_new(512)
     mut mismatched_prolog := 0
+    mut malformed_entries := 0
+    mut unsorted_entries := 0
+    mut bad_unwind_ver := 0
+    mut prev_b_rva := -1
     mut i := 0
     while i < fn_cnt {
         ent := pdata_off + i * 12
         b_rva := pe_u32(raw, ent)
+        e_rva := pe_u32(raw, ent + 4)
         u_rva := pe_u32(raw, ent + 8)
+        if prev_b_rva >= 0 and b_rva <= prev_b_rva {
+            unsorted_entries += 1
+        }
+        prev_b_rva = b_rva
         dmap_put(mut unique_unwind, u_rva, 1)
 
         // Inspect prologue bytes strictly within `[b_rva .. e_rva)` vs declared UNWIND_INFO count-of-codes
-        e_rva := pe_u32(raw, ent + 4)
         fn_len := e_rva - b_rva
         t_off := pe_rva_to_off(raw, nsec, sec_off, b_rva)
         u_off := pe_rva_to_off(raw, nsec, sec_off, u_rva)
-        if t_off >= 0 and u_off >= 0 and fn_len > 0 and t_off + fn_len <= n and u_off + 4 <= n {
+        if t_off < 0 or u_off < 0 or fn_len <= 0 or t_off + fn_len > n or u_off + 4 > n {
+            malformed_entries += 1
+        } else {
+            uver := buf_get(raw, u_off) & 7
             ucodes := buf_get(raw, u_off + 2)
-            mut scan_end := fn_len
-            if scan_end > 32 { scan_end = 32 }
-            // Check if function prologue establishes a frame (`PUSH RBP; MOV RBP, RSP` or `SUB RSP`) without matching UNWIND_CODEs
-            mut has_frame_op := false
-            mut k := 0
-            while k + 3 <= scan_end {
-                b0 := buf_get(raw, t_off + k)
-                b1 := buf_get(raw, t_off + k + 1)
-                b2 := buf_get(raw, t_off + k + 2)
-                if b0 == 0x48 and (b1 == 0x81 or b1 == 0x83) and b2 == 0xEC {
-                    has_frame_op = true
-                    break
-                }
-                if b0 == 0x55 and b1 == 0x48 and b2 == 0x89 and k + 3 < scan_end and buf_get(raw, t_off + k + 3) == 0xE5 {
-                    has_frame_op = true
-                    break
-                }
-                k += 1
+            if uver != 1 and uver != 2 {
+                bad_unwind_ver += 1
             }
-            if has_frame_op and ucodes <= 1 {
-                mismatched_prolog += 1
+            if u_off + 4 + ucodes * 2 > n {
+                malformed_entries += 1
+            } else {
+                mut scan_end := fn_len
+                if scan_end > 32 { scan_end = 32 }
+                // Decode sequential Win64 prologue instructions to estimate minimum required UNWIND_CODE slots
+                mut req_codes := 0
+                mut k := 0
+                while k < scan_end {
+                    b0 := buf_get(raw, t_off + k)
+                    // 1-byte non-volatile pushes: push rbx(53), rbp(55), rsi(56), rdi(57)
+                    if b0 == 0x53 or b0 == 0x55 or b0 == 0x56 or b0 == 0x57 {
+                        req_codes += 1
+                        k += 1
+                        continue
+                    }
+                    // 2-byte non-volatile pushes: push r12..r15 (41 54..57)
+                    if b0 == 0x41 and k + 2 <= scan_end {
+                        b1 := buf_get(raw, t_off + k + 1)
+                        if b1 >= 0x54 and b1 <= 0x57 {
+                            req_codes += 1
+                            k += 2
+                            continue
+                        }
+                    }
+                    // mov rbp, rsp (48 89 E5)
+                    if b0 == 0x48 and k + 3 <= scan_end and buf_get(raw, t_off + k + 1) == 0x89 and buf_get(raw, t_off + k + 2) == 0xE5 {
+                        req_codes += 1
+                        k += 3
+                        continue
+                    }
+                    // sub rsp, imm8 (48 83 EC xx) -> >= 1 slot (UWOP_ALLOC_SMALL)
+                    if b0 == 0x48 and k + 4 <= scan_end and buf_get(raw, t_off + k + 1) == 0x83 and buf_get(raw, t_off + k + 2) == 0xEC {
+                        req_codes += 1
+                        k += 4
+                        continue
+                    }
+                    // sub rsp, imm32 (48 81 EC imm32) -> >= 1 slot (2 slots if > 128)
+                    if b0 == 0x48 and k + 7 <= scan_end and buf_get(raw, t_off + k + 1) == 0x81 and buf_get(raw, t_off + k + 2) == 0xEC {
+                        imm := pe_u32(raw, t_off + k + 3)
+                        if imm > 128 { req_codes += 2 } else { req_codes += 1 }
+                        k += 7
+                        continue
+                    }
+                    // Shadow-space home stores: mov [rsp+disp8], rcx/rdx/r8/r9 (48/4C 89 xx 24 imm8)
+                    if (b0 == 0x48 or b0 == 0x4C) and k + 5 <= scan_end and buf_get(raw, t_off + k + 1) == 0x89 and buf_get(raw, t_off + k + 3) == 0x24 {
+                        k += 5
+                        continue
+                    }
+                    // NOP padding
+                    if b0 == 0x90 {
+                        k += 1
+                        continue
+                    }
+                    break
+                }
+                if req_codes > 0 and ucodes < req_codes {
+                    mismatched_prolog += 1
+                }
             }
         }
         i += 1
@@ -122,7 +172,8 @@ fn audit_pe_seh(exe_path: str, strict: bool) -> bool {
     uniq_cnt := dmap_len(unique_unwind)
     dmap_free(move unique_unwind)
     buf_free(move raw)
-    println(f"[SEH AUDIT] `{exe_path}`: {fn_cnt} RUNTIME_FUNCTIONs | {uniq_cnt} unique UNWIND_INFOs | {mismatched_prolog} under-described prologues (S1)")
+    println(f"[SEH AUDIT] `{exe_path}`: {fn_cnt} RUNTIME_FUNCTIONs | {uniq_cnt} unique UNWIND_INFOs | {mismatched_prolog} under-described prologues (S1) | {malformed_entries} malformed | {unsorted_entries} unsorted | {bad_unwind_ver} bad-ver")
+    if malformed_entries > 0 or unsorted_entries > 0 or bad_unwind_ver > 0 { return false }
     if strict and mismatched_prolog > 0 { return false }
     return true
 }
@@ -194,7 +245,7 @@ fn _vg_extract_expected_err(fpath: str, name: str) -> str {
 }
 
 fn main() -> i32 {
-    mut vync_path := "bin\\vync.exe"
+    mut vync_path := if fs_is_file("bin/vync.exe") { "bin/vync.exe" } else { "bin/vync" }
     mut extra_flag := ""
     mut audit_exe := ""
     mut strict_seh := false
@@ -220,8 +271,17 @@ fn main() -> i32 {
         } else if a == "--require-spirv-val" {
             gpu_abi_gate = true
             require_spv = true
+        } else {
+            println(f"[VERIFY GATE ERROR] Unknown argument: `{a}`")
+            println("Supported flags: --vync=<exe> --flag=<opt> --audit-seh=<exe> --strict-seh --gpu-abi-gate --require-spirv-val")
+            return 1
         }
         ai += 1
+    }
+
+    if strict_seh and not only_seh {
+        audit_exe = vync_path
+        only_seh = true
     }
 
     if only_seh {
@@ -234,16 +294,16 @@ fn main() -> i32 {
         mut spv_flag := "--validate-gpu"
         if require_spv { spv_flag = "--require-spirv-val" }
         // 1. Run GPU std430 + SPIR-V validator gate via `vync test` at -O0 and -O3
-        r78_0 := run_vync(vync_path, "test", "tests\\pass\\gpu_std430_abi_gate.vyn", "-O0")
-        r78_3 := run_vync(vync_path, "test", "tests\\pass\\gpu_std430_abi_gate.vyn", "-O3")
-        r78_g := run_vync(vync_path, "test", "tests\\pass\\gpu_std430_abi_gate.vyn", spv_flag)
+        r78_0 := run_vync(vync_path, "test", "tests/pass/gpu_std430_abi_gate.vyn", "-O0")
+        r78_3 := run_vync(vync_path, "test", "tests/pass/gpu_std430_abi_gate.vyn", "-O3")
+        r78_g := run_vync(vync_path, "test", "tests/pass/gpu_std430_abi_gate.vyn", spv_flag)
         if not r78_0.ok_flag or not r78_3.ok_flag or not r78_g.ok_flag {
             println(f"[GPU/ABI GATE FAIL] gpu_std430_abi_gate: O0={r78_0.exit_code} O3={r78_3.exit_code} spv={r78_g.exit_code}")
             g_ok = false
         }
         // 2. Run COM vtable + Perceus + SRoA + Auto-Inline parity gate at BOTH -O0 and -O3
-        r79_0 := run_vync(vync_path, "test", "tests\\pass\\com_vtable_perceus_o0_o3.vyn", "-O0")
-        r79_3 := run_vync(vync_path, "test", "tests\\pass\\com_vtable_perceus_o0_o3.vyn", "-O3")
+        r79_0 := run_vync(vync_path, "test", "tests/pass/com_vtable_perceus_o0_o3.vyn", "-O0")
+        r79_3 := run_vync(vync_path, "test", "tests/pass/com_vtable_perceus_o0_o3.vyn", "-O3")
         if not r79_0.ok_flag or not r79_3.ok_flag {
             println(f"[GPU/ABI GATE FAIL] com_vtable_perceus_o0_o3: O0={r79_0.exit_code} O3={r79_3.exit_code}")
             g_ok = false
@@ -255,15 +315,15 @@ fn main() -> i32 {
             println(f"[GPU/ABI GATE FAIL] Could not create exclusive temp dir `{vg_dir}`")
             return 1
         }
-        tmp16 := f"{vg_dir}\\vg_16.spv"
-        r16 := run_vync_spirv(vync_path, "tests\\pass\\ai_llm_inference.vyn", tmp16, spv_flag)
+        tmp16 := path_join(vg_dir, "vg_16.spv")
+        r16 := run_vync_spirv(vync_path, "tests/pass/ai_llm_inference.vyn", tmp16, spv_flag)
         _ := sys_fs_remove(tmp16)
         if not r16.ok_flag {
             println(f"[GPU/ABI GATE FAIL] ai_llm_inference.vyn SPIR-V build/validate rc={r16.exit_code}: {str_trim(r16.stdout)} {str_trim(r16.stderr)}")
             g_ok = false
         }
-        tmp78 := f"{vg_dir}\\vg_78.spv"
-        r78_spv := run_vync_spirv(vync_path, "tests\\pass\\gpu_std430_abi_gate.vyn", tmp78, spv_flag)
+        tmp78 := path_join(vg_dir, "vg_78.spv")
+        r78_spv := run_vync_spirv(vync_path, "tests/pass/gpu_std430_abi_gate.vyn", tmp78, spv_flag)
         _ := sys_fs_remove(tmp78)
         _ := shutil_rmtree(vg_dir)
         if not r78_spv.ok_flag {
@@ -273,13 +333,13 @@ fn main() -> i32 {
         // 4. Verify all 7 std430/repr/sizeof negative compile tests fail cleanly
         mut fidx := 0
         while fidx < 7 {
-            mut ff := "tests\\fail_compile\\gpu_std430_invalid_field_e0409.vyn"
-            if fidx == 1 { ff = "tests\\fail_compile\\gpu_std430_unmarked_nested_e0409.vyn" }
-            else if fidx == 2 { ff = "tests\\fail_compile\\gpu_offsetof_unknown_field_e0403.vyn" }
-            else if fidx == 3 { ff = "tests\\fail_compile\\gpu_repr_unknown_mode_e0020.vyn" }
-            else if fidx == 4 { ff = "tests\\fail_compile\\gpu_repr_on_fn_e0020.vyn" }
-            else if fidx == 5 { ff = "tests\\fail_compile\\gpu_repr_on_enum_e0020.vyn" }
-            else if fidx == 6 { ff = "tests\\fail_compile\\gpu_sizeof_named_arg_e0404.vyn" }
+            mut ff := "tests/fail_compile/gpu_std430_invalid_field_e0409.vyn"
+            if fidx == 1 { ff = "tests/fail_compile/gpu_std430_unmarked_nested_e0409.vyn" }
+            else if fidx == 2 { ff = "tests/fail_compile/gpu_offsetof_unknown_field_e0403.vyn" }
+            else if fidx == 3 { ff = "tests/fail_compile/gpu_repr_unknown_mode_e0020.vyn" }
+            else if fidx == 4 { ff = "tests/fail_compile/gpu_repr_on_fn_e0020.vyn" }
+            else if fidx == 5 { ff = "tests/fail_compile/gpu_repr_on_enum_e0020.vyn" }
+            else if fidx == 6 { ff = "tests/fail_compile/gpu_sizeof_named_arg_e0404.vyn" }
             rf := run_vync(vync_path, "check", ff, "")
             if rf.ok_flag or rf.timed_out {
                 println(f"[GPU/ABI GATE FAIL] {ff} unexpectedly passed `vync check`!")
@@ -302,13 +362,13 @@ fn main() -> i32 {
     mut any_err := false
 
     // 1. Run all tests/pass/*.vyn
-    mut pfiles := fs_list_dir("tests\\pass")
+    mut pfiles := fs_list_dir("tests/pass")
     pn := svec_len(pfiles)
     mut pi := 0
     while pi < pn {
         name := svec_get(pfiles, pi)
         if str_ends_with(name, ".vyn") {
-            fpath := "tests\\pass\\" + name
+            fpath := path_join("tests/pass", name)
             src := fs_read_text(fpath) or ""
             pass_tot += 1
             // Prefer `test` when `@test` is present without `fn main`, else `run`
@@ -329,13 +389,13 @@ fn main() -> i32 {
     svec_free(move pfiles)
 
     // 2. Run all tests/fail_compile/*.vyn (must reject cleanly: NEVER crash rc=101, AND match expected E0xxx code!)
-    mut ffiles := fs_list_dir("tests\\fail_compile")
+    mut ffiles := fs_list_dir("tests/fail_compile")
     fn_n := svec_len(ffiles)
     mut fi := 0
     while fi < fn_n {
         name := svec_get(ffiles, fi)
         if str_ends_with(name, ".vyn") {
-            fpath := "tests\\fail_compile\\" + name
+            fpath := path_join("tests/fail_compile", name)
             fail_tot += 1
             res := run_vync(vync_path, "check", fpath, "")
             combined := res.stdout + "\n" + res.stderr
@@ -358,6 +418,11 @@ fn main() -> i32 {
         fi += 1
     }
     svec_free(move ffiles)
+
+    if pass_tot == 0 or fail_tot == 0 {
+        println(f"[VERIFY GATE FAIL] Discovered empty test suite (pass_tot={pass_tot}, fail_tot={fail_tot})")
+        any_err = true
+    }
 
     el_ms := (clock_ns() - t0) / 1000000
     println(f"[VERIFY GATE] pass={pass_ok}/{pass_tot} | fail_compile={fail_ok}/{fail_tot} | flag=`{extra_flag}` | elapsed={el_ms} ms")

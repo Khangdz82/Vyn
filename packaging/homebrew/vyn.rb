@@ -11,6 +11,10 @@ class Vyn < Formula
       url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-macos-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64"
     end
+    on_intel do
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-macos-x64.tar.gz"
+      sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_X64"
+    end
   end
 
   on_linux do
@@ -18,17 +22,30 @@ class Vyn < Formula
       url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-linux-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_X64"
     end
+    on_arm do
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-linux-arm64.tar.gz"
+      sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_ARM64"
+    end
   end
 
   def install
-    libexec.install "bin/vync", "std"
-    chmod 0755, libexec/"vync"
+    (libexec/"bin").install "bin/vync"
+    chmod 0755, libexec/"bin/vync"
+    libexec.install "std"
     libexec.install "VYN_LLM_SPEC.md" if File.exist?("VYN_LLM_SPEC.md")
     libexec.install "vyn_mcp.json" if File.exist?("vyn_mcp.json")
-    bin.install_symlink libexec/"vync"
+    bin.write_exec_script libexec/"bin/vync"
   end
 
   test do
     assert_match "vync 1.2.6", shell_output("#{bin}/vync version")
+    (testpath/"hello.vyn").write <<~EOS
+      use std::str
+      fn main() -> i32 {
+          if str_len("vyn") == 3 { return 0 }
+          return 1
+      }
+    EOS
+    system bin/"vync", "check", testpath/"hello.vyn"
   end
 end

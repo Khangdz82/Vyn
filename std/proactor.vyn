@@ -6,8 +6,7 @@
 struct Proactor {
     os_handle: i64   // Native Win32 IOCP handle (or >= 0 fd for io_uring/kqueue)
     sq_ring: IntBuf  // Bounded submission queue: [op_id, user_key, bytes] * cap
-    cq_ring: IntBuf  // Bounded completion queue: [user_key, status, bytes] * cap
-    ctrl: IntBuf     // [sq_head, sq_tail, cq_head, cq_tail, cap, cancelled, completed_total]
+    ctrl: IntBuf     // [sq_head, sq_tail, reserved0, reserved1, cap, cancelled, completed_total]
 }
 
 fn proactor_new(ring_cap: i64 = 128) -> Proactor ! i64 {
@@ -19,69 +18,81 @@ fn proactor_new(ring_cap: i64 = 128) -> Proactor ! i64 {
         return err(801)
     }
     sq := ibuf_new(cap * 3 + 4)
-    cq := ibuf_new(cap * 3 + 4)
     mut i := 0
-    while i < cap * 3 { ibuf_push(sq, 0); ibuf_push(cq, 0); i += 1 }
+    while i < cap * 3 { ibuf_push(sq, 0); i += 1 }
     ctrl := ibuf_new(8)
     ibuf_push(ctrl, 0); ibuf_push(ctrl, 0)
     ibuf_push(ctrl, 0); ibuf_push(ctrl, 0)
     ibuf_push(ctrl, cap); ibuf_push(ctrl, 0); ibuf_push(ctrl, 0)
-    return ok(Proactor(os_handle = h, sq_ring = sq, cq_ring = cq, ctrl = ctrl))
+    return ok(Proactor(os_handle = h, sq_ring = sq, ctrl = ctrl))
 }
 
 fn proactor_submit_iocp(p: Proactor, bytes: i64, user_key: i64) -> bool {
-    if ibuf_get(p.ctrl, 5) != 0 { return false } // Nursery cancelled!
+    if unsafe { atomic_load_i64((p.ctrl as i64) + 16, 5) } != 0 { return false } // Nursery cancelled!
     return iocp_post(p.os_handle, bytes, user_key) != 0
 }
 
 fn proactor_poll_iocp(p: Proactor, timeout_ms: i64) -> i64 {
-    if ibuf_get(p.ctrl, 5) != 0 { return -2 }
+    ctrl_p := (p.ctrl as i64) + 16
+    if unsafe { atomic_load_i64(ctrl_p, 5) } != 0 { return -2 }
     // Bound timeout strictly to `[0, 0x7FFFFFFE]` so `-1` never silently maps to Win32 INFINITE hang
     if timeout_ms < 0 or timeout_ms > 2147483646 { return -1 }
     res := iocp_wait(p.os_handle, timeout_ms)
-    if ibuf_get(p.ctrl, 5) != 0 { return -2 }
+    if unsafe { atomic_load_i64(ctrl_p, 5) } != 0 { return -2 }
     if res >= 0 {
-        ibuf_set(p.ctrl, 6, ibuf_get(p.ctrl, 6) + 1)
+        unsafe { _ := atomic_add_i64(ctrl_p, 6, 1) }
     }
     return res
 }
 
 @no_alloc
 fn proactor_ring_submit(p: Proactor, op_id: i64, user_key: i64, bytes: i64) -> bool {
-    if ibuf_get(p.ctrl, 5) != 0 { return false }
-    head := ibuf_get(p.ctrl, 0)
-    tail := ibuf_get(p.ctrl, 1)
-    cap := ibuf_get(p.ctrl, 4)
-    nxt := (tail + 1) % cap
-    if nxt == head { return false }
-    b := tail * 3
-    ibuf_set(p.sq_ring, b, op_id)
-    ibuf_set(p.sq_ring, b + 1, user_key)
-    ibuf_set(p.sq_ring, b + 2, bytes)
-    ibuf_set(p.ctrl, 1, nxt)
-    return true
+    unsafe {
+        ctrl_p := (p.ctrl as i64) + 16
+        if atomic_load_i64(ctrl_p, 5) != 0 { return false }
+        head := atomic_load_i64(ctrl_p, 0)
+        tail := atomic_load_i64(ctrl_p, 1)
+        cap := atomic_load_i64(ctrl_p, 4)
+        nxt := (tail + 1) % cap
+        if nxt == head { return false }
+        b := tail * 3
+        sq_p := (p.sq_ring as i64) + 16
+        ptr_write_i64(sq_p, b, op_id)
+        ptr_write_i64(sq_p, b + 1, user_key)
+        ptr_write_i64(sq_p, b + 2, bytes)
+        atomic_store_rel_i64(ctrl_p, 1, nxt)
+        return true
+    }
 }
 
 @no_alloc
 fn proactor_ring_drain_one(p: Proactor, out_ev: IntBuf) -> bool {
     if ibuf_len(out_ev) < 3 { return false }
-    head := ibuf_get(p.ctrl, 0)
-    tail := ibuf_get(p.ctrl, 1)
-    cap := ibuf_get(p.ctrl, 4)
-    if head == tail { return false }
-    b := head * 3
-    ibuf_set(out_ev, 0, ibuf_get(p.sq_ring, b))
-    ibuf_set(out_ev, 1, ibuf_get(p.sq_ring, b + 1))
-    ibuf_set(out_ev, 2, ibuf_get(p.sq_ring, b + 2))
-    ibuf_set(p.ctrl, 0, (head + 1) % cap)
-    ibuf_set(p.ctrl, 6, ibuf_get(p.ctrl, 6) + 1)
-    return true
+    unsafe {
+        ctrl_p := (p.ctrl as i64) + 16
+        head := atomic_load_i64(ctrl_p, 0)
+        tail := atomic_load_i64(ctrl_p, 1)
+        cap := atomic_load_i64(ctrl_p, 4)
+        if head == tail { return false }
+        b := head * 3
+        sq_p := (p.sq_ring as i64) + 16
+        ibuf_set(out_ev, 0, ptr_read_i64(sq_p, b))
+        ibuf_set(out_ev, 1, ptr_read_i64(sq_p, b + 1))
+        ibuf_set(out_ev, 2, ptr_read_i64(sq_p, b + 2))
+        atomic_store_rel_i64(ctrl_p, 0, (head + 1) % cap)
+        _ := atomic_add_i64(ctrl_p, 6, 1)
+        return true
+    }
 }
 
 @no_alloc
 fn proactor_cancel_all(p: Proactor) {
-    ibuf_set(p.ctrl, 5, 1)
-    ibuf_set(p.ctrl, 0, ibuf_get(p.ctrl, 1))
+    unsafe {
+        ctrl_p := (p.ctrl as i64) + 16
+        atomic_store_rel_i64(ctrl_p, 5, 1)
+        t := atomic_load_i64(ctrl_p, 1)
+        atomic_store_rel_i64(ctrl_p, 0, t)
+    }
 }
 
 // Wake any blocked OS IOCP waiters after cancelling the structured nursery
@@ -93,7 +104,7 @@ fn proactor_cancel_and_wake(p: Proactor) {
 }
 
 fn proactor_completed_count(p: Proactor) -> i64 {
-    return ibuf_get(p.ctrl, 6)
+    return unsafe { atomic_load_i64((p.ctrl as i64) + 16, 6) }
 }
 
 fn proactor_close(move p: Proactor) {
@@ -101,6 +112,5 @@ fn proactor_close(move p: Proactor) {
         iocp_close(p.os_handle)
     }
     buf_free(move p.sq_ring)
-    buf_free(move p.cq_ring)
     buf_free(move p.ctrl)
 }

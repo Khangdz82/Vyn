@@ -107,16 +107,30 @@ function clearTimer() {
   }
 }
 
-function spawnWorker() {
+function spawnWorker(preserveOutput = false) {
   if (worker) worker.terminate();
   worker = new Worker("./vync_worker.js", { type: "module" });
+  const handleWorkerCrash = (detail) => {
+    clearTimer();
+    versionBadge.textContent = "vync.wasm error";
+    statusText.textContent = "worker error";
+    statusText.className = "status-err";
+    output.textContent = `Worker failed: ${detail}\n\nBuild vync.wasm first:\nvync build compiler/backend/wasm_selfhost.vyn --target wasm32-web --emit-js -o playground/vync_wasm/vync.wasm`;
+    setBusy(false);
+  };
+  worker.addEventListener("error", (ev) => {
+    handleWorkerCrash(ev && ev.message ? ev.message : "Failed to initialize ./vync_worker.js");
+  });
+  worker.addEventListener("messageerror", () => {
+    handleWorkerCrash("Worker message deserialization error");
+  });
   worker.addEventListener("message", (ev) => {
     const msg = ev.data || {};
     if (msg.action === "init") {
       clearTimer();
       if (msg.ok) {
         versionBadge.textContent = `vync.wasm v${msg.version}`;
-        statusText.textContent = "ready";
+        statusText.textContent = preserveOutput ? "ready (recovered)" : "ready";
         statusText.className = "status-ok";
       } else {
         versionBadge.textContent = "vync.wasm not built";
@@ -152,12 +166,12 @@ function dispatch(action, title) {
   activeTimer = setTimeout(() => {
     if (myId !== reqId) return;
     reqId += 1;
-    spawnWorker();
-    worker.postMessage({ id: 0, action: "init" });
-    setBusy(false);
-    statusText.textContent = `TIMEOUT (${EXEC_TIMEOUT_MS} ms)`;
+    setBusy(true);
+    statusText.textContent = `TIMEOUT (${EXEC_TIMEOUT_MS} ms) — restarting...`;
     statusText.className = "status-err";
-    output.textContent = "Execution exceeded 5000 ms sandbox limit; Web Worker terminated and restarted.";
+    output.textContent = "Execution exceeded 5000 ms sandbox limit; Web Worker terminated and restarting...";
+    spawnWorker(true);
+    worker.postMessage({ id: 0, action: "init" });
   }, EXEC_TIMEOUT_MS);
   worker.postMessage({ id: myId, action, src: editor.value });
 }

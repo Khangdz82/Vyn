@@ -607,11 +607,12 @@ fn ai_server_dispatch_http(method: str, path: str, body: str, sse_out_buf: ByteB
         if not str_eq(method, "POST") {
             return "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         }
-        // Parse `stream` strictly from JSON body
+        // Parse `stream` and `model` strictly from JSON body (mock/default serving response; use custom handler for live LLM decode)
         is_stream := json_get_bool(body, "stream") or false
+        req_model := json_get_str(body, "model") or ""
 
         req_id := "chatcmpl-vyn-v8-001"
-        model := "vyn-v8-base"
+        model := if str_len(req_model) > 0 and str_len(req_model) <= 128 { req_model } else { "vyn-v8-base" }
         answer := "Vyn v8.0 High-Performance Native AI Serving Response"
 
         if is_stream {
@@ -744,16 +745,67 @@ fn ai_server_start(port: i64, max_conns: i64 = 0) -> i64 {
     ptr_write_u8(tmo_box, 2, 0)
     ptr_write_u8(tmo_box, 3, 0)
 
+    mut accept_errs := 0
     while c < max_conns {
         ptr_write_i64(addr_len_ptr, 0, 16)
         client_sock := accept(s, client_addr, addr_len_ptr)
         if client_sock >= 0 {
+            accept_errs = 0
             _ := setsockopt(client_sock, 0xFFFF, 0x1006, tmo_box, 4) // SOL_SOCKET, SO_RCVTIMEO
             _ := setsockopt(client_sock, 0xFFFF, 0x1005, tmo_box, 4) // SOL_SOCKET, SO_SNDTIMEO
-            n_bytes := recv(client_sock, recv_buf, 32768, 0) as i64
+            // Accumulate HTTP headers + full Content-Length body across TCP segments (capped at 32 KB)
+            mut n_bytes := 0
+            mut expected_total := -1
+            mut bad_cl := false
+            while n_bytes < 32768 {
+                chunk := recv(client_sock, recv_buf + n_bytes, 32768 - n_bytes, 0) as i64
+                if chunk <= 0 { break }
+                n_bytes += chunk
+                if expected_total < 0 and n_bytes >= 4 {
+                    mut si := 0
+                    while si + 3 < n_bytes {
+                        if ptr_read_u8(recv_buf, si) == 13 and ptr_read_u8(recv_buf, si + 1) == 10 and ptr_read_u8(recv_buf, si + 2) == 13 and ptr_read_u8(recv_buf, si + 3) == 10 {
+                            hdr_end := si
+                            body_off := hdr_end + 4
+                            // Scan headers for Content-Length to know full body size
+                            tmp_h := buf_new(hdr_end + 8)
+                            mem_copy((tmp_h as i64) + 16, recv_buf, hdr_end)
+                            ptr_write_u8((tmp_h as i64) + 16, hdr_end, 0)
+                            ptr_write_i64(tmp_h as i64, 0, hdr_end)
+                            h_low := str_to_lower(buf_to_owned_str(move tmp_h))
+                            cl_pos := str_find(h_low, "\r\ncontent-length:", 0)
+                            mut cl_val := 0
+                            if cl_pos >= 0 {
+                                mut p := cl_pos + 17
+                                hl := str_len(h_low)
+                                while p < hl and (str_byte(h_low, p) == 32 or str_byte(h_low, p) == 9) { p += 1 }
+                                mut has_dig := false
+                                while p < hl {
+                                    db := str_byte(h_low, p)
+                                    if db >= 48 and db <= 57 {
+                                        has_dig = true
+                                        if cl_val <= 32768 { cl_val = cl_val * 10 + (db - 48) }
+                                        p += 1
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if not has_dig or cl_val < 0 or cl_val > 32768 - body_off {
+                                    bad_cl = true
+                                }
+                            }
+                            expected_total = body_off + cl_val
+                            break
+                        }
+                        si += 1
+                    }
+                }
+                if bad_cl or (expected_total >= 0 and n_bytes >= expected_total) { break }
+            }
             if n_bytes > 0 and n_bytes <= 32768 {
+                if expected_total >= 0 and n_bytes > expected_total { n_bytes = expected_total }
                 // AVX2 NUL scan + single mem_copy instead of byte-by-byte loop
-                has_nul := simd_find_byte(recv_buf, n_bytes, 0) >= 0
+                has_nul := simd_find_byte(recv_buf, n_bytes, 0) >= 0 or bad_cl
                 raw_req := buf_new(n_bytes + 8)
                 mem_copy((raw_req as i64) + 16, recv_buf, n_bytes)
                 ptr_write_u8((raw_req as i64) + 16, n_bytes, 0)
@@ -822,6 +874,9 @@ fn ai_server_start(port: i64, max_conns: i64 = 0) -> i64 {
             }
             closesocket(client_sock)
             c += 1
+        } else {
+            accept_errs += 1
+            if accept_errs >= 32 { break }
         }
     }
 

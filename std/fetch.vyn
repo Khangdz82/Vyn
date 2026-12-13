@@ -107,14 +107,9 @@ fn _fetch_decode_chunked(raw_body: str, max_bytes: i64 = 16777216) -> str ! i64 
     return http1_decode_chunked(raw_body, max_bytes)
 }
 
-fn _fetch_mark_recv_err(err_flag: IntBuf) -> ByteBuf {
-    ibuf_set(err_flag, 0, 1)
+fn _fetch_recv_mark_err(err_box: IntBuf) -> ByteBuf {
+    ibuf_set(err_box, 0, 1)
     return buf_new(0)
-}
-
-fn _fetch_recv_chunk_checked(sock: TcpStream, max_bytes: i64, err_flag: IntBuf) -> ByteBuf {
-    ch := tcp_recv(sock, max_bytes) or return _fetch_mark_recv_err(err_flag)
-    return ch
 }
 
 fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
@@ -150,7 +145,7 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     recv_err_box := ibuf_new(1)
     ibuf_push(recv_err_box, 0)
     while true {
-        chunk := _fetch_recv_chunk_checked(sock, 32768, recv_err_box)
+        chunk := tcp_recv(sock, 32768) or _fetch_recv_mark_err(recv_err_box)
         if ibuf_get(recv_err_box, 0) != 0 { buf_free(move chunk); break }
         cn := buf_len(chunk)
         if cn <= 0 { buf_free(move chunk); break }
@@ -223,11 +218,16 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     mut hlen := 0
     if str_len(headers) > 0 {
         w_hd = ffi_wstr(headers)
-        hlen = ffi_wstr_len(w_hd, 65536)
+        if w_hd != 0 { hlen = ffi_wstr_len(w_hd, 65536) }
     }
     mut bptr := 0
     blen := str_len(body)
     if blen > 0 { bptr = ffi_cstr(body) }
+    if w_ag == 0 or w_ho == 0 or w_me == 0 or w_pa == 0 or (str_len(headers) > 0 and w_hd == 0) or (blen > 0 and bptr == 0) {
+        ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+        ffi_close(wh)
+        return err(-211)
+    }
 
     // CWE-918: use WINHTTP_ACCESS_TYPE_NO_PROXY (1) when allow_private=false so proxies cannot bypass SSRF or falsely fail peer checks
     access_type := if allow_private { 0 } else { 1 }
@@ -257,6 +257,8 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     if h_con != 0 {
         h_rq = ffi_call7(f_req, h_con, w_me, w_pa, 0, 0, 0, 0x00800000) // WINHTTP_FLAG_SECURE
     }
+    mut ssrf_ctx := 0
+    mut ssrf_guard_ok := allow_private
     mut ok_r := false
     mut peer_blocked := false
     if h_rq != 0 {
@@ -272,9 +274,17 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
                 ffi_free(dis_box)
             }
         }
-        if allow_private or redir_disabled {
-            if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, 0) & 0xFFFFFFFF) != 0 {
-                ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+        if not allow_private {
+            ssrf_ctx = ffi_alloc(32)
+            if ssrf_ctx != 0 {
+                ssrf_guard_ok = tls_winhttp_install_ssrf_guard(wh, h_rq, ssrf_ctx)
+            }
+        }
+        if allow_private or (redir_disabled and ssrf_guard_ok) {
+            if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, ssrf_ctx) & 0xFFFFFFFF) != 0 {
+                if not tls_winhttp_ssrf_blocked(ssrf_ctx) {
+                    ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+                }
             }
             // CWE-918: re-check the address actually connected to (DNS rebinding) before reading the body
             if ok_r and not allow_private and not net_winhttp_peer_is_public(ffi_sym(wh, "WinHttpQueryOption"), h_rq) {
@@ -339,15 +349,20 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
         if chunk != 0 { ffi_free(chunk) }
     }
 
-    if h_rq != 0 { _ := ffi_call1(f_cls, h_rq) }
+    ssrf_blocked := tls_winhttp_ssrf_blocked(ssrf_ctx)
+    if h_rq != 0 {
+        if ssrf_ctx != 0 { tls_winhttp_remove_ssrf_guard(wh, h_rq, ssrf_ctx) }
+        if not tls_winhttp_ssrf_handle_closed(ssrf_ctx) { _ := ffi_call1(f_cls, h_rq) }
+    }
+    if ssrf_ctx != 0 { ffi_free(ssrf_ctx) }
     if h_con != 0 { _ := ffi_call1(f_cls, h_con) }
     _ := ffi_call1(f_cls, h_ses)
-    ffi_close(wh)
     ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+    ffi_close(wh)
 
     body_out := svec_join(chunks, "")
     svec_free(move chunks)
-    if peer_blocked { return err(403) }
+    if peer_blocked or ssrf_blocked { return err(403) }
     if too_large { return err(-204) }
     if not ok_r { return err(-212) }
     return ok(FetchResponse(

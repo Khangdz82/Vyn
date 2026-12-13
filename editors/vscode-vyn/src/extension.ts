@@ -27,8 +27,12 @@ function resolveVyncBinary(): string {
     if (fs.existsSync(localWin)) return localWin;
     const localLinux = path.join(folders[0].uri.fsPath, "bin", "vync-linux-x64");
     if (process.platform === "linux" && process.arch === "x64" && fs.existsSync(localLinux)) return localLinux;
+    const localLinuxArm = path.join(folders[0].uri.fsPath, "bin", "vync-linux-arm64");
+    if (process.platform === "linux" && process.arch === "arm64" && fs.existsSync(localLinuxArm)) return localLinuxArm;
     const localMac = path.join(folders[0].uri.fsPath, "bin", "vync-macos-arm64");
     if (process.platform === "darwin" && process.arch === "arm64" && fs.existsSync(localMac)) return localMac;
+    const localMacX64 = path.join(folders[0].uri.fsPath, "bin", "vync-macos-x64");
+    if (process.platform === "darwin" && process.arch === "x64" && fs.existsSync(localMacX64)) return localMacX64;
   }
 
   const homeBin = path.join(os.homedir(), ".vyn", "bin", binName);
@@ -36,55 +40,85 @@ function resolveVyncBinary(): string {
   return binName;
 }
 
-function runInTerminal(name: string, args: string[]): void {
+function runInTerminal(name: string, args: string[], filePath?: string): void {
   if (!vscode.workspace.isTrusted) {
     vscode.window.showWarningMessage("Vyn: Trust this workspace before running compiler commands.");
     return;
   }
   const vync = resolveVyncBinary();
+  const folder = filePath
+    ? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))
+    : vscode.workspace.workspaceFolders?.[0];
+  const scope: vscode.WorkspaceFolder | vscode.TaskScope = folder ?? vscode.TaskScope.Global;
+  const cwd = folder?.uri.fsPath ?? (filePath ? path.dirname(filePath) : undefined);
+  const execOpts: vscode.ProcessExecutionOptions | undefined = cwd ? { cwd } : undefined;
   // Security (CWE-78): ProcessExecution passes argv[] directly with zero shell interpolation
   const task = new vscode.Task(
     { type: "vyn", task: name },
-    vscode.TaskScope.Workspace,
+    scope,
     name,
     "vyn",
-    new vscode.ProcessExecution(vync, args)
+    new vscode.ProcessExecution(vync, args, execOpts)
   );
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Shared };
   void vscode.tasks.executeTask(task);
 }
 
 async function stopLsp(): Promise<void> {
-  if (fileWatcher) {
-    fileWatcher.dispose();
-    fileWatcher = undefined;
+  const prevWatcher = fileWatcher;
+  fileWatcher = undefined;
+  if (prevWatcher) {
+    prevWatcher.dispose();
   }
-  if (client) {
-    await client.stop();
-    client = undefined;
+  const prevClient = client;
+  client = undefined;
+  if (prevClient) {
+    try {
+      await prevClient.stop();
+    } catch (err) {
+      console.warn("Vyn LSP stop error:", err);
+    }
   }
 }
 
-async function startLsp(context: vscode.ExtensionContext): Promise<void> {
+async function startLsp(): Promise<boolean> {
   const enabled = vscode.workspace.getConfiguration("vyn").get<boolean>("enableLsp", true);
-  if (!enabled || !vscode.workspace.isTrusted || client) return;
+  if (!enabled || !vscode.workspace.isTrusted || client) return false;
 
   const vync = resolveVyncBinary();
   const serverOptions: ServerOptions = {
     command: vync,
     args: ["lsp"],
   };
-  fileWatcher = vscode.workspace.createFileSystemWatcher("**/*.vyn");
+  const watcher = vscode.workspace.createFileSystemWatcher("**/*.vyn");
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "vyn" }],
     synchronize: {
-      fileEvents: fileWatcher,
+      fileEvents: watcher,
     },
   };
 
-  client = new LanguageClient("vynLsp", "Vyn Semantic Language Server", serverOptions, clientOptions);
-  await client.start();
-  context.subscriptions.push(fileWatcher, client);
+  const nextClient = new LanguageClient("vynLsp", "Vyn Semantic Language Server", serverOptions, clientOptions);
+  try {
+    await nextClient.start();
+    fileWatcher = watcher;
+    client = nextClient;
+    return true;
+  } catch (err) {
+    watcher.dispose();
+    try {
+      await nextClient.dispose();
+    } catch (disposeErr) {
+      console.warn("Vyn LSP dispose error:", disposeErr);
+    }
+    client = undefined;
+    fileWatcher = undefined;
+    const detail = err instanceof Error ? err.message : String(err);
+    void vscode.window.showWarningMessage(
+      `Vyn Language Server could not start ('${vync}'): ${detail}. Install vync or configure 'vyn.compilerPath'.`
+    );
+    return false;
+  }
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -102,7 +136,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const ed = vscode.window.activeTextEditor;
       if (!ed || ed.document.uri.scheme !== "file") return;
       await ed.document.save();
-      runInTerminal("Vyn Run", ["run", ed.document.fileName]);
+      runInTerminal("Vyn Run", ["run", ed.document.fileName], ed.document.fileName);
     }),
     vscode.commands.registerCommand("vyn.debugFile", async () => {
       const ed = vscode.window.activeTextEditor;
@@ -120,28 +154,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const ed = vscode.window.activeTextEditor;
       if (!ed || ed.document.uri.scheme !== "file") return;
       await ed.document.save();
-      runInTerminal("Vyn Test", ["test", ed.document.fileName]);
+      runInTerminal("Vyn Test", ["test", ed.document.fileName], ed.document.fileName);
     }),
     vscode.commands.registerCommand("vyn.checkFile", async () => {
       const ed = vscode.window.activeTextEditor;
       if (!ed || ed.document.uri.scheme !== "file") return;
       await ed.document.save();
-      runInTerminal("Vyn Check", ["check", ed.document.fileName]);
+      runInTerminal("Vyn Check", ["check", ed.document.fileName], ed.document.fileName);
     }),
     vscode.commands.registerCommand("vyn.auditWorkspace", () => {
-      runInTerminal("Vyn Audit", ["audit"]);
+      const ed = vscode.window.activeTextEditor;
+      const activeFile = ed && ed.document.uri.scheme === "file" ? ed.document.fileName : undefined;
+      runInTerminal("Vyn Audit", ["audit"], activeFile);
     }),
     vscode.commands.registerCommand("vyn.restartLsp", async () => {
       await stopLsp();
-      await startLsp(context);
-      vscode.window.showInformationMessage("Vyn Language Server restarted.");
+      const started = await startLsp();
+      if (started) {
+        vscode.window.showInformationMessage("Vyn Language Server restarted.");
+      }
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
-      void startLsp(context);
+      void startLsp();
     })
   );
 
-  await startLsp(context);
+  await startLsp();
 }
 
 export function deactivate(): Thenable<void> | undefined {

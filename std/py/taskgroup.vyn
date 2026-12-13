@@ -20,6 +20,7 @@ struct TgCancelTree {
     cancelled: DynIntVec   // 0 or 1
     shielded: DynIntVec    // 0 or 1 (blocks parent cancellation propagation)
     deadlines_ns: DynIntVec // 0 = no deadline
+    reason_idx: DynIntVec  // index into `reasons` (-1 if unset)
     reasons: StrVec
 }
 
@@ -29,6 +30,7 @@ fn tg_tree_new() -> TgCancelTree {
         cancelled = dvec_new(16),
         shielded = dvec_new(16),
         deadlines_ns = dvec_new(16),
+        reason_idx = dvec_new(16),
         reasons = svec_new(16, 256)
     )
 }
@@ -38,6 +40,7 @@ fn tg_tree_free(move t: TgCancelTree) {
     dvec_free(move t.cancelled)
     dvec_free(move t.shielded)
     dvec_free(move t.deadlines_ns)
+    dvec_free(move t.reason_idx)
     svec_free(move t.reasons)
 }
 
@@ -47,15 +50,34 @@ fn tg_scope_new(mut t: TgCancelTree, parent_id: i64 = -1, deadline_ns: i64 = 0, 
     dvec_push(mut t.cancelled, 0)
     dvec_push(mut t.shielded, if shielded { 1 } else { 0 })
     dvec_push(mut t.deadlines_ns, if deadline_ns < 0 { 0 } else { deadline_ns })
-    svec_push(mut t.reasons, "")
+    dvec_push(mut t.reason_idx, -1)
     return id
 }
 
 fn tg_scope_cancel(mut t: TgCancelTree, scope_id: i64, reason: str = "cancelled") {
     if scope_id < 0 or scope_id >= dvec_len(t.cancelled) { return }
     dvec_set(mut t.cancelled, scope_id, 1)
-    // Record cancel reason (append/update not required for O(1) check, kept in tree)
-    _ := reason
+    rid := svec_len(t.reasons)
+    svec_push(mut t.reasons, reason)
+    dvec_set(mut t.reason_idx, scope_id, rid)
+}
+
+fn tg_scope_cancel_reason(t: TgCancelTree, scope_id: i64, now_ns: i64 = 0) -> str {
+    mut cur := scope_id
+    mut hops := 0
+    while cur >= 0 and cur < dvec_len(t.parents) and hops < 64 {
+        if dvec_get(t.cancelled, cur) != 0 {
+            rid := dvec_get(t.reason_idx, cur, -1)
+            if rid >= 0 and rid < svec_len(t.reasons) { return svec_get(t.reasons, rid) }
+            return "cancelled"
+        }
+        dl := dvec_get(t.deadlines_ns, cur)
+        if dl > 0 and now_ns > 0 and now_ns >= dl { return "deadline_exceeded" }
+        if dvec_get(t.shielded, cur) != 0 { break }
+        cur = dvec_get(t.parents, cur)
+        hops += 1
+    }
+    return ""
 }
 
 // Walks parent chain respecting `shielded` boundary and checking deadline against `now_ns`
@@ -270,6 +292,24 @@ fn _tg_spawn_task(ts: TgTaskSpec, ti: i64) -> Subproc ! i64 {
     return ok(p)
 }
 
+fn _tg_append_task_chunk(ti: i64, chunk: str, mut chunk_pool: StrVec, mut chunk_next: DynIntVec, mut task_head: DynIntVec, mut task_tail: DynIntVec, mut task_bytes: DynIntVec) {
+    clen := str_len(chunk)
+    if clen <= 0 { return }
+    cur := dvec_get(task_bytes, ti, 0)
+    if cur >= 4194304 { return }
+    cid := svec_len(chunk_pool)
+    svec_push(mut chunk_pool, chunk)
+    dvec_push(mut chunk_next, -1)
+    tl := dvec_get(task_tail, ti, -1)
+    if tl < 0 {
+        dvec_set(mut task_head, ti, cid)
+    } else {
+        dvec_set(mut chunk_next, tl, cid)
+    }
+    dvec_set(mut task_tail, ti, cid)
+    dvec_set(mut task_bytes, ti, cur + clen)
+}
+
 // Run all tasks with bounded OS parallelism (`max_workers`), per-task timeout, optional group deadline & fail-fast cancellation!
 fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 30000, fail_fast: bool = false, group_timeout_ms: i64 = 0) -> TgGroupResult {
     n := svec_len(ts.names)
@@ -283,6 +323,12 @@ fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 
     mut res_canc := dvec_new(n + 4)
     mut res_outs := svec_new(n + 4, 4096)
 
+    mut chunk_pool := svec_new(64, 4096)
+    mut chunk_next := dvec_new(64)
+    mut task_head := dvec_new(n + 4)
+    mut task_tail := dvec_new(n + 4)
+    mut task_bytes := dvec_new(n + 4)
+
     mut i := 0
     while i < n {
         svec_push(mut res_names, svec_get(ts.names, i))
@@ -290,10 +336,14 @@ fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 
         dvec_push(mut res_us, 0)
         dvec_push(mut res_to, 0)
         dvec_push(mut res_canc, 0)
-        svec_push(mut res_outs, "")
+        dvec_push(mut task_head, -1)
+        dvec_push(mut task_tail, -1)
+        dvec_push(mut task_bytes, 0)
         i += 1
     }
     if n == 0 {
+        svec_free(move chunk_pool); dvec_free(move chunk_next)
+        dvec_free(move task_head); dvec_free(move task_tail); dvec_free(move task_bytes)
         return TgGroupResult(names = res_names, exit_codes = res_codes, durations_us = res_us, timed_out = res_to, cancelled = res_canc, outputs = res_outs, passed = 0, failed = 0)
     }
 
@@ -301,12 +351,10 @@ fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 
     mut slot_task := dvec_new(workers)
     mut slot_t0 := dvec_new(workers)
     mut proc_tbl := dvec_new(workers * 15)
-    mut slot_out := svec_new(workers, 4096)
     i = 0
     while i < workers {
         dvec_push(mut slot_task, -1)
         dvec_push(mut slot_t0, 0)
-        svec_push(mut slot_out, "")
         mut k := 0
         while k < 15 { dvec_push(mut proc_tbl, 0); k += 1 }
         i += 1
@@ -356,14 +404,23 @@ fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 
             if ti >= 0 {
                 p := _tg_unpack_proc(proc_tbl, w)
                 // Drain buffered stdout/stderr so child never blocks on full pipe!
-                _ := subproc_read_available(p, false, 65536)
+                ch := subproc_read_available(p, false, 65536)
+                if str_len(ch) > 0 {
+                    _tg_append_task_chunk(ti, ch, mut chunk_pool, mut chunk_next, mut task_head, mut task_tail, mut task_bytes)
+                }
                 ec := subproc_poll(p)
                 el_ns := clock_ns() - dvec_get(slot_t0, w)
                 is_to := task_timeout_ms > 0 and el_ns >= task_timeout_ms * 1000000
 
                 if ec != -259 {
-                    // Completed cleanly
-                    _ := subproc_read_available(p, false, 65536)
+                    // Completed cleanly — drain remaining buffered pipe bytes until empty (bounded)
+                    mut drain_i := 0
+                    while drain_i < 256 {
+                        ch2 := subproc_read_available(p, false, 65536)
+                        if str_len(ch2) == 0 { break }
+                        _tg_append_task_chunk(ti, ch2, mut chunk_pool, mut chunk_next, mut task_head, mut task_tail, mut task_bytes)
+                        drain_i += 1
+                    }
                     subproc_close(move p)
                     dvec_set(mut slot_task, w, -1)
                     dvec_set(mut res_codes, ti, ec)
@@ -406,10 +463,34 @@ fn tg_run_parallel(ts: TgTaskSpec, max_workers: i64 = 4, task_timeout_ms: i64 = 
         }
     }
 
+    // Materialize captured outputs into `res_outs` in exact task index order
+    i = 0
+    while i < n {
+        hd := dvec_get(task_head, i, -1)
+        if hd < 0 {
+            svec_push(mut res_outs, "")
+        } else if dvec_get(chunk_next, hd, -1) < 0 {
+            svec_push(mut res_outs, svec_get(chunk_pool, hd))
+        } else {
+            mut db := dbuf_new(dvec_get(task_bytes, i, 64) + 16)
+            mut cid := hd
+            while cid >= 0 {
+                dbuf_push_str(mut db, svec_get(chunk_pool, cid))
+                cid = dvec_get(chunk_next, cid, -1)
+            }
+            svec_push(mut res_outs, dbuf_to_str(move db))
+        }
+        i += 1
+    }
+
+    svec_free(move chunk_pool)
+    dvec_free(move chunk_next)
+    dvec_free(move task_head)
+    dvec_free(move task_tail)
+    dvec_free(move task_bytes)
     dvec_free(move slot_task)
     dvec_free(move slot_t0)
     dvec_free(move proc_tbl)
-    svec_free(move slot_out)
 
     return TgGroupResult(
         names = res_names,

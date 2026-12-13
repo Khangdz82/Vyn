@@ -189,24 +189,11 @@ fn gpui_linux_window_open(title: str, w: i64, h: i64, frameless: bool = true) ->
     win.libc_lib = ffi_open_one("libc.so.6")
     if win.libc_lib != 0 { win.f_poll = ffi_sym(win.libc_lib, "poll") }
 
-    // 1. Try Native Wayland first (`libwayland-client.so.0` + `wl_proxy_marshal_flags`)
+    // 1. Wayland requires binding wl_compositor + xdg_wm_base to produce a non-NULL wl_surface/xdg_toplevel.
+    // Until full xdg-shell registry binding is wired, do NOT return ok with window == 0 (which breaks vkCreateWaylandSurfaceKHR
+    // and skips XWayland/X11); fall through cleanly to native X11 / XWayland!
     wl := ffi_open_one("libwayland-client.so.0")
     if wl != 0 {
-        f_conn := ffi_sym(wl, "wl_display_connect")
-        f_fd := ffi_sym(wl, "wl_display_get_fd")
-        f_mf := ffi_sym(wl, "wl_proxy_marshal_flags")
-        if f_conn != 0 {
-            disp := ffi_call1(f_conn, 0) // NULL -> reads $WAYLAND_DISPLAY
-            if disp != 0 {
-                win.ws_kind = GLINUX_WS_WAYLAND
-                win.ws_lib = wl
-                win.display = disp
-                win.f_wl_marshal = f_mf
-                win.event_fd = if f_fd != 0 { ffi_sext32(ffi_call1(f_fd, disp)) } else { -1 }
-                win.ok = true
-                return win
-            }
-        }
         ffi_close(wl)
     }
 
@@ -437,6 +424,7 @@ struct GpuiVulkanBackend {
     vk_sem_avail: i64     // VkSemaphore (image available)
     vk_sem_done: i64      // VkSemaphore (render finished)
     vk_fence_flight: i64  // VkFence (CPU/GPU frame sync)
+    fence_signaled: bool  // Tracks whether vk_fence_flight is signaled/in-flight (prevents 1s stall on submit failure)
     sc_images: IntBuf     // Up to 8 swapchain VkImage handles
     sc_views: IntBuf      // Up to 8 swapchain VkImageView handles
     sc_fbs: IntBuf        // Up to 8 swapchain VkFramebuffer handles
@@ -520,6 +508,8 @@ fn gpui_vulkan_create_inst_buffer(mut v: GpuiVulkanBackend, cap_in: i64 = 4096) 
     f_fm := ffi_sym(v.vk_lib, "vkFreeMemory")
     f_bm := ffi_sym(v.vk_lib, "vkBindBufferMemory")
     f_mm := ffi_sym(v.vk_lib, "vkMapMemory")
+    f_um := ffi_sym(v.vk_lib, "vkUnmapMemory")
+    f_wi := ffi_sym(v.vk_lib, "vkDeviceWaitIdle")
     if f_cb == 0 or f_mr == 0 or f_am == 0 or f_bm == 0 or f_mm == 0 { return false }
 
     cap := if cap_in < 1024 { 1024 } else { cap_in }
@@ -571,12 +561,28 @@ fn gpui_vulkan_create_inst_buffer(mut v: GpuiVulkanBackend, cap_in: i64 = 4096) 
         ffi_free(sc)
         return false
     }
+    mapped := ffi_read_i64(out_ptr, 0)
+    if mapped == 0 {
+        if f_um != 0 { _ := ffi_call2(f_um, v.vk_device, mem) }
+        if f_fm != 0 { _ := ffi_call3(f_fm, v.vk_device, mem, 0) }
+        if f_db != 0 { _ := ffi_call3(f_db, v.vk_device, buf, 0) }
+        ffi_free(sc)
+        return false
+    }
+    if v.inst_buf != 0 or v.inst_mem != 0 {
+        if f_wi != 0 { _ := ffi_call1(f_wi, v.vk_device) }
+        if v.inst_mem != 0 {
+            if f_um != 0 and v.inst_mapped_ptr != 0 { _ := ffi_call2(f_um, v.vk_device, v.inst_mem) }
+            if f_fm != 0 { _ := ffi_call3(f_fm, v.vk_device, v.inst_mem, 0) }
+        }
+        if v.inst_buf != 0 and f_db != 0 { _ := ffi_call3(f_db, v.vk_device, v.inst_buf, 0) }
+    }
     v.inst_buf = buf
     v.inst_mem = mem
-    v.inst_mapped_ptr = ffi_read_i64(out_ptr, 0)
+    v.inst_mapped_ptr = mapped
     v.inst_cap = cap
     ffi_free(sc)
-    return v.inst_mapped_ptr != 0
+    return true
 }
 
 // Zero-Map/Unmap persistent SSBO upload (ultra-fast on Intel UHD Mesa ANV, AMD RADV & NVIDIA!)
@@ -598,7 +604,7 @@ fn gpui_vulkan_create_surface(mut v: GpuiVulkanBackend, win: GpuiLinuxWindow) ->
     unsafe { mem_set(sc, 0, 64) }
     out_surf := sc + 48
     mut ok := false
-    if win.ws_kind == GLINUX_WS_WAYLAND {
+    if win.ws_kind == GLINUX_WS_WAYLAND and win.display != 0 and win.window != 0 {
         f_ws := ffi_sym(v.vk_lib, "vkCreateWaylandSurfaceKHR")
         if f_ws != 0 {
             ffi_write_u32_le(sc, 0, VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR)
@@ -606,7 +612,7 @@ fn gpui_vulkan_create_surface(mut v: GpuiVulkanBackend, win: GpuiLinuxWindow) ->
             ffi_write_i64(sc, VK_WSI_SURF_WINDOW_QWORD, win.window)
             if ffi_sext32(ffi_call4(f_ws, v.vk_instance, sc, 0, out_surf)) == 0 { ok = true }
         }
-    } else if win.ws_kind == GLINUX_WS_X11 {
+    } else if win.ws_kind == GLINUX_WS_X11 and win.display != 0 and win.window != 0 {
         f_xs := ffi_sym(v.vk_lib, "vkCreateXlibSurfaceKHR")
         if f_xs != 0 {
             ffi_write_u32_le(sc, 0, VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR)
@@ -709,7 +715,10 @@ fn _gvk_ensure_render_pass_and_sync(mut v: GpuiVulkanBackend) -> bool {
             unsafe { mem_set(sc, 0, 64) }
             ffi_write_u32_le(sc, 0, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
             ffi_write_u32_le(sc, 16, 1) // VK_FENCE_CREATE_SIGNALED_BIT
-            if ffi_sext32(ffi_call4(f_cf, v.vk_device, sc, 0, sc + 32)) == 0 { v.vk_fence_flight = ffi_read_i64(sc + 32, 0) }
+            if ffi_sext32(ffi_call4(f_cf, v.vk_device, sc, 0, sc + 32)) == 0 {
+                v.vk_fence_flight = ffi_read_i64(sc + 32, 0)
+                v.fence_signaled = v.vk_fence_flight != 0
+            }
         }
     }
     ffi_free(sc)
@@ -1271,6 +1280,7 @@ fn gpui_vulkan_render_scene(mut v: GpuiVulkanBackend, mut sc: GpuiScene) -> bool
     if not v.ok or v.vk_swapchain == 0 or v.vk_cmd_buf == 0 or v.vk_render_pass == 0 or v.sc_img_count <= 0 { return false }
     if not v.pipelines_ready { _ := gpui_vulkan_create_pipelines(mut v) }
     n := gpui_vulkan_upload_scene(v, mut sc)
+    if n > 0 and not v.pipelines_ready { return false } // Refuse to silently present clear-only frame if graphics pipelines failed to build!
     f_wf := ffi_sym(v.vk_lib, "vkWaitForFences")
     f_rf := ffi_sym(v.vk_lib, "vkResetFences")
     f_aq := ffi_sym(v.vk_lib, "vkAcquireNextImageKHR")
@@ -1288,12 +1298,13 @@ fn gpui_vulkan_render_scene(mut v: GpuiVulkanBackend, mut sc: GpuiScene) -> bool
     f_sub := ffi_sym(v.vk_lib, "vkQueueSubmit")
     f_prs := ffi_sym(v.vk_lib, "vkQueuePresentKHR")
     if f_aq == 0 or f_bcb == 0 or f_brp == 0 or f_erp == 0 or f_ecb == 0 or f_sub == 0 or f_prs == 0 { return false }
+    if n > 0 and (f_bpl == 0 or f_drw == 0) { return false }
 
     mem := ffi_alloc(640)
     if mem == 0 { return false }
     unsafe { mem_set(mem, 0, 640) }
     ffi_write_i64(mem, 0, v.vk_fence_flight)
-    if v.vk_fence_flight != 0 and f_wf != 0 {
+    if v.vk_fence_flight != 0 and v.fence_signaled and f_wf != 0 {
         _ := ffi_call5(f_wf, v.vk_device, 1, mem, 1, 1000000000)
     }
     idx_p := mem + 16
@@ -1305,9 +1316,6 @@ fn gpui_vulkan_render_scene(mut v: GpuiVulkanBackend, mut sc: GpuiScene) -> bool
     if img_idx < 0 or img_idx >= v.sc_img_count { ffi_free(mem); return false }
     fb := ibuf_get(v.sc_fbs, img_idx)
     if fb == 0 { ffi_free(mem); return false }
-    if v.vk_fence_flight != 0 and f_rf != 0 {
-        _ := ffi_call3(f_rf, v.vk_device, 1, mem)
-    }
 
     if f_rcb != 0 { _ := ffi_call2(f_rcb, v.vk_cmd_buf, 0) }
     cbi := mem + 32 // VkCommandBufferBeginInfo (32B)
@@ -1416,7 +1424,7 @@ fn gpui_vulkan_render_scene(mut v: GpuiVulkanBackend, mut sc: GpuiScene) -> bool
     _ := ffi_call1(f_erp, v.vk_cmd_buf)
     _ := ffi_call1(f_ecb, v.vk_cmd_buf)
 
-    // Submit & Present
+    // Submit & Present (reset fence ONLY right before vkQueueSubmit and mark signaled ONLY on submit success!)
     wait_sem_p := mem + 176; ffi_write_i64(wait_sem_p, 0, v.vk_sem_avail)
     sig_sem_p := mem + 184; ffi_write_i64(sig_sem_p, 0, v.vk_sem_done)
     stage_p := mem + 192; ffi_write_u32_le(stage_p, 0, 0x00000400) // COLOR_ATTACHMENT_OUTPUT_BIT
@@ -1428,7 +1436,12 @@ fn gpui_vulkan_render_scene(mut v: GpuiVulkanBackend, mut sc: GpuiScene) -> bool
     ffi_write_u32_le(si, 16, 1); ffi_write_i64(si, 3, wait_sem_p); ffi_write_i64(si, 4, stage_p)
     ffi_write_u32_le(si, 40, 1); ffi_write_i64(si, 6, cb_p)
     ffi_write_u32_le(si, 56, 1); ffi_write_i64(si, 8, sig_sem_p)
+    if v.vk_fence_flight != 0 and v.fence_signaled and f_rf != 0 {
+        _ := ffi_call3(f_rf, v.vk_device, 1, mem)
+        v.fence_signaled = false
+    }
     ok_sub := ffi_sext32(ffi_call4(f_sub, v.vk_queue, 1, si, v.vk_fence_flight)) == 0
+    if ok_sub and v.vk_fence_flight != 0 { v.fence_signaled = true }
 
     pi := mem + 320 // VkPresentInfoKHR (64B)
     ffi_write_u32_le(pi, 0, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
@@ -1506,7 +1519,7 @@ fn gpui_vulkan_empty() -> GpuiVulkanBackend {
         ok = false, vk_lib = 0, ft_lib = 0, fc_lib = 0, shaderc_lib = 0,
         vk_instance = 0, vk_phys_dev = 0, vk_device = 0, vk_queue = 0, gfx_queue_family = 0,
         vk_surface = 0, vk_swapchain = 0, vk_render_pass = 0, vk_cmd_pool = 0, vk_cmd_buf = 0,
-        vk_sem_avail = 0, vk_sem_done = 0, vk_fence_flight = 0,
+        vk_sem_avail = 0, vk_sem_done = 0, vk_fence_flight = 0, fence_signaled = false,
         sc_images = _gvk_zero_ibuf(8), sc_views = _gvk_zero_ibuf(8), sc_fbs = _gvk_zero_ibuf(8),
         sc_img_count = 0, sc_w = 0, sc_h = 0, vk_pipe_cache = 0,
         vk_desc_layout = 0, vk_pipe_layout = 0, vk_desc_pool = 0, vk_desc_set = 0,
@@ -1528,7 +1541,7 @@ fn gpui_vulkan_init(cache_path: str = "") -> GpuiVulkanBackend {
         ok = false, vk_lib = 0, ft_lib = 0, fc_lib = 0, shaderc_lib = 0,
         vk_instance = 0, vk_phys_dev = 0, vk_device = 0, vk_queue = 0, gfx_queue_family = 0,
         vk_surface = 0, vk_swapchain = 0, vk_render_pass = 0, vk_cmd_pool = 0, vk_cmd_buf = 0,
-        vk_sem_avail = 0, vk_sem_done = 0, vk_fence_flight = 0,
+        vk_sem_avail = 0, vk_sem_done = 0, vk_fence_flight = 0, fence_signaled = false,
         sc_images = _gvk_zero_ibuf(8), sc_views = _gvk_zero_ibuf(8), sc_fbs = _gvk_zero_ibuf(8),
         sc_img_count = 0, sc_w = 0, sc_h = 0, vk_pipe_cache = 0,
         vk_desc_layout = 0, vk_pipe_layout = 0, vk_desc_pool = 0, vk_desc_set = 0,

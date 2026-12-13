@@ -67,7 +67,7 @@ fn causal_lm_new(config: TransformerConfig) -> CausalLM {
     )
 }
 
-// Single forward step for token at position `pos`, producing output logits [1 x vocab_size]
+// Single forward step for token at position `pos`, updating KV cache with RoPE-modulated causal attention and producing logits [1 x vocab_size]
 fn causal_lm_forward_token(lm: CausalLM, token_id: i64, pos: i64) -> NdArray {
     unsafe {
     vs := lm.config.vocab_size
@@ -84,22 +84,75 @@ fn causal_lm_forward_token(lm: CausalLM, token_id: i64, pos: i64) -> NdArray {
     if ep == 0 or hp == 0 or token_id >= lm.token_embeddings.rows {
         return logits
     }
-    // Zero-alloc row-major AVX2+FMA3 projection: logits[1, V] = emb[token_id, H] @ lm_head[H, V]
     eff_h := if hs < lm.token_embeddings.cols { hs } else { lm.token_embeddings.cols }
     eff_h2 := if eff_h < lm.lm_head.rows { eff_h } else { lm.lm_head.rows }
     eff_v := if vs < lm.lm_head.cols { vs } else { lm.lm_head.cols }
     if eff_v <= 0 or eff_h2 <= 0 { return logits }
+
+    // 1. Copy token embedding into scratch hidden state, apply RoPE at `pos`, and write into KV cache
+    hidden := mem_alloc_aligned(eff_h2 * 4 + 64)
+    if hidden == 0 { return logits }
     emb_base := token_id * lm.token_embeddings.cols
+    mem_copy(hidden, ep + emb_base * 4, eff_h2 * 4)
+    if pos >= 0 and eff_h2 >= 2 {
+        llama_apply_rope(hidden, pos, eff_h2)
+    }
+
+    kv_d := lm.kv_cache.kv_dim
+    if lm.kv_cache.k_mem != 0 and lm.kv_cache.v_mem != 0 and kv_d > 0 and pos >= 0 and pos < lm.kv_cache.max_seq_len {
+        use_d := if eff_h2 < kv_d { eff_h2 } else { kv_d }
+        off_b := pos * kv_d * 4
+        mem_copy(lm.kv_cache.k_mem + off_b, hidden, use_d * 4)
+        mem_copy(lm.kv_cache.v_mem + off_b, ep + emb_base * 4, use_d * 4)
+        // Causal scaled dot-product attention over cached positions [0..pos]
+        ctx := mem_alloc_aligned(use_d * 4 + 64)
+        if ctx != 0 {
+            mem_set(ctx, 0, use_d * 4)
+            inv_sqrt_d := 1.0 / sqrt_f64(use_d as f64)
+            mut m_max := 0.0
+            mut has_m := false
+            mut l_sum := 0.0
+            mut t := 0
+            while t <= pos {
+                t_off_b := t * kv_d * 4
+                sc := dlpack_dot_f32(hidden, lm.kv_cache.k_mem + t_off_b, use_d) * inv_sqrt_d
+                mut m_new := sc
+                mut alpha := 0.0
+                mut beta := 1.0
+                if has_m {
+                    m_new = if sc > m_max { sc } else { m_max }
+                    alpha = if m_max == m_new { 1.0 } else { exp_f64(m_max - m_new) }
+                    beta = if sc == m_new { 1.0 } else { exp_f64(sc - m_new) }
+                }
+                has_m = true
+                if alpha != 1.0 and l_sum > 0.0 {
+                    vec_scale_f32(ctx, ctx, alpha, use_d)
+                }
+                dlpack_scale_add_f32(ctx, lm.kv_cache.v_mem + t_off_b, beta, use_d)
+                l_sum = l_sum * alpha + beta
+                m_max = m_new
+                t += 1
+            }
+            if l_sum > 0.0 {
+                inv_l := 1.0 / l_sum
+                dlpack_scale_add_f32(hidden, ctx, inv_l, use_d)
+            }
+            mem_free_aligned(ctx)
+        }
+    }
+
+    // 2. Project causal hidden state to vocab logits: logits[1, V] = hidden[1, H] @ lm_head[H, V]
     head_stride_b := lm.lm_head.cols * 4
     lp := logits.data_ptr
     mut h := 0
     while h < eff_h2 {
-        hv := ptr_read_f32(ep, emb_base + h)
+        hv := ptr_read_f32(hidden, h)
         if hv != 0.0 {
             dlpack_scale_add_f32(lp, hp + h * head_stride_b, hv, eff_v)
         }
         h += 1
     }
+    mem_free_aligned(hidden)
     return logits
     }
 }
@@ -141,11 +194,17 @@ fn pipeline_text_generation(
         cur_tok = ibuf_get(prompt_tokens, prompt_len - 1)
     }
 
-    // 3. Auto-regressive decode loop
+    // 3. Auto-regressive decode loop with mutable per-token SplitMix64 PRNG state
+    mut rng_st := 0x9E3779B97F4A7C15 ^ (prompt_len *% 0xBF58476D1CE4E5B9)
     mut gen_count := 0
     while gen_count < max_new {
         logits := causal_lm_forward_token(lm, cur_tok, pos)
-        next_tok := llama_sample_top_p(logits.data_ptr, lm.config.vocab_size, temperature, top_p)
+        rng_st = rng_st +% 0x9E3779B97F4A7C15
+        mut z := (rng_st ^ ushr64(rng_st, 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ ushr64(z, 27)) *% 0x94D049BB133111EB
+        z = z ^ ushr64(z, 31)
+        rng_u := ((z & 0xFFFFFFFF) as f64) / 4294967296.0
+        next_tok := llama_sample_top_p(logits.data_ptr, lm.config.vocab_size, temperature, top_p, rng_u)
         np_free(move logits)
 
         ibuf_push(out_tokens, next_tok)

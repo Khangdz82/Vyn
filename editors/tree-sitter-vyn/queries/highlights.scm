@@ -21,10 +21,11 @@
 (call_expression function: (identifier) @function.call)
 (method_call_expression method: (identifier) @function.method.call)
 (field_declaration name: (identifier) @property)
-(field_expression (identifier) @property)
+(field_expression field: (identifier) @property)
 (parameter name: (identifier) @variable.parameter)
 
 (attribute "@" @punctuation.special name: (identifier) @attribute)
+(attribute_expression "@" @punctuation.special name: (identifier) @attribute)
 
 [
   "fn" "def" "pub" "struct" "enum" "interface" "impl" "use"
