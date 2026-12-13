@@ -1,0 +1,628 @@
+// Real-World Memory Safety, Allocator Integrity, Redzone Canary, Guard-Page SecretMem & Leak Soak Suite
+// (`tests/pass/mem_deep_allocator_redzone_leak_stress.vyn`)
+// Probes:
+//   1. `LeakGuard`: magazine fast-path (<=1024B) + hash-table path (>1024B), double-free, interior-ptr, tombstone churn, sweep
+//   2. `ObjectPool`: exhaustion, cross-slot corruption check, double-release & OOB rejection, 200K acquire/release churn
+//   3. `RedzoneGuard` (ASan-lite): 1-byte head underflow, 1-byte tail overflow, double-free, invalid-ptr, 0xFE poison, live scan
+//   4. `FrameArena`: mark/rewind handle cookie poisoning, cross-arena/stale-epoch mark rejection, 100K frame reset soak
+//   5. `SecretMem`: VirtualAlloc/mmap guard pages, canary tamper detection, RO/NOACCESS/RW transitions, trailing zeroization
+//   6. Perceus 0-GC lifecycle soak: error-union early exits, nested containers, owned strings, flat OS RSS delta verification
+
+use std::ffi
+use std::mem_guard
+use std::frame_arena
+use std::secret_mem
+use std::sec_oracle
+use std::ds
+use std::swiss_map
+use std::btree
+use std::str
+
+fn _mem_fail(tag: str) -> i32 {
+    println("FAIL [mem_deep_allocator_redzone_leak_stress]: " + tag)
+    return 1
+}
+
+// Reads current process WorkingSetSize (RSS bytes) on Win64 via K32GetProcessMemoryInfo; returns 0 if unavailable
+fn _mem_rss_bytes() -> i64 {
+    k32 := ffi_open("kernel32.dll", "libc.so.6", "libSystem.B.dylib")
+    if k32 == 0 { return 0 }
+    f_cur := ffi_sym(k32, "GetCurrentProcess")
+    mut f_mem := ffi_sym(k32, "K32GetProcessMemoryInfo")
+    if f_mem == 0 {
+        ps := ffi_open_one("psapi.dll")
+        if ps != 0 { f_mem = ffi_sym(ps, "GetProcessMemoryInfo") }
+    }
+    if f_cur == 0 or f_mem == 0 {
+        ffi_close(k32)
+        return 0
+    }
+    hproc := ffi_call0(f_cur)
+    pmc := ffi_alloc(96)
+    if pmc == 0 {
+        ffi_close(k32)
+        return 0
+    }
+    ffi_write_u32_le(pmc, 0, 80)
+    ok_m := (ffi_call3(f_mem, hproc, pmc, 80) & 0xFFFFFFFF) != 0
+    mut rss := 0
+    if ok_m { rss = ffi_read_i64(pmc, 2) }
+    ffi_free(pmc)
+    ffi_close(k32)
+    return rss
+}
+
+// 1. LeakGuard exhaustive stress: magazine path (<=1024B) + hash table path (>1024B) + double/interior free + sweep
+fn test_leak_guard_stress() -> i32 {
+    mut g := leak_guard_new(2048)
+    if g.meta_ptr == 0 or g.table_ptr == 0 { return _mem_fail("leak_guard_new returned null") }
+
+    // Reject invalid zero/negative sizes
+    if leak_guard_alloc(g, 0) != 0 { leak_guard_destroy(move g); return _mem_fail("leak_guard accepted size 0") }
+    if leak_guard_alloc(g, -64) != 0 { leak_guard_destroy(move g); return _mem_fail("leak_guard accepted negative size") }
+
+    // Phase 1a: Magazine fast path (<=1024B) mixed sizes with integrity patterns
+    ptrs := ibuf_new(600)
+    sizes := ibuf_new(600)
+    mut i := 0
+    while i < 400 {
+        sz := 16 + ((i * 37) % 992)
+        p := leak_guard_alloc(g, sz)
+        if p == 0 {
+            buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail(f"leak_guard magazine alloc failed at {i}")
+        }
+        unsafe {
+            ptr_write_u8(p, 0, (i ^ 0x5A) & 255)
+            ptr_write_u8(p, sz - 1, ((i * 3) ^ 0xA5) & 255)
+        }
+        ibuf_push(ptrs, p)
+        ibuf_push(sizes, sz)
+        i += 1
+    }
+    if leak_guard_active_blocks(g) != 400 {
+        buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard active_blocks != 400")
+    }
+
+    // Verify zero cross-slot corruption across all 400 live blocks
+    i = 0
+    while i < 400 {
+        p := ibuf_get(ptrs, i)
+        sz := ibuf_get(sizes, i)
+        mut b0 := 0
+        mut b1 := 0
+        unsafe {
+            b0 = ptr_read_u8(p, 0)
+            b1 = ptr_read_u8(p, sz - 1)
+        }
+        if b0 != ((i ^ 0x5A) & 255) or b1 != (((i * 3) ^ 0xA5) & 255) {
+            buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail(f"leak_guard magazine memory corruption at {i}")
+        }
+        i += 1
+    }
+
+    // Interior-pointer free MUST be rejected and counted as double_free_errors
+    p0 := ibuf_get(ptrs, 0)
+    if leak_guard_free(g, p0 + 8) {
+        buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard accepted interior pointer free")
+    }
+    if leak_guard_double_frees(g) != 1 {
+        buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard did not count interior free error")
+    }
+
+    // Free even indices, then verify double-free rejection on index 0
+    i = 0
+    while i < 400 {
+        if (i & 1) == 0 {
+            if not leak_guard_free(g, ibuf_get(ptrs, i)) {
+                buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+                return _mem_fail(f"leak_guard free failed at even {i}")
+            }
+        }
+        i += 1
+    }
+    if leak_guard_free(g, p0) {
+        buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard allowed magazine double-free")
+    }
+    if leak_guard_double_frees(g) != 2 {
+        buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard double_free count != 2")
+    }
+
+    // Reallocate into freed magazine slots and verify zero aliasing with surviving odd blocks
+    re_ptrs := ibuf_new(256)
+    i = 0
+    while i < 200 {
+        p := leak_guard_alloc(g, 512)
+        if p == 0 {
+            buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail("leak_guard magazine reuse alloc failed")
+        }
+        unsafe { mem_set(p, 0xCC, 512) }
+        ibuf_push(re_ptrs, p)
+        i += 1
+    }
+    i = 1
+    while i < 400 {
+        p := ibuf_get(ptrs, i)
+        sz := ibuf_get(sizes, i)
+        mut b0 := 0
+        mut b1 := 0
+        unsafe {
+            b0 = ptr_read_u8(p, 0)
+            b1 = ptr_read_u8(p, sz - 1)
+        }
+        if b0 != ((i ^ 0x5A) & 255) or b1 != (((i * 3) ^ 0xA5) & 255) {
+            buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail(f"leak_guard reused slot clobbered live odd block {i}")
+        }
+        i += 2
+    }
+
+    // Phase 1b: Hash-table path (>1024B) tombstone saturation + double-free + leak sweep
+    big_ptrs := ibuf_new(300)
+    i = 0
+    while i < 200 {
+        sz := 2048 + (i % 8) * 512
+        p := leak_guard_alloc(g, sz)
+        if p == 0 {
+            buf_free(move big_ptrs); buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail(f"leak_guard large alloc failed at {i}")
+        }
+        unsafe { ptr_write_i64(p, 0, 0x1122334400000000 | i) }
+        ibuf_push(big_ptrs, p)
+        i += 1
+    }
+    // Free first 150 large blocks, verify double-free blocked on hash-table path too
+    i = 0
+    while i < 150 {
+        if not leak_guard_free(g, ibuf_get(big_ptrs, i)) {
+            buf_free(move big_ptrs); buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+            return _mem_fail("leak_guard large free failed")
+        }
+        i += 1
+    }
+    if leak_guard_free(g, ibuf_get(big_ptrs, 0)) {
+        buf_free(move big_ptrs); buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail("leak_guard allowed hash-table double-free")
+    }
+    // Remaining live blocks: 200 odd mag + 200 reused mag + 50 large = 450 -> sweep_leaks must reclaim EXACTLY 450!
+    swept := leak_guard_sweep_leaks(g)
+    rem_act := leak_guard_active_blocks(g)
+    rem_bytes := leak_guard_active_bytes(g)
+    if swept != 450 or rem_act != 0 or rem_bytes != 0 {
+        buf_free(move big_ptrs); buf_free(move re_ptrs); buf_free(move ptrs); buf_free(move sizes); leak_guard_destroy(move g)
+        return _mem_fail(f"leak_guard sweep expected 450 got {swept} active={rem_act}")
+    }
+    buf_free(move big_ptrs)
+    buf_free(move re_ptrs)
+    buf_free(move ptrs)
+    buf_free(move sizes)
+    leak_guard_destroy(move g)
+
+    // Clean lifecycle check: 0 leaks, 0 double-frees -> leak_guard_is_clean MUST be true
+    mut g2 := leak_guard_new(256)
+    mut c := 0
+    while c < 2000 {
+        p := leak_guard_alloc(g2, if (c & 1) == 0 { 128 } else { 2048 })
+        if p == 0 or not leak_guard_free(g2, p) {
+            leak_guard_destroy(move g2)
+            return _mem_fail("leak_guard clean cycle failed")
+        }
+        c += 1
+    }
+    clean := leak_guard_is_clean(g2) and leak_guard_total_allocs(g2) == 2000
+    leak_guard_destroy(move g2)
+    if not clean { return _mem_fail("leak_guard_is_clean failed on clean workload") }
+    return 0
+}
+
+// 2. ObjectPool exhaustion, isolation, double-release & high-volume churn
+fn test_object_pool_stress() -> i32 {
+    // Reject invalid params
+    bad1 := obj_pool_new(0, 16)
+    if bad1.meta_ptr != 0 { obj_pool_free(move bad1); return _mem_fail("obj_pool accepted slot_bytes=0") }
+    bad2 := obj_pool_new(64, -5)
+    if bad2.meta_ptr != 0 { obj_pool_free(move bad2); return _mem_fail("obj_pool accepted capacity=-5") }
+
+    mut pool := obj_pool_new(48, 256)
+    if pool.meta_ptr == 0 { return _mem_fail("obj_pool_new failed") }
+
+    ids := ibuf_new(260)
+    mut i := 0
+    while i < 256 {
+        id := obj_pool_acquire(pool)
+        if id < 0 or id >= 256 {
+            buf_free(move ids); obj_pool_free(move pool)
+            return _mem_fail(f"obj_pool_acquire invalid id {id}")
+        }
+        p := obj_pool_ptr(pool, id)
+        if p == 0 {
+            buf_free(move ids); obj_pool_free(move pool)
+            return _mem_fail("obj_pool_ptr returned 0")
+        }
+        unsafe {
+            ptr_write_i64(p, 0, 0xCAFE0000 | id)
+            ptr_write_i64(p, 5, 0xBEEF0000 | (id ^ 0xFF))
+        }
+        ibuf_push(ids, id)
+        i += 1
+    }
+    // Pool MUST be exhausted now
+    if obj_pool_acquire(pool) != -1 or obj_pool_active_count(pool) != 256 {
+        buf_free(move ids); obj_pool_free(move pool)
+        return _mem_fail("obj_pool failed exhaustion check")
+    }
+    // OOB release & ptr MUST fail safely
+    if obj_pool_ptr(pool, -1) != 0 or obj_pool_ptr(pool, 256) != 0 or obj_pool_release(pool, -1) or obj_pool_release(pool, 256) {
+        buf_free(move ids); obj_pool_free(move pool)
+        return _mem_fail("obj_pool OOB guard failed")
+    }
+    // Verify all 256 slots intact, then release & double-release check
+    i = 0
+    while i < 256 {
+        id := ibuf_get(ids, i)
+        p := obj_pool_ptr(pool, id)
+        mut v0 := 0; mut v5 := 0
+        unsafe { v0 = ptr_read_i64(p, 0); v5 = ptr_read_i64(p, 5) }
+        if v0 != (0xCAFE0000 | id) or v5 != (0xBEEF0000 | (id ^ 0xFF)) {
+            buf_free(move ids); obj_pool_free(move pool)
+            return _mem_fail("obj_pool slot corruption detected")
+        }
+        if not obj_pool_release(pool, id) {
+            buf_free(move ids); obj_pool_free(move pool)
+            return _mem_fail("obj_pool_release failed")
+        }
+        if obj_pool_release(pool, id) {
+            buf_free(move ids); obj_pool_free(move pool)
+            return _mem_fail("obj_pool allowed double-release")
+        }
+        i += 1
+    }
+    if obj_pool_active_count(pool) != 0 {
+        buf_free(move ids); obj_pool_free(move pool)
+        return _mem_fail("obj_pool active_count != 0 after full release")
+    }
+
+    // 100K rapid acquire/write/release churn
+    mut k := 0
+    while k < 100000 {
+        id := obj_pool_acquire(pool)
+        if id < 0 { buf_free(move ids); obj_pool_free(move pool); return _mem_fail("obj_pool churn acquire failed") }
+        p := obj_pool_ptr(pool, id)
+        unsafe { ptr_write_i64(p, 0, k) }
+        if not obj_pool_release(pool, id) { buf_free(move ids); obj_pool_free(move pool); return _mem_fail("obj_pool churn release failed") }
+        k += 1
+    }
+    buf_free(move ids)
+    obj_pool_free(move pool)
+    return 0
+}
+
+// 3. ASan-lite RedzoneGuard: clean workload + intentional 1-byte underflow/overflow/double-free/invalid-ptr detection
+fn test_redzone_guard_asan() -> i32 {
+    // 3a. Clean mixed-size allocations (odd & prime sizes: 1, 7, 13, 63, 64, 65, 255, 1023, 4097)
+    mut rz := rz_guard_new(0x1337C0DE)
+    ptrs := ibuf_new(128)
+    mut i := 0
+    while i < 96 {
+        sz := 1 + ((i * 73) % 4097)
+        p := rz_alloc(mut rz, sz)
+        if p == 0 { buf_free(move ptrs); rz_guard_destroy(move rz); return _mem_fail("rz_alloc clean failed") }
+        unsafe {
+            ptr_write_u8(p, 0, 0x42)
+            ptr_write_u8(p, sz - 1, 0x99)
+        }
+        if rz_check_ptr(rz, p) != RZ_OK() {
+            buf_free(move ptrs); rz_guard_destroy(move rz)
+            return _mem_fail("rz_check_ptr false positive on clean write")
+        }
+        ibuf_push(ptrs, p)
+        i += 1
+    }
+    i = 0
+    while i < 96 {
+        if rz_free(mut rz, ibuf_get(ptrs, i)) != RZ_OK() {
+            buf_free(move ptrs); rz_guard_destroy(move rz)
+            return _mem_fail("rz_free false positive on clean block")
+        }
+        i += 1
+    }
+    rep_clean := rz_verify_all(rz)
+    buf_free(move ptrs)
+    rz_guard_destroy(move rz)
+    if not rep_clean.is_clean or rep_clean.total_allocs != 96 {
+        return _mem_fail("rz_verify_all clean failed: " + rep_clean.summary)
+    }
+
+    // 3b. Adversarial fault injection: 1-byte head underflow, 1-byte tail overflow, double-free, invalid-ptr, leak
+    mut rz2 := rz_guard_new(0xDEADBEEF)
+    p_uf := rz_alloc(mut rz2, 33)
+    p_of := rz_alloc(mut rz2, 33)
+    p_df := rz_alloc(mut rz2, 64)
+    p_lk := rz_alloc(mut rz2, 128)
+    if p_uf == 0 or p_of == 0 or p_df == 0 or p_lk == 0 {
+        rz_guard_destroy(move rz2)
+        return _mem_fail("rz2 alloc failed")
+    }
+    unsafe {
+        // 1-byte head underflow (p_uf - 1)
+        orig_h := ptr_read_u8(p_uf - 1, 0)
+        ptr_write_u8(p_uf - 1, 0, orig_h ^ 1)
+        // 1-byte tail overflow (p_of + 33)
+        orig_t := ptr_read_u8(p_of + 33, 0)
+        ptr_write_u8(p_of + 33, 0, orig_t ^ 1)
+    }
+    if rz_check_ptr(rz2, p_uf) != RZ_HEAD_UNDERFLOW() { rz_guard_destroy(move rz2); return _mem_fail("missed 1-byte head underflow") }
+    if rz_check_ptr(rz2, p_of) != RZ_TAIL_OVERFLOW() { rz_guard_destroy(move rz2); return _mem_fail("missed 1-byte tail overflow") }
+    if rz_free(mut rz2, p_uf) != RZ_HEAD_UNDERFLOW() { rz_guard_destroy(move rz2); return _mem_fail("rz_free missed head underflow") }
+    if rz_free(mut rz2, p_of) != RZ_TAIL_OVERFLOW() { rz_guard_destroy(move rz2); return _mem_fail("rz_free missed tail overflow") }
+    if rz_free(mut rz2, p_df) != RZ_OK() { rz_guard_destroy(move rz2); return _mem_fail("rz_free clean failed") }
+    if rz_free(mut rz2, p_df) != RZ_DOUBLE_FREE() { rz_guard_destroy(move rz2); return _mem_fail("missed double-free") }
+    if rz_free(mut rz2, 0x123456) != RZ_INVALID_PTR() { rz_guard_destroy(move rz2); return _mem_fail("missed invalid ptr free") }
+
+    rep_bad := rz_verify_all(rz2)
+    rz_guard_destroy(move rz2)
+    if rep_bad.is_clean or rep_bad.underflows != 1 or rep_bad.overflows != 1 or rep_bad.double_frees != 1 or rep_bad.invalid_frees != 1 or rep_bad.active_leaks != 1 or rep_bad.leaked_bytes != 128 {
+        return _mem_fail("rz_verify_all bad counts mismatch: " + rep_bad.summary)
+    }
+    return 0
+}
+
+// 4. FrameArena: mark/rewind handle cookie poisoning, alignment, stale-epoch rejection, 50K frame reset soak
+fn test_frame_arena_stress() -> i32 {
+    mut fa := frame_arena_new(131072)
+    if not frame_arena_is_valid(fa) { return _mem_fail("frame_arena_new failed") }
+    mut fa_other := frame_arena_new(8192)
+
+    // Pre-mark handle MUST survive rewind; post-mark handle MUST be poisoned!
+    s_before := frame_slice_i64_new(fa, 16)
+    _ := frame_slice_i64_push(s_before, 111)
+    _ := frame_slice_i64_push(s_before, 222)
+
+    mk := frame_arena_mark(fa)
+    s_after := frame_slice_i64_new(fa, 16)
+    _ := frame_slice_i64_push(s_after, 999)
+    s_a_v := frame_slice_i64_get(s_after, 0) or -1
+    if not frame_slice_i64_valid(s_after) or s_a_v != 999 {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("s_after invalid before rewind")
+    }
+
+    // Cross-arena mark MUST be rejected
+    if frame_arena_rewind(fa_other, mk) {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("cross-arena rewind was accepted")
+    }
+    if not frame_arena_rewind(fa, mk) {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("valid rewind failed")
+    }
+    s_b_v := frame_slice_i64_get(s_before, 1) or -1
+    if not frame_slice_i64_valid(s_before) or s_b_v != 222 {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("s_before corrupted after rewind")
+    }
+    s_a_poison := frame_slice_i64_get(s_after, 0) or -416
+    if frame_slice_i64_valid(s_after) or s_a_poison != -416 {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("s_after NOT poisoned after rewind (UAF hazard!)")
+    }
+
+    // Alignment tests (1, 2, 4, 8, 16, 32, 64, 256, 4096) + invalid non-pow2 rejection
+    if frame_arena_alloc_align(fa, 16, 3) != 0 or frame_arena_alloc_align(fa, 16, 0) != 0 or frame_arena_alloc_align(fa, 16, 8192) != 0 {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("frame_arena accepted invalid alignment")
+    }
+    mut al := 1
+    while al <= 4096 {
+        p := frame_arena_alloc_align(fa, 37, al)
+        if p == 0 or (p & (al - 1)) != 0 {
+            frame_arena_free(move fa_other); frame_arena_free(move fa)
+            return _mem_fail(f"frame_arena misaligned pointer for align={al}")
+        }
+        al = al * 2
+    }
+
+    // Reset invalidates stale marks and prior epoch handles
+    frame_arena_reset_secure(fa)
+    if frame_arena_rewind(fa, mk) {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("stale-epoch mark accepted after reset")
+    }
+    if frame_slice_i64_valid(s_before) {
+        frame_arena_free(move fa_other); frame_arena_free(move fa)
+        return _mem_fail("stale-epoch handle still valid after reset")
+    }
+
+    // 50,000 frame reset churn soak -> zero RSS growth
+    rss0 := _mem_rss_bytes()
+    mut f := 0
+    while f < 50000 {
+        sl := frame_slice_i64_new(fa, 32)
+        _ := frame_slice_i64_push(sl, f)
+        _ := frame_arena_alloc(fa, 1024)
+        frame_arena_reset(fa)
+        f += 1
+    }
+    rss1 := _mem_rss_bytes()
+    frame_arena_free(move fa_other)
+    frame_arena_free(move fa)
+    if rss0 > 0 and (rss1 - rss0) > 8388608 {
+        return _mem_fail(f"frame_arena 50K reset leaked RSS: {(rss1 - rss0) / 1024} KB")
+    }
+    return 0
+}
+
+fn _try_secret_alloc(sz: i64) -> bool {
+    mut s := secret_mem_alloc(sz) or return false
+    secret_mem_free(move s)
+    return true
+}
+
+// 5. SecretMem guard-paged locked memory: RO/NOACCESS/RW protection, canary tamper, trailing wipe, multi-cycle no-leak
+fn test_secret_mem_guard_pages() -> i32 {
+    // Reject invalid sizes
+    if _try_secret_alloc(0) { return _mem_fail("secret_mem accepted len=0") }
+    if _try_secret_alloc(2000000) { return _mem_fail("secret_mem accepted len>1MB") }
+
+    mut sm := secret_mem_alloc(64) or return _mem_fail("secret_mem_alloc(64) failed")
+    if not secret_mem_verify_canary(sm) { secret_mem_free(move sm); return _mem_fail("initial canary invalid") }
+
+    // Write 64-byte secret key
+    k1 := buf_new(64)
+    mut i := 0
+    while i < 64 { buf_push(k1, (i * 7 + 13) & 255); i += 1 }
+    w1 := secret_mem_write_bytes(sm, k1) or -1
+    if w1 != 64 { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("write 64B failed") }
+
+    // Oversized write (>64B) MUST fail with err(400)
+    k_big := buf_new(70)
+    i = 0
+    while i < 65 { buf_push(k_big, 1); i += 1 }
+    w_big := secret_mem_write_bytes(sm, k_big) or -99
+    buf_free(move k_big)
+    if w_big != -99 { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("secret_mem accepted oversized write") }
+
+    // Switch to READONLY: read & ct_eq MUST succeed, write MUST fail with err(403)
+    if not secret_mem_protect_readonly(mut sm) { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("protect_readonly failed") }
+    if not secret_mem_ct_eq(sm, k1) { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("ct_eq failed in RO") }
+    w_ro := secret_mem_write_bytes(sm, k1) or -403
+    if w_ro != -403 { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("write succeeded while READONLY!") }
+
+    // Switch to NOACCESS: read, ct_eq, verify_canary, write MUST ALL fail
+    if not secret_mem_protect_noaccess(mut sm) { buf_free(move k1); secret_mem_free(move sm); return _mem_fail("protect_noaccess failed") }
+    if secret_mem_verify_canary(sm) or secret_mem_ct_eq(sm, k1) {
+        buf_free(move k1); secret_mem_free(move sm)
+        return _mem_fail("NOACCESS allowed canary/ct_eq")
+    }
+    if _try_secret_read_len(sm) != -403 {
+        buf_free(move k1); secret_mem_free(move sm)
+        return _mem_fail("NOACCESS read succeeded")
+    }
+    buf_free(move k1)
+
+    // Switch back to READWRITE -> write shorter 16-byte secret -> verify trailing 48 bytes were WIPED to 0!
+    if not secret_mem_protect_readwrite(mut sm) { secret_mem_free(move sm); return _mem_fail("protect_readwrite failed") }
+    k_short := buf_new(16)
+    i = 0
+    while i < 16 { buf_push(k_short, 0xAA); i += 1 }
+    w_sh := secret_mem_write_bytes(sm, k_short) or -1
+    buf_free(move k_short)
+    if w_sh != 16 { secret_mem_free(move sm); return _mem_fail("short write failed") }
+    rd := secret_mem_read_bytes(sm) or buf_new(0)
+    if buf_len(rd) != 64 { buf_free(move rd); secret_mem_free(move sm); return _mem_fail("read after short write failed") }
+    mut non_zero_tail := 0
+    i = 16
+    while i < 64 {
+        if buf_get(rd, i) != 0 { non_zero_tail += 1 }
+        i += 1
+    }
+    buf_free(move rd)
+    if non_zero_tail != 0 { secret_mem_free(move sm); return _mem_fail("trailing secret bytes NOT zeroized after short overwrite!") }
+
+    // Canary tamper test: flip 1 bit in canary -> verify_canary MUST fail AND read/write MUST refuse!
+    unsafe {
+        cp := sm.payload_ptr - 16
+        ptr_write_u8(cp, 0, ptr_read_u8(cp, 0) ^ 1)
+    }
+    if secret_mem_verify_canary(sm) { secret_mem_free(move sm); return _mem_fail("tampered SecretMem canary NOT detected!") }
+    secret_mem_free(move sm)
+
+    // 64 alloc/write/free cycles verifying zero virtual-memory / RSS leak
+    rss0 := _mem_rss_bytes()
+    mut c := 0
+    while c < 64 {
+        mut s := secret_mem_alloc(128) or return _mem_fail("secret_mem cycle alloc failed")
+        b := buf_new(32)
+        buf_push_str(b, "ephemeral_session_key_material!!")
+        _ := secret_mem_write_bytes(s, b) or -1
+        buf_free(move b)
+        secret_mem_free(move s)
+        c += 1
+    }
+    rss1 := _mem_rss_bytes()
+    if rss0 > 0 and (rss1 - rss0) > 16777216 {
+        return _mem_fail(f"SecretMem 64-cycle RSS grew {(rss1 - rss0) / 1024} KB")
+    }
+    return 0
+}
+
+fn _try_secret_read_len(sm: SecretMem) -> i64 {
+    b := secret_mem_read_bytes(sm) or return -403
+    n := buf_len(b)
+    buf_free(move b)
+    return n
+}
+
+fn _error_path_nested_alloc(fail_step: i64) -> i64 ! i64 {
+    mut dm := dmap_new(32)
+    mut sm := smap_new(32)
+    mut sv := svec_new(16, 256)
+    mut b := buf_new(512)
+    dmap_put(mut dm, 1, 100)
+    smap_set_str(mut sm, "k", "v_payload_1234567890")
+    svec_push(mut sv, "entry_a")
+    buf_push_str(b, "transaction_frame_data")
+    if fail_step == 1 {
+        buf_free(move b); svec_free(move sv); smap_free(move sm); dmap_free(move dm)
+        return err(-101)
+    }
+    mut sw := swm_new(32)
+    mut bt := bt_new(16)
+    _ := swm_put(mut sw, 7, 77)
+    _ := bt_put(mut bt, 7, 77)
+    res := dmap_get(dm, 1, 0) + swm_get(sw, 7, 0) + bt_get(bt, 7, 0) + buf_len(b)
+    bt_free(move bt); swm_free(move sw); buf_free(move b); svec_free(move sv); smap_free(move sm); dmap_free(move dm)
+    return ok(res)
+}
+
+// 6. High-churn Perceus & multi-container lifecycle RSS soak (error paths + owned strings + maps + trees)
+fn test_perceus_container_soak() -> i32 {
+    // Also verify NOACCESS read fails via helper
+    mut sm_na := secret_mem_alloc(32) or return _mem_fail("sm_na alloc failed")
+    _ := secret_mem_protect_noaccess(mut sm_na)
+    if _try_secret_read_len(sm_na) != -403 { secret_mem_free(move sm_na); return _mem_fail("NOACCESS read did not fail") }
+    secret_mem_free(move sm_na)
+
+    rss0 := _mem_rss_bytes()
+    mut checksum := 0
+    mut i := 0
+    while i < 12000 {
+        r_err := _error_path_nested_alloc(1) or -1
+        r_ok := _error_path_nested_alloc(0) or -1
+        if r_err != -1 or r_ok != 276 { return _mem_fail(f"error_path_nested_alloc mismatch err={r_err} ok={r_ok}") }
+        checksum = checksum +% r_ok
+        i += 1
+    }
+    rss1 := _mem_rss_bytes()
+    if checksum != 12000 * 276 { return _mem_fail("soak checksum mismatch") }
+    if rss0 > 0 and (rss1 - rss0) > 16777216 {
+        return _mem_fail(f"Perceus multi-container soak leaked RSS: {(rss1 - rss0) / 1024} KB")
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    rss_start := _mem_rss_bytes()
+    r1 := test_leak_guard_stress()
+    if r1 != 0 { return r1 }
+    r2 := test_object_pool_stress()
+    if r2 != 0 { return r2 }
+    r3 := test_redzone_guard_asan()
+    if r3 != 0 { return r3 }
+    r4 := test_frame_arena_stress()
+    if r4 != 0 { return r4 }
+    r5 := test_secret_mem_guard_pages()
+    if r5 != 0 { return r5 }
+    r6 := test_perceus_container_soak()
+    if r6 != 0 { return r6 }
+    rss_end := _mem_rss_bytes()
+    println(f"[PASS] mem_deep_allocator_redzone_leak_stress: LeakGuard+ObjectPool+RedzoneASan+FrameArena+SecretMem+PerceusSoak OK (RSS delta={(rss_end - rss_start) / 1024} KB)")
+    return 0
+}

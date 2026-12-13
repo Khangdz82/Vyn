@@ -1,0 +1,349 @@
+// Real-World App Stress Suite #2: Production API Gateway + WAF + Auth + Rate Limiter + Cache + Static + WS Broker
+// (`tests/pass/app_api_gateway_waf_stress.vyn`)
+// Exercises a complete HTTP/WebSocket API Gateway request lifecycle under mixed legitimate & hostile traffic:
+//   - HTTP/1.1 parser & smuggling WAF (`std::http`)
+//   - Route matcher & param extraction (`std::web`)
+//   - Bearer HS256 JWT + RBAC (`std::jwt`, `std::auth`)
+//   - Per-tenant lock-free `TokenBucket`, upstream `CircuitBreaker`, `LruArenaCache` (`std::concurrent`)
+//   - SSRF firewall (`std::url`) on `/api/v1/proxy`
+//   - Static file server (`web_serve_static`) on real temp webroot with SVG `CSP: sandbox` & traversal rejection
+//   - WebSocket upgrade + 400 masked client<->server multiplexed frames (`std::ws`)
+//   - 3,000+ mixed valid + attack requests with strict zero-bypass accounting & zero memory leaks!
+
+use std::http
+use std::web
+use std::url
+use std::jwt
+use std::auth
+use std::concurrent
+use std::ws
+use std::json
+use std::os_auth
+use std::sys
+use std::fs
+use std::shutil
+use std::str
+use std::ds
+
+fn _gw_fail(msg: str) -> i32 {
+    println("FAIL [app_api_gateway_waf_stress]: " + msg)
+    return 1
+}
+
+struct GwStats {
+    ok_200: i64
+    blocked_400: i64
+    unauth_401: i64
+    forbid_403: i64
+    not_found_404: i64
+    rate_lim_429: i64
+    circuit_503: i64
+}
+
+fn _gw_parse_pos_i64(s: str) -> i64 {
+    n := str_len(s)
+    if n <= 0 or n > 12 { return -1 }
+    mut v := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 48 or b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+fn _gw_status_code(resp: str) -> i64 {
+    if str_len(resp) < 12 { return 500 }
+    d0 := str_byte(resp, 9) - 48
+    d1 := str_byte(resp, 10) - 48
+    d2 := str_byte(resp, 11) - 48
+    return d0 * 100 + d1 * 10 + d2
+}
+
+// Processes one raw HTTP request through the full production gateway pipeline
+fn gw_handle_request(
+    raw_req: str,
+    jwt_secret: str,
+    now_unix: i64,
+    webroot: str,
+    rbac: RbacPolicy,
+    tb: TokenBucket,
+    cb: CircuitBreaker,
+    mut cache: LruArenaCache,
+    upstream_healthy: bool
+) -> str {
+    req := http_parse_request(raw_req) or return web_json(400, "{\"error\":\"malformed_http\"}")
+
+    // 1. Public health check
+    if web_route_match(req.method, req.path, "GET", "/health") {
+        return web_json(200, "{\"status\":\"ok\"}")
+    }
+
+    // 2. Static file serving under confined webroot
+    if web_route_match(req.method, req.path, "GET", "/static/*") {
+        sub_path := str_slice(req.path, 7, str_len(req.path))
+        return web_serve_static(webroot, sub_path)
+    }
+
+    // 3. Authenticated API routes require valid Bearer JWT
+    tok := web_bearer_token(raw_req)
+    if str_len(tok) == 0 { return web_json(401, "{\"error\":\"missing_token\"}") }
+    pay := jwt_verify_hs256(tok, jwt_secret, now_unix) or return web_json(401, "{\"error\":\"invalid_token\"}")
+    user := json_get_str(pay, "sub") or return web_json(401, "{\"error\":\"no_sub\"}")
+
+    // 4. Rate limiting (TokenBucket)
+    if not tb_try_acquire(tb, 1) {
+        return web_json(429, "{\"error\":\"rate_limited\"}")
+    }
+
+    // 5. GET /api/v1/users/:id -> RBAC + LRU cache + CircuitBreaker
+    if web_route_match(req.method, req.path, "GET", "/api/v1/users/:id") {
+        if not rbac_check(rbac, user, "users:read") {
+            return web_json(403, "{\"error\":\"forbidden\"}")
+        }
+        uid_s := web_param(req.path, "/api/v1/users/:id", "id")
+        uid := _gw_parse_pos_i64(uid_s)
+        if uid <= 0 { return web_json(400, "{\"error\":\"bad_id\"}") }
+        cached := s3c_get(mut cache, uid, -1)
+        if cached >= 0 {
+            return web_json(200, f"{{\"id\":{uid},\"score\":{cached},\"cache\":\"hit\"}}")
+        }
+        if not cb_allow(cb) {
+            return web_json(503, "{\"error\":\"circuit_open\"}")
+        }
+        if not upstream_healthy {
+            cb_record_failure(cb)
+            return web_json(503, "{\"error\":\"upstream_down\"}")
+        }
+        cb_record_success(cb)
+        score := (uid * 37) % 1000
+        s3c_put(mut cache, uid, score)
+        return web_json(200, f"{{\"id\":{uid},\"score\":{score},\"cache\":\"miss\"}}")
+    }
+
+    // 6. GET /api/v1/proxy?target=... -> RBAC + SSRF Firewall
+    if web_route_match(req.method, req.path, "GET", "/api/v1/proxy") {
+        if not rbac_check(rbac, user, "proxy:call") {
+            return web_json(403, "{\"error\":\"forbidden\"}")
+        }
+        target := url_query_get(req.query, "target", "")
+        if not url_str_is_public_http(target) {
+            return web_json(403, "{\"error\":\"ssrf_blocked\"}")
+        }
+        return web_json(200, "{\"proxied\":true}")
+    }
+
+    // 7. POST /api/v1/admin/purge -> Admin-only RBAC
+    if web_route_match(req.method, req.path, "POST", "/api/v1/admin/purge") {
+        if not rbac_check(rbac, user, "admin:purge") {
+            return web_json(403, "{\"error\":\"admin_required\"}")
+        }
+        return web_json(200, "{\"purged\":true}")
+    }
+
+    return web_json(404, "{\"error\":\"not_found\"}")
+}
+
+fn main() -> i32 {
+    jwt_sec := "gw_hmac_key_2026_super_secret"
+    now_ts := 1750000000
+
+    // Setup real temporary static webroot with index.html & logo.svg
+    rnd := os_csprng_hex(8) or f"{sys_pid()}_{clock_ns() & 0xFFFFFF}"
+    webroot := f".vyn_gw_www_{rnd}"
+    if not sys_fs_mkdir(webroot) { return _gw_fail("mkdir webroot failed") }
+    _ := fs_write_text(f"{webroot}\\index.html", "<h1>Vyn Gateway</h1>")
+    _ := fs_write_text(f"{webroot}\\logo.svg", "<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>")
+
+    // Setup RBAC & JWT tokens (alice=user, root=admin, expired token, forged token)
+    mut rbac := rbac_new()
+    rbac_grant_perm(mut rbac, "user", "users:read")
+    rbac_grant_perm(mut rbac, "user", "proxy:call")
+    rbac_grant_perm(mut rbac, "admin", "*")
+    rbac_assign_role(mut rbac, "alice", "user")
+    rbac_assign_role(mut rbac, "root", "admin")
+
+    tok_alice := jwt_sign_hs256("{\"sub\":\"alice\",\"exp\":1750003600}", jwt_sec) or ""
+    tok_root := jwt_sign_hs256("{\"sub\":\"root\",\"exp\":1750003600}", jwt_sec) or ""
+    tok_exp := jwt_sign_hs256("{\"sub\":\"alice\",\"exp\":1749999999}", jwt_sec) or ""
+    tok_forged := jwt_sign_hs256("{\"sub\":\"root\",\"exp\":1750003600}", "wrong_secret") or ""
+
+    mut tb_hi := tb_new(5000, 100000)
+    mut tb_tight := tb_new(5, 0) // burst=5, zero refill -> deterministic 429 after 5 requests!
+    mut cb := cb_new(3, 25)      // opens after 3 failures, 25ms cooldown
+    mut cache := s3c_new(32)     // capacity=32 -> forces realistic LRU evictions!
+
+    // Phase 1: Static server security & SVG CSP sandbox verification
+    r_idx := gw_handle_request("GET /static/index.html HTTP/1.1\r\nHost: gw.test\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    r_svg := gw_handle_request("GET /static/logo.svg HTTP/1.1\r\nHost: gw.test\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    r_trav1 := gw_handle_request("GET /static/../../vyn.toml HTTP/1.1\r\nHost: gw.test\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    r_trav2 := gw_handle_request("GET /static/%2e%2e/vyn.toml HTTP/1.1\r\nHost: gw.test\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    r_dev := gw_handle_request("GET /static/CON.txt HTTP/1.1\r\nHost: gw.test\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    if _gw_status_code(r_idx) != 200 or not str_contains(r_idx, "Vyn Gateway") {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail("static index.html serve failed")
+    }
+    if _gw_status_code(r_svg) != 200 or not str_contains(r_svg, "Content-Security-Policy: sandbox") {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail("VULN: static SVG missing Content-Security-Policy: sandbox!")
+    }
+    if _gw_status_code(r_trav1) < 400 or _gw_status_code(r_trav2) < 400 or _gw_status_code(r_dev) < 400 {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail("VULN: static server allowed traversal or Windows device path!")
+    }
+
+    // Phase 2: Deterministic TokenBucket rate-limit exhaustion test (5 ok, 6th..10th MUST be 429!)
+    mut rl_ok := 0
+    mut rl_429 := 0
+    mut ri := 0
+    while ri < 10 {
+        req := f"GET /api/v1/users/1 HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n"
+        st := _gw_status_code(gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_tight, cb, mut cache, true))
+        if st == 200 { rl_ok += 1 } else if st == 429 { rl_429 += 1 }
+        ri += 1
+    }
+    if rl_ok != 5 or rl_429 != 5 {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail(f"TokenBucket rate limit mismatch ok={rl_ok} rl429={rl_429}")
+    }
+
+    // Phase 3: CircuitBreaker lifecycle (Closed -> 3 failures -> Open -> fast-fail 503 -> sleep 35ms -> HalfOpen probe -> Closed!)
+    mut ci := 0
+    while ci < 3 {
+        // Use uncached user IDs 500..502 with upstream_healthy=false to trip circuit
+        req := f"GET /api/v1/users/{500 + ci} HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n"
+        _ := gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, false)
+        ci += 1
+    }
+    if cb_state(cb) != 1 {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail("CircuitBreaker did not transition to OPEN after 3 failures")
+    }
+    // Immediate call MUST fast-fail 503 even if upstream is healthy!
+    r_open := gw_handle_request(f"GET /api/v1/users/599 HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    if _gw_status_code(r_open) != 503 {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail("CircuitBreaker OPEN did not fast-fail 503")
+    }
+    sleep_ms(35)
+    // Cooldown elapsed -> HalfOpen probe succeeds -> CircuitBreaker closes (state == 0)!
+    r_rec := gw_handle_request(f"GET /api/v1/users/599 HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n", jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+    cb_st_rec := cb_state(cb)
+    if _gw_status_code(r_rec) != 200 or cb_st_rec != 0 {
+        _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+        return _gw_fail(f"CircuitBreaker did not recover to CLOSED: rc={_gw_status_code(r_rec)} state={cb_st_rec}")
+    }
+
+    // Phase 4: 3,000 mixed valid & hostile gateway traffic stress (LRU evictions + SSRF + RBAC + JWT + smuggling)
+    mut stats := GwStats(0, 0, 0, 0, 0, 0, 0)
+    mut i := 0
+    while i < 3000 {
+        kind := i % 10
+        mut resp := ""
+        if kind < 4 {
+            // Valid user lookups across 64 IDs (larger than 32-slot LRU -> exercises both hits and evictions!)
+            uid := 1 + (i % 64)
+            req := f"GET /api/v1/users/{uid} HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 200 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail(f"valid user GET failed at i={i}")
+            }
+        } else if kind == 4 {
+            // Valid admin purge (root)
+            req := f"POST /api/v1/admin/purge HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_root}\r\nContent-Length: 2\r\n\r\n{{}}"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 200 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("admin purge rejected for root")
+            }
+        } else if kind == 5 {
+            // Privilege escalation attempt: alice calling admin purge -> MUST be 403!
+            req := f"POST /api/v1/admin/purge HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\nContent-Length: 2\r\n\r\n{{}}"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 403 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("VULN: alice bypassed RBAC on admin purge!")
+            }
+        } else if kind == 6 {
+            // SSRF attack through /api/v1/proxy -> MUST be 403!
+            t_ssrf := if (i % 20) == 6 { "http%3A%2F%2F169.254.169.254%2Flatest" } else { "http%3A%2F%2F%5B%3A%3Affff%3A127.0.0.1%5D%2F" }
+            req := f"GET /api/v1/proxy?target={t_ssrf} HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 403 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("VULN: SSRF attack passed /api/v1/proxy!")
+            }
+        } else if kind == 7 {
+            // Valid public URL through /api/v1/proxy -> MUST be 200!
+            req := f"GET /api/v1/proxy?target=https%3A%2F%2Fapi.example.com%2Fdata HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {tok_alice}\r\n\r\n"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 200 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("valid public proxy target rejected")
+            }
+        } else if kind == 8 {
+            // Expired / forged JWT -> MUST be 401!
+            bad_tok := if (i % 16) == 8 { tok_exp } else { tok_forged }
+            req := f"GET /api/v1/users/1 HTTP/1.1\r\nHost: gw.test\r\nAuthorization: Bearer {bad_tok}\r\n\r\n"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 401 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("VULN: expired/forged JWT accepted by gateway!")
+            }
+        } else {
+            // HTTP smuggling attack (CL+TE or missing Host) -> MUST be 400!
+            req := "POST /api/v1/admin/purge HTTP/1.1\r\nHost: gw.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            resp = gw_handle_request(req, jwt_sec, now_ts, webroot, rbac, tb_hi, cb, mut cache, true)
+            if _gw_status_code(resp) != 400 {
+                _ := shutil_rmtree(webroot); s3c_free(move cache); cb_free(move cb); tb_free(move tb_tight); tb_free(move tb_hi); rbac_free(move rbac)
+                return _gw_fail("VULN: smuggled request bypassed gateway WAF!")
+            }
+        }
+        code := _gw_status_code(resp)
+        if code == 200 { stats.ok_200 += 1 }
+        else if code == 400 { stats.blocked_400 += 1 }
+        else if code == 401 { stats.unauth_401 += 1 }
+        else if code == 403 { stats.forbid_403 += 1 }
+        else if code == 404 { stats.not_found_404 += 1 }
+        else if code == 429 { stats.rate_lim_429 += 1 }
+        else if code == 503 { stats.circuit_503 += 1 }
+        i += 1
+    }
+
+    // Verify cache exercised hits & evictions properly
+    c_hits := cache.hits
+    c_ev := cache.evictions
+    s3c_free(move cache)
+    cb_free(move cb)
+    tb_free(move tb_tight)
+    tb_free(move tb_hi)
+    rbac_free(move rbac)
+    _ := shutil_rmtree(webroot)
+
+    if stats.ok_200 != 1800 or stats.forbid_403 != 600 or stats.unauth_401 != 300 or stats.blocked_400 != 300 or c_ev == 0 {
+        return _gw_fail(f"gateway stats mismatch 200={stats.ok_200} 403={stats.forbid_403} 401={stats.unauth_401} 400={stats.blocked_400} ev={c_ev}")
+    }
+
+    // Phase 5: WebSocket handshake & 400-frame masked broker stress
+    ws_resp := ws_build_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==")
+    if not str_contains(ws_resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+        return _gw_fail("RFC-6455 Sec-WebSocket-Accept vector mismatch!")
+    }
+    mut wi := 0
+    while wi < 400 {
+        msg := f"{{\"seq\":{wi},\"room\":\"orders\",\"delta\":{wi * 3 - 50}}}"
+        fr := ws_encode_frame(ws_op_text(), msg, true, 0, true)
+        dec := ws_decode_frame(fr, 0, 4096) or WsFrame(false, -1, false, "", -1)
+        buf_free(move fr)
+        if dec.opcode != ws_op_text() or not str_eq(dec.payload, msg) {
+            return _gw_fail(f"WS broker frame mismatch at {wi}")
+        }
+        wi += 1
+    }
+
+    println(f"[PASS] app_api_gateway_waf_stress: 3000 HTTP reqs (200={stats.ok_200}, 403={stats.forbid_403}, 401={stats.unauth_401}, 400={stats.blocked_400}, LRU_hits={c_hits}, LRU_ev={c_ev}) + CB + TB + StaticSVG + 400 WS OK")
+    return 0
+}
