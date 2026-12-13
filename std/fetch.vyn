@@ -139,13 +139,21 @@ fn _fetch_decode_chunked(raw_body: str, max_bytes: i64 = 16777216) -> str ! i64 
         svec_push(mut parts, str_slice(raw_body, pos, pos + sz))
         total += sz
         pos = pos + sz
-        if pos < n and str_byte(raw_body, pos) == 13 { pos += 1 }
-        if pos < n and str_byte(raw_body, pos) == 10 { pos += 1 }
+        if pos + 2 > n or str_byte(raw_body, pos) != 13 or str_byte(raw_body, pos + 1) != 10 {
+            svec_free(move parts)
+            return err(-203)
+        }
+        pos += 2
     }
     if not saw_zero { svec_free(move parts); return err(-203) }
     out := svec_join(parts, "")
     svec_free(move parts)
     return ok(out)
+}
+
+fn _fetch_recv_mark_err(err_box: IntBuf) -> ByteBuf {
+    ibuf_set(err_box, 0, 1)
+    return buf_new(0)
 }
 
 fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
@@ -178,15 +186,24 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     mut chunks := svec_new(16, 4096)
     mut total := 0
     mut too_large := false
+    recv_err_box := ibuf_new(1)
+    ibuf_push(recv_err_box, 0)
     while true {
-        chunk := tcp_recv(sock, 32768) or buf_new(0)
+        chunk := tcp_recv(sock, 32768) or _fetch_recv_mark_err(recv_err_box)
+        if ibuf_get(recv_err_box, 0) != 0 { buf_free(move chunk); break }
         cn := buf_len(chunk)
         if cn <= 0 { buf_free(move chunk); break }
         if cn > max_bytes - total { buf_free(move chunk); too_large = true; break }
         svec_push(mut chunks, buf_to_owned_str(move chunk))
         total += cn
     }
+    recv_failed := ibuf_get(recv_err_box, 0) != 0
+    buf_free(move recv_err_box)
     tcp_close(sock)
+    if recv_failed {
+        svec_free(move chunks)
+        return err(-202)
+    }
     if too_large {
         svec_free(move chunks)
         return err(-204)
@@ -233,13 +250,13 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     t0 := clock_ns()
     wh := ffi_open_system("winhttp.dll")
     if wh == 0 {
-        // Fallback to std::tls::https_request_ex (OpenSSL on Linux/macOS with SSRF-pinned IP when allow_private=false)
-        r := https_request_ex(method, u.host, u.port, target_path, headers, body, allow_private) or return
+        // Fallback to std::tls::https_request_openssl_full (OpenSSL on Linux/macOS with full headers + SSRF-pinned IP)
+        r := https_request_openssl_full(method, u.host, u.port, target_path, headers, body, timeout_ms, max_bytes, allow_private) or return
         return ok(FetchResponse(
             ok_flag = (r.status >= 200 and r.status < 400),
             status = r.status,
             final_url = url_build(u),
-            headers_raw = "",
+            headers_raw = r.headers_raw,
             body = r.body,
             duration_us = (clock_ns() - t0) / 1000
         ))
@@ -255,7 +272,10 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     f_qavl := ffi_sym(wh, "WinHttpQueryDataAvailable")
     f_read := ffi_sym(wh, "WinHttpReadData")
     f_cls  := ffi_sym(wh, "WinHttpCloseHandle")
-    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 { return err(-210) }
+    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_cls == 0 {
+        ffi_close(wh)
+        return err(-210)
+    }
 
     w_ag := ffi_wstr("Vyn-Fetch/1.1")
     w_ho := ffi_wstr(u.host)
@@ -265,15 +285,21 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     mut hlen := 0
     if str_len(headers) > 0 {
         w_hd = ffi_wstr(headers)
-        hlen = ffi_wstr_len(w_hd, 65536)
+        if w_hd != 0 { hlen = ffi_wstr_len(w_hd, 65536) }
     }
     mut bptr := 0
     blen := str_len(body)
     if blen > 0 { bptr = ffi_cstr(body) }
+    if w_ag == 0 or w_ho == 0 or w_me == 0 or w_pa == 0 or (str_len(headers) > 0 and w_hd == 0) or (blen > 0 and bptr == 0) {
+        ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+        ffi_close(wh)
+        return err(-211)
+    }
 
     h_ses := ffi_call5(f_open, w_ag, 0, 0, 0, 0)
     if h_ses == 0 {
         ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+        ffi_close(wh)
         return err(-211)
     }
     if f_tout != 0 and timeout_ms > 0 {
@@ -296,6 +322,8 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     if h_con != 0 {
         h_rq = ffi_call7(f_req, h_con, w_me, w_pa, 0, 0, 0, 0x00800000) // WINHTTP_FLAG_SECURE
     }
+    mut ssrf_ctx := 0
+    mut ssrf_guard_ok := allow_private
     mut ok_r := false
     if h_rq != 0 {
         mut redir_disabled := false
@@ -310,9 +338,17 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
                 ffi_free(dis_box)
             }
         }
-        if allow_private or redir_disabled {
-            if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, 0) & 0xFFFFFFFF) != 0 {
-                ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+        if not allow_private {
+            ssrf_ctx = ffi_alloc(32)
+            if ssrf_ctx != 0 {
+                ssrf_guard_ok = tls_winhttp_install_ssrf_guard(wh, h_rq, ssrf_ctx)
+            }
+        }
+        if allow_private or (redir_disabled and ssrf_guard_ok) {
+            if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, ssrf_ctx) & 0xFFFFFFFF) != 0 {
+                if not tls_winhttp_ssrf_blocked(ssrf_ctx) {
+                    ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+                }
             }
         }
     }
@@ -372,13 +408,20 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
         if chunk != 0 { ffi_free(chunk) }
     }
 
-    if h_rq != 0 { _ := ffi_call1(f_cls, h_rq) }
+    ssrf_blocked := tls_winhttp_ssrf_blocked(ssrf_ctx)
+    if h_rq != 0 {
+        if ssrf_ctx != 0 { tls_winhttp_remove_ssrf_guard(wh, h_rq, ssrf_ctx) }
+        if not tls_winhttp_ssrf_handle_closed(ssrf_ctx) { _ := ffi_call1(f_cls, h_rq) }
+    }
+    if ssrf_ctx != 0 { ffi_free(ssrf_ctx) }
     if h_con != 0 { _ := ffi_call1(f_cls, h_con) }
     _ := ffi_call1(f_cls, h_ses)
     ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+    ffi_close(wh)
 
     body_out := svec_join(chunks, "")
     svec_free(move chunks)
+    if ssrf_blocked { return err(403) }
     if too_large { return err(-204) }
     if not ok_r { return err(-212) }
     return ok(FetchResponse(

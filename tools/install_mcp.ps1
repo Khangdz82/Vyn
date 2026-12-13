@@ -80,4 +80,14 @@ if ($Target -eq "all" -or $Target -eq "cursor") {
     Register-McpConfig $cursorConfig "Cursor"
 }
 
-Write-Host "[+] Setup complete! Vyn's 18 MCP tools are now available in your AI environment." -ForegroundColor Green
+$ToolCount = 22
+$ManifestPath = Join-Path $ProjectRoot "vyn_mcp.json"
+if (Test-Path -LiteralPath $ManifestPath) {
+    try {
+        $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+        if ($manifest.tools) { $ToolCount = @($manifest.tools).Count }
+    } catch {
+        Write-Warning "Could not parse $ManifestPath for tool count: $($_.Exception.Message)"
+    }
+}
+Write-Host "[+] Setup complete! Vyn's $ToolCount MCP tools are now available in your AI environment." -ForegroundColor Green

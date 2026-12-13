@@ -13,7 +13,7 @@ Zero-LLVM, zero-Emscripten, zero-Binaryen interactive showcase compiled 100% dir
 ## Local Preview (with COOP/COEP for Real Multi-Core `SharedArrayBuffer`)
 ```powershell
 node docs/wasm-demo/serve.mjs
-# Open http://127.0.0.1:4173/
+# Open http://127.0.0.1:8080/
 ```
 
 ## Rebuild All Artifacts Directly with Vyn

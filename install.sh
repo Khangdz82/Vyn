@@ -2,9 +2,10 @@
 # Vyn Self-Hosted Multi-OS Native Toolchain Installer (Linux & macOS)
 # Usage:
 #   Local checkout : ./install.sh --local
-#   Release install: curl -fsSL https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.sh -o install.sh && sh install.sh
+#   Release install: curl -fsSL https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.sh -o install.sh && bash install.sh
 #   Uninstall      : ./install.sh --uninstall
-set -euo pipefail
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail
 
 VYN_VERSION="${VYN_VERSION:-1.2.6}"
 VYN_REPO="${VYN_REPO:-Khangdz82/Vyn}"
@@ -47,6 +48,16 @@ if [ "${1:-}" = "--uninstall" ]; then
             ;;
     esac
     rm -rf -- "${VYN_ROOT}"
+    PATH_EXPORT="export PATH=\"${INSTALL_BIN}:\$PATH\""
+    for prof in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+        if [ -f "${prof}" ] && grep -Fxq "${PATH_EXPORT}" "${prof}" 2>/dev/null; then
+            if TMP_PROF="$(mktemp)"; then
+                grep -Fxv "${PATH_EXPORT}" "${prof}" > "${TMP_PROF}" || true
+                cat "${TMP_PROF}" > "${prof}" && echo "[+] Removed ${INSTALL_BIN} from PATH in ${prof}"
+                rm -f -- "${TMP_PROF}"
+            fi
+        fi
+    done
     echo "[+] Uninstalled Vyn from ${VYN_ROOT}"
     exit 0
 fi
@@ -74,14 +85,11 @@ if [ "${1:-}" = "--local" ]; then
     if [ -f "./bin/vync" ] && [ -d "./std" ]; then
         cp -- "./bin/vync" "${VYNC_BIN}"
         INSTALLED_LOCAL=1
-    elif [ "${TARGET}" = "linux-x64" ] && [ -f "./bin/vync-linux-x64" ] && [ -d "./std" ]; then
-        cp -- "./bin/vync-linux-x64" "${VYNC_BIN}"
-        INSTALLED_LOCAL=1
-    elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/vync-macos-arm64" ] && [ -d "./std" ]; then
-        cp -- "./bin/vync-macos-arm64" "${VYNC_BIN}"
+    elif [ -f "./bin/vync-${TARGET}" ] && [ -d "./std" ]; then
+        cp -- "./bin/vync-${TARGET}" "${VYNC_BIN}"
         INSTALLED_LOCAL=1
     else
-        echo "[-] --local specified but ./bin/vync* or ./std not found in current directory" >&2
+        echo "[-] --local specified but ./bin/vync, ./bin/vync-${TARGET}, or ./std not found in current directory" >&2
         exit 1
     fi
 fi
@@ -147,8 +155,13 @@ chmod +x -- "${VYNC_BIN}"
 
 SHELL_PROFILE="${HOME}/.bashrc"
 [ -f "${HOME}/.zshrc" ] && SHELL_PROFILE="${HOME}/.zshrc"
-if ! printf '%s' "${PATH}" | grep -Fq "${INSTALL_BIN}" && ! grep -Fq "${INSTALL_BIN}" "${SHELL_PROFILE}" 2>/dev/null; then
-    printf '\nexport PATH="$PATH:'\''%s'\''"\n' "${INSTALL_BIN}" >> "${SHELL_PROFILE}"
+PATH_EXPORT="export PATH=\"${INSTALL_BIN}:\$PATH\""
+IN_PATH=0
+case ":${PATH}:" in
+    *":${INSTALL_BIN}:"*) IN_PATH=1 ;;
+esac
+if [ "${IN_PATH}" = "0" ] && ! grep -Fxq "${PATH_EXPORT}" "${SHELL_PROFILE}" 2>/dev/null; then
+    printf '\n%s\n' "${PATH_EXPORT}" >> "${SHELL_PROFILE}"
     echo "[+] Added ${INSTALL_BIN} to PATH in ${SHELL_PROFILE}"
 fi
 

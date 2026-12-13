@@ -298,7 +298,7 @@ fn transformer_block_decode_step(tb: TransformerBlock, x_ptr: i64, pos: i64, k_c
     proj := vram_arena_alloc_f32(scratch, tb.dim)
     gate := vram_arena_alloc_f32(scratch, tb.hidden_dim)
     up := vram_arena_alloc_f32(scratch, tb.hidden_dim)
-    if xb == 0 or up == 0 {
+    if xb == 0 or q == 0 or k == 0 or v == 0 or attn_out == 0 or proj == 0 or gate == 0 or up == 0 {
         ptr_write_i64(scratch.state_ptr, 0, mark)
         return false
     }
@@ -308,12 +308,20 @@ fn transformer_block_decode_step(tb: TransformerBlock, x_ptr: i64, pos: i64, k_c
     gemv_f32(tb.wq.w.data_ptr, xb, q, q_dim, tb.dim)
     _ := avx_gemv2_f32(tb.wk.w.data_ptr, tb.wv.w.data_ptr, xb, k, v, (kv_dim << 32) | (tb.dim & 0xFFFFFFFF))
 
-    // 2. RoPE + append K, V into non-contiguous PagedKvCache
+    // 2. RoPE + atomic append K, V into non-contiguous PagedKvCache (rewind K if V fails)
     rope_apply_f32(q, pos, tb.n_heads, tb.head_dim, tb.rope_theta)
     rope_apply_f32(k, pos, tb.n_kv_heads, tb.head_dim, tb.rope_theta)
+    k_blks_prev := ptr_read_i64(k_cache.meta_ptr, 0)
+    k_toks_prev := ptr_read_i64(k_cache.meta_ptr, 1)
     kb := paged_kv_append_vec(k_cache, k)
+    if kb < 0 {
+        ptr_write_i64(scratch.state_ptr, 0, mark)
+        return false
+    }
     vb := paged_kv_append_vec(v_cache, v)
-    if kb < 0 or vb < 0 {
+    if vb < 0 {
+        ptr_write_i64(k_cache.meta_ptr, 0, k_blks_prev)
+        ptr_write_i64(k_cache.meta_ptr, 1, k_toks_prev)
         ptr_write_i64(scratch.state_ptr, 0, mark)
         return false
     }
@@ -339,7 +347,8 @@ fn transformer_block_decode_step(tb: TransformerBlock, x_ptr: i64, pos: i64, k_c
         out_head_p := attn_out + q_off_b
         kv_off := kv_h * hd
         mem_set(out_head_p, 0, hd_bytes)
-        mut m_prev := -1000000.0
+        mut m_prev := 0.0
+        mut has_m := false
         mut l_prev := 0.0
         mut lblk := 0
         mut slot := 0
@@ -350,12 +359,17 @@ fn transformer_block_decode_step(tb: TransformerBlock, x_ptr: i64, pos: i64, k_c
             k_base := (k_pblk * bt_toks + slot) * k_stride + kv_off
             v_base := (v_pblk * bt_toks + slot) * v_stride + kv_off
             score := dlpack_dot_f32(q_head_p, k_pool + k_base * 4, hd) * inv_sqrt_hd
-            mut m_new := m_prev
-            if score > m_new { m_new = score }
-            alpha := if m_prev == m_new { 1.0 } else { exp_f64(m_prev - m_new) }
-            beta := if score == m_new { 1.0 } else { exp_f64(score - m_new) }
+            mut m_new := score
+            mut alpha := 0.0
+            mut beta := 1.0
+            if has_m {
+                m_new = if score > m_prev { score } else { m_prev }
+                alpha = if m_prev == m_new { 1.0 } else { exp_f64(m_prev - m_new) }
+                beta = if score == m_new { 1.0 } else { exp_f64(score - m_new) }
+            }
+            has_m = true
             l_new := l_prev * alpha + beta
-            if alpha != 1.0 {
+            if alpha != 1.0 and l_prev > 0.0 {
                 vec_scale_f32(out_head_p, out_head_p, alpha, hd)
             }
             dlpack_scale_add_f32(out_head_p, v_pool + v_base * 4, beta, hd)
@@ -468,8 +482,19 @@ fn apply_repetition_penalty(logits_ptr: i64, vocab_size: i64, recent_ptr: i64, n
     while i < n_recent {
         tid := ptr_read_i64(recent_ptr, i)
         if tid >= 0 and tid < vocab_size {
-            v := ptr_read_f32(logits_ptr, tid)
-            ptr_write_f32(logits_ptr, tid, if v > 0.0 { v * inv_pen } else { v * penalty })
+            mut dup := false
+            mut j := 0
+            while j < i {
+                if ptr_read_i64(recent_ptr, j) == tid {
+                    dup = true
+                    break
+                }
+                j += 1
+            }
+            if not dup {
+                v := ptr_read_f32(logits_ptr, tid)
+                ptr_write_f32(logits_ptr, tid, if v > 0.0 { v * inv_pen } else { v * penalty })
+            }
         }
         i += 1
     }
@@ -695,6 +720,8 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
     while it < max_iters {
         inertia = 0.0
         mut changed := 0
+        mut far_idx := 0
+        mut far_dist := -1.0
         mut i := 0
         while i < n_samples {
             x_off := i * dim
@@ -727,6 +754,10 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
             }
             if it == 0 or ptr_read_i64(assign_ptr, i) != best_c { changed += 1 }
             ptr_write_i64(assign_ptr, i, best_c)
+            if best_dist > far_dist {
+                far_dist = best_dist
+                far_idx = i
+            }
             inertia = inertia + best_dist
             i += 1
         }
@@ -746,6 +777,10 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
             if cnt > 0 {
                 inv := 1.0 / (cnt as f64)
                 vec_scale_f32(centroids_ptr + c * row_bytes, centroids_ptr + c * row_bytes, inv, dim)
+            } else {
+                // Re-seed empty cluster from farthest/spaced sample instead of collapsing to zero
+                reseed_i := (far_idx + c) % n_samples
+                mem_copy(centroids_ptr + c * row_bytes, data_ptr + reseed_i * row_bytes, row_bytes)
             }
             c += 1
         }

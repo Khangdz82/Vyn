@@ -183,25 +183,90 @@ fn lora_bwd_f32(base_w_ptr: i64, l: LoraAdapter, x_ptr: i64, hidden_buf: i64, do
     unsafe {
     if batch <= 0 or x_ptr == 0 or hidden_buf == 0 or dout_ptr == 0 or tmp_dh_buf == 0 or l.a.data_ptr == 0 or l.b.data_ptr == 0 or l.a.grad_ptr == 0 or l.b.grad_ptr == 0 { return }
     if l.use_dora and l.mag.data_ptr != 0 {
+        // Non-mutating exact DoRA backward (never corrupts caller's `dout_ptr`, updates `l.mag.grad_ptr`)
         od := l.out_dim
+        rk := l.rank
+        ind := l.in_dim
         mp := l.mag.data_ptr
+        mgp := l.mag.grad_ptr
+        // 1. Accumulate `dmag[j] += sum_b dout[b, j] * y_dir[b, j]`
+        if mgp != 0 {
+            mut b := 0
+            while b < batch {
+                d_row := b * od
+                x_row_p := x_ptr + b * ind * 4
+                h_row_p := hidden_buf + b * rk * 4
+                mut j := 0
+                while j < od {
+                    mut y_dir := l.scale * dlpack_dot_f32(h_row_p, l.b.data_ptr + j * rk * 4, rk)
+                    if base_w_ptr != 0 {
+                        y_dir += dlpack_dot_f32(x_row_p, base_w_ptr + j * ind * 4, ind)
+                    }
+                    ptr_write_f32(mgp, j, ptr_read_f32(mgp, j) + ptr_read_f32(dout_ptr, d_row + j) * y_dir)
+                    j += 1
+                }
+                b += 1
+            }
+        }
+        // 2. dB[j, r] += (scale * mag[j]) * sum_b dout[b, j] * hidden_buf[b, r]
+        mut j := 0
+        while j < od {
+            sm := l.scale * ptr_read_f32(mp, j)
+            db_row := j * rk
+            mut r := 0
+            while r < rk {
+                mut acc := 0.0
+                mut b := 0
+                while b < batch {
+                    acc += ptr_read_f32(dout_ptr, b * od + j) * ptr_read_f32(hidden_buf, b * rk + r)
+                    b += 1
+                }
+                ptr_write_f32(l.b.grad_ptr, db_row + r, ptr_read_f32(l.b.grad_ptr, db_row + r) + sm * acc)
+                r += 1
+            }
+            j += 1
+        }
+        // 3. dH[b, r] = scale * sum_j (dout[b, j] * mag[j]) * B[j, r]
+        vec_zero_f32(tmp_dh_buf, batch * rk)
         mut b := 0
         while b < batch {
-            row := b * od
-            mut j := 0
-            while j + 3 < od {
-                ptr_write_f32(dout_ptr, row + j, ptr_read_f32(dout_ptr, row + j) * ptr_read_f32(mp, j))
-                ptr_write_f32(dout_ptr, row + j + 1, ptr_read_f32(dout_ptr, row + j + 1) * ptr_read_f32(mp, j + 1))
-                ptr_write_f32(dout_ptr, row + j + 2, ptr_read_f32(dout_ptr, row + j + 2) * ptr_read_f32(mp, j + 2))
-                ptr_write_f32(dout_ptr, row + j + 3, ptr_read_f32(dout_ptr, row + j + 3) * ptr_read_f32(mp, j + 3))
-                j += 4
-            }
-            while j < od {
-                ptr_write_f32(dout_ptr, row + j, ptr_read_f32(dout_ptr, row + j) * ptr_read_f32(mp, j))
-                j += 1
+            dh_row_p := tmp_dh_buf + b * rk * 4
+            d_row := b * od
+            mut jj := 0
+            while jj < od {
+                w_dy := l.scale * ptr_read_f32(dout_ptr, d_row + jj) * ptr_read_f32(mp, jj)
+                if w_dy != 0.0 {
+                    dlpack_scale_add_f32(dh_row_p, l.b.data_ptr + jj * rk * 4, w_dy, rk)
+                }
+                jj += 1
             }
             b += 1
         }
+        // 4. dA[r, in_dim] += dH^T @ X
+        gemm_f32(tmp_dh_buf, x_ptr, l.a.grad_ptr, rk, batch, ind, true, false, 1.0, 1.0)
+        // 5. Optional dx propagation using scaled dy without mutating `dout_ptr`
+        if propagate_dx and dx_ptr != 0 {
+            if base_w_ptr != 0 {
+                mut bb := 0
+                while bb < batch {
+                    dx_row_p := dx_ptr + bb * ind * 4
+                    d_row := bb * od
+                    mut jj := 0
+                    while jj < od {
+                        w_dy := ptr_read_f32(dout_ptr, d_row + jj) * ptr_read_f32(mp, jj)
+                        if w_dy != 0.0 {
+                            dlpack_scale_add_f32(dx_row_p, base_w_ptr + jj * ind * 4, w_dy, ind)
+                        }
+                        jj += 1
+                    }
+                    bb += 1
+                }
+            }
+            if l.merged_ptr == 0 or ptr_read_i64(l.merged_ptr, 0) == 0 {
+                gemm_f32(tmp_dh_buf, l.a.data_ptr, dx_ptr, batch, rk, ind, false, false, 1.0, 1.0)
+            }
+        }
+        return
     }
     // dB[out_dim, rank] += scale * dY^T @ H
     gemm_f32(dout_ptr, hidden_buf, l.b.grad_ptr, l.out_dim, batch, l.rank, true, false, l.scale, 1.0)
@@ -387,13 +452,15 @@ fn adamw_8bit_step(
                 m_val := ptr_read_f32(scratch_m, j)
                 v_val := ptr_read_f32(scratch_v, j)
 
-                qm := ((m_val * inv_sc_m) as i64) + 128
+                vm := m_val * inv_sc_m
+                qm := (if vm >= 0.0 { (vm + 0.5) as i64 } else { (vm - 0.5) as i64 }) + 128
                 mut clamped_qm := qm
                 if clamped_qm < 0 { clamped_qm = 0 }
                 if clamped_qm > 255 { clamped_qm = 255 }
                 ptr_write_u8(opt.q_m_ptr, idx, clamped_qm)
 
-                qv := (v_val * inv_sc_v) as i64
+                vv := v_val * inv_sc_v
+                qv := if vv >= 0.0 { (vv + 0.5) as i64 } else { 0 }
                 mut clamped_qv := qv
                 if clamped_qv < 0 { clamped_qv = 0 }
                 if clamped_qv > 255 { clamped_qv = 255 }
@@ -448,17 +515,23 @@ fn lora_clip_grad(l: LoraAdapter, max_norm: f64) -> f64 {
     mut sq := 0.0
     unsafe {
         sq = dlpack_dot_f32(l.a.grad_ptr, l.a.grad_ptr, l.a.numel) + dlpack_dot_f32(l.b.grad_ptr, l.b.grad_ptr, l.b.numel)
+        if l.use_dora and l.mag.grad_ptr != 0 {
+            sq += dlpack_dot_f32(l.mag.grad_ptr, l.mag.grad_ptr, l.mag.numel)
+        }
     }
     norm := sqrt_f64(sq)
     if norm > max_norm and max_norm > 0.0 {
         sc := max_norm / (norm + 0.000000000001)
         vec_scale_f32(l.a.grad_ptr, l.a.grad_ptr, sc, l.a.numel)
         vec_scale_f32(l.b.grad_ptr, l.b.grad_ptr, sc, l.b.numel)
+        if l.use_dora and l.mag.grad_ptr != 0 {
+            vec_scale_f32(l.mag.grad_ptr, l.mag.grad_ptr, sc, l.mag.numel)
+        }
     }
     return norm
 }
 
-// Folds `scale * (B @ A)` directly into `base_w_ptr` for 0% inference overhead!
+// Folds `scale * (B @ A)` (and DoRA row-magnitude `mag` if enabled) directly into `base_w_ptr` for 0% inference overhead!
 @no_alloc
 @nan_guard
 fn lora_merge_into_f32(base_w_ptr: i64, l: LoraAdapter) {
@@ -466,17 +539,39 @@ fn lora_merge_into_f32(base_w_ptr: i64, l: LoraAdapter) {
     if base_w_ptr == 0 or l.merged_ptr == 0 or l.a.data_ptr == 0 or l.b.data_ptr == 0 { return }
     if ptr_read_i64(l.merged_ptr, 0) != 0 { return }
     gemm_f32(l.b.data_ptr, l.a.data_ptr, base_w_ptr, l.out_dim, l.rank, l.in_dim, false, false, l.scale, 1.0)
+    if l.use_dora and l.mag.data_ptr != 0 {
+        stride_b := l.in_dim * 4
+        mut j := 0
+        while j < l.out_dim {
+            mj := ptr_read_f32(l.mag.data_ptr, j)
+            row_p := base_w_ptr + j * stride_b
+            vec_scale_f32(row_p, row_p, mj, l.in_dim)
+            j += 1
+        }
+    }
     ptr_write_i64(l.merged_ptr, 0, 1)
     }
 }
 
-// Reverts merged LoRA delta from `base_w_ptr` for hot-swapping adapters.
+// Reverts merged LoRA (and DoRA magnitude) delta from `base_w_ptr` for hot-swapping adapters.
 @no_alloc
 @nan_guard
 fn lora_unmerge_from_f32(base_w_ptr: i64, l: LoraAdapter) {
     unsafe {
     if base_w_ptr == 0 or l.merged_ptr == 0 or l.a.data_ptr == 0 or l.b.data_ptr == 0 { return }
     if ptr_read_i64(l.merged_ptr, 0) == 0 { return }
+    if l.use_dora and l.mag.data_ptr != 0 {
+        stride_b := l.in_dim * 4
+        mut j := 0
+        while j < l.out_dim {
+            mj := ptr_read_f32(l.mag.data_ptr, j)
+            if abs_f64(mj) > 0.000000000001 {
+                row_p := base_w_ptr + j * stride_b
+                vec_scale_f32(row_p, row_p, 1.0 / mj, l.in_dim)
+            }
+            j += 1
+        }
+    }
     gemm_f32(l.b.data_ptr, l.a.data_ptr, base_w_ptr, l.out_dim, l.rank, l.in_dim, false, false, 0.0 - l.scale, 1.0)
     ptr_write_i64(l.merged_ptr, 0, 0)
     }

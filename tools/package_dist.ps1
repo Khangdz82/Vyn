@@ -1,6 +1,6 @@
 # Packaging script for Vyn Ultra-Lightweight Toolchain Distribution
 param(
-    [ValidateSet("win-x64", "linux-x64", "macos-arm64")][string]$Target = "win-x64",
+    [ValidateSet("win-x64", "linux-x64", "linux-arm64", "macos-arm64", "macos-x64")][string]$Target = "win-x64",
     [string]$Version = "1.2.6"
 )
 $ErrorActionPreference = "Stop"
@@ -25,7 +25,9 @@ try {
     $SrcBin = switch ($Target) {
         "win-x64"     { Join-Path $ProjectRoot "bin\vync.exe" }
         "linux-x64"   { Join-Path $ProjectRoot "bin\vync-linux-x64" }
+        "linux-arm64" { Join-Path $ProjectRoot "bin\vync-linux-arm64" }
         "macos-arm64" { Join-Path $ProjectRoot "bin\vync-macos-arm64" }
+        "macos-x64"   { Join-Path $ProjectRoot "bin\vync-macos-x64" }
     }
     $DstBinName = if ($Target -eq "win-x64") { "vync.exe" } else { "vync" }
     Copy-Item -LiteralPath $SrcBin -Destination (Join-Path $TempStage "bin\$DstBinName") -Force

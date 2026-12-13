@@ -89,17 +89,26 @@ fn odap_emit_framed(payload: str) {
 }
 
 fn odap_build_resp(seq: i64, req_seq: i64, cmd: str, ok: bool, body_json: str, err_msg: str, out: ByteBuf) {
+    cap := unsafe { ptr_read_i64(out as i64, 1) }
     buf_push_str(out, f"{{\"seq\":{seq},\"type\":\"response\",\"request_seq\":{req_seq},\"success\":")
     buf_push_str(out, if ok { "true" } else { "false" })
     buf_push_str(out, ",\"command\":\"")
     odbg_push_json_esc(out, cmd)
     buf_push_str(out, "\"")
     if ok and str_len(body_json) > 0 {
-        buf_push_str(out, ",\"body\":")
-        buf_push_str(out, body_json)
+        if buf_len(out) + str_len(body_json) + 16 < cap {
+            buf_push_str(out, ",\"body\":")
+            buf_push_str(out, body_json)
+        } else {
+            buf_push_str(out, ",\"body\":{}")
+        }
     } else if not ok {
         buf_push_str(out, ",\"message\":\"")
-        odbg_push_json_esc(out, err_msg)
+        if buf_len(out) + str_len(err_msg) * 6 + 16 < cap {
+            odbg_push_json_esc(out, err_msg)
+        } else {
+            buf_push_str(out, "error")
+        }
         buf_push_str(out, "\"")
     }
     buf_push_str(out, "}")
@@ -116,12 +125,63 @@ fn odap_build_event(seq: i64, ev_name: str, body_json: str, out: ByteBuf) {
     buf_push_str(out, "}")
 }
 
+fn _odap_parse_mem_ref(s: str) -> i64 {
+    n := str_len(s)
+    if n == 0 { return 0 }
+    mut i := 0
+    while i < n and (str_byte(s, i) == 32 or str_byte(s, i) == 9) { i += 1 }
+    if i + 2 <= n and str_byte(s, i) == 48 and (str_byte(s, i + 1) == 120 or str_byte(s, i + 1) == 88) {
+        i += 2
+        mut v := 0
+        mut any := false
+        mut dcnt := 0
+        while i < n and dcnt < 16 {
+            b := str_byte(s, i)
+            mut d := -1
+            if b >= 48 and b <= 57 { d = b - 48 }
+            else if b >= 65 and b <= 70 { d = b - 55 }
+            else if b >= 97 and b <= 102 { d = b - 87 }
+            if d < 0 { break }
+            v = (v << 4) | d
+            any = true
+            dcnt += 1
+            i += 1
+        }
+        return if any { v } else { 0 }
+    }
+    pv := odbg_parse_i64(s)
+    return if pv > 0 { pv } else { 0 }
+}
+
+fn _odap_clear_file_bps(sess: OnatSession, info: OmniDebugInfo, src_path: str) {
+    if str_len(src_path) == 0 { return }
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    cnt := onat_bp_count(sess)
+    mut i := 0
+    while i < cnt {
+        b := i * 10
+        if ibuf_get(sess.bps, b + 3) == 1 and ibuf_get(sess.bps, b + 4) == 0 {
+            va := ibuf_get(sess.bps, b + 1)
+            toff := va - (img + trva)
+            sti := odbg_find_stmt_by_pc(info, toff)
+            if sti >= 0 {
+                fp := odbg_file_path_at(info, ibuf_get(info.stmts, sti * 6 + 2))
+                if fp == src_path or odbg_str_contains(fp, src_path) or odbg_str_contains(src_path, fp) {
+                    _ := onat_remove_bp_idx(sess, i)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 // Pure, Unit-Testable DAP JSON-RPC Request Dispatcher!
 // Writes response JSON into `resp_out`, optional follow-up event JSON into `ev_out`.
 // Returns `1` to continue server loop, `0` on `disconnect`/`terminate`.
 fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, dap_state: IntBuf, resp_out: ByteBuf, ev_out: ByteBuf) -> i64 {
     // `dap_state`: [0]=next_seq, [1]=temp_exe_off, [2]=temp_exe_len, [3]=stop_on_entry
-    sc := buf_new(1024)
+    sc := buf_new(8192)
     cmd := odbg_json_get_str(req_json, "command", sc)
     req_seq := odbg_json_get_num(req_json, "seq")
     rseq := if req_seq >= 0 { req_seq } else { 1 }
@@ -199,19 +259,88 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
 
     if cmd == "setBreakpoints" {
         src_path := odbg_json_get_str(req_json, "path", sc)
-        cond_s := odbg_json_get_str(req_json, "condition", sc)
-        log_s := odbg_json_get_str(req_json, "logMessage", sc)
-        ln := odbg_json_get_num(req_json, "line")
-        b_out := buf_new(512)
+        _odap_clear_file_bps(sess, info, src_path)
+        b_out := buf_new(8192)
         buf_push_str(b_out, "{\"breakpoints\":[")
-        if ln > 0 {
-            off := odbg_resolve_line_to_pc(info, src_path, ln)
-            if off >= 0 {
-                va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
-                bpid := onat_add_bp(sess, va, false, cond_s, 0, log_s)
-                buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ln}}}")
-            } else {
-                buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+        bp_arr_pos := _odbg_find_json_key(req_json, "breakpoints")
+        rn := str_len(req_json)
+        mut emitted_bp := 0
+        if bp_arr_pos >= 0 and bp_arr_pos < rn and str_byte(req_json, bp_arr_pos) == 91 {
+            mut p := bp_arr_pos + 1
+            mut dep := 1
+            mut in_q := false
+            while p < rn and dep > 0 and buf_len(b_out) + 256 < 8192 {
+                ch := str_byte(req_json, p)
+                if in_q {
+                    if ch == 92 { p += 2; continue }
+                    if ch == 34 { in_q = false }
+                    p += 1
+                    continue
+                }
+                if ch == 34 { in_q = true; p += 1; continue }
+                if ch == 91 { dep += 1; p += 1; continue }
+                if ch == 93 { dep -= 1; p += 1; continue }
+                if ch == 123 and dep == 1 {
+                    obj_s := p
+                    mut odep := 0
+                    mut oq := false
+                    while p < rn {
+                        oc := str_byte(req_json, p)
+                        if oq {
+                            if oc == 92 { p += 2; continue }
+                            if oc == 34 { oq = false }
+                        } else {
+                            if oc == 34 { oq = true }
+                            else if oc == 123 { odep += 1 }
+                            else if oc == 125 {
+                                odep -= 1
+                                if odep == 0 { p += 1; break }
+                            }
+                        }
+                        p += 1
+                    }
+                    obj_str := str_slice(req_json, obj_s, p)
+                    osc := buf_new(1024)
+                    ln := odbg_json_get_num(obj_str, "line")
+                    cond_s := odbg_json_get_str(obj_str, "condition", osc)
+                    log_s := odbg_json_get_str(obj_str, "logMessage", osc)
+                    hit_s := odbg_json_get_str(obj_str, "hitCondition", osc)
+                    hit_n := if str_len(hit_s) > 0 { odbg_parse_i64(hit_s) } else { 0 }
+                    if ln > 0 {
+                        if emitted_bp > 0 { buf_push_str(b_out, ",") }
+                        off := odbg_resolve_line_to_pc(info, src_path, ln)
+                        if off >= 0 {
+                            va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                            bpid := onat_add_bp(sess, va, false, cond_s, if hit_n > 0 { hit_n } else { 0 }, log_s)
+                            if bpid > 0 {
+                                buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ln}}}")
+                            } else {
+                                buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"Breakpoint table full or unpatchable\"}}")
+                            }
+                        } else {
+                            buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+                        }
+                        emitted_bp += 1
+                    }
+                    buf_free(move osc)
+                    continue
+                }
+                p += 1
+            }
+        } else {
+            // Single-breakpoint fallback when `"breakpoints"` array is omitted
+            cond_s := odbg_json_get_str(req_json, "condition", sc)
+            log_s := odbg_json_get_str(req_json, "logMessage", sc)
+            ln := odbg_json_get_num(req_json, "line")
+            if ln > 0 {
+                off := odbg_resolve_line_to_pc(info, src_path, ln)
+                if off >= 0 {
+                    va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                    bpid := onat_add_bp(sess, va, false, cond_s, 0, log_s)
+                    buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ln}}}")
+                } else {
+                    buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+                }
             }
         }
         buf_push_str(b_out, "]}")
@@ -274,6 +403,11 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     }
 
     if cmd == "configurationDone" or cmd == "continue" or cmd == "next" or cmd == "stepIn" or cmd == "stepOut" {
+        // Restore live registers before resuming execution if currently inspecting an earlier time-travel snapshot!
+        if ott_in_replay(tr) {
+            _ := ott_seek_step(tr, ott_step_count(tr) - 1)
+            if ibuf_get(sess.ctrl, 1) == 1 { _ := onat_sync_regs_from_target(sess, info) }
+        }
         odap_build_resp(seq, rseq, cmd, true, if cmd == "continue" { "{\"allThreadsContinued\":true}" } else { "{}" }, "", resp_out)
         mut st := onat_stop_exit()
         if cmd == "configurationDone" or cmd == "continue" { st = onat_continue(sess, info) }
@@ -360,8 +494,8 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
 
     if cmd == "variables" {
         vref := odbg_json_get_num(req_json, "variablesReference")
-        b_out := buf_new(4096)
-        vfmt := buf_new(256)
+        b_out := buf_new(16384)
+        vfmt := buf_new(1024)
         buf_push_str(b_out, "{\"variables\":[")
         mut emitted := 0
         if vref == 2 {
@@ -395,12 +529,17 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
             }
         } else {
             fidx := ibuf_get(sess.ctx.regs, 19)
+            rip_v := ibuf_get(sess.ctx.regs, 16)
+            img_v := ibuf_get(sess.ctrl, 6)
+            trva_v := ibuf_get(info.meta, 0)
+            sti_v := odbg_find_stmt_by_pc(info, rip_v - (img_v + trva_v))
+            cur_ln := if sti_v >= 0 { ibuf_get(info.stmts, sti_v * 6 + 3) } else { 0 }
             lcnt := odbg_local_count(info)
             mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
             mut li := 0
-            while li < lcnt {
+            while li < lcnt and buf_len(b_out) + 1536 < 16384 {
                 lb := li * 10
-                if ibuf_get(info.locals, lb) == fidx {
+                if ibuf_get(info.locals, lb) == fidx and odbg_local_is_active_at(info, li, cur_ln) {
                     vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
                     vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
                     vfl := ibuf_get(info.locals, lb + 8)
@@ -428,11 +567,11 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
 
     if cmd == "evaluate" {
         expr := _otui_trim(odbg_json_get_str(req_json, "expression", sc))
-        res_txt := buf_new(2048)
+        res_txt := buf_new(8192)
         // Slash-command power features right inside VS Code Debug Console (`/why`, `/why-not`, `/hist`, `/flame`, `/heap`)!
         if str_len(expr) > 1 and str_byte(expr, 0) == 47 {
             st_b := ibuf_new(4); ibuf_push(st_b, otui_default_panels()); ibuf_push(st_b, 0); ibuf_push(st_b, 0)
-            pm := buf_new(64)
+            pm := buf_new(512)
             _ := otui_exec_cmd(str_slice(expr, 1, str_len(expr)), sess, tr, info, st_b, pm, res_txt)
             buf_free(move pm); buf_free(move st_b)
         } else {
@@ -446,7 +585,7 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
             }
             buf_free(move rm)
         }
-        b_out := buf_new(buf_len(res_txt) * 2 + 128)
+        b_out := buf_new(buf_len(res_txt) * 6 + 128)
         buf_push_str(b_out, "{\"result\":\"")
         odbg_push_json_esc(b_out, buf_slice_str(res_txt, 0, buf_len(res_txt)))
         buf_push_str(b_out, "\",\"variablesReference\":0}")
@@ -458,20 +597,39 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     if cmd == "disassemble" {
         cnt := odbg_json_get_num(req_json, "instructionCount")
         n_insns := if cnt > 0 and cnt <= 64 { cnt } else { 8 }
-        rip := ibuf_get(sess.ctx.regs, 16)
-        cb := buf_new(n_insns * 16 + 32)
-        b_out := buf_new(n_insns * 128 + 256)
+        mref_s := odbg_json_get_str(req_json, "memoryReference", sc)
+        ref_va := _odap_parse_mem_ref(mref_s)
+        mut base_va := if ref_va > 0 { ref_va } else { ibuf_get(sess.ctx.regs, 16) }
+        byte_off := if _odbg_find_json_key(req_json, "offset") >= 0 { odbg_json_get_num(req_json, "offset") } else { 0 }
+        inst_off := if _odbg_find_json_key(req_json, "instructionOffset") >= 0 { odbg_json_get_num(req_json, "instructionOffset") } else { 0 }
+        if base_va + byte_off > 0 { base_va = base_va + byte_off }
+        mut skip_insns := 0
+        if inst_off > 0 and inst_off <= 256 {
+            skip_insns = inst_off
+        } else if inst_off < 0 and inst_off >= -64 and base_va + inst_off * 4 > 0 {
+            base_va = base_va + inst_off * 4
+        }
+        total_insns := n_insns + skip_insns
+        read_bytes := if total_insns * 12 > 4096 { 4096 } else { total_insns * 12 }
+        cb := buf_new(read_bytes + 32)
+        b_out := buf_new(n_insns * 160 + 256)
         mn := buf_new(128)
         tgt := ibuf_new(4); ibuf_push(tgt, 0)
         buf_push_str(b_out, "{\"instructions\":[")
-        if rip > 0 and oeval_read_bytes(sess.ctx, rip, cb, n_insns * 12) {
+        if base_va > 0 and oeval_read_bytes(sess.ctx, base_va, cb, read_bytes) {
             mut off := 0
+            mut skipped := 0
+            while skipped < skip_insns and off < buf_len(cb) {
+                buf_truncate(mn, 0)
+                off += odis_decode_one(cb, off, base_va + off, mn, tgt)
+                skipped += 1
+            }
             mut i := 0
             while i < n_insns and off < buf_len(cb) {
                 if i > 0 { buf_push_str(b_out, ",") }
                 buf_truncate(mn, 0)
-                ln := odis_decode_one(cb, off, rip + off, mn, tgt)
-                addr_b := buf_new(32); odis_push_hex_min(addr_b, rip + off)
+                ln := odis_decode_one(cb, off, base_va + off, mn, tgt)
+                addr_b := buf_new(32); odis_push_hex_min(addr_b, base_va + off)
                 buf_push_str(b_out, "{\"address\":\"")
                 buf_push_str(b_out, buf_slice_str(addr_b, 0, buf_len(addr_b)))
                 buf_push_str(b_out, "\",\"instruction\":\"")
@@ -516,7 +674,7 @@ fn odap_run_server_stdio(vync_bin: str = "") -> i32 {
     dap_state := ibuf_new(8); ibuf_push(dap_state, 1); ibuf_push(dap_state, 0); ibuf_push(dap_state, 0); ibuf_push(dap_state, 1); ibuf_push(dap_state, voff); ibuf_push(dap_state, str_len(vync_bin))
     hdr_line := buf_new(512)
     body_buf := buf_new(65536)
-    resp_out := buf_new(16384)
+    resp_out := buf_new(32768)
     ev_out := buf_new(4096)
 
     while true {
