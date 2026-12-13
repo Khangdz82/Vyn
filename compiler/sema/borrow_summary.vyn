@@ -49,6 +49,7 @@ use compiler::sema::pass_registry
 @inline fn bc_lf_mut_param() -> i64    { return 2048 }
 @inline fn bc_lf_from_buf_new() -> i64 { return 4096 }
 @inline fn bc_lf_watermark() -> i64    { return 8192 }
+@inline fn bc_lf_raw_escaped() -> i64  { return 16384 }
 
 // --- Loan Kinds (`loans[li * 6 + 2] & 255`) ---
 @inline fn bc_loan_slice() -> i64 { return 1 }
@@ -110,9 +111,22 @@ struct BorrowCtx {
     defer_stk: IntBuf  // 2 words/entry: [scope_depth, defer_nid]
     facts: IntBuf      // 4 words/entry: [kind, a, b, c]
     sub_moves: IntBuf  // 3 words/entry: [root_vid, path_hash, moved_sp]
+    loop_stk: IntBuf   // 4 words/loop: [loop_env_wm, loop_pre_base, loop_snap_on, loop_sp]
     scratch: IntBuf    // reusable bump stack for acc/origs/ret_vids/snap/then_st/pre
     p_scratch: IntBuf  // 128-word fixed scratch for path & affine index disjointness
-    meta: IntBuf       // 16 words
+    meta: IntBuf       // 20 words
+}
+
+// Fast check for public (`Capital...`) or private (`_Capital...`) struct constructor names (zero overhead on `_helper_fn`!)
+@inline fn bc_is_struct_ctor_name(pool: ByteBuf, cs: i64, cl: i64) -> bool {
+    if cl <= 0 { return false }
+    b0 := buf_get(pool, cs)
+    if b0 >= 65 and b0 <= 90 { return true }
+    if b0 == 95 and cl > 1 {
+        b1 := buf_get(pool, cs + 1)
+        return b1 >= 65 and b1 <= 90
+    }
+    return false
 }
 
 // --- 1-Shot O(1) Builtin Classifier (1 byte read skips ~85% of user calls!) ---
@@ -719,13 +733,50 @@ fn bc_sum_expr_borrow_mask(sc: BcSumCtx, enid: i64, depth: i64) -> i64 {
             }
             return 0
         }
-        if cl > 0 and buf_get(sc.pool, cs) >= 65 and buf_get(sc.pool, cs) <= 90 {
+        if bc_is_struct_ctor_name(sc.pool, cs, cl) {
             si := find_struct_idx(sc.pool, sc.sym, cs, cl)
-            if si >= 0 and si < ibuf_len(sc.s_own) and (ibuf_get(sc.s_own, si) & bc_sf_owned()) == 0 {
+            if si >= 0 and si < ibuf_len(sc.s_own) {
+                is_own_s := (ibuf_get(sc.s_own, si) & bc_sf_owned()) != 0
                 mut res := 0
                 mut ai := 0
                 while ai < acnt {
-                    res = res | bc_sum_expr_borrow_mask(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + ai), 4), depth + 1)
+                    ca := ibuf_get(sc.extra, aoff + ai)
+                    am := ast_get(sc.nodes, ca, 1)
+                    ae := ast_get(sc.nodes, ca, 4)
+                    if not is_own_s {
+                        res = res | bc_sum_expr_borrow_mask(sc, ae, depth + 1)
+                    } else if am != pmode_move() {
+                        // Owned struct wrapping a non-`move` borrowed parameter (`BitReader(src = src)` or `Wrap(b = p.buf)`):
+                        // ONLY propagate borrow provenance when the argument itself is an owned type (NOT scalar `coo.rows` or `a.sign`!)
+                        aek := ast_kind(sc.nodes, ae)
+                        if aek == nk_ident() {
+                            pi := bc_sum_find_param_m(sc.pool, sc.sym, p_base, p_cnt, p_b0, ast_get(sc.nodes, ae, 1), ast_get(sc.nodes, ae, 2))
+                            if pi >= 0 and pi < 60 {
+                                po := p_base + pi * 6
+                                pm := ibuf_get(sc.sym, po + 2)
+                                pty := ibuf_get(sc.sym, po + 3)
+                                if (pm & 3) == pmode_val() and bc_type_is_owned(sc.sym, sc.s_own, pty, 0) {
+                                    res = res | (1 << pi)
+                                }
+                            }
+                        } else if aek == nk_field() {
+                            r := bc_root_ident_of_expr(sc.nodes, ae)
+                            if r > 0 and ast_kind(sc.nodes, r) == nk_ident() {
+                                pi := bc_sum_find_param_m(sc.pool, sc.sym, p_base, p_cnt, p_b0, ast_get(sc.nodes, r, 1), ast_get(sc.nodes, r, 2))
+                                if pi >= 0 and pi < 60 {
+                                    po := p_base + pi * 6
+                                    pm := ibuf_get(sc.sym, po + 2)
+                                    pty := ibuf_get(sc.sym, po + 3)
+                                    if (pm & 3) == pmode_val() {
+                                        fty_l := bc_sum_field_leaf_ty(sc.pool, sc.nodes, sc.sym, ae, pty, 0)
+                                        if bc_type_is_owned(sc.sym, sc.s_own, fty_l, 0) {
+                                            res = res | (1 << pi)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ai += 1
                 }
                 return res
@@ -830,7 +881,7 @@ fn bc_sum_expr_borrow_fcol(sc: BcSumCtx, enid: i64, depth: i64) -> i64 {
             }
             return 0
         }
-        if cl > 0 and buf_get(sc.pool, cs) >= 65 and buf_get(sc.pool, cs) <= 90 {
+        if bc_is_struct_ctor_name(sc.pool, cs, cl) {
             si := find_struct_idx(sc.pool, sc.sym, cs, cl)
             if si >= 0 and si < ibuf_len(sc.s_own) and (ibuf_get(sc.s_own, si) & bc_sf_owned()) == 0 {
                 mut res := 0
@@ -1579,4 +1630,107 @@ fn bc_build_fn_summaries(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBu
     buf_free(move changed_nxt)
     buf_free(move changed_cur)
 }
+
+// --- O(1) Intrusive Hash-Chain Environment Primitives (`env`: 16 words/var, `vid << 4`) ---
+@inline
+fn bc_name_bucket(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if slen <= 0 { return 0 }
+    b0 := buf_get(pool, soff)
+    bl := buf_get(pool, soff + slen - 1)
+    bm := buf_get(pool, soff + (slen >> 1))
+    return ((slen * 131) ^ (b0 << 3) ^ (bm << 6) ^ (bl << 1)) & 511
+}
+
+@inline
+fn bc_env_cnt(ctx: BorrowCtx) -> i64 {
+    return ibuf_len(ctx.env) >> 4
+}
+
+// Symbol-aware diagnostic emitter: attaches exact offending variable name `(soff, slen)` for crystal-clear English diagnostics
+@inline
+fn bc_err_vid(ctx: BorrowCtx, sp: i64, code: i64, note_sp: i64, note_kind: i64, vid: i64) {
+    if vid >= 0 and vid < bc_env_cnt(ctx) {
+        vb := vid << 4
+        bt_record_err_detail(ctx.sym, sp, code, note_sp, note_kind, ibuf_get(ctx.env, vb), ibuf_get(ctx.env, vb + 1))
+    } else {
+        bt_record_err_note(ctx.sym, sp, code, note_sp, note_kind)
+    }
+}
+
+fn bc_env_find(ctx: BorrowCtx, soff: i64, slen: i64) -> i64 {
+    bkt := bc_name_bucket(ctx.pool, soff, slen)
+    mut cur := ibuf_get(ctx.env_ht, bkt)
+    while cur > 0 {
+        vid := cur - 1
+        b := vid << 4
+        if ibuf_get(ctx.env, b + 1) == slen {
+            eso := ibuf_get(ctx.env, b)
+            if eso == soff or pool_str_eq2(ctx.pool, eso, slen, soff) {
+                return vid
+            }
+        }
+        cur = ibuf_get(ctx.env, b + 12)
+    }
+    return -1
+}
+
+// Mark an owned binding as raw-pointer-escaped when explicitly cast inside `unsafe` (prevents FFI false positives on E0212)
+fn bc_mark_raw_escape_if_owned(ctx: BorrowCtx, enid: i64) {
+    if enid <= 0 { return }
+    r := bc_root_ident_of_expr(ctx.nodes, enid)
+    if r > 0 and (ast_kind(ctx.nodes, r) == nk_ident() or ast_kind(ctx.nodes, r) == nk_move_ident()) {
+        vid := bc_env_find(ctx, ast_get(ctx.nodes, r, 1), ast_get(ctx.nodes, r, 2))
+        if vid >= 0 {
+            vb := vid << 4
+            ibuf_set(ctx.env, vb + 3, ibuf_get(ctx.env, vb + 3) | bc_lf_raw_escaped())
+        }
+    }
+}
+
+fn bc_env_mark_own_vid(ctx: BorrowCtx, vid: i64) {
+    if vid < 0 { return }
+    vb := vid << 4
+    fl := ibuf_get(ctx.env, vb + 3)
+    if (fl & bc_lf_in_own_vids()) == 0 and ibuf_len(ctx.own_vids) < 2044 {
+        ibuf_set(ctx.env, vb + 3, fl | bc_lf_in_own_vids())
+        on := ibuf_len(ctx.own_vids)
+        if on > 0 and ibuf_get(ctx.own_vids, on - 1) > vid {
+            ibuf_set(ctx.meta, 14, 1)
+        }
+        ibuf_push(ctx.own_vids, vid)
+    }
+}
+
+fn bc_env_push(ctx: BorrowCtx, soff: i64, slen: i64, ty: i64, flags: i64, decl_sp: i64, known_cap: i64, decl_nid: i64) -> i64 {
+    if ibuf_len(ctx.env) + 16 > 32752 { return -1 }
+    vid := bc_env_cnt(ctx)
+    bkt := bc_name_bucket(ctx.pool, soff, slen)
+    prev_h := ibuf_get(ctx.env_ht, bkt)
+    mut fl := flags
+    tg := ty_tag(ty)
+    is_own := (fl & (bc_lf_owned_local() | bc_lf_iso_move() | bc_lf_borrow_alias() | bc_lf_auto_drop())) != 0 or tg == 10 or tg == 14 or ty == ty_any() or bc_type_is_owned(ctx.sym, ctx.s_own, ty, 0)
+    if is_own and ibuf_len(ctx.own_vids) < 2044 {
+        fl = fl | bc_lf_in_own_vids()
+        ibuf_push(ctx.own_vids, vid)
+    }
+    ibuf_push(ctx.env, soff)
+    ibuf_push(ctx.env, slen)
+    ibuf_push(ctx.env, ty)
+    ibuf_push(ctx.env, fl)
+    ibuf_push(ctx.env, 0)
+    ibuf_push(ctx.env, 0)
+    ibuf_push(ctx.env, decl_sp)
+    ibuf_push(ctx.env, known_cap)
+    ibuf_push(ctx.env, 0)
+    ibuf_push(ctx.env, ibuf_get(ctx.meta, 3))
+    ibuf_push(ctx.env, 0)
+    ibuf_push(ctx.env, decl_nid)
+    ibuf_push(ctx.env, prev_h)
+    ibuf_push(ctx.env, 0)
+    ibuf_push(ctx.env, bc_neg_inf())
+    ibuf_push(ctx.env, bc_inf())
+    ibuf_set(ctx.env_ht, bkt, vid + 1)
+    return vid
+}
+
 

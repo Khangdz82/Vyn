@@ -28,6 +28,7 @@ const NATIVE_ONLY = new Set([
   "sec_hostile_zero_trust.vyn",
   "stdlib_python_ai_harness_hostile.vyn",
   "sec_test_library_suite.vyn",
+  "borrow_v4_verify_diag_suite.vyn",
   "stdlib_ds_math_auth_db_ir.vyn",
   "stdlib_polyglot_suite.vyn",
   "std_perf_sec_opt_round4.vyn",
