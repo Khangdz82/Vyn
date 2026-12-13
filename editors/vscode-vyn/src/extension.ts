@@ -89,11 +89,32 @@ async function startLsp(context: vscode.ExtensionContext): Promise<void> {
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   context.subscriptions.push(
+    vscode.debug.registerDebugAdapterDescriptorFactory("vyn", {
+      createDebugAdapterDescriptor(_session: vscode.DebugSession): vscode.ProviderResult<vscode.DebugAdapterDescriptor> {
+        if (!vscode.workspace.isTrusted) {
+          vscode.window.showWarningMessage("Vyn: Trust this workspace before launching the Omni-Debugger.");
+          return undefined;
+        }
+        return new vscode.DebugAdapterExecutable(resolveVyncBinary(), ["dap"]);
+      },
+    }),
     vscode.commands.registerCommand("vyn.runFile", async () => {
       const ed = vscode.window.activeTextEditor;
       if (!ed || ed.document.uri.scheme !== "file") return;
       await ed.document.save();
       runInTerminal("Vyn Run", ["run", ed.document.fileName]);
+    }),
+    vscode.commands.registerCommand("vyn.debugFile", async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.uri.scheme !== "file") return;
+      await ed.document.save();
+      void vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0], {
+        type: "vyn",
+        request: "launch",
+        name: "Vyn: Debug Current File",
+        program: ed.document.fileName,
+        stopOnEntry: true,
+      });
     }),
     vscode.commands.registerCommand("vyn.testFile", async () => {
       const ed = vscode.window.activeTextEditor;

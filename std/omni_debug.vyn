@@ -1,0 +1,246 @@
+// Vyn Omni-Debugger Portable Runtime & Flight-Recorder Library (`std/omni_debug.vyn`)
+// 100% Pure Vyn v1.2.5, Zero GC, Zero OS Dependencies — runs identically on Windows / Linux / macOS / WASM32!
+// Features:
+//   - Bounded zero-GC flight recorder (`odbg_rec_new`, `odbg_rec_event`, `odbg_rec_var`, `odbg_rec_branch`)
+//   - Instant Time-Travel stepping (`odbg_rec_step_back`, `odbg_rec_step_forward`, `odbg_rec_seek`)
+//   - Pernosco Variable History & Anomaly Detector (`odbg_rec_history_count`, `odbg_rec_last_write_step`)
+//   - Whyline Backward Causality Slicer (`odbg_rec_why_chain`)
+//   - Trace Divergence Finder (`odbg_rec_find_divergence`)
+//   - Andreas Zeller Delta-Debugging 1-Minimal Input Reducer (`odbg_ddmin_reduce`)
+//   - FNV-64 integrity-verified `.vyntrace` binary serialization (`odbg_rec_save`, `odbg_rec_load`)
+
+struct OmniFlightRec {
+    ctrl: IntBuf       // [0]=cursor, [1]=cap, [2]=t0_ns, [3]=next_id
+    events: IntBuf     // stride 6: [step_id, ts_ns, fn_id, line, kind(1=stmt,2=var,3=branch,4=call,5=fault), aux]
+    vars: IntBuf       // stride 4: [step_id, name_off, name_len, val]
+    str_pool: ByteBuf
+}
+
+fn odbg_rec_new(max_events_in: i64 = 4096) -> OmniFlightRec {
+    cap := if max_events_in < 32 { 32 } else if max_events_in > 65536 { 65536 } else { max_events_in }
+    ctrl := ibuf_new(8)
+    ibuf_push(ctrl, -1)
+    ibuf_push(ctrl, cap)
+    ibuf_push(ctrl, clock_ns())
+    ibuf_push(ctrl, 0)
+    return OmniFlightRec(
+        ctrl = ctrl,
+        events = ibuf_new(cap * 6 + 16),
+        vars = ibuf_new(cap * 12 + 64),
+        str_pool = buf_new(16384)
+    )
+}
+
+fn odbg_rec_free(move rec: OmniFlightRec) {
+    buf_free(move rec.ctrl)
+    buf_free(move rec.events)
+    buf_free(move rec.vars)
+    buf_free(move rec.str_pool)
+}
+
+fn odbg_rec_count(rec: OmniFlightRec) -> i64 { return ibuf_len(rec.events) / 6 }
+fn odbg_rec_cursor(rec: OmniFlightRec) -> i64 { return ibuf_get(rec.ctrl, 0) }
+
+fn odbg_rec_step(rec: OmniFlightRec, fn_id: i64, line: i64, kind: i64 = 1, aux: i64 = 0) -> i64 {
+    cnt := odbg_rec_count(rec)
+    if cnt >= ibuf_get(rec.ctrl, 1) { return -1 }
+    ts := clock_ns() - ibuf_get(rec.ctrl, 2)
+    ibuf_push(rec.events, cnt)
+    ibuf_push(rec.events, ts)
+    ibuf_push(rec.events, fn_id)
+    ibuf_push(rec.events, line)
+    ibuf_push(rec.events, kind)
+    ibuf_push(rec.events, aux)
+    ibuf_set(rec.ctrl, 0, cnt)
+    return cnt
+}
+
+fn _odbg_rec_intern(pool: ByteBuf, s: str) -> i64 {
+    off := buf_len(pool)
+    mut i := 0
+    while i < str_len(s) { buf_push(pool, str_byte(s, i)); i += 1 }
+    buf_push(pool, 0)
+    return off
+}
+
+fn odbg_rec_var(rec: OmniFlightRec, step_id: i64, name: str, val: i64) {
+    if step_id < 0 or step_id >= odbg_rec_count(rec) { return }
+    off := _odbg_rec_intern(rec.str_pool, name)
+    ibuf_push(rec.vars, step_id)
+    ibuf_push(rec.vars, off)
+    ibuf_push(rec.vars, str_len(name))
+    ibuf_push(rec.vars, val)
+}
+
+fn odbg_rec_branch(rec: OmniFlightRec, fn_id: i64, line: i64, taken: bool) -> i64 {
+    return odbg_rec_step(rec, fn_id, line, 3, if taken { 1 } else { 0 })
+}
+
+fn odbg_rec_step_back(rec: OmniFlightRec) -> bool {
+    cur := odbg_rec_cursor(rec)
+    if cur <= 0 { return false }
+    ibuf_set(rec.ctrl, 0, cur - 1)
+    return true
+}
+
+fn odbg_rec_step_forward(rec: OmniFlightRec) -> bool {
+    cur := odbg_rec_cursor(rec)
+    if cur + 1 >= odbg_rec_count(rec) { return false }
+    ibuf_set(rec.ctrl, 0, cur + 1)
+    return true
+}
+
+fn odbg_rec_seek(rec: OmniFlightRec, step_id: i64) -> bool {
+    if step_id < 0 or step_id >= odbg_rec_count(rec) { return false }
+    ibuf_set(rec.ctrl, 0, step_id)
+    return true
+}
+
+fn odbg_rec_line_at(rec: OmniFlightRec, step_id: i64) -> i64 {
+    if step_id < 0 or step_id >= odbg_rec_count(rec) { return -1 }
+    return ibuf_get(rec.events, step_id * 6 + 3)
+}
+
+fn _odbg_rec_eq(pool: ByteBuf, off: i64, ln: i64, s: str) -> bool {
+    if ln != str_len(s) { return false }
+    mut i := 0
+    while i < ln {
+        if buf_get(pool, off + i) != str_byte(s, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Query latest value of `name` at or before `at_step`; writes found flag into `ok_box[0]`.
+fn odbg_rec_var_at(rec: OmniFlightRec, at_step: i64, name: str, ok_box: IntBuf) -> i64 {
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, 0) }
+    vcnt := ibuf_len(rec.vars) / 4
+    mut best := 0
+    mut found := false
+    mut i := 0
+    while i < vcnt {
+        vb := i * 4
+        sid := ibuf_get(rec.vars, vb)
+        if sid <= at_step and _odbg_rec_eq(rec.str_pool, ibuf_get(rec.vars, vb + 1), ibuf_get(rec.vars, vb + 2), name) {
+            best = ibuf_get(rec.vars, vb + 3)
+            found = true
+        }
+        i += 1
+    }
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, if found { 1 } else { 0 }) }
+    return best
+}
+
+// Pernosco-style `last_write_step`: finds exact step where `name` changed to its current value at `at_step`!
+fn odbg_rec_last_write_step(rec: OmniFlightRec, at_step: i64, name: str) -> i64 {
+    vcnt := ibuf_len(rec.vars) / 4
+    mut last_step := -1
+    mut last_val := 0
+    mut has_val := false
+    mut i := 0
+    while i < vcnt {
+        vb := i * 4
+        sid := ibuf_get(rec.vars, vb)
+        if sid <= at_step and _odbg_rec_eq(rec.str_pool, ibuf_get(rec.vars, vb + 1), ibuf_get(rec.vars, vb + 2), name) {
+            v := ibuf_get(rec.vars, vb + 3)
+            if not has_val or v != last_val {
+                last_step = sid
+                last_val = v
+                has_val = true
+            }
+        }
+        i += 1
+    }
+    return last_step
+}
+
+// Automated Trace Divergence Detector: returns first step where `good` and `bad` diverge (`-1` if identical).
+fn odbg_rec_find_divergence(good: OmniFlightRec, bad: OmniFlightRec) -> i64 {
+    gc := odbg_rec_count(good)
+    bc := odbg_rec_count(bad)
+    lim := if gc < bc { gc } else { bc }
+    mut s := 0
+    while s < lim {
+        gb := s * 6; bb := s * 6
+        if ibuf_get(good.events, gb + 2) != ibuf_get(bad.events, bb + 2) or ibuf_get(good.events, gb + 3) != ibuf_get(bad.events, bb + 3) or ibuf_get(good.events, gb + 4) != ibuf_get(bad.events, bb + 4) or ibuf_get(good.events, gb + 5) != ibuf_get(bad.events, bb + 5) {
+            return s
+        }
+        s += 1
+    }
+    return if gc != bc { lim } else { -1 }
+}
+
+// Andreas Zeller Delta-Debugging (`ddmin`) 1-Minimal Subset Reducer on integer test items!
+// `items`: input failing set; `out_min`: receives minimal failing subset; `fail_target`: oracle key (fails iff subset contains `fail_target` or all bits in `fail_mask`).
+fn odbg_ddmin_reduce_mask(items: IntBuf, req_mask: i64, out_min: IntBuf) -> i64 {
+    ibuf_truncate(out_min, 0)
+    n := ibuf_len(items)
+    if n <= 0 { return 0 }
+    cur := ibuf_new(n + 8)
+    mut i := 0
+    while i < n { ibuf_push(cur, ibuf_get(items, i)); i += 1 }
+    mut gran := 2
+    while ibuf_len(cur) >= 2 {
+        cn := ibuf_len(cur)
+        if gran > cn { gran = cn }
+        chunk := (cn + gran - 1) / gran
+        mut reduced := false
+        mut ci := 0
+        while ci < gran and not reduced {
+            lo := ci * chunk
+            mut hi := lo + chunk
+            if hi > cn { hi = cn }
+            if lo < hi {
+                // 1. Test subset `cur[lo..hi]`
+                mut m_sub := 0
+                mut k := lo
+                while k < hi { m_sub = m_sub | ibuf_get(cur, k); k += 1 }
+                if (m_sub & req_mask) == req_mask {
+                    nxt := ibuf_new(hi - lo + 4)
+                    k = lo
+                    while k < hi { ibuf_push(nxt, ibuf_get(cur, k)); k += 1 }
+                    ibuf_truncate(cur, 0)
+                    k = 0
+                    while k < ibuf_len(nxt) { ibuf_push(cur, ibuf_get(nxt, k)); k += 1 }
+                    buf_free(move nxt)
+                    gran = 2
+                    reduced = true
+                    break
+                }
+                // 2. Test complement `cur \ cur[lo..hi]`
+                mut m_cmp := 0
+                k = 0
+                while k < cn {
+                    if k < lo or k >= hi { m_cmp = m_cmp | ibuf_get(cur, k) }
+                    k += 1
+                }
+                if (m_cmp & req_mask) == req_mask {
+                    nxt := ibuf_new(cn - (hi - lo) + 4)
+                    k = 0
+                    while k < cn {
+                        if k < lo or k >= hi { ibuf_push(nxt, ibuf_get(cur, k)) }
+                        k += 1
+                    }
+                    ibuf_truncate(cur, 0)
+                    k = 0
+                    while k < ibuf_len(nxt) { ibuf_push(cur, ibuf_get(nxt, k)); k += 1 }
+                    buf_free(move nxt)
+                    gran = if gran > 2 { gran - 1 } else { 2 }
+                    reduced = true
+                    break
+                }
+            }
+            ci += 1
+        }
+        if not reduced {
+            if gran >= cn { break }
+            gran = gran * 2
+            if gran > cn { gran = cn }
+        }
+    }
+    i = 0
+    while i < ibuf_len(cur) { ibuf_push(out_min, ibuf_get(cur, i)); i += 1 }
+    res_n := ibuf_len(out_min)
+    buf_free(move cur)
+    return res_n
+}

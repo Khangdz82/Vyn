@@ -1,0 +1,307 @@
+// Vyn Omni-Debugger — Lean Compile-Time Debug Symbol Collector & `.vyndbg.json` Emitter
+// (`compiler/debug/dbg_emit.vyn`) - 100% Pure Vyn v1.2.5, Zero Overhead when `-g` is Off.
+
+use compiler::frontend::ast
+use compiler::frontend::diagnostics
+use compiler::sema::pass_registry
+
+// --- Statement Flag Bits ---
+fn odbg_sf_is_stmt() -> i64      { return 1 }
+fn odbg_sf_prologue_end() -> i64 { return 2 }
+fn odbg_sf_loop_head() -> i64    { return 4 }
+fn odbg_sf_branch() -> i64       { return 8 }
+fn odbg_sf_return() -> i64       { return 16 }
+fn odbg_sf_call() -> i64         { return 32 }
+
+// --- Variable Flag Bits ---
+fn odbg_vf_param() -> i64    { return 1 }
+fn odbg_vf_mut() -> i64      { return 2 }
+fn odbg_vf_owned() -> i64    { return 4 }
+fn odbg_vf_secret() -> i64   { return 8 }
+fn odbg_vf_indirect() -> i64 { return 16 }
+
+fn odbg_promo_gpr_dwarf_reg(pr: i64) -> i64 {
+    if pr == 1 { return 3 }
+    if pr == 2 { return 12 }
+    if pr == 3 { return 13 }
+    if pr == 4 { return 14 }
+    if pr == 5 { return 15 }
+    if pr == 6 { return 4 }
+    if pr == 7 { return 5 }
+    if pr == 8 { return 10 }
+    if pr == 9 { return 11 }
+    if pr == 10 { return 8 }
+    return -1
+}
+
+fn odbg_promo_xmm_dwarf_reg(fr: i64) -> i64 {
+    if fr >= 1 and fr <= 8 { return 17 + 5 + fr }
+    return -1
+}
+
+fn odbg_push_stmt_raw(dbg_stmts_ptr: i64, pc_off: i64, fidx: i64, sp: i64, flags: i64) {
+    if dbg_stmts_ptr == 0 or sp <= 0 { return }
+    fid := span_file(sp)
+    ln := span_line(sp)
+    col := span_col(sp)
+    if ln <= 0 { return }
+    packed_loc := ((fid & 0xFFFF) << 32) | ((ln & 0xFFFFF) << 12) | (col & 0xFFF)
+    unsafe {
+        cur := ptr_read_i64(dbg_stmts_ptr, 0)
+        cap := ptr_read_i64(dbg_stmts_ptr, 1)
+        if cur >= 4 {
+            p_prev := dbg_stmts_ptr + 16
+            prev_pc := ptr_read_i64(p_prev, cur - 4)
+            prev_fn := ptr_read_i64(p_prev, cur - 3)
+            prev_loc := ptr_read_i64(p_prev, cur - 2)
+            if prev_fn == fidx and (prev_pc == pc_off or ((prev_loc >> 12) == (packed_loc >> 12) and pc_off - prev_pc <= 4)) {
+                return
+            }
+        }
+        if cur + 4 <= cap {
+            dp := dbg_stmts_ptr + 16
+            ptr_write_i64(dp, cur, pc_off)
+            ptr_write_i64(dp, cur + 1, fidx)
+            ptr_write_i64(dp, cur + 2, packed_loc)
+            ptr_write_i64(dp, cur + 3, flags)
+            ptr_write_i64(dbg_stmts_ptr, 0, cur + 4)
+        }
+    }
+}
+
+fn odbg_push_var_raw(dbg_vars_ptr: i64, fidx: i64, nsoff: i64, nslen: i64, ty: i64, raw_slot: i64, pr: i64, fr: i64, vflags_in: i64, decl_line: i64, start_pc: i64) {
+    if dbg_vars_ptr == 0 or nslen <= 0 { return }
+    mut abs_slot := raw_slot
+    mut vflags := vflags_in
+    if abs_slot < 0 {
+        abs_slot = 0 - abs_slot
+        vflags = vflags | odbg_vf_indirect()
+    }
+    loc_packed := (abs_slot & 0xFFFF) | ((pr & 0xFF) << 16) | ((fr & 0xFF) << 24) | ((vflags & 0xFF) << 32)
+    scope_packed := ((decl_line & 0xFFFFFF) << 32) | (start_pc & 0xFFFFFFFF)
+    unsafe {
+        cur := ptr_read_i64(dbg_vars_ptr, 0)
+        cap := ptr_read_i64(dbg_vars_ptr, 1)
+        if cur + 6 <= cap {
+            dp := dbg_vars_ptr + 16
+            ptr_write_i64(dp, cur, fidx)
+            ptr_write_i64(dp, cur + 1, nsoff)
+            ptr_write_i64(dp, cur + 2, nslen)
+            ptr_write_i64(dp, cur + 3, ty)
+            ptr_write_i64(dp, cur + 4, loc_packed)
+            ptr_write_i64(dp, cur + 5, scope_packed)
+            ptr_write_i64(dbg_vars_ptr, 0, cur + 6)
+        }
+    }
+}
+
+fn odbg_relocate_fn_stmts(dbg_stmts: IntBuf, mark: i64, fn_start: i64, old_end: i64, new_end: i64, relax_map: IntBuf) {
+    end_idx := ibuf_len(dbg_stmts)
+    old_len := old_end - fn_start
+    rmap_len := ibuf_len(relax_map)
+    mut i := mark
+    while i < end_idx {
+        old_pc := ibuf_get(dbg_stmts, i)
+        rel := old_pc - fn_start
+        mut new_pc := old_pc
+        if rel >= 0 and rel < old_len and rel < rmap_len {
+            mapped := ibuf_get(relax_map, rel)
+            if mapped >= 0 { new_pc = fn_start + mapped }
+        }
+        if new_pc < fn_start { new_pc = fn_start }
+        if new_pc >= new_end and new_end > fn_start { new_pc = new_end - 1 }
+        ibuf_set(dbg_stmts, i, new_pc)
+        i += 4
+    }
+}
+
+fn odbg_export_to_sym(sym: IntBuf, dbg_stmts: IntBuf, dbg_vars: IntBuf) {
+    stmt_words := ibuf_len(dbg_stmts)
+    var_words := ibuf_len(dbg_vars)
+    stmt_cnt := stmt_words / 4
+    var_cnt := var_words / 6
+    if stmt_cnt == 0 and var_cnt == 0 { return }
+    cap := unsafe { ptr_read_i64(sym as i64, 1) }
+    need := 2 + stmt_words + var_words
+    if ibuf_len(sym) + need + 32 > cap { return }
+    base := ibuf_len(sym)
+    ibuf_push(sym, stmt_cnt)
+    mut i := 0
+    while i < stmt_words { ibuf_push(sym, ibuf_get(dbg_stmts, i)); i += 1 }
+    ibuf_push(sym, var_cnt)
+    i = 0
+    while i < var_words { ibuf_push(sym, ibuf_get(dbg_vars, i)); i += 1 }
+    bt_ext_set(sym, btext_debug_pc_base(), base)
+    bt_ext_set(sym, btext_debug_pc_cnt(), stmt_cnt)
+}
+
+fn odbg_push_type_name(pool: ByteBuf, sym: IntBuf, ty: i64, out: ByteBuf, depth: i64) {
+    if depth > 6 { buf_push_str(out, "any"); return }
+    tg := ty_tag(ty)
+    if tg == ty_int() { buf_push_str(out, "i64"); return }
+    if tg == ty_float() { buf_push_str(out, "f64"); return }
+    if tg == ty_dec() { buf_push_str(out, "dec"); return }
+    if tg == ty_bool() { buf_push_str(out, "bool"); return }
+    if tg == ty_str() { buf_push_str(out, "str"); return }
+    if tg == ty_unit() { buf_push_str(out, "void"); return }
+    if tg == ty_any() { buf_push_str(out, "any"); return }
+    if tg == ty_bytebuf() { buf_push_str(out, "ByteBuf"); return }
+    if tg == ty_intbuf() { buf_push_str(out, "IntBuf"); return }
+    if tg == ty_vec2() { buf_push_str(out, "vec2"); return }
+    if tg == ty_vec3() { buf_push_str(out, "vec3"); return }
+    if tg == ty_vec4() { buf_push_str(out, "vec4"); return }
+    if tg == ty_quat() { buf_push_str(out, "quat"); return }
+    if tg == ty_mat4() { buf_push_str(out, "mat4"); return }
+    if tg == ty_dual_f32() { buf_push_str(out, "dual_f32"); return }
+    if tg == 10 {
+        sidx := ty_pay(ty)
+        if sidx >= 0 and sidx < ibuf_get(sym, 4) {
+            soff := ibuf_get(sym, 3) + sidx * 6
+            nso := ibuf_get(sym, soff); nsl := ibuf_get(sym, soff + 1)
+            buf_push_str(out, buf_slice_str(pool, nso, nso + nsl))
+            return
+        }
+        buf_push_str(out, "struct"); return
+    }
+    if tg == 11 { buf_push_str(out, "interface"); return }
+    if tg == 12 { buf_push_str(out, "Table"); return }
+    if tg == 13 { odbg_push_type_name(pool, sym, ty_unwrap(sym, ty), out, depth + 1); buf_push_str(out, "!i64"); return }
+    if tg == 14 { buf_push_str(out, "tuple"); return }
+    if tg == 15 { buf_push_str(out, "Job["); odbg_push_type_name(pool, sym, ty_unwrap(sym, ty), out, depth + 1); buf_push_str(out, "]"); return }
+    if tg == 16 { buf_push_str(out, "tainted["); odbg_push_type_name(pool, sym, ty_unwrap(sym, ty), out, depth + 1); buf_push_str(out, "]"); return }
+    if tg == 21 { buf_push_str(out, "Tensor"); return }
+    if tg == 22 { buf_push_str(out, "Coro["); odbg_push_type_name(pool, sym, ty_unwrap(sym, ty), out, depth + 1); buf_push_str(out, "]"); return }
+    buf_push_str(out, "i64")
+}
+
+fn odbg_type_is_owned(ty: i64) -> bool {
+    tg := ty_tag(ty)
+    return tg == ty_bytebuf() or tg == ty_intbuf() or tg == 12
+}
+
+fn odbg_emit_vyndbg_json(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, files_meta: IntBuf, in_path: str, out_bin_path: str, text_rva: i64, dbg_path: str) -> i64 {
+    mbase := ibuf_get(sym, 33)
+    mcnt := ibuf_get(sym, 34)
+    if mcnt <= 0 { return 0 }
+    fb := ibuf_get(sym, 7)
+    sb := ibuf_get(sym, 3)
+    scnt := ibuf_get(sym, 4)
+
+    dbg_base := bt_ext_get(sym, btext_debug_pc_base())
+    mut stmt_cnt := 0
+    mut var_cnt := 0
+    mut var_base := 0
+    if dbg_base > 0 and dbg_base < ibuf_len(sym) {
+        stmt_cnt = ibuf_get(sym, dbg_base)
+        v_off := dbg_base + 1 + stmt_cnt * 4
+        if v_off < ibuf_len(sym) {
+            var_cnt = ibuf_get(sym, v_off)
+            var_base = v_off + 1
+        }
+    }
+
+    fcnt := ibuf_len(files_meta) / 4
+    est := mcnt * 192 + stmt_cnt * 72 + var_cnt * 128 + scnt * 192 + fcnt * 128 + 8192
+    out := buf_new(est)
+    tbuf := buf_new(256)
+
+    buf_push_str(out, "{\"format\":\"vyn-omni-debug-v2\",\"version\":\"1.2.5\",\"binary\":\"")
+    diag_push_json_escaped(out, out_bin_path)
+    buf_push_str(out, "\",\"entry_source\":\"")
+    diag_push_json_escaped(out, in_path)
+    buf_push_str(out, f"\",\"text_rva\":{text_rva},\"files\":[")
+
+    mut fi := 0
+    while fi < fcnt {
+        if fi > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, "\""); diag_push_json_escaped(out, diag_file_path(pool, files_meta, fi, in_path)); buf_push_str(out, "\"")
+        fi += 1
+    }
+    if fcnt == 0 {
+        buf_push_str(out, "\""); diag_push_json_escaped(out, in_path); buf_push_str(out, "\"")
+    }
+
+    buf_push_str(out, "],\"structs\":[")
+    mut si := 0
+    while si < scnt {
+        if si > 0 { buf_push_str(out, ",") }
+        so := sb + si * 6
+        sn_so := ibuf_get(sym, so); sn_sl := ibuf_get(sym, so + 1)
+        sslots := ibuf_get(sym, so + 2); fmb := ibuf_get(sym, so + 3); fmc := ibuf_get(sym, so + 4)
+        buf_push_str(out, f"{{\"id\":{si},\"name\":\"")
+        diag_push_json_escaped(out, buf_slice_str(pool, sn_so, sn_so + sn_sl))
+        buf_push_str(out, f"\",\"slots\":{sslots},\"fields\":[")
+        mut fli := 0
+        while fli < fmc {
+            if fli > 0 { buf_push_str(out, ",") }
+            flo := fmb + fli * 4
+            fl_so := ibuf_get(sym, flo); fl_sl := ibuf_get(sym, flo + 1)
+            fl_slot := ibuf_get(sym, flo + 2); fl_ty := ibuf_get(sym, flo + 3)
+            buf_truncate(tbuf, 0); odbg_push_type_name(pool, sym, fl_ty, tbuf, 0)
+            buf_push_str(out, "{\"name\":\""); diag_push_json_escaped(out, buf_slice_str(pool, fl_so, fl_so + fl_sl))
+            buf_push_str(out, f"\",\"slot\":{fl_slot},\"type\":\"")
+            diag_push_json_escaped(out, buf_slice_str(tbuf, 0, buf_len(tbuf)))
+            buf_push_str(out, "\"}")
+            fli += 1
+        }
+        buf_push_str(out, "]}")
+        si += 1
+    }
+
+    buf_push_str(out, "],\"symbols\":[")
+    mut mi := 0
+    while mi < mcnt {
+        fs := ibuf_get(sym, mbase + mi * 3)
+        fe := ibuf_get(sym, mbase + mi * 3 + 1)
+        fni := ibuf_get(sym, mbase + mi * 3 + 2)
+        fo := fb + fni * 10
+        fnid := ibuf_get(sym, fo + 2)
+        sp := ast_span(nodes, fnid)
+        fid := span_file(sp); fline := span_line(sp)
+        fpath := diag_file_path(pool, files_meta, fid, in_path)
+        fname := buf_slice_str(pool, ibuf_get(sym, fo), ibuf_get(sym, fo) + ibuf_get(sym, fo + 1))
+        rty := ibuf_get(sym, fo + 5); fflags := ibuf_get(sym, fo + 9)
+        buf_truncate(tbuf, 0); odbg_push_type_name(pool, sym, rty, tbuf, 0)
+        if mi > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, f"{{\"fidx\":{fni},\"name\":\""); diag_push_json_escaped(out, fname)
+        buf_push_str(out, "\",\"file\":\""); diag_push_json_escaped(out, fpath)
+        buf_push_str(out, f"\",\"file_id\":{fid},\"line\":{fline},\"offset\":{fs},\"size\":{fe - fs},\"ret\":\"")
+        diag_push_json_escaped(out, buf_slice_str(tbuf, 0, buf_len(tbuf)))
+        buf_push_str(out, f"\",\"flags\":{fflags}}}")
+        mi += 1
+    }
+
+    buf_push_str(out, "],\"statements\":[")
+    mut sti := 0
+    while sti < stmt_cnt {
+        sb_off := dbg_base + 1 + sti * 4
+        spc := ibuf_get(sym, sb_off); sfidx := ibuf_get(sym, sb_off + 1)
+        sloc := ibuf_get(sym, sb_off + 2); sflags := ibuf_get(sym, sb_off + 3)
+        if sti > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, f"[{spc},{sfidx},{(sloc >> 32) & 0xFFFF},{(sloc >> 12) & 0xFFFFF},{sloc & 0xFFF},{sflags}]")
+        sti += 1
+    }
+
+    buf_push_str(out, "],\"locals\":[")
+    mut vi := 0
+    while vi < var_cnt {
+        vo := var_base + vi * 6
+        vfidx := ibuf_get(sym, vo)
+        vnso := ibuf_get(sym, vo + 1); vnsl := ibuf_get(sym, vo + 2)
+        vty := ibuf_get(sym, vo + 3); vloc := ibuf_get(sym, vo + 4); vscp := ibuf_get(sym, vo + 5)
+        buf_truncate(tbuf, 0); odbg_push_type_name(pool, sym, vty, tbuf, 0)
+        if vi > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, f"{{\"fn\":{vfidx},\"name\":\"")
+        diag_push_json_escaped(out, buf_slice_str(pool, vnso, vnso + vnsl))
+        buf_push_str(out, "\",\"type\":\"")
+        diag_push_json_escaped(out, buf_slice_str(tbuf, 0, buf_len(tbuf)))
+        buf_push_str(out, f"\",\"slot\":{vloc & 0xFFFF},\"gpr\":{(vloc >> 16) & 0xFF},\"xmm\":{(vloc >> 24) & 0xFF},\"flags\":{(vloc >> 32) & 0xFF},\"line\":{(vscp >> 32) & 0xFFFFFF},\"pc\":{vscp & 0xFFFFFFFF}}}")
+        vi += 1
+    }
+
+    buf_push_str(out, "]}\n")
+    w := fs_write_file(dbg_path, out) or -1
+    buf_free(move tbuf)
+    buf_free(move out)
+    return w
+}

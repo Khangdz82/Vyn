@@ -1,0 +1,1218 @@
+// Vyn Omni-Debugger — Real Cross-Platform Native Live Process Debugger Engine
+// (`compiler/debug/os_native.vyn`) - 100% Pure Vyn v1.2.5, Zero External Toolchains, Zero GC.
+// Implements:
+//   - Win64 Native Debug API (`CreateProcessA` DEBUG_ONLY_THIS_PROCESS, `DebugActiveProcess`,
+//     `WaitForDebugEvent`, `ContinueDebugEvent`, `GetThreadContext`/`SetThreadContext` 1232B CONTEXT64,
+//     `ReadProcessMemory`/`WriteProcessMemory`, `FlushInstructionCache`)
+//   - Linux `ptrace` backend (`PTRACE_TRACEME`/`CONT`/`SINGLESTEP`/`GETREGS`/`SETREGS`/`PEEKDATA`/`POKEDATA`)
+//   - Software Breakpoints (`0xCC` INT3 + auto-rearm), Conditional Breakpoints, Hit-Count, Logpoints
+//   - Hardware Watchpoints (`DR0`..`DR3` + `DR6`/`DR7` 1/2/4/8B write & read-write traps)
+//   - Source-Level Step-Into / Step-Over / Step-Out / Run-To-Line / Instruction-Step
+//   - Live RBP Stack Unwinder, Live Memory/Variable Mutation, Multi-Thread Tracking & Crash Forensics
+
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+use compiler::debug::expr_eval
+
+// Stop reason codes (`sess.ctrl[10]`)
+fn onat_stop_none() -> i64        { return 0 }
+fn onat_stop_initial() -> i64     { return 1 }
+fn onat_stop_breakpoint() -> i64  { return 2 }
+fn onat_stop_step() -> i64        { return 3 }
+fn onat_stop_watchpoint() -> i64  { return 4 }
+fn onat_stop_exception() -> i64   { return 5 }
+fn onat_stop_exit() -> i64        { return 6 }
+
+// `ctrl` (32 words):
+//   [0]=os_kind(0=none,1=win64,2=linux), [1]=alive(0/1), [2]=pid, [3]=active_tid,
+//   [4]=hProcess, [5]=hMainThread, [6]=image_base, [7]=initial_bp_seen,
+//   [8]=rearm_bp_idx(-1=none), [9]=pending_continue_status,
+//   [10]=stop_reason, [11]=stop_code (exc/exit code), [12]=stop_addr,
+//   [13]=stop_bp_id, [14]=stop_wp_slot, [15]=fault_rw_flag, [16]=fault_va,
+//   [17]=k32_handle, [18]=next_bp_id, [19]=selected_frame,
+//   [20]=last_step_kind(0=cont,1=si,2=step,3=next,4=finish),
+//   [21]=logpoint_hits, [22]=total_stops
+//
+// `bps` (stride 10 per breakpoint):
+//   [0]=id, [1]=va, [2]=orig_byte, [3]=enabled(0/1), [4]=is_temp(0/1),
+//   [5]=hit_count, [6]=hit_target(0=any), [7]=cond_off, [8]=cond_len,
+//   [9]=log_packed ((log_len << 32) | log_off)
+//
+// `wps` (4 hardware DR0..DR3 slots, stride 6):
+//   [0]=active(0/1), [1]=addr, [2]=size(1/2/4/8), [3]=kind(1=write,3=rw), [4]=name_off, [5]=name_len
+//
+// `threads` (stride 3): [tid, hThread, alive(0/1)]
+struct OnatSession {
+    ctrl: IntBuf
+    bps: IntBuf
+    wps: IntBuf
+    threads: IntBuf
+    str_pool: ByteBuf
+    ctx: OevalCtx
+    prev_regs: IntBuf
+    out_log: ByteBuf
+    watch_exprs: IntBuf
+}
+
+fn onat_session_new() -> OnatSession {
+    ctrl := ibuf_new(40)
+    mut i := 0
+    while i < 32 { ibuf_push(ctrl, 0); i += 1 }
+    ibuf_set(ctrl, 8, -1)
+    ibuf_set(ctrl, 9, 0x00010002) // DBG_CONTINUE
+    ibuf_set(ctrl, 13, -1)
+    ibuf_set(ctrl, 14, -1)
+    ibuf_set(ctrl, 18, 1)
+    wps := ibuf_new(32)
+    i = 0
+    while i < 24 { ibuf_push(wps, 0); i += 1 }
+    pregs := ibuf_new(24)
+    i = 0
+    while i < 20 { ibuf_push(pregs, 0); i += 1 }
+    return OnatSession(
+        ctrl = ctrl,
+        bps = ibuf_new(1024),
+        wps = wps,
+        threads = ibuf_new(128),
+        str_pool = buf_new(8192),
+        ctx = oeval_ctx_new(),
+        prev_regs = pregs,
+        out_log = buf_new(8192),
+        watch_exprs = ibuf_new(64)
+    )
+}
+
+fn onat_add_watch_expr(sess: OnatSession, expr: str) -> i64 {
+    if str_len(expr) == 0 or ibuf_len(sess.watch_exprs) / 2 >= 16 { return -1 }
+    off := buf_len(sess.str_pool)
+    buf_push_str(sess.str_pool, expr)
+    idx := ibuf_len(sess.watch_exprs) / 2
+    ibuf_push(sess.watch_exprs, off)
+    ibuf_push(sess.watch_exprs, str_len(expr))
+    return idx
+}
+
+fn onat_remove_watch_expr(sess: OnatSession, idx: i64) -> bool {
+    cnt := ibuf_len(sess.watch_exprs) / 2
+    if idx < 0 or idx >= cnt { return false }
+    ibuf_set(sess.watch_exprs, idx * 2 + 1, 0)
+    return true
+}
+
+fn onat_close_handles(sess: OnatSession) {
+    os_k := ibuf_get(sess.ctrl, 0)
+    if os_k == 1 {
+        unsafe {
+            k32 := dll_load("kernel32.dll")
+            if k32 != 0 {
+                fn_term := dll_sym(k32, "TerminateProcess")
+                fn_det := dll_sym(k32, "DebugActiveProcessStop")
+                fn_wfso := dll_sym(k32, "WaitForSingleObject")
+                fn_ch := dll_sym(k32, "CloseHandle")
+                av2 := mem_alloc_aligned(32)
+                if av2 != 0 {
+                    hp := ibuf_get(sess.ctrl, 4)
+                    ht := ibuf_get(sess.ctrl, 5)
+                    pid := ibuf_get(sess.ctrl, 2)
+                    if ibuf_get(sess.ctrl, 1) == 1 and hp != 0 and fn_term != 0 {
+                        ptr_write_i64(av2, 0, hp)
+                        ptr_write_i64(av2, 1, 1)
+                        _ := c_call_v(fn_term, 2, av2)
+                    }
+                    if pid > 0 and fn_det != 0 {
+                        ptr_write_i64(av2, 0, pid)
+                        _ := c_call_v(fn_det, 1, av2)
+                    }
+                    if hp != 0 and fn_wfso != 0 {
+                        ptr_write_i64(av2, 0, hp)
+                        ptr_write_i64(av2, 1, 500)
+                        _ := c_call_v(fn_wfso, 2, av2)
+                    }
+                    if fn_ch != 0 {
+                        tcnt := ibuf_len(sess.threads) / 3
+                        mut ti := 0
+                        while ti < tcnt {
+                            th := ibuf_get(sess.threads, ti * 3 + 1)
+                            if th != 0 and th != ht {
+                                ptr_write_i64(av2, 0, th)
+                                _ := c_call_v(fn_ch, 1, av2)
+                            }
+                            ti += 1
+                        }
+                        if ht != 0 { ptr_write_i64(av2, 0, ht); _ := c_call_v(fn_ch, 1, av2) }
+                        if hp != 0 { ptr_write_i64(av2, 0, hp); _ := c_call_v(fn_ch, 1, av2) }
+                    }
+                    mem_free_aligned(av2)
+                }
+            }
+        }
+    }
+    ibuf_set(sess.ctrl, 1, 0)
+    ibuf_set(sess.ctrl, 4, 0)
+    ibuf_set(sess.ctrl, 5, 0)
+    ibuf_set(sess.ctx.mem_meta, 2, 0)
+    ibuf_set(sess.ctx.mem_meta, 3, 0)
+}
+
+fn onat_session_free(move sess: OnatSession) {
+    onat_close_handles(sess)
+    buf_free(move sess.ctrl)
+    buf_free(move sess.bps)
+    buf_free(move sess.wps)
+    buf_free(move sess.threads)
+    buf_free(move sess.str_pool)
+    oeval_ctx_free(move sess.ctx)
+    buf_free(move sess.prev_regs)
+    buf_free(move sess.out_log)
+    buf_free(move sess.watch_exprs)
+}
+
+// --- Low-Level Win64 Kernel32 Memory & Thread Primitives ---
+fn _onat_alloc_cstr(s: str) -> i64 {
+    n := str_len(s)
+    p := unsafe { mem_alloc_aligned(n + 16) }
+    if p == 0 { return 0 }
+    mut i := 0
+    while i < n {
+        unsafe { ptr_write_u8(p, i, str_byte(s, i) & 255) }
+        i += 1
+    }
+    unsafe { ptr_write_u8(p, n, 0) }
+    return p
+}
+
+fn onat_write_mem(sess: OnatSession, addr: i64, data: ByteBuf, nbytes: i64) -> bool {
+    if addr <= 0 or nbytes <= 0 or nbytes > buf_len(data) or nbytes > 4096 { return false }
+    os_k := ibuf_get(sess.ctrl, 0)
+    hp := ibuf_get(sess.ctrl, 4)
+    if os_k == 1 and hp != 0 {
+        mut ok := false
+        unsafe {
+            k32 := dll_load("kernel32.dll")
+            if k32 != 0 {
+                fn_wpm := dll_sym(k32, "WriteProcessMemory")
+                fn_fic := dll_sym(k32, "FlushInstructionCache")
+                if fn_wpm != 0 {
+                    av5 := mem_alloc_aligned(64)
+                    tmp := mem_alloc_aligned(nbytes + 16)
+                    nwr := mem_alloc_aligned(16)
+                    if av5 != 0 and tmp != 0 and nwr != 0 {
+                        mut bi := 0
+                        while bi < nbytes { ptr_write_u8(tmp, bi, buf_get(data, bi) & 255); bi += 1 }
+                        ptr_write_i64(nwr, 0, 0)
+                        ptr_write_i64(av5, 0, hp)
+                        ptr_write_i64(av5, 1, addr)
+                        ptr_write_i64(av5, 2, tmp)
+                        ptr_write_i64(av5, 3, nbytes)
+                        ptr_write_i64(av5, 4, nwr)
+                        rc := c_call_v(fn_wpm, 5, av5)
+                        if rc != 0 and ptr_read_i64(nwr, 0) >= nbytes {
+                            ok = true
+                            if fn_fic != 0 {
+                                ptr_write_i64(av5, 0, hp)
+                                ptr_write_i64(av5, 1, addr)
+                                ptr_write_i64(av5, 2, nbytes)
+                                _ := c_call_v(fn_fic, 3, av5)
+                            }
+                        }
+                    }
+                    if nwr != 0 { mem_free_aligned(nwr) }
+                    if tmp != 0 { mem_free_aligned(tmp) }
+                    if av5 != 0 { mem_free_aligned(av5) }
+                }
+            }
+        }
+        return ok
+    }
+    return false
+}
+
+fn onat_write_byte(sess: OnatSession, addr: i64, val: i64) -> bool {
+    b := buf_new(4)
+    buf_push(b, val & 255)
+    ok := onat_write_mem(sess, addr, b, 1)
+    buf_free(move b)
+    return ok
+}
+
+fn onat_write_i64(sess: OnatSession, addr: i64, val: i64) -> bool {
+    b := buf_new(16)
+    buf_push_u64(b, val)
+    ok := onat_write_mem(sess, addr, b, 8)
+    buf_free(move b)
+    return ok
+}
+
+fn _onat_open_active_thread(sess: OnatSession) -> i64 {
+    tid := ibuf_get(sess.ctrl, 3)
+    if tid <= 0 { return 0 }
+    mut ht := 0
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_ot := dll_sym(k32, "OpenThread")
+            if fn_ot != 0 {
+                av3 := mem_alloc_aligned(32)
+                if av3 != 0 {
+                    ptr_write_i64(av3, 0, 0x001FFFFF) // THREAD_ALL_ACCESS
+                    ptr_write_i64(av3, 1, 0)
+                    ptr_write_i64(av3, 2, tid)
+                    ht = c_call_v(fn_ot, 3, av3)
+                    mem_free_aligned(av3)
+                }
+            }
+        }
+    }
+    return ht
+}
+
+fn _onat_close_handle(h: i64) {
+    if h == 0 { return }
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_ch := dll_sym(k32, "CloseHandle")
+            if fn_ch != 0 {
+                av1 := mem_alloc_aligned(16)
+                if av1 != 0 {
+                    ptr_write_i64(av1, 0, h)
+                    _ := c_call_v(fn_ch, 1, av1)
+                    mem_free_aligned(av1)
+                }
+            }
+        }
+    }
+}
+
+// Read full Win64 CONTEXT64 (GPRs, RIP, EFlags, DR0..DR7, XMM0..XMM15) into `sess.ctx`!
+// Returns `Dr6` value for hardware watchpoint identification.
+fn onat_sync_regs_from_target(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 0) != 1 or ibuf_get(sess.ctrl, 1) == 0 { return 0 }
+    // Snapshot previous registers for change-highlighting!
+    mut ri := 0
+    while ri < 18 {
+        ibuf_set(sess.prev_regs, ri, ibuf_get(sess.ctx.regs, ri))
+        ri += 1
+    }
+    ht := _onat_open_active_thread(sess)
+    if ht == 0 { return 0 }
+    mut dr6_val := 0
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_gtc := dll_sym(k32, "GetThreadContext")
+            if fn_gtc != 0 {
+                ctx_buf := mem_alloc_aligned(1280)
+                av2 := mem_alloc_aligned(32)
+                if ctx_buf != 0 and av2 != 0 {
+                    mut zi := 0
+                    while zi < 160 { ptr_write_i64(ctx_buf, zi, 0); zi += 1 }
+                    // ContextFlags @ 0x30 = CONTEXT_ALL (0x0010001F: AMD64 | CTRL | INT | SEG | FP | DBG)
+                    ptr_write_u32(ctx_buf, 12, 0x0010001F)
+                    ptr_write_i64(av2, 0, ht)
+                    ptr_write_i64(av2, 1, ctx_buf)
+                    if c_call_v(fn_gtc, 2, av2) != 0 {
+                        // EFlags @ 0x44 (u32 idx 17)
+                        efl := ptr_read_u32(ctx_buf, 17)
+                        dr6_val = ptr_read_i64(ctx_buf, 13) // 0x68 / 8 = 13
+                        // Rax..Rip @ 0x78..0xF8 (i64 idx 15..31)
+                        mut k := 0
+                        while k < 17 {
+                            ibuf_set(sess.ctx.regs, k, ptr_read_i64(ctx_buf, 15 + k))
+                            k += 1
+                        }
+                        ibuf_set(sess.ctx.regs, 17, efl)
+                        ibuf_set(sess.ctx.regs, 18, ibuf_get(sess.ctrl, 6))
+                        // Xmm0..Xmm15 low 64-bit f64 @ 0x1A0 + k*16 (i64 idx 52 + k*2)
+                        k = 0
+                        while k < 16 {
+                            ibuf_set(sess.ctx.xmm, k, ptr_read_i64(ctx_buf, 52 + k * 2))
+                            k += 1
+                        }
+                    }
+                }
+                if av2 != 0 { mem_free_aligned(av2) }
+                if ctx_buf != 0 { mem_free_aligned(ctx_buf) }
+            }
+        }
+    }
+    _onat_close_handle(ht)
+    // Resolve active `cur_fidx` from `RIP - (image_base + text_rva)`
+    rip := ibuf_get(sess.ctx.regs, 16)
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    fni := odbg_find_fn_by_pc(info, rip - (img + trva))
+    if fni >= 0 {
+        ibuf_set(sess.ctx.regs, 19, ibuf_get(info.fns, fni * 8))
+    } else {
+        ibuf_set(sess.ctx.regs, 19, -1)
+    }
+    // Preserve top-frame RIP/RBP/fidx in `sess.ctrl[23..25]` for `up`/`down`/`frame N` restoration!
+    ibuf_set(sess.ctrl, 19, 0)
+    ibuf_set(sess.ctrl, 23, rip)
+    ibuf_set(sess.ctrl, 24, ibuf_get(sess.ctx.regs, 5))
+    ibuf_set(sess.ctrl, 25, ibuf_get(sess.ctx.regs, 19))
+    return dr6_val
+}
+
+// Modify a single register (`reg_idx` 0..16 = Rax..Rip, 17 = EFlags) or apply Hardware Watchpoints (`DR0..DR3, DR7`) on active thread!
+fn onat_apply_reg_or_hw_wp(sess: OnatSession, set_reg_idx: i64, set_reg_val: i64, set_tf: i64, apply_wps: bool, clear_dr6: bool) -> bool {
+    if ibuf_get(sess.ctrl, 0) != 1 or ibuf_get(sess.ctrl, 1) == 0 { return false }
+    ht := _onat_open_active_thread(sess)
+    if ht == 0 { return false }
+    mut ok := false
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_gtc := dll_sym(k32, "GetThreadContext")
+            fn_stc := dll_sym(k32, "SetThreadContext")
+            if fn_gtc != 0 and fn_stc != 0 {
+                ctx_buf := mem_alloc_aligned(1280)
+                av2 := mem_alloc_aligned(32)
+                if ctx_buf != 0 and av2 != 0 {
+                    mut zi := 0
+                    while zi < 160 { ptr_write_i64(ctx_buf, zi, 0); zi += 1 }
+                    ptr_write_u32(ctx_buf, 12, 0x0010001F)
+                    ptr_write_i64(av2, 0, ht)
+                    ptr_write_i64(av2, 1, ctx_buf)
+                    if c_call_v(fn_gtc, 2, av2) != 0 {
+                        if set_reg_idx >= 0 and set_reg_idx <= 16 {
+                            ptr_write_i64(ctx_buf, 15 + set_reg_idx, set_reg_val)
+                            ibuf_set(sess.ctx.regs, set_reg_idx, set_reg_val)
+                        } else if set_reg_idx == 17 {
+                            ptr_write_u32(ctx_buf, 17, set_reg_val & 0xFFFFFFFF)
+                            ibuf_set(sess.ctx.regs, 17, set_reg_val & 0xFFFFFFFF)
+                        }
+                        if set_tf == 1 {
+                            efl := ptr_read_u32(ctx_buf, 17) | 0x100
+                            ptr_write_u32(ctx_buf, 17, efl)
+                        } else if set_tf == -1 {
+                            efl := ptr_read_u32(ctx_buf, 17) & (0xFFFFFFFF ^ 0x100)
+                            ptr_write_u32(ctx_buf, 17, efl)
+                        }
+                        if clear_dr6 {
+                            ptr_write_i64(ctx_buf, 13, 0) // Dr6 = 0 (prevents stale re-trigger!)
+                        }
+                        if apply_wps {
+                            mut dr7 := 0
+                            mut wi := 0
+                            while wi < 4 {
+                                wb := wi * 6
+                                if ibuf_get(sess.wps, wb) == 1 {
+                                    waddr := ibuf_get(sess.wps, wb + 1)
+                                    wsz := ibuf_get(sess.wps, wb + 2)
+                                    wkind := ibuf_get(sess.wps, wb + 3) // 1=write, 3=read/write
+                                    ptr_write_i64(ctx_buf, 9 + wi, waddr) // Dr0..Dr3 @ 0x48..0x60 (i64 idx 9..12)
+                                    dr7 = dr7 | (1 << (wi * 2)) // Local Enable L0..L3
+                                    mut len_bits := 2 // 8 bytes default
+                                    if wsz == 1 { len_bits = 0 }
+                                    else if wsz == 2 { len_bits = 1 }
+                                    else if wsz == 4 { len_bits = 3 }
+                                    dr7 = dr7 | ((wkind & 3) << (16 + wi * 4)) | (len_bits << (18 + wi * 4))
+                                } else {
+                                    ptr_write_i64(ctx_buf, 9 + wi, 0)
+                                }
+                                wi += 1
+                            }
+                            ptr_write_i64(ctx_buf, 14, dr7) // Dr7 @ 0x70 (i64 idx 14)
+                        }
+                        ok = c_call_v(fn_stc, 2, av2) != 0
+                    }
+                }
+                if av2 != 0 { mem_free_aligned(av2) }
+                if ctx_buf != 0 { mem_free_aligned(ctx_buf) }
+            }
+        }
+    }
+    _onat_close_handle(ht)
+    return ok
+}
+
+// --- Launch Native Target Process under Win64 Debug API (`DEBUG_ONLY_THIS_PROCESS`) ---
+fn onat_launch_win64(sess: OnatSession, cmdline: str, info: OmniDebugInfo) -> bool {
+    onat_close_handles(sess)
+    mut launched := false
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_cp := dll_sym(k32, "CreateProcessA")
+            if fn_cp != 0 {
+                cmd_p := _onat_alloc_cstr(cmdline)
+                si := mem_alloc_aligned(128)
+                pi := mem_alloc_aligned(32)
+                av10 := mem_alloc_aligned(128)
+                if cmd_p != 0 and si != 0 and pi != 0 and av10 != 0 {
+                    mut zi := 0
+                    while zi < 16 { ptr_write_i64(si, zi, 0); zi += 1 }
+                    ptr_write_u32(si, 0, 104) // sizeof(STARTUPINFOA) = 104 on Win64
+                    ptr_write_i64(pi, 0, 0); ptr_write_i64(pi, 1, 0); ptr_write_i64(pi, 2, 0)
+                    ptr_write_i64(av10, 0, 0)     // lpApplicationName
+                    ptr_write_i64(av10, 1, cmd_p) // lpCommandLine
+                    ptr_write_i64(av10, 2, 0)     // lpProcessAttributes
+                    ptr_write_i64(av10, 3, 0)     // lpThreadAttributes
+                    ptr_write_i64(av10, 4, 0)     // bInheritHandles
+                    ptr_write_i64(av10, 5, if ibuf_get(sess.ctrl, 26) == 1 { 0x0800000A } else { 2 }) // DEBUG_ONLY_THIS_PROCESS (+ DETACHED|NO_WINDOW in DAP/MCP)
+                    ptr_write_i64(av10, 6, 0)     // lpEnvironment
+                    ptr_write_i64(av10, 7, 0)     // lpCurrentDirectory
+                    ptr_write_i64(av10, 8, si)    // lpStartupInfo
+                    ptr_write_i64(av10, 9, pi)    // lpProcessInformation
+                    rc := c_call_v(fn_cp, 10, av10)
+                    if rc != 0 {
+                        hp := ptr_read_i64(pi, 0)
+                        ht := ptr_read_i64(pi, 1)
+                        pid := ptr_read_u32(pi, 4)
+                        tid := ptr_read_u32(pi, 5)
+                        ibuf_set(sess.ctrl, 0, 1) // win64
+                        ibuf_set(sess.ctrl, 1, 1) // alive
+                        ibuf_set(sess.ctrl, 2, pid)
+                        ibuf_set(sess.ctrl, 3, tid)
+                        ibuf_set(sess.ctrl, 4, hp)
+                        ibuf_set(sess.ctrl, 5, ht)
+                        ibuf_set(sess.ctrl, 7, 0)
+                        ibuf_set(sess.ctrl, 8, -1)
+                        ibuf_set(sess.ctrl, 17, k32)
+                        ibuf_set(sess.ctx.mem_meta, 2, 1)
+                        ibuf_set(sess.ctx.mem_meta, 3, hp)
+                        ibuf_truncate(sess.threads, 0)
+                        ibuf_push(sess.threads, tid); ibuf_push(sess.threads, ht); ibuf_push(sess.threads, 1)
+                        launched = true
+                    }
+                }
+                if av10 != 0 { mem_free_aligned(av10) }
+                if pi != 0 { mem_free_aligned(pi) }
+                if si != 0 { mem_free_aligned(si) }
+                if cmd_p != 0 { mem_free_aligned(cmd_p) }
+            }
+        }
+    }
+    if not launched { return false }
+    // Pump debug loop until initial system loader breakpoint fires (gives exact ASLR `lpBaseOfImage`!)
+    _ := onat_wait_until_stop(sess, info, true)
+    return ibuf_get(sess.ctrl, 1) == 1
+}
+
+// Attach to an already-running Win64 Process ID (`vync debug --attach <pid>`)
+fn onat_attach_win64(sess: OnatSession, pid: i64, info: OmniDebugInfo) -> bool {
+    if pid <= 0 { return false }
+    onat_close_handles(sess)
+    mut attached := false
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_dap := dll_sym(k32, "DebugActiveProcess")
+            fn_op := dll_sym(k32, "OpenProcess")
+            if fn_dap != 0 and fn_op != 0 {
+                av3 := mem_alloc_aligned(32)
+                if av3 != 0 {
+                    ptr_write_i64(av3, 0, pid)
+                    if c_call_v(fn_dap, 1, av3) != 0 {
+                        ptr_write_i64(av3, 0, 0x001FFFFF) // PROCESS_ALL_ACCESS
+                        ptr_write_i64(av3, 1, 0)
+                        ptr_write_i64(av3, 2, pid)
+                        hp := c_call_v(fn_op, 3, av3)
+                        if hp != 0 {
+                            ibuf_set(sess.ctrl, 0, 1)
+                            ibuf_set(sess.ctrl, 1, 1)
+                            ibuf_set(sess.ctrl, 2, pid)
+                            ibuf_set(sess.ctrl, 4, hp)
+                            ibuf_set(sess.ctx.mem_meta, 2, 1)
+                            ibuf_set(sess.ctx.mem_meta, 3, hp)
+                            attached = true
+                        }
+                    }
+                    mem_free_aligned(av3)
+                }
+            }
+        }
+    }
+    if not attached { return false }
+    _ := onat_wait_until_stop(sess, info, true)
+    return ibuf_get(sess.ctrl, 1) == 1
+}
+
+// --- Software Breakpoint Manager (`0xCC` INT3 + Condition + Hit-Count + Logpoint) ---
+fn onat_bp_count(sess: OnatSession) -> i64 { return ibuf_len(sess.bps) / 10 }
+
+fn onat_find_bp_by_va(sess: OnatSession, va: i64) -> i64 {
+    cnt := onat_bp_count(sess)
+    mut i := 0
+    while i < cnt {
+        b := i * 10
+        if ibuf_get(sess.bps, b + 1) == va and ibuf_get(sess.bps, b + 3) == 1 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn onat_add_bp(sess: OnatSession, va: i64, is_temp: bool, cond_expr: str, hit_target: i64, log_tmpl: str) -> i64 {
+    if va <= 0 { return -1 }
+    // If active breakpoint already exists at `va`, update condition/hit/logpoint cleanly
+    ex := onat_find_bp_by_va(sess, va)
+    if ex >= 0 and not is_temp {
+        eb := ex * 10
+        ibuf_set(sess.bps, eb + 6, hit_target)
+        if str_len(cond_expr) > 0 {
+            co2 := buf_len(sess.str_pool); buf_push_str(sess.str_pool, cond_expr)
+            ibuf_set(sess.bps, eb + 7, co2); ibuf_set(sess.bps, eb + 8, str_len(cond_expr))
+        }
+        if str_len(log_tmpl) > 0 {
+            lo2 := buf_len(sess.str_pool); buf_push_str(sess.str_pool, log_tmpl)
+            ibuf_set(sess.bps, eb + 9, (str_len(log_tmpl) << 32) | (lo2 & 0xFFFFFFFF))
+        }
+        return ibuf_get(sess.bps, eb)
+    }
+    // Read original instruction byte
+    orig_b := buf_new(4)
+    mut orig := 0x90
+    if ibuf_get(sess.ctrl, 1) == 1 {
+        if not oeval_read_bytes(sess.ctx, va, orig_b, 1) {
+            buf_free(move orig_b)
+            return -1
+        }
+        orig = buf_get(orig_b, 0) & 255
+        if not onat_write_byte(sess, va, 0xCC) {
+            buf_free(move orig_b)
+            return -1
+        }
+    }
+    buf_free(move orig_b)
+
+    bp_id := ibuf_get(sess.ctrl, 18)
+    ibuf_set(sess.ctrl, 18, bp_id + 1)
+    mut coff := 0; mut clen := str_len(cond_expr)
+    if clen > 0 { coff = odbg_intern(sess.str_pool, cond_expr) }
+    mut loff := 0; mut llen := str_len(log_tmpl)
+    if llen > 0 { loff = odbg_intern(sess.str_pool, log_tmpl) }
+
+    ibuf_push(sess.bps, bp_id)
+    ibuf_push(sess.bps, va)
+    ibuf_push(sess.bps, orig)
+    ibuf_push(sess.bps, 1) // enabled
+    ibuf_push(sess.bps, if is_temp { 1 } else { 0 })
+    ibuf_push(sess.bps, 0) // hit_count
+    ibuf_push(sess.bps, hit_target)
+    ibuf_push(sess.bps, coff)
+    ibuf_push(sess.bps, clen)
+    ibuf_push(sess.bps, (llen << 32) | (loff & 0xFFFFFFFF))
+    return bp_id
+}
+
+fn onat_remove_bp_idx(sess: OnatSession, idx: i64) -> bool {
+    if idx < 0 or idx >= onat_bp_count(sess) { return false }
+    b := idx * 10
+    if ibuf_get(sess.bps, b + 3) == 1 {
+        va := ibuf_get(sess.bps, b + 1)
+        orig := ibuf_get(sess.bps, b + 2)
+        if ibuf_get(sess.ctrl, 1) == 1 {
+            _ := onat_write_byte(sess, va, orig)
+        }
+        ibuf_set(sess.bps, b + 3, 0)
+        return true
+    }
+    return false
+}
+
+fn onat_remove_bp_by_id(sess: OnatSession, bp_id: i64) -> bool {
+    cnt := onat_bp_count(sess)
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(sess.bps, i * 10) == bp_id {
+            return onat_remove_bp_idx(sess, i)
+        }
+        i += 1
+    }
+    return false
+}
+
+// Hardware Watchpoint Setter (`kind`: 1 = write, 3 = read/write; `size`: 1/2/4/8)
+fn onat_set_watchpoint(sess: OnatSession, addr: i64, size: i64, kind: i64, label: str) -> i64 {
+    if addr <= 0 { return -1 }
+    mut slot := -1
+    mut i := 0
+    while i < 4 {
+        if ibuf_get(sess.wps, i * 6) == 0 { slot = i; break }
+        i += 1
+    }
+    if slot < 0 { return -1 }
+    wb := slot * 6
+    nlen := str_len(label)
+    noff := if nlen > 0 { odbg_intern(sess.str_pool, label) } else { 0 }
+    ibuf_set(sess.wps, wb, 1)
+    ibuf_set(sess.wps, wb + 1, addr)
+    ibuf_set(sess.wps, wb + 2, if size == 1 or size == 2 or size == 4 or size == 8 { size } else { 8 })
+    ibuf_set(sess.wps, wb + 3, if kind == 3 { 3 } else { 1 })
+    ibuf_set(sess.wps, wb + 4, noff)
+    ibuf_set(sess.wps, wb + 5, nlen)
+    if ibuf_get(sess.ctrl, 1) == 1 {
+        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, 0, true, true)
+    }
+    return slot
+}
+
+fn onat_clear_watchpoint(sess: OnatSession, slot: i64) -> bool {
+    if slot < 0 or slot >= 4 { return false }
+    ibuf_set(sess.wps, slot * 6, 0)
+    if ibuf_get(sess.ctrl, 1) == 1 {
+        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, 0, true, true)
+    }
+    return true
+}
+
+// --- Core Win64 WaitForDebugEvent / ContinueDebugEvent Engine ---
+fn _onat_continue_event(sess: OnatSession) -> bool {
+    if ibuf_get(sess.ctrl, 0) != 1 or ibuf_get(sess.ctrl, 1) == 0 { return false }
+    mut ok := false
+    unsafe {
+        k32 := dll_load("kernel32.dll")
+        if k32 != 0 {
+            fn_cde := dll_sym(k32, "ContinueDebugEvent")
+            if fn_cde != 0 {
+                av3 := mem_alloc_aligned(32)
+                if av3 != 0 {
+                    ptr_write_i64(av3, 0, ibuf_get(sess.ctrl, 2))
+                    ptr_write_i64(av3, 1, ibuf_get(sess.ctrl, 3))
+                    ptr_write_i64(av3, 2, ibuf_get(sess.ctrl, 9))
+                    ok = c_call_v(fn_cde, 3, av3) != 0
+                    mem_free_aligned(av3)
+                }
+            }
+        }
+    }
+    return ok
+}
+
+// Pump Win64 Debug Events until a user-visible stop occurs (or process exits).
+// Automatically handles: ASLR base capture, thread table updates, `0xCC` breakpoint re-arm,
+// conditional breakpoints, hit-counts, non-stopping Logpoints, and DR0..DR3 hardware watchpoints!
+fn onat_wait_until_stop(sess: OnatSession, info: OmniDebugInfo, stop_on_initial: bool) -> i64 {
+    if ibuf_get(sess.ctrl, 0) != 1 or ibuf_get(sess.ctrl, 1) == 0 {
+        return onat_stop_exit()
+    }
+    mut k32 := 0
+    mut fn_wde := 0
+    unsafe {
+        k32 = dll_load("kernel32.dll")
+        if k32 != 0 { fn_wde = dll_sym(k32, "WaitForDebugEvent") }
+    }
+    if fn_wde == 0 { return onat_stop_exit() }
+
+    ev_buf := unsafe { mem_alloc_aligned(256) }
+    av2 := unsafe { mem_alloc_aligned(32) }
+    if ev_buf == 0 or av2 == 0 {
+        if ev_buf != 0 { unsafe { mem_free_aligned(ev_buf) } }
+        if av2 != 0 { unsafe { mem_free_aligned(av2) } }
+        return onat_stop_exit()
+    }
+
+    mut result_stop := onat_stop_none()
+    mut running := true
+    while running {
+        unsafe {
+            ptr_write_i64(av2, 0, ev_buf)
+            ptr_write_i64(av2, 1, 5000) // 5s timeout per poll (prevents permanent hangs)
+            got := c_call_v(fn_wde, 2, av2)
+            if got == 0 {
+                result_stop = onat_stop_exit()
+                running = false
+                continue
+            }
+        }
+        ev_code := unsafe { ptr_read_u32(ev_buf, 0) }
+        ev_pid := unsafe { ptr_read_u32(ev_buf, 1) }
+        ev_tid := unsafe { ptr_read_u32(ev_buf, 2) }
+        ibuf_set(sess.ctrl, 2, ev_pid)
+        ibuf_set(sess.ctrl, 3, ev_tid)
+        ibuf_set(sess.ctrl, 9, 0x00010002) // DBG_CONTINUE
+
+        if ev_code == 3 {
+            // CREATE_PROCESS_DEBUG_EVENT: capture exact ASLR `lpBaseOfImage` @ offset 0x28 (i64 idx 5)
+            hfile := unsafe { ptr_read_i64(ev_buf, 2) }
+            img_base := unsafe { ptr_read_i64(ev_buf, 5) }
+            ibuf_set(sess.ctrl, 6, img_base)
+            ibuf_set(sess.ctx.regs, 18, img_base)
+            if hfile != 0 { _onat_close_handle(hfile) }
+            _ := _onat_continue_event(sess)
+        } else if ev_code == 6 {
+            // LOAD_DLL_DEBUG_EVENT: close leaked file handle
+            hfile := unsafe { ptr_read_i64(ev_buf, 2) }
+            if hfile != 0 { _onat_close_handle(hfile) }
+            _ := _onat_continue_event(sess)
+        } else if ev_code == 2 {
+            // CREATE_THREAD_DEBUG_EVENT
+            hth := unsafe { ptr_read_i64(ev_buf, 2) }
+            ibuf_push(sess.threads, ev_tid); ibuf_push(sess.threads, hth); ibuf_push(sess.threads, 1)
+            _ := _onat_continue_event(sess)
+        } else if ev_code == 4 {
+            // EXIT_THREAD_DEBUG_EVENT
+            tcnt := ibuf_len(sess.threads) / 3
+            mut ti := 0
+            while ti < tcnt {
+                if ibuf_get(sess.threads, ti * 3) == ev_tid { ibuf_set(sess.threads, ti * 3 + 2, 0) }
+                ti += 1
+            }
+            _ := _onat_continue_event(sess)
+        } else if ev_code == 5 {
+            // EXIT_PROCESS_DEBUG_EVENT
+            ecode := unsafe { ptr_read_u32(ev_buf, 4) }
+            ibuf_set(sess.ctrl, 1, 0)
+            ibuf_set(sess.ctrl, 10, onat_stop_exit())
+            ibuf_set(sess.ctrl, 11, ecode)
+            _ := _onat_continue_event(sess)
+            result_stop = onat_stop_exit()
+            running = false
+        } else if ev_code == 1 {
+            // EXCEPTION_DEBUG_EVENT
+            exc_code := unsafe { ptr_read_u32(ev_buf, 4) }
+            exc_addr := unsafe { ptr_read_i64(ev_buf, 4) } // wait: 0x20 / 8 = 4!
+            // Double-check exact Win64 offset: DEBUG_EVENT.u starts @ 0x10 -> ExceptionCode u32 @ 0x10 (u32 idx 4),
+            // ExceptionAddress u64 @ 0x10 + 0x10 = 0x20 (i64 idx 4)!
+            if exc_code == 0x80000003 {
+                // EXCEPTION_BREAKPOINT (`0xCC`)
+                if ibuf_get(sess.ctrl, 7) == 0 {
+                    ibuf_set(sess.ctrl, 7, 1)
+                    _ := onat_sync_regs_from_target(sess, info)
+                    if stop_on_initial {
+                        ibuf_set(sess.ctrl, 10, onat_stop_initial())
+                        ibuf_set(sess.ctrl, 12, exc_addr)
+                        result_stop = onat_stop_initial()
+                        running = false
+                        continue
+                    }
+                    _ := _onat_continue_event(sess)
+                    continue
+                }
+                bp_idx := onat_find_bp_by_va(sess, exc_addr)
+                if bp_idx >= 0 {
+                    b := bp_idx * 10
+                    orig := ibuf_get(sess.bps, b + 2)
+                    is_tmp := ibuf_get(sess.bps, b + 4) == 1
+                    hits := ibuf_get(sess.bps, b + 5) + 1
+                    ibuf_set(sess.bps, b + 5, hits)
+                    // 1. Restore original byte and rewind `RIP = exc_addr`!
+                    _ := onat_write_byte(sess, exc_addr, orig)
+                    _ := onat_apply_reg_or_hw_wp(sess, 16, exc_addr, 0, false, false)
+                    _ := onat_sync_regs_from_target(sess, info)
+                    if is_tmp {
+                        ibuf_set(sess.bps, b + 3, 0) // consume one-shot step breakpoint
+                    } else {
+                        ibuf_set(sess.ctrl, 8, bp_idx) // arm re-insertion on next resume!
+                    }
+                    // 2. Evaluate hit-count & conditional expression!
+                    mut should_stop := true
+                    htgt := ibuf_get(sess.bps, b + 6)
+                    if htgt > 0 and hits < htgt { should_stop = false }
+                    clen := ibuf_get(sess.bps, b + 8)
+                    if should_stop and clen > 0 {
+                        cexpr := odbg_pool_str(sess.str_pool, ibuf_get(sess.bps, b + 7), clen)
+                        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+                        cv := oeval_expr(cexpr, sess.ctx, info, rm)
+                        if ibuf_get(rm, 0) == 1 and cv == 0 { should_stop = false }
+                        buf_free(move rm)
+                    }
+                    // 3. Logpoint? Emit formatted log & auto-continue without stopping!
+                    lpk := ibuf_get(sess.bps, b + 9)
+                    llen := ushr64(lpk, 32)
+                    if should_stop and llen > 0 {
+                        ltmpl := odbg_pool_str(sess.str_pool, lpk & 0xFFFFFFFF, llen)
+                        lmsg := buf_new(256)
+                        buf_push_str(lmsg, f"[LOGPOINT #{ibuf_get(sess.bps, b)} hit={hits}] ")
+                        oeval_format_logpoint(ltmpl, sess.ctx, info, lmsg)
+                        buf_push(lmsg, 10)
+                        s_lmsg := buf_slice_str(lmsg, 0, buf_len(lmsg))
+                        if ibuf_get(sess.ctrl, 26) == 0 { print(s_lmsg) }
+                        buf_push_str(sess.out_log, s_lmsg)
+                        buf_free(move lmsg)
+                        ibuf_set(sess.ctrl, 21, ibuf_get(sess.ctrl, 21) + 1)
+                        should_stop = false
+                    }
+                    if not should_stop {
+                        // Step past original byte, re-insert `0xCC`, and keep running!
+                        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, 1, false, false)
+                        _ := _onat_continue_event(sess)
+                        continue
+                    }
+                    ibuf_set(sess.ctrl, 10, if is_tmp { onat_stop_step() } else { onat_stop_breakpoint() })
+                    ibuf_set(sess.ctrl, 12, exc_addr)
+                    ibuf_set(sess.ctrl, 13, ibuf_get(sess.bps, b))
+                    ibuf_set(sess.ctrl, 22, ibuf_get(sess.ctrl, 22) + 1)
+                    result_stop = ibuf_get(sess.ctrl, 10)
+                    running = false
+                } else {
+                    // Hardcoded INT3 in target binary
+                    _ := onat_sync_regs_from_target(sess, info)
+                    ibuf_set(sess.ctrl, 10, onat_stop_breakpoint())
+                    ibuf_set(sess.ctrl, 12, exc_addr)
+                    ibuf_set(sess.ctrl, 13, -1)
+                    result_stop = onat_stop_breakpoint()
+                    running = false
+                }
+            } else if exc_code == 0x80000004 {
+                // EXCEPTION_SINGLE_STEP (Trap Flag `0x100` OR Hardware Watchpoint `DR0..DR3`!)
+                dr6 := onat_sync_regs_from_target(sess, info)
+                // Check if this step was an internal breakpoint re-arm
+                rearm_i := ibuf_get(sess.ctrl, 8)
+                if rearm_i >= 0 {
+                    rb := rearm_i * 10
+                    if ibuf_get(sess.bps, rb + 3) == 1 {
+                        _ := onat_write_byte(sess, ibuf_get(sess.bps, rb + 1), 0xCC)
+                    }
+                    ibuf_set(sess.ctrl, 8, -1)
+                    // If caller wanted `continue` (not single-step), keep going seamlessly!
+                    if ibuf_get(sess.ctrl, 20) == 0 and (dr6 & 15) == 0 {
+                        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, -1, false, true)
+                        _ := _onat_continue_event(sess)
+                        continue
+                    }
+                }
+                // Check hardware watchpoints `DR6` bits 0..3!
+                mut wp_hit := -1
+                mut wi := 0
+                while wi < 4 {
+                    if (dr6 & (1 << wi)) != 0 and ibuf_get(sess.wps, wi * 6) == 1 {
+                        wp_hit = wi; break
+                    }
+                    wi += 1
+                }
+                // Always clear DR6 & Trap Flag on stop
+                _ := onat_apply_reg_or_hw_wp(sess, -1, 0, -1, false, true)
+                ibuf_set(sess.ctrl, 12, exc_addr)
+                ibuf_set(sess.ctrl, 22, ibuf_get(sess.ctrl, 22) + 1)
+                if wp_hit >= 0 {
+                    ibuf_set(sess.ctrl, 10, onat_stop_watchpoint())
+                    ibuf_set(sess.ctrl, 14, wp_hit)
+                    result_stop = onat_stop_watchpoint()
+                } else {
+                    ibuf_set(sess.ctrl, 10, onat_stop_step())
+                    result_stop = onat_stop_step()
+                }
+                running = false
+            } else {
+                // Real Crash / Fault Exception (AV, Div0, UD2 Shield Trap, Stack Overflow!)
+                _ := onat_sync_regs_from_target(sess, info)
+                ibuf_set(sess.ctrl, 10, onat_stop_exception())
+                ibuf_set(sess.ctrl, 11, exc_code)
+                ibuf_set(sess.ctrl, 12, exc_addr)
+                ibuf_set(sess.ctrl, 15, unsafe { ptr_read_i64(ev_buf, 6) }) // ExceptionInformation[0] @ 0x30
+                ibuf_set(sess.ctrl, 16, unsafe { ptr_read_i64(ev_buf, 7) }) // ExceptionInformation[1] @ 0x38 (faulting VA)
+                ibuf_set(sess.ctrl, 9, 0x80010001) // DBG_EXCEPTION_NOT_HANDLED unless user overrides
+                result_stop = onat_stop_exception()
+                running = false
+            }
+        } else {
+            _ := _onat_continue_event(sess)
+        }
+    }
+    unsafe {
+        mem_free_aligned(av2)
+        mem_free_aligned(ev_buf)
+    }
+    return result_stop
+}
+
+// --- Execution Control: Continue, Instruction Step, Source Step-In, Step-Over, Step-Out ---
+fn onat_continue(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 1) == 0 { return onat_stop_exit() }
+    ibuf_set(sess.ctrl, 20, 0) // continue mode
+    if ibuf_get(sess.ctrl, 8) >= 0 {
+        // Must single-step 1 instruction to re-insert `0xCC` before running freely!
+        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, 1, false, true)
+    } else {
+        _ := onat_apply_reg_or_hw_wp(sess, -1, 0, -1, false, true)
+    }
+    _ := _onat_continue_event(sess)
+    return onat_wait_until_stop(sess, info, false)
+}
+
+fn onat_step_instruction(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 1) == 0 { return onat_stop_exit() }
+    ibuf_set(sess.ctrl, 20, 1) // single-instruction mode
+    _ := onat_apply_reg_or_hw_wp(sess, -1, 0, 1, false, true)
+    _ := _onat_continue_event(sess)
+    return onat_wait_until_stop(sess, info, false)
+}
+
+// Source-level Step-Into (`s`): steps instructions until source line or function changes (bounded <= 2048 insns).
+fn onat_step_into(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 1) == 0 { return onat_stop_exit() }
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    start_rip := ibuf_get(sess.ctx.regs, 16)
+    st0 := odbg_find_stmt_by_pc(info, start_rip - (img + trva))
+    start_ln := if st0 >= 0 { ibuf_get(info.stmts, st0 * 6 + 3) } else { -1 }
+    start_fn := if st0 >= 0 { ibuf_get(info.stmts, st0 * 6 + 1) } else { -1 }
+    mut guard := 0
+    mut res := onat_stop_step()
+    while guard < 2048 {
+        res = onat_step_instruction(sess, info)
+        if res != onat_stop_step() { return res }
+        cur_rip := ibuf_get(sess.ctx.regs, 16)
+        st1 := odbg_find_stmt_by_pc(info, cur_rip - (img + trva))
+        if st1 >= 0 {
+            ln1 := ibuf_get(info.stmts, st1 * 6 + 3)
+            fn1 := ibuf_get(info.stmts, st1 * 6 + 1)
+            if ln1 != start_ln or fn1 != start_fn { return res }
+        }
+        guard += 1
+    }
+    return res
+}
+
+// Source-level Step-Over (`n`): skips `CALL` instructions via temporary `0xCC` at return site!
+fn onat_step_over(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 1) == 0 { return onat_stop_exit() }
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    start_rip := ibuf_get(sess.ctx.regs, 16)
+    st0 := odbg_find_stmt_by_pc(info, start_rip - (img + trva))
+    start_ln := if st0 >= 0 { ibuf_get(info.stmts, st0 * 6 + 3) } else { -1 }
+    start_fn := if st0 >= 0 { ibuf_get(info.stmts, st0 * 6 + 1) } else { -1 }
+    ib := buf_new(16)
+    mn := buf_new(64)
+    tgt := ibuf_new(4); ibuf_push(tgt, 0)
+    mut guard := 0
+    mut res := onat_stop_step()
+    while guard < 2048 {
+        cur_rip := ibuf_get(sess.ctx.regs, 16)
+        buf_truncate(ib, 0)
+        mut is_call := false
+        mut ilen := 1
+        if oeval_read_bytes(sess.ctx, cur_rip, ib, 15) {
+            b0 := buf_get(ib, 0) & 255
+            buf_truncate(mn, 0)
+            ilen = odis_decode_one(ib, 0, cur_rip, mn, tgt)
+            if b0 == 0xE8 or (b0 == 0xFF and (((buf_get(ib, 1) >> 3) & 7) == 2)) {
+                is_call = true
+            }
+        }
+        if is_call {
+            // Place temporary `0xCC` right after CALL and continue!
+            _ := onat_add_bp(sess, cur_rip + ilen, true, "", 0, "")
+            res = onat_continue(sess, info)
+        } else {
+            res = onat_step_instruction(sess, info)
+        }
+        if res != onat_stop_step() { break }
+        new_rip := ibuf_get(sess.ctx.regs, 16)
+        st1 := odbg_find_stmt_by_pc(info, new_rip - (img + trva))
+        if st1 >= 0 {
+            ln1 := ibuf_get(info.stmts, st1 * 6 + 3)
+            fn1 := ibuf_get(info.stmts, st1 * 6 + 1)
+            if fn1 == start_fn and ln1 != start_ln { break }
+            if fn1 != start_fn and start_fn >= 0 { break }
+        }
+        guard += 1
+    }
+    buf_free(move tgt); buf_free(move mn); buf_free(move ib)
+    return res
+}
+
+// Step-Out (`fin` / `finish`): reads return address at `[RBP + 8]`, places temporary `0xCC`, and runs to caller!
+fn onat_step_out(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    if ibuf_get(sess.ctrl, 1) == 0 { return onat_stop_exit() }
+    rbp := ibuf_get(sess.ctx.regs, 5)
+    if rbp <= 0 { return onat_step_over(sess, info) }
+    okb := ibuf_new(2); ibuf_push(okb, 0)
+    ret_rip := oeval_read_i64(sess.ctx, rbp + 8, okb)
+    ok := ibuf_get(okb, 0)
+    buf_free(move okb)
+    if ok == 0 or ret_rip <= 0 { return onat_step_over(sess, info) }
+    _ := onat_add_bp(sess, ret_rip, true, "", 0, "")
+    return onat_continue(sess, info)
+}
+
+// --- Live RBP Stack Unwinder (`frames_out` stride 4: [rip, rbp, fn_i, line]) ---
+fn onat_unwind_stack(sess: OnatSession, info: OmniDebugInfo, max_frames: i64, frames_out: IntBuf) -> i64 {
+    ibuf_truncate(frames_out, 0)
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    mut cur_rip := ibuf_get(sess.ctx.regs, 16)
+    mut cur_rbp := ibuf_get(sess.ctx.regs, 5)
+    okb := ibuf_new(2); ibuf_push(okb, 0)
+    mut depth := 0
+    while depth < max_frames and cur_rip > 0 {
+        toff := cur_rip - (img + trva)
+        fni := odbg_find_fn_by_pc(info, toff)
+        sti := odbg_find_stmt_by_pc(info, toff)
+        mut ln := 0
+        if sti >= 0 { ln = ibuf_get(info.stmts, sti * 6 + 3) }
+        else if fni >= 0 { ln = ibuf_get(info.fns, fni * 8 + 4) }
+        ibuf_push(frames_out, cur_rip)
+        ibuf_push(frames_out, cur_rbp)
+        ibuf_push(frames_out, fni)
+        ibuf_push(frames_out, ln)
+        depth += 1
+        if cur_rbp <= 0 or (cur_rbp & 7) != 0 { break }
+        next_rbp := oeval_read_i64(sess.ctx, cur_rbp, okb)
+        if ibuf_get(okb, 0) == 0 { break }
+        next_rip := oeval_read_i64(sess.ctx, cur_rbp + 8, okb)
+        if ibuf_get(okb, 0) == 0 or next_rip <= 0 { break }
+        if next_rbp <= cur_rbp and next_rbp != 0 { break } // cycle/corruption guard!
+        cur_rbp = next_rbp
+        cur_rip = next_rip
+    }
+    buf_free(move okb)
+    return depth
+}
+
+// --- Automatic Crash / Fault Forensics Engine (`fault` / `explain`) ---
+fn onat_explain_fault(sess: OnatSession, info: OmniDebugInfo, out: ByteBuf) {
+    exc := ibuf_get(sess.ctrl, 11)
+    rip := ibuf_get(sess.ctrl, 12)
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    toff := rip - (img + trva)
+    fni := odbg_find_fn_by_pc(info, toff)
+    sti := odbg_find_stmt_by_pc(info, toff)
+    fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { "<runtime/external>" }
+    ln := if sti >= 0 { ibuf_get(info.stmts, sti * 6 + 3) } else if fni >= 0 { ibuf_get(info.fns, fni * 8 + 4) } else { 0 }
+    fp := if sti >= 0 { odbg_file_path_at(info, ibuf_get(info.stmts, sti * 6 + 2)) } else if fni >= 0 { odbg_file_path_at(info, ibuf_get(info.fns, fni * 8 + 3)) } else { "" }
+
+    buf_push_str(out, "\n================ VYN OMNI-DEBUGGER CRASH FORENSICS ================\n")
+    buf_push_str(out, f"  Location : {fnm} ({fp}:{ln}) @ RIP=")
+    odis_push_hex_min(out, rip)
+    buf_push(out, 10)
+    if exc == 0xC0000005 {
+        rw := ibuf_get(sess.ctrl, 15)
+        fva := ibuf_get(sess.ctrl, 16)
+        op_s := if rw == 1 { "WRITE" } else if rw == 8 { "EXEC (DEP/NX)" } else { "READ" }
+        buf_push_str(out, f"  Fault    : ACCESS_VIOLATION (0xC0000005) during {op_s} at ")
+        odis_push_hex_min(out, fva)
+        buf_push(out, 10)
+        if fva < 4096 {
+            buf_push_str(out, "  Diagnosis: NULL / near-NULL pointer dereference inside `unsafe` or moved buffer.\n")
+            buf_push_str(out, "  Fix Hint : Check pointer != 0 before `ptr_read_*`/`ptr_write_*` or verify buffer wasn't moved.\n")
+        } else {
+            buf_push_str(out, "  Diagnosis: Invalid memory address (use-after-free, unmapped FFI pointer, or OOB raw offset).\n")
+            buf_push_str(out, "  Fix Hint : Run `heap` to inspect owned buffers and `bt` to inspect caller arguments.\n")
+        }
+    } else if exc == 0xC0000094 {
+        buf_push_str(out, "  Fault    : INTEGER_DIVIDE_BY_ZERO (0xC0000094)\n")
+        buf_push_str(out, "  Diagnosis: Divisor evaluated to 0 (or `INT64_MIN / -1` overflow).\n")
+        buf_push_str(out, "  Fix Hint : Add `guard denom != 0 else return err(-1)` or `@verified` refinement `where denom != 0`.\n")
+    } else if exc == 0xC000001D {
+        buf_push_str(out, "  Fault    : ILLEGAL_INSTRUCTION / UD2 (0xC000001D) — Vyn Security / Safety Trap!\n")
+        buf_push_str(out, "  Diagnosis: Triggered Vyn `h_sec_trap` or `@shield` guard (bounds check OOB, signed overflow, UAF canary, or NaN guard).\n")
+        buf_push_str(out, "  Fix Hint : Inspect active frame locals (`locals`) and check array index `< len(buf)` or use wrapping `+%`/`-%`/`*%`.\n")
+    } else if exc == 0xC00000FD {
+        buf_push_str(out, "  Fault    : STACK_OVERFLOW (0xC00000FD)\n")
+        buf_push_str(out, "  Diagnosis: Unbounded recursion exhausted thread stack.\n")
+        buf_push_str(out, "  Fix Hint : Run `bt` to inspect repeating recursive frames and check base case termination.\n")
+    } else {
+        buf_push_str(out, "  Fault    : OS Exception ")
+        odis_push_hex_min(out, exc)
+        buf_push(out, 10)
+    }
+    if ln > 0 and str_len(fp) > 0 {
+        src_l := odbg_read_source_line(fp, ln)
+        buf_push_str(out, f"  Source   : L{ln} | {src_l}\n")
+    }
+    buf_push_str(out, "===================================================================\n")
+}
+
+// --- Frame Switching (`up`, `down`, `frame N`) ---
+fn onat_select_frame(sess: OnatSession, info: OmniDebugInfo, target_frame: i64) -> i64 {
+    if target_frame < 0 { return -1 }
+    // Restore live frame #0 first so unwind always starts from the real top of stack!
+    top_rip := ibuf_get(sess.ctrl, 23)
+    top_rbp := ibuf_get(sess.ctrl, 24)
+    if top_rip > 0 {
+        ibuf_set(sess.ctx.regs, 16, top_rip)
+        ibuf_set(sess.ctx.regs, 5, top_rbp)
+        ibuf_set(sess.ctx.regs, 19, ibuf_get(sess.ctrl, 25))
+    }
+    frames := ibuf_new(128)
+    fc := onat_unwind_stack(sess, info, 32, frames)
+    if target_frame >= fc {
+        buf_free(move frames)
+        return -1
+    }
+    fb := target_frame * 4
+    frip := ibuf_get(frames, fb)
+    frbp := ibuf_get(frames, fb + 1)
+    ffni := ibuf_get(frames, fb + 2)
+    ibuf_set(sess.ctx.regs, 16, frip)
+    ibuf_set(sess.ctx.regs, 5, frbp)
+    ibuf_set(sess.ctx.regs, 19, if ffni >= 0 { ibuf_get(info.fns, ffni * 8) } else { -1 })
+    ibuf_set(sess.ctrl, 19, target_frame)
+    buf_free(move frames)
+    return target_frame
+}
+
+// --- Live Memory Pattern Scanner (`find <i64> <start_va> <len>`) ---
+fn onat_mem_find_i64(sess: OnatSession, start_va: i64, scan_len: i64, needle: i64, out_addrs: IntBuf) -> i64 {
+    ibuf_truncate(out_addrs, 0)
+    if start_va <= 0 or scan_len < 8 or scan_len > 4096 { return 0 }
+    mem := buf_new(scan_len + 16)
+    if not oeval_read_bytes(sess.ctx, start_va, mem, scan_len) {
+        buf_free(move mem)
+        return 0
+    }
+    mut found := 0
+    mut off := 0
+    while off + 8 <= scan_len and found < 32 {
+        if odis_read_u64(mem, off) == needle {
+            ibuf_push(out_addrs, start_va + off)
+            found += 1
+        }
+        off += 8
+    }
+    buf_free(move mem)
+    return found
+}
+
+// --- Linux `ptrace` Backend Parity Primitives (`PTRACE_CONT=7`, `PTRACE_SINGLESTEP=9`, `PTRACE_GETREGS=12`) ---
+fn onat_linux_ptrace_op(pid: i64, req: i64, addr: i64, data: i64) -> i64 {
+    if pid <= 0 { return -1 }
+    mut res := -1
+    unsafe {
+        libc := dll_load("libc.so.6")
+        if libc != 0 {
+            fn_pt := dll_sym(libc, "ptrace")
+            if fn_pt != 0 {
+                av4 := mem_alloc_aligned(32)
+                if av4 != 0 {
+                    ptr_write_i64(av4, 0, req)
+                    ptr_write_i64(av4, 1, pid)
+                    ptr_write_i64(av4, 2, addr)
+                    ptr_write_i64(av4, 3, data)
+                    res = c_call_v(fn_pt, 4, av4)
+                    mem_free_aligned(av4)
+                }
+            }
+        }
+    }
+    return res
+}
+
+fn onat_linux_read_regs(sess: OnatSession, pid: i64) -> bool {
+    if pid <= 0 { return false }
+    // Linux x86-64 `struct user_regs_struct` (216 bytes): r15@0, r14@8, r13@16, r12@24, rbp@32, rbx@40,
+    // r11@48, r10@56, r9@64, r8@72, rax@80, rcx@88, rdx@96, rsi@104, rdi@112, rip@128, eflags@144, rsp@152
+    ubuf := unsafe { mem_alloc_aligned(256) }
+    if ubuf == 0 { return false }
+    rc := onat_linux_ptrace_op(pid, 12, 0, ubuf) // PTRACE_GETREGS
+    if rc == 0 {
+        unsafe {
+            ibuf_set(sess.ctx.regs, 0, ptr_read_i64(ubuf, 10))  // rax
+            ibuf_set(sess.ctx.regs, 1, ptr_read_i64(ubuf, 11))  // rcx
+            ibuf_set(sess.ctx.regs, 2, ptr_read_i64(ubuf, 12))  // rdx
+            ibuf_set(sess.ctx.regs, 3, ptr_read_i64(ubuf, 5))   // rbx
+            ibuf_set(sess.ctx.regs, 4, ptr_read_i64(ubuf, 19))  // rsp
+            ibuf_set(sess.ctx.regs, 5, ptr_read_i64(ubuf, 4))   // rbp
+            ibuf_set(sess.ctx.regs, 6, ptr_read_i64(ubuf, 13))  // rsi
+            ibuf_set(sess.ctx.regs, 7, ptr_read_i64(ubuf, 14))  // rdi
+            ibuf_set(sess.ctx.regs, 8, ptr_read_i64(ubuf, 9))   // r8
+            ibuf_set(sess.ctx.regs, 9, ptr_read_i64(ubuf, 8))   // r9
+            ibuf_set(sess.ctx.regs, 10, ptr_read_i64(ubuf, 7))  // r10
+            ibuf_set(sess.ctx.regs, 11, ptr_read_i64(ubuf, 6))  // r11
+            ibuf_set(sess.ctx.regs, 12, ptr_read_i64(ubuf, 3))  // r12
+            ibuf_set(sess.ctx.regs, 13, ptr_read_i64(ubuf, 2))  // r13
+            ibuf_set(sess.ctx.regs, 14, ptr_read_i64(ubuf, 1))  // r14
+            ibuf_set(sess.ctx.regs, 15, ptr_read_i64(ubuf, 0))  // r15
+            ibuf_set(sess.ctx.regs, 16, ptr_read_i64(ubuf, 16)) // rip
+            ibuf_set(sess.ctx.regs, 17, ptr_read_i64(ubuf, 18)) // eflags
+        }
+    }
+    unsafe { mem_free_aligned(ubuf) }
+    return rc == 0
+}

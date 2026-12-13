@@ -1,0 +1,1014 @@
+// Vyn Omni-Debugger — Live Expression Evaluator, Conditional Breakpoint Engine,
+// RAD-Style Smart Type Visualizers, `@secret` Redactor, Pointer Telescoping & Memory Diff
+// (`compiler/debug/expr_eval.vyn`) - 100% Pure Vyn v1.2.5, Zero GC.
+
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+
+// Evaluation Context Snapshot (works identically for live Win64/Linux target, Time-Travel replay & tests!)
+// `regs` (20 words):
+//   [0]=rax, [1]=rcx, [2]=rdx, [3]=rbx, [4]=rsp, [5]=rbp, [6]=rsi, [7]=rdi,
+//   [8..15]=r8..r15, [16]=rip, [17]=eflags, [18]=image_base, [19]=cur_fidx
+// `xmm` (16 words): raw IEEE-754 64-bit bits of XMM0..XMM15
+// `mem_cache`: flat local memory cache [0]=base_va, [1]=size (paired with `mem_bytes` ByteBuf)
+// `extra_mem`: optional process handle for live memory reads (`[0]=os_kind (0=none, 1=win64, 2=linux), [1]=hProcess/pid`)
+struct OevalCtx {
+    regs: IntBuf
+    xmm: IntBuf
+    mem_meta: IntBuf
+    mem_bytes: ByteBuf
+}
+
+fn oeval_ctx_new() -> OevalCtx {
+    regs := ibuf_new(24)
+    xmm := ibuf_new(20)
+    mm := ibuf_new(8)
+    mut i := 0
+    while i < 20 { ibuf_push(regs, 0); i += 1 }
+    i = 0
+    while i < 16 { ibuf_push(xmm, 0); i += 1 }
+    i = 0
+    while i < 6 { ibuf_push(mm, 0); i += 1 }
+    return OevalCtx(regs = regs, xmm = xmm, mem_meta = mm, mem_bytes = buf_new(4096))
+}
+
+fn oeval_ctx_free(move ctx: OevalCtx) {
+    buf_free(move ctx.regs)
+    buf_free(move ctx.xmm)
+    buf_free(move ctx.mem_meta)
+    buf_free(move ctx.mem_bytes)
+}
+
+// Low-level safe remote/cached memory read (`len <= 4096` bounded anti-DoS).
+fn oeval_read_bytes(ctx: OevalCtx, addr: i64, out: ByteBuf, nbytes: i64) -> bool {
+    if addr <= 0 or nbytes <= 0 or nbytes > 4096 { return false }
+    // 1. Check cached snapshot window first (works for replay, stack cache, and tests!)
+    cbase := ibuf_get(ctx.mem_meta, 0)
+    clen := ibuf_get(ctx.mem_meta, 1)
+    if cbase != 0 and addr >= cbase and addr + nbytes <= cbase + clen {
+        off := addr - cbase
+        mut i := 0
+        while i < nbytes { buf_push(out, buf_get(ctx.mem_bytes, off + i)); i += 1 }
+        return true
+    }
+    // 2. Live Win64 `ReadProcessMemory(hProc, addr, buf, nbytes, &nread)`
+    os_k := ibuf_get(ctx.mem_meta, 2)
+    hproc := ibuf_get(ctx.mem_meta, 3)
+    if os_k == 1 and hproc != 0 {
+        mut ok := false
+        unsafe {
+            k32 := dll_load("kernel32.dll")
+            if k32 != 0 {
+                fn_rpm := dll_sym(k32, "ReadProcessMemory")
+                if fn_rpm != 0 {
+                    av5 := mem_alloc_aligned(64)
+                    tmp := mem_alloc_aligned(nbytes + 16)
+                    nrd := mem_alloc_aligned(16)
+                    if av5 != 0 and tmp != 0 and nrd != 0 {
+                        ptr_write_i64(nrd, 0, 0)
+                        ptr_write_i64(av5, 0, hproc)
+                        ptr_write_i64(av5, 1, addr)
+                        ptr_write_i64(av5, 2, tmp)
+                        ptr_write_i64(av5, 3, nbytes)
+                        ptr_write_i64(av5, 4, nrd)
+                        rc := c_call_v(fn_rpm, 5, av5)
+                        got := ptr_read_i64(nrd, 0)
+                        if rc != 0 and got >= nbytes {
+                            mut bi := 0
+                            while bi < nbytes { buf_push(out, ptr_read_u8(tmp, bi)); bi += 1 }
+                            ok = true
+                        }
+                    }
+                    if nrd != 0 { mem_free_aligned(nrd) }
+                    if tmp != 0 { mem_free_aligned(tmp) }
+                    if av5 != 0 { mem_free_aligned(av5) }
+                }
+            }
+        }
+        return ok
+    }
+    // 3. Live Linux `ptrace(PTRACE_PEEKDATA=2, pid, addr, 0)`
+    if os_k == 2 and hproc > 0 {
+        mut ok := false
+        unsafe {
+            libc := dll_load("libc.so.6")
+            if libc != 0 {
+                fn_pt := dll_sym(libc, "ptrace")
+                if fn_pt != 0 {
+                    av4 := mem_alloc_aligned(32)
+                    if av4 != 0 {
+                        mut off := 0
+                        ok = true
+                        while off < nbytes {
+                            ptr_write_i64(av4, 0, 2) // PTRACE_PEEKDATA
+                            ptr_write_i64(av4, 1, hproc)
+                            ptr_write_i64(av4, 2, addr + off)
+                            ptr_write_i64(av4, 3, 0)
+                            w := c_call_v(fn_pt, 4, av4)
+                            mut k := 0
+                            while k < 8 and off + k < nbytes {
+                                buf_push(out, ushr64(w, k * 8) & 255)
+                                k += 1
+                            }
+                            off += 8
+                        }
+                        mem_free_aligned(av4)
+                    }
+                }
+            }
+        }
+        return ok
+    }
+    return false
+}
+
+fn oeval_read_i64(ctx: OevalCtx, addr: i64, ok_box: IntBuf) -> i64 {
+    b := buf_new(16)
+    ok := oeval_read_bytes(ctx, addr, b, 8)
+    mut v := 0
+    if ok { v = odis_read_u64(b, 0) }
+    buf_free(move b)
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, if ok { 1 } else { 0 }) }
+    return v
+}
+
+// Read a local variable / parameter value from `OevalCtx` (handling stack `[RBP - slot*8]`, promoted GPR, XMM, and indirect!).
+// `meta_out` (len >= 3): [0]=ok(0/1), [1]=addr_or_0, [2]=local_idx
+fn oeval_read_local(ctx: OevalCtx, info: OmniDebugInfo, lidx: i64, meta_out: IntBuf) -> i64 {
+    if ibuf_len(meta_out) >= 3 {
+        ibuf_set(meta_out, 0, 0); ibuf_set(meta_out, 1, 0); ibuf_set(meta_out, 2, lidx)
+    }
+    if lidx < 0 or lidx >= odbg_local_count(info) { return 0 }
+    b := lidx * 10
+    slot := ibuf_get(info.locals, b + 5)
+    gpr := ibuf_get(info.locals, b + 6)
+    xmm := ibuf_get(info.locals, b + 7)
+    vfl := ibuf_get(info.locals, b + 8)
+    // Wave 11 promoted GPR mapping: 1=RBX(3), 2=R12(12), 3=R13(13), 4=R14(14), 5=R15(15), 6=RSI(6), 7=RDI(7), 8=R10(10), 9=R11(11), 10=R8(8)
+    if gpr >= 1 and gpr <= 10 {
+        mut ri := 3
+        if gpr == 2 { ri = 12 } else if gpr == 3 { ri = 13 } else if gpr == 4 { ri = 14 }
+        else if gpr == 5 { ri = 15 } else if gpr == 6 { ri = 6 } else if gpr == 7 { ri = 7 }
+        else if gpr == 8 { ri = 10 } else if gpr == 9 { ri = 11 } else if gpr == 10 { ri = 8 }
+        v := ibuf_get(ctx.regs, ri)
+        if (vfl & odbg_vf_indirect()) != 0 and v > 0 {
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            dv := oeval_read_i64(ctx, v, okb)
+            ok := ibuf_get(okb, 0)
+            buf_free(move okb)
+            if ibuf_len(meta_out) >= 2 { ibuf_set(meta_out, 0, ok); ibuf_set(meta_out, 1, v) }
+            return dv
+        }
+        if ibuf_len(meta_out) >= 2 { ibuf_set(meta_out, 0, 1); ibuf_set(meta_out, 1, 0) }
+        return v
+    }
+    if xmm >= 1 and xmm <= 8 {
+        v := ibuf_get(ctx.xmm, 5 + xmm) // XMM6..XMM13
+        if ibuf_len(meta_out) >= 2 { ibuf_set(meta_out, 0, 1); ibuf_set(meta_out, 1, 0) }
+        return v
+    }
+    rbp := ibuf_get(ctx.regs, 5)
+    addr := rbp - slot * 8
+    okb := ibuf_new(2); ibuf_push(okb, 0)
+    mut v := oeval_read_i64(ctx, addr, okb)
+    mut ok := ibuf_get(okb, 0)
+    mut eff_addr := addr
+    if ok == 1 and (vfl & odbg_vf_indirect()) != 0 and v > 0 {
+        eff_addr = v
+        v = oeval_read_i64(ctx, v, okb)
+        ok = ibuf_get(okb, 0)
+    }
+    buf_free(move okb)
+    if ibuf_len(meta_out) >= 2 { ibuf_set(meta_out, 0, ok); ibuf_set(meta_out, 1, eff_addr) }
+    return v
+}
+
+// Lookup register by lowercase name without `$` (`rax..r15`, `rip`, `eflags`, `xmm0..15`)
+fn oeval_lookup_reg(ctx: OevalCtx, name: str, ok_box: IntBuf) -> i64 {
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, 1) }
+    if name == "rax" { return ibuf_get(ctx.regs, 0) }
+    if name == "rcx" { return ibuf_get(ctx.regs, 1) }
+    if name == "rdx" { return ibuf_get(ctx.regs, 2) }
+    if name == "rbx" { return ibuf_get(ctx.regs, 3) }
+    if name == "rsp" { return ibuf_get(ctx.regs, 4) }
+    if name == "rbp" { return ibuf_get(ctx.regs, 5) }
+    if name == "rsi" { return ibuf_get(ctx.regs, 6) }
+    if name == "rdi" { return ibuf_get(ctx.regs, 7) }
+    if name == "r8"  { return ibuf_get(ctx.regs, 8) }
+    if name == "r9"  { return ibuf_get(ctx.regs, 9) }
+    if name == "r10" { return ibuf_get(ctx.regs, 10) }
+    if name == "r11" { return ibuf_get(ctx.regs, 11) }
+    if name == "r12" { return ibuf_get(ctx.regs, 12) }
+    if name == "r13" { return ibuf_get(ctx.regs, 13) }
+    if name == "r14" { return ibuf_get(ctx.regs, 14) }
+    if name == "r15" { return ibuf_get(ctx.regs, 15) }
+    if name == "rip" { return ibuf_get(ctx.regs, 16) }
+    if name == "eflags" or name == "rflags" { return ibuf_get(ctx.regs, 17) }
+    if str_len(name) >= 4 and str_slice(name, 0, 3) == "xmm" {
+        mut idx := 0
+        mut i := 3
+        while i < str_len(name) {
+            c := str_byte(name, i)
+            if c < 48 or c > 57 { idx = -1; break }
+            idx = idx * 10 + (c - 48)
+            i += 1
+        }
+        if idx >= 0 and idx < 16 { return ibuf_get(ctx.xmm, idx) }
+    }
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, 0) }
+    return 0
+}
+
+// ============================================================================
+// Recursive-Descent Live Expression Evaluator (`oeval_expr`)
+// ============================================================================
+// `st` (6 words): [0]=pos, [1]=err(0=ok), [2]=last_addr, [3]=last_ty_off, [4]=last_ty_len, [5]=last_vflags
+fn _oe_ws(expr: str, st: IntBuf) {
+    n := str_len(expr)
+    mut p := ibuf_get(st, 0)
+    while p < n and (str_byte(expr, p) == 32 or str_byte(expr, p) == 9) { p += 1 }
+    ibuf_set(st, 0, p)
+}
+
+fn _oe_is_id_ch(b: i64) -> bool {
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+}
+
+fn _oe_match_kw(expr: str, st: IntBuf, kw: str) -> bool {
+    _oe_ws(expr, st)
+    p := ibuf_get(st, 0)
+    kl := str_len(kw)
+    if p + kl > str_len(expr) { return false }
+    if str_slice(expr, p, p + kl) != kw { return false }
+    if p + kl < str_len(expr) and _oe_is_id_ch(str_byte(expr, p + kl)) { return false }
+    ibuf_set(st, 0, p + kl)
+    return true
+}
+
+fn _oe_parse_primary(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    if depth > 24 or ibuf_get(st, 1) != 0 { ibuf_set(st, 1, 1); return 0 }
+    _oe_ws(expr, st)
+    n := str_len(expr)
+    mut p := ibuf_get(st, 0)
+    if p >= n { ibuf_set(st, 1, 1); return 0 }
+    b := str_byte(expr, p)
+
+    // Parenthesized sub-expression
+    if b == 40 {
+        ibuf_set(st, 0, p + 1)
+        v := _oe_parse_or(expr, st, ctx, info, depth + 1)
+        _oe_ws(expr, st)
+        if ibuf_get(st, 0) < n and str_byte(expr, ibuf_get(st, 0)) == 41 {
+            ibuf_set(st, 0, ibuf_get(st, 0) + 1)
+        } else { ibuf_set(st, 1, 1) }
+        return v
+    }
+    // Register `$rax`
+    if b == 36 {
+        p += 1
+        s0 := p
+        while p < n and _oe_is_id_ch(str_byte(expr, p)) { p += 1 }
+        ibuf_set(st, 0, p)
+        rname := str_slice(expr, s0, p)
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        rv := oeval_lookup_reg(ctx, rname, okb)
+        if ibuf_get(okb, 0) == 0 { ibuf_set(st, 1, 1) }
+        buf_free(move okb)
+        ibuf_set(st, 2, 0); ibuf_set(st, 3, 0); ibuf_set(st, 4, 0); ibuf_set(st, 5, 0)
+        return rv
+    }
+    // Numeric literal (decimal, `0x...`, `0b...`)
+    if b >= 48 and b <= 57 {
+        mut val := 0
+        if b == 48 and p + 2 <= n and (str_byte(expr, p + 1) == 120 or str_byte(expr, p + 1) == 88) {
+            p += 2
+            while p < n {
+                ch := str_byte(expr, p)
+                if ch >= 48 and ch <= 57 { val = (val << 4) | (ch - 48); p += 1 }
+                else if ch >= 97 and ch <= 102 { val = (val << 4) | (ch - 87); p += 1 }
+                else if ch >= 65 and ch <= 70 { val = (val << 4) | (ch - 55); p += 1 }
+                else if ch == 95 { p += 1 }
+                else { break }
+            }
+        } else if b == 48 and p + 2 <= n and (str_byte(expr, p + 1) == 98 or str_byte(expr, p + 1) == 66) {
+            p += 2
+            while p < n {
+                ch := str_byte(expr, p)
+                if ch == 48 or ch == 49 { val = (val << 1) | (ch - 48); p += 1 }
+                else if ch == 95 { p += 1 }
+                else { break }
+            }
+        } else {
+            while p < n {
+                ch := str_byte(expr, p)
+                if ch >= 48 and ch <= 57 { val = val * 10 + (ch - 48); p += 1 }
+                else if ch == 95 { p += 1 }
+                else { break }
+            }
+        }
+        ibuf_set(st, 0, p)
+        ibuf_set(st, 2, 0); ibuf_set(st, 3, 0); ibuf_set(st, 4, 0); ibuf_set(st, 5, 0)
+        return val
+    }
+    // Identifier: `true`, `false`, built-in `len(x)`/`cap(x)`, or local variable + `.field` / `[idx]`
+    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 {
+        s0 := p
+        while p < n and _oe_is_id_ch(str_byte(expr, p)) { p += 1 }
+        id := str_slice(expr, s0, p)
+        ibuf_set(st, 0, p)
+        if id == "true" { return 1 }
+        if id == "false" { return 0 }
+        _oe_ws(expr, st)
+        // Built-ins: `len(buf)` / `cap(buf)`
+        if (id == "len" or id == "cap") and ibuf_get(st, 0) < n and str_byte(expr, ibuf_get(st, 0)) == 40 {
+            ibuf_set(st, 0, ibuf_get(st, 0) + 1)
+            ptr_v := _oe_parse_or(expr, st, ctx, info, depth + 1)
+            _oe_ws(expr, st)
+            if ibuf_get(st, 0) < n and str_byte(expr, ibuf_get(st, 0)) == 41 {
+                ibuf_set(st, 0, ibuf_get(st, 0) + 1)
+            }
+            if ptr_v <= 0 { ibuf_set(st, 1, 1); return 0 }
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            hdr := oeval_read_i64(ctx, if id == "len" { ptr_v } else { ptr_v + 8 }, okb)
+            if ibuf_get(okb, 0) == 0 { ibuf_set(st, 1, 1) }
+            buf_free(move okb)
+            ibuf_set(st, 3, 0); ibuf_set(st, 4, 0); ibuf_set(st, 5, 0)
+            return hdr
+        }
+        // Resolve local variable in active function
+        fidx := ibuf_get(ctx.regs, 19)
+        lidx := odbg_find_local_in_fn(info, fidx, id)
+        if lidx < 0 { ibuf_set(st, 1, 2); return 0 }
+        mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+        mut cur_val := oeval_read_local(ctx, info, lidx, mo)
+        if ibuf_get(mo, 0) == 0 { buf_free(move mo); ibuf_set(st, 1, 3); return 0 }
+        mut cur_addr := ibuf_get(mo, 1)
+        buf_free(move mo)
+        lb := lidx * 10
+        mut cur_to := ibuf_get(info.locals, lb + 3)
+        mut cur_tl := ibuf_get(info.locals, lb + 4)
+        cur_vf := ibuf_get(info.locals, lb + 8)
+        ibuf_set(st, 2, cur_addr); ibuf_set(st, 3, cur_to); ibuf_set(st, 4, cur_tl); ibuf_set(st, 5, cur_vf)
+
+        // Postfix chain: `.field` and `[idx]`
+        while ibuf_get(st, 1) == 0 {
+            _oe_ws(expr, st)
+            pp := ibuf_get(st, 0)
+            if pp < n and str_byte(expr, pp) == 46 {
+                // `.field` on struct
+                mut fp := pp + 1
+                fs0 := fp
+                while fp < n and _oe_is_id_ch(str_byte(expr, fp)) { fp += 1 }
+                fname := str_slice(expr, fs0, fp)
+                ibuf_set(st, 0, fp)
+                tname := odbg_pool_str(info.str_pool, cur_to, cur_tl)
+                sidx := odbg_find_struct_by_name(info, tname)
+                if sidx < 0 or cur_addr <= 0 { ibuf_set(st, 1, 4); return 0 }
+                fstart := ibuf_get(info.structs, sidx * 5 + 3)
+                fcnt := ibuf_get(info.structs, sidx * 5 + 4)
+                mut found_f := -1
+                mut fi := 0
+                while fi < fcnt {
+                    fb := (fstart + fi) * 5
+                    if odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb), ibuf_get(info.sfields, fb + 1)) == fname {
+                        found_f = fi; break
+                    }
+                    fi += 1
+                }
+                if found_f < 0 { ibuf_set(st, 1, 4); return 0 }
+                fb2 := (fstart + found_f) * 5
+                fslot := ibuf_get(info.sfields, fb2 + 2)
+                cur_to = ibuf_get(info.sfields, fb2 + 3)
+                cur_tl = ibuf_get(info.sfields, fb2 + 4)
+                cur_addr = cur_addr - fslot * 8
+                okb := ibuf_new(2); ibuf_push(okb, 0)
+                cur_val = oeval_read_i64(ctx, cur_addr, okb)
+                if ibuf_get(okb, 0) == 0 { ibuf_set(st, 1, 3) }
+                buf_free(move okb)
+                ibuf_set(st, 2, cur_addr); ibuf_set(st, 3, cur_to); ibuf_set(st, 4, cur_tl)
+            } else if pp < n and str_byte(expr, pp) == 91 {
+                // `[idx]` on `IntBuf` or `ByteBuf`
+                ibuf_set(st, 0, pp + 1)
+                idx_v := _oe_parse_or(expr, st, ctx, info, depth + 1)
+                _oe_ws(expr, st)
+                if ibuf_get(st, 0) < n and str_byte(expr, ibuf_get(st, 0)) == 93 {
+                    ibuf_set(st, 0, ibuf_get(st, 0) + 1)
+                } else { ibuf_set(st, 1, 1); return 0 }
+                if cur_val <= 0 or idx_v < 0 { ibuf_set(st, 1, 5); return 0 }
+                tname := odbg_pool_str(info.str_pool, cur_to, cur_tl)
+                okb := ibuf_new(2); ibuf_push(okb, 0)
+                blen := oeval_read_i64(ctx, cur_val, okb)
+                if ibuf_get(okb, 0) == 0 or idx_v >= blen { buf_free(move okb); ibuf_set(st, 1, 5); return 0 }
+                if tname == "ByteBuf" {
+                    bb := buf_new(4)
+                    rok := oeval_read_bytes(ctx, cur_val + 16 + idx_v, bb, 1)
+                    cur_val = if rok { buf_get(bb, 0) & 255 } else { 0 }
+                    if not rok { ibuf_set(st, 1, 3) }
+                    buf_free(move bb)
+                } else {
+                    cur_val = oeval_read_i64(ctx, cur_val + 16 + idx_v * 8, okb)
+                    if ibuf_get(okb, 0) == 0 { ibuf_set(st, 1, 3) }
+                }
+                buf_free(move okb)
+                cur_to = 0; cur_tl = 0
+                ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
+            } else {
+                break
+            }
+        }
+        return cur_val
+    }
+    ibuf_set(st, 1, 1)
+    return 0
+}
+
+fn _oe_parse_unary(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    _oe_ws(expr, st)
+    p := ibuf_get(st, 0)
+    n := str_len(expr)
+    if p < n {
+        b := str_byte(expr, p)
+        if b == 45 { ibuf_set(st, 0, p + 1); return 0 -% _oe_parse_unary(expr, st, ctx, info, depth + 1) }
+        if b == 126 { ibuf_set(st, 0, p + 1); return -1 ^ _oe_parse_unary(expr, st, ctx, info, depth + 1) }
+        if b == 33 { ibuf_set(st, 0, p + 1); return if _oe_parse_unary(expr, st, ctx, info, depth + 1) == 0 { 1 } else { 0 } }
+        if b == 42 {
+            // Pointer deref `*addr`
+            ibuf_set(st, 0, p + 1)
+            addr := _oe_parse_unary(expr, st, ctx, info, depth + 1)
+            if ibuf_get(st, 1) != 0 or addr <= 0 { ibuf_set(st, 1, 3); return 0 }
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            v := oeval_read_i64(ctx, addr, okb)
+            if ibuf_get(okb, 0) == 0 { ibuf_set(st, 1, 3) }
+            buf_free(move okb)
+            ibuf_set(st, 2, addr); ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
+            return v
+        }
+    }
+    if _oe_match_kw(expr, st, "not") {
+        return if _oe_parse_unary(expr, st, ctx, info, depth + 1) == 0 { 1 } else { 0 }
+    }
+    return _oe_parse_primary(expr, st, ctx, info, depth + 1)
+}
+
+fn _oe_parse_mul(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_unary(expr, st, ctx, info, depth + 1)
+    n := str_len(expr)
+    while ibuf_get(st, 1) == 0 {
+        _oe_ws(expr, st)
+        p := ibuf_get(st, 0)
+        if p >= n { break }
+        b := str_byte(expr, p)
+        if b == 42 or b == 47 or b == 37 {
+            ibuf_set(st, 0, p + 1)
+            rhs := _oe_parse_unary(expr, st, ctx, info, depth + 1)
+            if b == 42 { lhs = lhs *% rhs }
+            else if rhs == 0 { ibuf_set(st, 1, 6); return 0 }
+            else if b == 47 { lhs = lhs / rhs }
+            else { lhs = lhs % rhs }
+            ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
+        } else { break }
+    }
+    return lhs
+}
+
+fn _oe_parse_add(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_mul(expr, st, ctx, info, depth + 1)
+    n := str_len(expr)
+    while ibuf_get(st, 1) == 0 {
+        _oe_ws(expr, st)
+        p := ibuf_get(st, 0)
+        if p >= n { break }
+        b := str_byte(expr, p)
+        if b == 43 or b == 45 {
+            ibuf_set(st, 0, p + 1)
+            rhs := _oe_parse_mul(expr, st, ctx, info, depth + 1)
+            lhs = if b == 43 { lhs +% rhs } else { lhs -% rhs }
+            ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
+        } else { break }
+    }
+    return lhs
+}
+
+fn _oe_parse_bit(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_add(expr, st, ctx, info, depth + 1)
+    n := str_len(expr)
+    while ibuf_get(st, 1) == 0 {
+        _oe_ws(expr, st)
+        p := ibuf_get(st, 0)
+        if p >= n { break }
+        b := str_byte(expr, p)
+        if b == 60 and p + 1 < n and str_byte(expr, p + 1) == 60 {
+            ibuf_set(st, 0, p + 2)
+            rhs := _oe_parse_add(expr, st, ctx, info, depth + 1)
+            lhs = lhs << (rhs & 63)
+        } else if b == 62 and p + 1 < n and str_byte(expr, p + 1) == 62 {
+            ibuf_set(st, 0, p + 2)
+            rhs := _oe_parse_add(expr, st, ctx, info, depth + 1)
+            lhs = lhs >> (rhs & 63)
+        } else if b == 38 and (p + 1 >= n or str_byte(expr, p + 1) != 38) {
+            ibuf_set(st, 0, p + 1)
+            lhs = lhs & _oe_parse_add(expr, st, ctx, info, depth + 1)
+        } else if b == 124 and (p + 1 >= n or str_byte(expr, p + 1) != 124) {
+            ibuf_set(st, 0, p + 1)
+            lhs = lhs | _oe_parse_add(expr, st, ctx, info, depth + 1)
+        } else if b == 94 {
+            ibuf_set(st, 0, p + 1)
+            lhs = lhs ^ _oe_parse_add(expr, st, ctx, info, depth + 1)
+        } else { break }
+    }
+    return lhs
+}
+
+fn _oe_parse_cmp(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+    n := str_len(expr)
+    while ibuf_get(st, 1) == 0 {
+        _oe_ws(expr, st)
+        p := ibuf_get(st, 0)
+        if p >= n { break }
+        b := str_byte(expr, p)
+        b1 := if p + 1 < n { str_byte(expr, p + 1) } else { 0 }
+        if b == 61 and b1 == 61 {
+            ibuf_set(st, 0, p + 2); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs == rhs { 1 } else { 0 }
+        } else if b == 33 and b1 == 61 {
+            ibuf_set(st, 0, p + 2); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs != rhs { 1 } else { 0 }
+        } else if b == 60 and b1 == 61 {
+            ibuf_set(st, 0, p + 2); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs <= rhs { 1 } else { 0 }
+        } else if b == 62 and b1 == 61 {
+            ibuf_set(st, 0, p + 2); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs >= rhs { 1 } else { 0 }
+        } else if b == 60 {
+            ibuf_set(st, 0, p + 1); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs < rhs { 1 } else { 0 }
+        } else if b == 62 {
+            ibuf_set(st, 0, p + 1); rhs := _oe_parse_bit(expr, st, ctx, info, depth + 1)
+            lhs = if lhs > rhs { 1 } else { 0 }
+        } else { break }
+        ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
+    }
+    return lhs
+}
+
+fn _oe_parse_and(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_cmp(expr, st, ctx, info, depth + 1)
+    while ibuf_get(st, 1) == 0 and _oe_match_kw(expr, st, "and") {
+        rhs := _oe_parse_cmp(expr, st, ctx, info, depth + 1)
+        lhs = if lhs != 0 and rhs != 0 { 1 } else { 0 }
+    }
+    return lhs
+}
+
+fn _oe_parse_or(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, depth: i64) -> i64 {
+    mut lhs := _oe_parse_and(expr, st, ctx, info, depth + 1)
+    while ibuf_get(st, 1) == 0 and _oe_match_kw(expr, st, "or") {
+        rhs := _oe_parse_and(expr, st, ctx, info, depth + 1)
+        lhs = if lhs != 0 or rhs != 0 { 1 } else { 0 }
+    }
+    return lhs
+}
+
+// Public Expression Evaluator: returns value, populates `res_meta` (6 words):
+//   [0]=ok(1/0), [1]=err_code, [2]=addr, [3]=ty_off, [4]=ty_len, [5]=vflags
+fn oeval_expr(expr: str, ctx: OevalCtx, info: OmniDebugInfo, res_meta: IntBuf) -> i64 {
+    st := ibuf_new(8)
+    mut i := 0
+    while i < 6 { ibuf_push(st, 0); i += 1 }
+    val := _oe_parse_or(expr, st, ctx, info, 0)
+    _oe_ws(expr, st)
+    if ibuf_get(st, 1) == 0 and ibuf_get(st, 0) < str_len(expr) {
+        ibuf_set(st, 1, 7) // trailing unparsed tokens
+    }
+    err := ibuf_get(st, 1)
+    if ibuf_len(res_meta) >= 6 {
+        ibuf_set(res_meta, 0, if err == 0 { 1 } else { 0 })
+        ibuf_set(res_meta, 1, err)
+        ibuf_set(res_meta, 2, ibuf_get(st, 2))
+        ibuf_set(res_meta, 3, ibuf_get(st, 3))
+        ibuf_set(res_meta, 4, ibuf_get(st, 4))
+        ibuf_set(res_meta, 5, ibuf_get(st, 5))
+    }
+    buf_free(move st)
+    return val
+}
+
+// ============================================================================
+// RAD-Style Smart Vyn Type Visualizers, `@secret` Redaction & Sparklines
+// ============================================================================
+fn oeval_push_f64_bits(out: ByteBuf, bits: i64) {
+    // Pure integer IEEE-754 f64 formatter (zero libc printf!)
+    sign := ushr64(bits, 63) & 1
+    exp := ushr64(bits, 52) & 0x7FF
+    frac := bits & 0xFFFFFFFFFFFFF
+    if exp == 0x7FF {
+        if frac != 0 { buf_push_str(out, "NaN") }
+        else if sign != 0 { buf_push_str(out, "-Inf") }
+        else { buf_push_str(out, "+Inf") }
+        return
+    }
+    if exp == 0 and frac == 0 {
+        if sign != 0 { buf_push_str(out, "-0.0") } else { buf_push_str(out, "0.0") }
+        return
+    }
+    // Reinterpret bits via stack round-trip using f64 arithmetic!
+    if sign != 0 { buf_push(out, 45) }
+    mut v_bits := bits & 0x7FFFFFFFFFFFFFFF
+    // Convert via exponent scaling for clean decimal output (`[-1e12..1e12]`)
+    unbiased := exp - 1023
+    if unbiased < -18 or unbiased > 45 {
+        buf_push_str(out, "f64(bits=")
+        odis_push_hex_min(out, bits)
+        buf_push_str(out, f", 2^{unbiased})")
+        return
+    }
+    // Scale 53-bit significand `m = (1<<52) | frac` by `2^(unbiased - 52)` * 1000000
+    m := (1 << 52) | frac
+    sh := unbiased - 52
+    mut scaled := 0
+    if sh >= 0 {
+        scaled = (m << sh) * 1000000
+    } else {
+        rsh := 0 - sh
+        if rsh < 52 {
+            scaled = (m * 1000000) >> rsh
+        } else {
+            scaled = (m >> (rsh - 20)) * 1000000 >> 20
+        }
+    }
+    ip := scaled / 1000000
+    fp := scaled % 1000000
+    buf_push_str(out, f"{ip}.")
+    // Format 6 fractional digits, trimming trailing zeros (keep at least 1 digit)
+    mut d_buf := ibuf_new(8)
+    mut rem := fp
+    mut k := 5
+    while k >= 0 {
+        ibuf_push(d_buf, rem % 10)
+        rem = rem / 10
+        k -= 1
+    }
+    mut last_nz := 0
+    k = 0
+    while k < 6 {
+        if ibuf_get(d_buf, 5 - k) != 0 { last_nz = k }
+        k += 1
+    }
+    k = 0
+    while k <= last_nz {
+        buf_push(out, 48 + ibuf_get(d_buf, 5 - k))
+        k += 1
+    }
+    buf_free(move d_buf)
+}
+
+fn oeval_slab_class_name(cap_bytes: i64) -> str {
+    if cap_bytes <= 64 { return "slab-64B" }
+    if cap_bytes <= 128 { return "slab-128B" }
+    if cap_bytes <= 256 { return "slab-256B" }
+    if cap_bytes <= 512 { return "slab-512B" }
+    if cap_bytes <= 1024 { return "slab-1KB" }
+    if cap_bytes <= 4096 { return "slab-4KB" }
+    if cap_bytes <= 16384 { return "slab-16KB" }
+    if cap_bytes <= 65536 { return "slab-64KB" }
+    if cap_bytes <= 262144 { return "slab-256KB" }
+    if cap_bytes <= 2097152 { return "slab-2MB" }
+    return "os-large"
+}
+
+fn oeval_push_sparkline(vals: IntBuf, n: i64, out: ByteBuf) {
+    if n <= 1 { return }
+    mut mn := ibuf_get(vals, 0)
+    mut mx := mn
+    mut i := 1
+    while i < n {
+        v := ibuf_get(vals, i)
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+        i += 1
+    }
+    span := mx - mn
+    buf_push_str(out, " [")
+    i = 0
+    while i < n and i < 24 {
+        v := ibuf_get(vals, i)
+        lvl := if span <= 0 { 3 } else { ((v - mn) * 7) / span }
+        if lvl <= 0 { buf_push_str(out, "_") }
+        else if lvl == 1 { buf_push_str(out, ".") }
+        else if lvl == 2 { buf_push_str(out, "-") }
+        else if lvl == 3 { buf_push_str(out, "=") }
+        else if lvl == 4 { buf_push_str(out, "+") }
+        else if lvl == 5 { buf_push_str(out, "*") }
+        else if lvl == 6 { buf_push_str(out, "#") }
+        else { buf_push_str(out, "@") }
+        i += 1
+    }
+    buf_push_str(out, "]")
+}
+
+// Format ANY Vyn typed value into `out` — automatically redacts `@secret`, pretty-prints structs, ByteBuf, IntBuf, str, f64, dec, bool!
+fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val: i64, addr: i64, vflags: i64, out: ByteBuf, depth: i64) {
+    // SECURITY INVARIANT: NEVER leak `@secret` values to terminal, DAP, logs, or AI MCP!
+    if (vflags & odbg_vf_secret()) != 0 {
+        buf_push_str(out, "[REDACTED @secret]")
+        return
+    }
+    if ty_name == "bool" {
+        buf_push_str(out, if raw_val != 0 { "true" } else { "false" })
+        return
+    }
+    if ty_name == "f64" {
+        oeval_push_f64_bits(out, raw_val)
+        return
+    }
+    if ty_name == "dec" {
+        mut av := raw_val
+        if av < 0 { buf_push(out, 45); av = 0 -% av }
+        ip := av / 10000
+        fp := av % 10000
+        buf_push_str(out, f"{ip}.")
+        buf_push(out, 48 + ((fp / 1000) % 10))
+        buf_push(out, 48 + ((fp / 100) % 10))
+        buf_push(out, 48 + ((fp / 10) % 10))
+        buf_push(out, 48 + (fp % 10))
+        buf_push_str(out, "d")
+        return
+    }
+    if ty_name == "str" {
+        // Vyn `str` is 2 slots: [slot+0]=ptr, [slot+1]=len (stored at `[RBP - (slot+1)*8]` = `addr - 8`)
+        if addr > 0 {
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            slen := oeval_read_i64(ctx, addr - 8, okb)
+            if ibuf_get(okb, 0) == 1 and raw_val > 0 and slen >= 0 and slen <= 65536 {
+                show_n := if slen > 80 { 80 } else { slen }
+                sb := buf_new(show_n + 4)
+                if show_n == 0 or oeval_read_bytes(ctx, raw_val, sb, show_n) {
+                    buf_push(out, 34)
+                    mut ci := 0
+                    while ci < show_n {
+                        ch := buf_get(sb, ci) & 255
+                        if ch == 10 { buf_push_str(out, "\\n") }
+                        else if ch == 13 { buf_push_str(out, "\\r") }
+                        else if ch == 9 { buf_push_str(out, "\\t") }
+                        else if ch >= 32 and ch <= 126 { buf_push(out, ch) }
+                        else { buf_push_str(out, "\\x"); odis_push_hex_n(out, ch, 2) }
+                        ci += 1
+                    }
+                    if slen > show_n { buf_push_str(out, "...") }
+                    buf_push_str(out, f"\" (len={slen})")
+                    buf_free(move sb)
+                    buf_free(move okb)
+                    return
+                }
+                buf_free(move sb)
+            }
+            buf_free(move okb)
+        }
+        buf_push_str(out, "str("); odis_push_hex_min(out, raw_val); buf_push_str(out, ")")
+        return
+    }
+    if ty_name == "ByteBuf" {
+        if raw_val <= 0 { buf_push_str(out, "ByteBuf(null/moved)"); return }
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        blen := oeval_read_i64(ctx, raw_val, okb)
+        ok1 := ibuf_get(okb, 0)
+        bcap := oeval_read_i64(ctx, raw_val + 8, okb)
+        buf_free(move okb)
+        if ok1 == 0 or blen < 0 or bcap < 0 or blen > 104857600 {
+            buf_push_str(out, "ByteBuf("); odis_push_hex_min(out, raw_val); buf_push_str(out, ")")
+            return
+        }
+        scn := oeval_slab_class_name(bcap + 16)
+        buf_push_str(out, f"ByteBuf(len={blen}, cap={bcap}, {scn}) ")
+        show_n := if blen > 48 { 48 } else { blen }
+        if show_n > 0 {
+            sb := buf_new(show_n + 4)
+            if oeval_read_bytes(ctx, raw_val + 16, sb, show_n) {
+                buf_push(out, 34)
+                mut ci := 0
+                while ci < show_n {
+                    ch := buf_get(sb, ci) & 255
+                    if ch >= 32 and ch <= 126 { buf_push(out, ch) } else { buf_push(out, 46) }
+                    ci += 1
+                }
+                if blen > show_n { buf_push_str(out, "...") }
+                buf_push(out, 34)
+            }
+            buf_free(move sb)
+        }
+        return
+    }
+    if ty_name == "IntBuf" {
+        if raw_val <= 0 { buf_push_str(out, "IntBuf(null/moved)"); return }
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        ilen := oeval_read_i64(ctx, raw_val, okb)
+        ok1 := ibuf_get(okb, 0)
+        icap := oeval_read_i64(ctx, raw_val + 8, okb)
+        if ok1 == 0 or ilen < 0 or icap < 0 or ilen > 104857600 {
+            buf_free(move okb)
+            buf_push_str(out, "IntBuf("); odis_push_hex_min(out, raw_val); buf_push_str(out, ")")
+            return
+        }
+        scn := oeval_slab_class_name(icap * 8 + 16)
+        buf_push_str(out, f"IntBuf(len={ilen}, cap={icap}, {scn}) [")
+        show_n := if ilen > 10 { 10 } else { ilen }
+        spark := ibuf_new(24)
+        mut k := 0
+        while k < show_n {
+            ev := oeval_read_i64(ctx, raw_val + 16 + k * 8, okb)
+            if k > 0 { buf_push_str(out, ", ") }
+            buf_push_str(out, f"{ev}")
+            ibuf_push(spark, ev)
+            k += 1
+        }
+        if ilen > show_n { buf_push_str(out, f", ...+{ilen - show_n}") }
+        buf_push_str(out, "]")
+        if show_n >= 3 { oeval_push_sparkline(spark, show_n, out) }
+        buf_free(move spark)
+        buf_free(move okb)
+        return
+    }
+    // Struct pretty-printer using `OmniDebugInfo.structs`!
+    if depth < 3 and addr > 0 {
+        sidx := odbg_find_struct_by_name(info, ty_name)
+        if sidx >= 0 {
+            fstart := ibuf_get(info.structs, sidx * 5 + 3)
+            fcnt := ibuf_get(info.structs, sidx * 5 + 4)
+            buf_push_str(out, ty_name); buf_push_str(out, " { ")
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            mut fi := 0
+            while fi < fcnt and fi < 8 {
+                if fi > 0 { buf_push_str(out, ", ") }
+                fb := (fstart + fi) * 5
+                fnm := odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb), ibuf_get(info.sfields, fb + 1))
+                fsl := ibuf_get(info.sfields, fb + 2)
+                ftn := odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb + 3), ibuf_get(info.sfields, fb + 4))
+                faddr := addr - fsl * 8
+                fv := oeval_read_i64(ctx, faddr, okb)
+                buf_push_str(out, fnm); buf_push_str(out, ": ")
+                oeval_format_value(ctx, info, ftn, fv, faddr, 0, out, depth + 1)
+                fi += 1
+            }
+            if fcnt > 8 { buf_push_str(out, f", ...+{fcnt - 8}") }
+            buf_push_str(out, " }")
+            buf_free(move okb)
+            return
+        }
+    }
+    // Default `i64` / pointer formatting
+    buf_push_str(out, f"{raw_val}")
+    if raw_val >= 16 or raw_val < 0 {
+        buf_push_str(out, " (")
+        odis_push_hex_min(out, raw_val)
+        buf_push_str(out, ")")
+    }
+}
+
+// Pwndbg-Style Pointer Telescoping: annotate an address with CODE symbol / STACK offset / HEAP string!
+fn oeval_telescope_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, out: ByteBuf) {
+    odis_push_hex_min(out, addr)
+    if addr == 0 { buf_push_str(out, " (NULL)"); return }
+    img_base := ibuf_get(ctx.regs, 18)
+    text_rva := ibuf_get(info.meta, 0)
+    if img_base > 0 and addr >= img_base + text_rva {
+        toff := addr - (img_base + text_rva)
+        fni := odbg_find_fn_by_pc(info, toff)
+        if fni >= 0 {
+            fnm := odbg_fn_name_at(info, fni)
+            delta := toff - ibuf_get(info.fns, fni * 8 + 5)
+            buf_push_str(out, f" -> [CODE {fnm}+"); odis_push_hex_min(out, delta); buf_push_str(out, "]")
+            return
+        }
+    }
+    rsp := ibuf_get(ctx.regs, 4)
+    rbp := ibuf_get(ctx.regs, 5)
+    if rsp > 0 and rbp >= rsp and addr >= rsp - 256 and addr <= rbp + 4096 {
+        diff := rbp - addr
+        if diff >= 0 { buf_push_str(out, f" -> [STACK rbp-{diff}]") }
+        else { buf_push_str(out, f" -> [STACK rbp+{0 - diff}]") }
+        return
+    }
+    // Probe readable memory for ASCII string preview
+    probe := buf_new(32)
+    if oeval_read_bytes(ctx, addr, probe, 24) {
+        mut ascii_n := 0
+        while ascii_n < 24 {
+            ch := buf_get(probe, ascii_n) & 255
+            if ch == 0 { break }
+            if ch < 32 or ch > 126 { ascii_n = 0; break }
+            ascii_n += 1
+        }
+        if ascii_n >= 4 {
+            buf_push_str(out, " -> \"")
+            buf_push_str(out, buf_slice_str(probe, 0, ascii_n))
+            buf_push_str(out, "\"")
+        }
+    }
+    buf_free(move probe)
+}
+
+// Live Memory Hexdump + Diff against optional `prev_bytes` (`*` highlights changed bytes!)
+fn oeval_format_hexdump_diff(addr: i64, cur_bytes: ByteBuf, prev_bytes: ByteBuf, out: ByteBuf) {
+    n := buf_len(cur_bytes)
+    pn := buf_len(prev_bytes)
+    mut off := 0
+    while off < n {
+        buf_push_str(out, "  0x"); odis_push_hex_n(out, addr + off, 12); buf_push_str(out, " | ")
+        mut c := 0
+        while c < 16 {
+            if off + c < n {
+                b := buf_get(cur_bytes, off + c) & 255
+                changed := (off + c < pn) and ((buf_get(prev_bytes, off + c) & 255) != b)
+                if changed { buf_push_str(out, "*") }
+                odis_push_hex_n(out, b, 2)
+                buf_push(out, if changed { 42 } else { 32 })
+            } else {
+                buf_push_str(out, "   ")
+            }
+            if c == 7 { buf_push(out, 32) }
+            c += 1
+        }
+        buf_push_str(out, "| ")
+        c = 0
+        while c < 16 and off + c < n {
+            b := buf_get(cur_bytes, off + c) & 255
+            buf_push(out, if b >= 32 and b <= 126 { b } else { 46 })
+            c += 1
+        }
+        buf_push(out, 10)
+        off += 16
+    }
+}
+
+// Perceus 0-GC Ownership & Slab Inspector for Active Frame (`heap` / `owners` command)
+fn oeval_inspect_owners(ctx: OevalCtx, info: OmniDebugInfo, fidx: i64, out: ByteBuf) {
+    lcnt := odbg_local_count(info)
+    mut found := 0
+    buf_push_str(out, "=== Perceus 0-GC Owned Resources & Slab Inspector ===\n")
+    mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+    okb := ibuf_new(2); ibuf_push(okb, 0)
+    mut i := 0
+    while i < lcnt {
+        b := i * 10
+        if ibuf_get(info.locals, b) == fidx {
+            vfl := ibuf_get(info.locals, b + 8)
+            if (vfl & odbg_vf_owned()) != 0 {
+                vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 1), ibuf_get(info.locals, b + 2))
+                vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 3), ibuf_get(info.locals, b + 4))
+                val := oeval_read_local(ctx, info, i, mo)
+                found += 1
+                buf_push_str(out, f"  {vnm}: {vty} @ ")
+                if ibuf_get(mo, 0) == 0 {
+                    buf_push_str(out, "<unreadable>\n")
+                } else if val == 0 {
+                    buf_push_str(out, "0x0 [MOVED / FREED — 0-GC clean]\n")
+                } else {
+                    odis_push_hex_min(out, val)
+                    blen := oeval_read_i64(ctx, val, okb)
+                    bcap := oeval_read_i64(ctx, val + 8, okb)
+                    elem_sz := if vty == "IntBuf" { 8 } else { 1 }
+                    scn := oeval_slab_class_name(bcap * elem_sz + 16)
+                    buf_push_str(out, f" [LIVE len={blen} cap={bcap} class={scn}]\n")
+                }
+            }
+        }
+        i += 1
+    }
+    if found == 0 {
+        buf_push_str(out, "  (No owned ByteBuf/IntBuf/Table bindings in active frame — zero heap pressure)\n")
+    }
+    buf_free(move okb)
+    buf_free(move mo)
+}
+
+// Logpoint Template Interpolator (`"iter={i} acc={acc + 1}"` -> evaluates `{expr}` dynamically!)
+fn oeval_format_logpoint(tmpl: str, ctx: OevalCtx, info: OmniDebugInfo, out: ByteBuf) {
+    n := str_len(tmpl)
+    rm := ibuf_new(8)
+    mut zi := 0
+    while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+    mut i := 0
+    while i < n {
+        ch := str_byte(tmpl, i)
+        if ch == 123 {
+            mut j := i + 1
+            while j < n and str_byte(tmpl, j) != 125 { j += 1 }
+            if j < n {
+                sub := str_slice(tmpl, i + 1, j)
+                v := oeval_expr(sub, ctx, info, rm)
+                if ibuf_get(rm, 0) == 1 {
+                    tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+                    oeval_format_value(ctx, info, if str_len(tname) > 0 { tname } else { "i64" }, v, ibuf_get(rm, 2), ibuf_get(rm, 5), out, 0)
+                } else {
+                    buf_push_str(out, "<?>")
+                }
+                i = j + 1
+                continue
+            }
+        }
+        buf_push(out, ch)
+        i += 1
+    }
+    buf_free(move rm)
+}

@@ -1,0 +1,1081 @@
+// Vyn Omni-Debugger — Zero-Config Interactive Dashboard TUI & Scripted CLI (`vync debug`)
+// (`compiler/debug/tui_cli.vyn`) - 100% Pure Vyn v1.2.5, Zero External Deps, Zero GC.
+// Unifies Pwndbg/GDB-Dashboard live context views, WhiteBox inline variable inlays,
+// RAD smart visualizers, Pernosco variable history, Whyline `why`/`why-not` causality,
+// Replay.io retroactive logpoints, Tracy flamegraphs, and Time-Travel reverse execution!
+
+use compiler::debug::dbg_io
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+use compiler::debug::expr_eval
+use compiler::debug::os_native
+use compiler::debug::omni_trace
+
+// Panel bitmask: 1=source+inlays, 2=locals, 4=stack, 8=regs, 16=disasm, 32=timeline
+fn otui_default_panels() -> i64 { return 1 | 2 | 4 | 32 }
+
+fn _otui_trim(s: str) -> str {
+    n := str_len(s)
+    mut a := 0
+    while a < n and (str_byte(s, a) == 32 or str_byte(s, a) == 9 or str_byte(s, a) == 13 or str_byte(s, a) == 10) { a += 1 }
+    mut b := n
+    while b > a and (str_byte(s, b - 1) == 32 or str_byte(s, b - 1) == 9 or str_byte(s, b - 1) == 13 or str_byte(s, b - 1) == 10) { b -= 1 }
+    return str_slice(s, a, b)
+}
+
+fn _otui_split_head(s: str, rest_out: ByteBuf) -> str {
+    t := _otui_trim(s)
+    n := str_len(t)
+    mut i := 0
+    while i < n and str_byte(t, i) != 32 and str_byte(t, i) != 9 { i += 1 }
+    head := str_slice(t, 0, i)
+    mut j := i
+    while j < n and (str_byte(t, j) == 32 or str_byte(t, j) == 9) { j += 1 }
+    buf_truncate(rest_out, 0)
+    if j < n { buf_push_str(rest_out, str_slice(t, j, n)) }
+    return head
+}
+
+fn _otui_parse_int(s: str, ok_box: IntBuf) -> i64 {
+    t := _otui_trim(s)
+    n := str_len(t)
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, 0) }
+    if n == 0 { return 0 }
+    mut p := 0
+    mut neg := false
+    if str_byte(t, 0) == 45 { neg = true; p = 1 }
+    if p >= n { return 0 }
+    mut v := 0
+    if p + 2 <= n and str_byte(t, p) == 48 and (str_byte(t, p + 1) == 120 or str_byte(t, p + 1) == 88) {
+        p += 2
+        if p >= n { return 0 }
+        while p < n {
+            c := str_byte(t, p)
+            if c >= 48 and c <= 57 { v = (v << 4) | (c - 48) }
+            else if c >= 97 and c <= 102 { v = (v << 4) | (c - 87) }
+            else if c >= 65 and c <= 70 { v = (v << 4) | (c - 55) }
+            else { return 0 }
+            p += 1
+        }
+    } else {
+        while p < n {
+            c := str_byte(t, p)
+            if c < 48 or c > 57 { return 0 }
+            v = v * 10 + (c - 48)
+            p += 1
+        }
+    }
+    if ibuf_len(ok_box) >= 1 { ibuf_set(ok_box, 0, 1) }
+    return if neg { 0 - v } else { v }
+}
+
+fn _otui_find_substr(s: str, sub: str) -> i64 {
+    sn := str_len(s); kn := str_len(sub)
+    if kn == 0 or kn > sn { return -1 }
+    mut i := 0
+    while i + kn <= sn {
+        if str_slice(s, i, i + kn) == sub { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Resolve breakpoint target string (`main`, `42`, `app.vyn:42`, `*0x1040`) -> VA (or `-1`)
+fn otui_resolve_target_va(spec: str, sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    t := _otui_trim(spec)
+    n := str_len(t)
+    if n == 0 { return -1 }
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    okb := ibuf_new(2); ibuf_push(okb, 0)
+    // 1. Explicit hex/numeric address `*0x...`
+    if str_byte(t, 0) == 42 {
+        va := _otui_parse_int(str_slice(t, 1, n), okb)
+        ok := ibuf_get(okb, 0)
+        buf_free(move okb)
+        return if ok == 1 { va } else { -1 }
+    }
+    // 2. Pure line number `42` (uses entry source file)
+    ln_only := _otui_parse_int(t, okb)
+    if ibuf_get(okb, 0) == 1 and ln_only > 0 {
+        buf_free(move okb)
+        off := odbg_resolve_line_to_pc(info, "", ln_only)
+        return if off >= 0 { img + trva + off } else { -1 }
+    }
+    buf_free(move okb)
+    // 3. `file.vyn:line` (scan from right for `:`)
+    mut colon := -1
+    mut i := n - 1
+    while i > 0 {
+        if str_byte(t, i) == 58 { colon = i; break }
+        i -= 1
+    }
+    if colon > 0 and colon + 1 < n {
+        ok2 := ibuf_new(2); ibuf_push(ok2, 0)
+        ln_f := _otui_parse_int(str_slice(t, colon + 1, n), ok2)
+        ok := ibuf_get(ok2, 0)
+        buf_free(move ok2)
+        if ok == 1 and ln_f > 0 {
+            fpart := str_slice(t, 0, colon)
+            off := odbg_resolve_line_to_pc(info, fpart, ln_f)
+            return if off >= 0 { img + trva + off } else { -1 }
+        }
+    }
+    // 4. Function name (`main`, `compute`, etc.) -> prologue-skipped first statement PC!
+    fni := odbg_find_fn_by_name(info, t)
+    if fni >= 0 {
+        off := odbg_fn_first_stmt_pc(info, fni)
+        return if off >= 0 { img + trva + off } else { -1 }
+    }
+    return -1
+}
+
+// --- Rich Context Dashboard Renderer (Source + WhiteBox Inline Inlays + Locals Diff + Stack + Regs + Disasm) ---
+fn otui_render_dashboard(sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, panels: i64, out: ByteBuf) {
+    in_rep := ott_in_replay(tr)
+    cur_step := ott_cursor(tr)
+    tot_steps := ott_step_count(tr)
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+
+    mut cur_rip := ibuf_get(sess.ctx.regs, 16)
+    mut cur_fidx := ibuf_get(sess.ctx.regs, 19)
+    mut cur_fid := 0
+    mut cur_ln := 0
+    if in_rep and cur_step >= 0 {
+        sb := cur_step * 12
+        cur_fidx = ibuf_get(tr.steps, sb + 3)
+        cur_fid = ibuf_get(tr.steps, sb + 4)
+        cur_ln = ibuf_get(tr.steps, sb + 5)
+        cur_rip = ibuf_get(tr.steps, sb + 6)
+    } else {
+        toff := cur_rip - (img + trva)
+        sti := odbg_find_stmt_by_pc(info, toff)
+        fni := odbg_find_fn_by_pc(info, toff)
+        if sti >= 0 {
+            cur_fidx = ibuf_get(info.stmts, sti * 6 + 1)
+            cur_fid = ibuf_get(info.stmts, sti * 6 + 2)
+            cur_ln = ibuf_get(info.stmts, sti * 6 + 3)
+        } else if fni >= 0 {
+            cur_fidx = ibuf_get(info.fns, fni * 8)
+            cur_fid = ibuf_get(info.fns, fni * 8 + 3)
+            cur_ln = ibuf_get(info.fns, fni * 8 + 4)
+        }
+    }
+    fni_cur := odbg_find_fn_by_fidx(info, cur_fidx)
+    fn_name := if fni_cur >= 0 { odbg_fn_name_at(info, fni_cur) } else { "<runtime>" }
+    fp := odbg_file_path_at(info, cur_fid)
+    mode_tag := if in_rep { "TIME-TRAVEL" } else if ibuf_get(sess.ctrl, 1) == 1 { "LIVE" } else { "EXITED" }
+
+    // 1. Header & Timeline Scrubber Bar
+    buf_push_str(out, "\n+----------------------------------------------------------------------+\n")
+    buf_push_str(out, f"| VYN OMNI-DEBUGGER v1.2.5  [{mode_tag}]  {fn_name}() @ {fp}:{cur_ln}\n")
+    if (panels & 32) != 0 and tot_steps > 0 {
+        pos_s := if cur_step >= 0 { cur_step + 1 } else { tot_steps }
+        bar_pos := if tot_steps > 1 { ((pos_s - 1) * 20) / (tot_steps - 1) } else { 20 }
+        buf_push_str(out, "| Timeline: <")
+        mut bi := 0
+        while bi <= 20 {
+            if bi == bar_pos { buf_push_str(out, "@") } else { buf_push_str(out, "=") }
+            bi += 1
+        }
+        buf_push_str(out, f"> step {pos_s}/{tot_steps}  (sb=back, sf=fwd, why <var>)\n")
+    }
+    buf_push_str(out, "+----------------------------------------------------------------------+\n")
+
+    // 2. Source Code Panel with Breakpoint Gutter & WhiteBox Inline Variable Inlays!
+    if (panels & 1) != 0 and cur_ln > 0 and str_len(fp) > 0 {
+        buf_push_str(out, "[Source]\n")
+        mut ln := if cur_ln > 4 { cur_ln - 4 } else { 1 }
+        end_ln := cur_ln + 4
+        while ln <= end_ln {
+            sline := odbg_read_source_line(fp, ln)
+            if str_len(sline) > 0 or ln == cur_ln {
+                // Check if any user breakpoint sits on THIS EXACT line (never forward-snap!)
+                mut has_bp := false
+                lpc := odbg_resolve_exact_line_to_pc(info, fp, ln)
+                if lpc >= 0 and img > 0 and onat_find_bp_by_va(sess, img + trva + lpc) >= 0 { has_bp = true }
+                bp_mk := if has_bp { "*" } else { " " }
+                arr := if ln == cur_ln { "=>" } else { "  " }
+                buf_push_str(out, f" {bp_mk}{arr} {ln} | {sline}")
+                // WhiteBox Inline Inlays on active line (only when viewing top frame #0 so frame-switch inlays never mismatch!)
+                if ln == cur_ln and cur_step >= 0 and ibuf_get(sess.ctrl, 19) == 0 {
+                    sb := cur_step * 12
+                    vs := ibuf_get(tr.steps, sb + 10)
+                    vc := ibuf_get(tr.steps, sb + 11)
+                    if vc > 0 {
+                        buf_push_str(out, "    // ")
+                        mut vi := 0
+                        while vi < vc and vi < 5 {
+                            if vi > 0 { buf_push_str(out, ", ") }
+                            vb := (vs + vi) * 6
+                            vnm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
+                            vfl := ibuf_get(tr.var_snaps, vb + 5)
+                            if (vfl & odbg_vf_secret()) != 0 { buf_push_str(out, f"{vnm}=[REDACTED]") }
+                            else { buf_push_str(out, f"{vnm}={ibuf_get(tr.var_snaps, vb + 2)}") }
+                            vi += 1
+                        }
+                    }
+                }
+                buf_push(out, 10)
+            }
+            ln += 1
+        }
+    }
+
+    // 3. Smart Locals Panel with Delta-Change Highlighting!
+    if (panels & 2) != 0 and cur_fidx >= 0 {
+        buf_push_str(out, "[Locals]\n")
+        if in_rep and cur_step >= 0 {
+            sb := cur_step * 12
+            vs := ibuf_get(tr.steps, sb + 10)
+            vc := ibuf_get(tr.steps, sb + 11)
+            mut vi := 0
+            while vi < vc {
+                vb := (vs + vi) * 6
+                vnm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
+                vty := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb + 3), ibuf_get(tr.var_snaps, vb + 4))
+                vfl := ibuf_get(tr.var_snaps, vb + 5)
+                val := ibuf_get(tr.var_snaps, vb + 2)
+                buf_push_str(out, f"  {vnm}: {vty} = ")
+                if (vfl & odbg_vf_secret()) != 0 {
+                    buf_push_str(out, "[REDACTED @secret]")
+                } else {
+                    mut chg := false
+                    if cur_step > 0 {
+                        pvi := ott_find_var_at_step(tr, cur_step - 1, vnm)
+                        if pvi >= 0 {
+                            pv := ibuf_get(tr.var_snaps, pvi * 6 + 2)
+                            if pv != val {
+                                buf_push_str(out, f"{pv} -> {val}  [*CHANGED*]")
+                                chg = true
+                            }
+                        }
+                    }
+                    if not chg { buf_push_str(out, f"{val}") }
+                }
+                buf_push(out, 10)
+                vi += 1
+            }
+            if vc == 0 { buf_push_str(out, "  (none)\n") }
+        } else {
+            lcnt := odbg_local_count(info)
+            mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+            mut shown := 0
+            mut li := 0
+            while li < lcnt {
+                lb := li * 10
+                if ibuf_get(info.locals, lb) == cur_fidx and odbg_local_is_active_at(info, li, cur_ln) {
+                    vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
+                    vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
+                    vfl := ibuf_get(info.locals, lb + 8)
+                    val := oeval_read_local(sess.ctx, info, li, mo)
+                    tag := if (vfl & odbg_vf_param()) != 0 { "(arg)" } else { "     " }
+                    buf_push_str(out, f"  {tag} {vnm}: {vty} = ")
+                    if ibuf_get(mo, 0) == 1 {
+                        oeval_format_value(sess.ctx, info, vty, val, ibuf_get(mo, 1), vfl, out, 0)
+                        if cur_step > 0 and (vfl & odbg_vf_secret()) == 0 {
+                            pvi := ott_find_var_at_step(tr, cur_step - 1, vnm)
+                            if pvi >= 0 and ibuf_get(tr.var_snaps, pvi * 6 + 2) != val {
+                                buf_push_str(out, f"  [was {ibuf_get(tr.var_snaps, pvi * 6 + 2)}]")
+                            }
+                        }
+                    } else {
+                        buf_push_str(out, "<unreadable>")
+                    }
+                    buf_push(out, 10)
+                    shown += 1
+                }
+                li += 1
+            }
+            if shown == 0 { buf_push_str(out, "  (none)\n") }
+            buf_free(move mo)
+        }
+    }
+
+    // 4. Persistent Watch Expressions Panel (`we <expr>`, `wl`, `wd-expr <idx>`) — RAD Debugger style!
+    wexpr_cnt := ibuf_len(sess.watch_exprs) / 2
+    mut active_we := 0
+    mut wei := 0
+    while wei < wexpr_cnt {
+        if ibuf_get(sess.watch_exprs, wei * 2 + 1) > 0 { active_we += 1 }
+        wei += 1
+    }
+    if active_we > 0 and not in_rep and ibuf_get(sess.ctrl, 1) == 1 {
+        buf_push_str(out, "[Watches]\n")
+        rmw := ibuf_new(8); mut zw := 0; while zw < 6 { ibuf_push(rmw, 0); zw += 1 }
+        wei = 0
+        while wei < wexpr_cnt {
+            wlen := ibuf_get(sess.watch_exprs, wei * 2 + 1)
+            if wlen > 0 {
+                woff := ibuf_get(sess.watch_exprs, wei * 2)
+                wexpr := "" + buf_slice_str(sess.str_pool, woff, woff + wlen)
+                wv := oeval_expr(wexpr, sess.ctx, info, rmw)
+                buf_push_str(out, f"  #{wei} {wexpr} = ")
+                if ibuf_get(rmw, 0) == 1 {
+                    tname := odbg_pool_str(info.str_pool, ibuf_get(rmw, 3), ibuf_get(rmw, 4))
+                    eff_ty := if str_len(tname) > 0 { tname } else { "i64" }
+                    oeval_format_value(sess.ctx, info, eff_ty, wv, ibuf_get(rmw, 2), ibuf_get(rmw, 5), out, 0)
+                } else {
+                    buf_push_str(out, "<unavailable>")
+                }
+                buf_push(out, 10)
+            }
+            wei += 1
+        }
+        buf_free(move rmw)
+    }
+    // 5. Call Stack Panel (always unwind from top frame #0 so `up`/`down` preserves full stack with `=>` on selected frame!)
+    if (panels & 4) != 0 and not in_rep and ibuf_get(sess.ctrl, 1) == 1 {
+        buf_push_str(out, "[Call Stack]\n")
+        saved_rip_cs := ibuf_get(sess.ctx.regs, 16)
+        saved_rbp_cs := ibuf_get(sess.ctx.regs, 5)
+        saved_fn_cs := ibuf_get(sess.ctx.regs, 19)
+        if ibuf_get(sess.ctrl, 23) > 0 {
+            ibuf_set(sess.ctx.regs, 16, ibuf_get(sess.ctrl, 23))
+            ibuf_set(sess.ctx.regs, 5, ibuf_get(sess.ctrl, 24))
+            ibuf_set(sess.ctx.regs, 19, ibuf_get(sess.ctrl, 25))
+        }
+        frames := ibuf_new(64)
+        fc := onat_unwind_stack(sess, info, 8, frames)
+        ibuf_set(sess.ctx.regs, 16, saved_rip_cs)
+        ibuf_set(sess.ctx.regs, 5, saved_rbp_cs)
+        ibuf_set(sess.ctx.regs, 19, saved_fn_cs)
+        mut fi := 0
+        while fi < fc {
+            fb := fi * 4
+            frip := ibuf_get(frames, fb)
+            ffni := ibuf_get(frames, fb + 2)
+            fln := ibuf_get(frames, fb + 3)
+            fnm := if ffni >= 0 { odbg_fn_name_at(info, ffni) } else { "<external>" }
+            mark := if fi == ibuf_get(sess.ctrl, 19) { "=>" } else { "  " }
+            buf_push_str(out, f" {mark} #{fi} {fnm}() L{fln} @ ")
+            odis_push_hex_min(out, frip)
+            buf_push(out, 10)
+            fi += 1
+        }
+        buf_free(move frames)
+    }
+
+    // 5. Registers Panel (with changed-register markers!)
+    if (panels & 8) != 0 {
+        buf_push_str(out, "[Registers]\n")
+        mut ri := 0
+        while ri < 16 {
+            rv := ibuf_get(sess.ctx.regs, ri)
+            pv := ibuf_get(sess.prev_regs, ri)
+            mk := if rv != pv { "*" } else { " " }
+            buf_push_str(out, f" {mk}{odis_gpr64_name(ri)}=")
+            odis_push_hex_n(out, rv, 16)
+            if (ri & 3) == 3 { buf_push(out, 10) } else { buf_push_str(out, " ") }
+            ri += 1
+        }
+        buf_push_str(out, "  rip="); odis_push_hex_n(out, cur_rip, 16)
+        buf_push_str(out, "  eflags="); odis_push_hex_n(out, ibuf_get(sess.ctx.regs, 17), 8)
+        buf_push(out, 10)
+    }
+
+    // 6. Disassembly Panel
+    if (panels & 16) != 0 and ibuf_get(sess.ctrl, 1) == 1 and cur_rip > 0 {
+        buf_push_str(out, "[Disassembly]\n")
+        cb := buf_new(96)
+        if oeval_read_bytes(sess.ctx, cur_rip, cb, 64) {
+            odis_format_block(cb, cur_rip, cur_rip, 6, info, img, trva, out)
+        }
+        buf_free(move cb)
+    }
+}
+
+fn otui_print_help(topic: str, out: ByteBuf) {
+    buf_push_str(out, "=== Vyn Omni-Debugger v1.2.5 Commands ===\n")
+    if str_len(topic) == 0 or topic == "all" {
+        buf_push_str(out, "  Execution   : c|cont, n|next, s|step, fin|finish, si, until <line>\n")
+        buf_push_str(out, "  Breakpoints : b|break <fn|line|file:line|*addr> [if <cond>] [hit <N>]\n")
+        buf_push_str(out, "                log <loc> \"<tmpl>\", bl, d|del <id>\n")
+        buf_push_str(out, "  Watchpoints : w|watch <var|*addr> (HW DR0-3 write), rw|rwatch (read/write), wd <slot>\n")
+        buf_push_str(out, "  Time-Travel : sb|step-back, sf|step-fwd, rn|reverse-next, rc [line], goto <step>, bookmark <name>\n")
+        buf_push_str(out, "  Omniscient  : why <var>, why-not <line>, hist|history <var>, retro <line> \"<tmpl>\", flame, timeline\n")
+        buf_push_str(out, "  Inspect/Edit: p|print <expr>, locals, regs, bt, up/down/frame <N>, dis [N], x|mem <addr> [N], find <val> <addr> [N], tele <expr>, heap, threads\n")
+        buf_push_str(out, "                we <expr> | wl | wd-expr <idx>, set <var|$reg> = <expr>, fault|explain\n")
+        buf_push_str(out, "  Export/UI   : save <trace.vyntrace>, export-html <bug.html>, layout <src|locals|stack|regs|disasm|all>, q|quit\n")
+    } else if topic == "why" {
+        buf_push_str(out, "  why <var>       : Backward dataflow causality proof explaining why <var> holds its current value.\n")
+        buf_push_str(out, "  why-not <line>  : Finds enclosing branch/loop guard & prints runtime values proving why <line> didn't run.\n")
+    } else {
+        buf_push_str(out, f"  Run `help` for full command matrix (requested topic: `{topic}`).\n")
+    }
+}
+
+// Execute a single debugger command string. Returns `1` to continue loop, `0` to quit.
+fn otui_exec_cmd(raw_cmd: str, sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, state_box: IntBuf, prev_mem: ByteBuf, out: ByteBuf) -> i64 {
+    // `state_box`: [0]=panels, [1]=last_mem_addr, [2]=auto_dash(0/1)
+    rest_b := buf_new(512)
+    cmd := "" + _otui_split_head(raw_cmd, rest_b)
+    arg := "" + _otui_trim(buf_slice_str(rest_b, 0, buf_len(rest_b)))
+    buf_free(move rest_b)
+    if str_len(cmd) == 0 { return 1 }
+
+    if cmd == "q" or cmd == "quit" or cmd == "exit" {
+        return 0
+    }
+    if cmd == "h" or cmd == "help" or cmd == "?" {
+        otui_print_help(arg, out)
+        return 1
+    }
+    // --- Execution Control ---
+    if cmd == "c" or cmd == "cont" or cmd == "continue" {
+        if ott_in_replay(tr) {
+            _ := ott_seek_step(tr, ott_step_count(tr) - 1)
+            buf_push_str(out, "[TIME-TRAVEL] Returned to live frontier.\n")
+        } else {
+            st := onat_continue(sess, info)
+            if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+            if st == onat_stop_exception() { ott_auto_diagnose_crash(sess, tr, info, out) }
+            else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Target process exited with code {ibuf_get(sess.ctrl, 11)}.\n") }
+            else if st == onat_stop_watchpoint() {
+                buf_push_str(out, f"[HW WATCHPOINT] Triggered hardware DR{ibuf_get(sess.ctrl, 14)}!\n")
+                otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+            }
+            else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        }
+        return 1
+    }
+    if cmd == "s" or cmd == "step" {
+        if ott_in_replay(tr) {
+            if not ott_step_forward(tr) { buf_push_str(out, "[TIME-TRAVEL] Already at latest step.\n") }
+            else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        } else {
+            st := onat_step_into(sess, info)
+            if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+            if st == onat_stop_exception() { onat_explain_fault(sess, info, out) }
+            else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Code {ibuf_get(sess.ctrl, 11)}.\n") }
+            else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        }
+        return 1
+    }
+    if cmd == "n" or cmd == "next" {
+        if ott_in_replay(tr) {
+            if not ott_step_forward(tr) { buf_push_str(out, "[TIME-TRAVEL] Already at latest step.\n") }
+            else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        } else {
+            st := onat_step_over(sess, info)
+            if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+            if st == onat_stop_exception() { onat_explain_fault(sess, info, out) }
+            else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Code {ibuf_get(sess.ctrl, 11)}.\n") }
+            else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        }
+        return 1
+    }
+    if cmd == "si" or cmd == "stepi" {
+        st := onat_step_instruction(sess, info)
+        if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+        if st == onat_stop_exception() { onat_explain_fault(sess, info, out) }
+        else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Code {ibuf_get(sess.ctrl, 11)}.\n") }
+        else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0) | 16, out) }
+        return 1
+    }
+    if cmd == "fin" or cmd == "finish" {
+        st := onat_step_out(sess, info)
+        if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+        if st == onat_stop_exception() { onat_explain_fault(sess, info, out) }
+        else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Code {ibuf_get(sess.ctrl, 11)}.\n") }
+        else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        return 1
+    }
+    if cmd == "until" {
+        va := otui_resolve_target_va(arg, sess, info)
+        if va <= 0 { buf_push_str(out, f"[until] Cannot resolve `{arg}`.\n"); return 1 }
+        _ := onat_add_bp(sess, va, true, "", 0, "")
+        st := onat_continue(sess, info)
+        if st != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+        if st == onat_stop_exception() { onat_explain_fault(sess, info, out) }
+        else if st == onat_stop_exit() { buf_push_str(out, f"[EXITED] Code {ibuf_get(sess.ctrl, 11)}.\n") }
+        else { otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out) }
+        return 1
+    }
+    // --- Time-Travel Commands ---
+    if cmd == "sb" or cmd == "step-back" or cmd == "rs" {
+        if ott_step_back(tr) {
+            _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        } else {
+            buf_push_str(out, "[TIME-TRAVEL] Already at step #0 (beginning of recorded history).\n")
+        }
+        return 1
+    }
+    if cmd == "sf" or cmd == "step-fwd" or cmd == "step-forward" {
+        if ott_step_forward(tr) {
+            _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        } else {
+            buf_push_str(out, "[TIME-TRAVEL] Already at latest recorded step.\n")
+        }
+        return 1
+    }
+    if cmd == "rn" or cmd == "reverse-next" {
+        if ott_reverse_next(tr) {
+            _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        } else {
+            buf_push_str(out, "[TIME-TRAVEL] Cannot reverse-next past step #0.\n")
+        }
+        return 1
+    }
+    if cmd == "rc" or cmd == "reverse-continue" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        tln := _otui_parse_int(arg, okb)
+        ok := ibuf_get(okb, 0)
+        buf_free(move okb)
+        if ok == 1 and tln > 0 {
+            if ott_reverse_continue_to_line(tr, tln) {
+                _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+                otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+            } else { buf_push_str(out, f"[TIME-TRAVEL] Line {tln} not visited earlier in trace.\n") }
+        } else if ott_seek_step(tr, 0) {
+            _ := ott_hydrate_regs_at_step(tr, 0, sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        }
+        return 1
+    }
+    if cmd == "goto" or cmd == "seek" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        sn := _otui_parse_int(arg, okb)
+        ok := ibuf_get(okb, 0)
+        buf_free(move okb)
+        if ok == 1 and ott_seek_step(tr, sn) {
+            _ := ott_hydrate_regs_at_step(tr, sn, sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        } else if ott_goto_bookmark(tr, arg) {
+            _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            otui_render_dashboard(sess, tr, info, ibuf_get(state_box, 0), out)
+        } else {
+            buf_push_str(out, f"[goto] Invalid step or bookmark `{arg}` (valid 0..{ott_step_count(tr) - 1}).\n")
+        }
+        return 1
+    }
+    if cmd == "bookmark" or cmd == "bm" {
+        st_b := ott_add_bookmark(tr, arg)
+        if st_b >= 0 { buf_push_str(out, f"[BOOKMARK] Saved `{arg}` at step #{st_b}.\n") }
+        else { buf_push_str(out, "[BOOKMARK] No recorded step yet.\n") }
+        return 1
+    }
+    // --- Omniscient Queries (`why`, `why-not`, `hist`, `retro`, `flame`, `timeline`) ---
+    if cmd == "why" {
+        _ := ott_why_var(tr, info, arg, out)
+        return 1
+    }
+    if cmd == "why-not" or cmd == "whynot" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        tln := _otui_parse_int(arg, okb)
+        ok := ibuf_get(okb, 0)
+        buf_free(move okb)
+        if ok == 1 and tln > 0 { ott_why_not_line(tr, info, "", tln, out) }
+        else { buf_push_str(out, "Usage: why-not <line_number>\n") }
+        return 1
+    }
+    if cmd == "hist" or cmd == "history" {
+        _ := ott_format_var_history(tr, info, arg, out)
+        return 1
+    }
+    if cmd == "retro" or cmd == "retro-log" {
+        rb := buf_new(256)
+        ln_s := "" + _otui_split_head(arg, rb)
+        tmpl_raw := "" + _otui_trim(buf_slice_str(rb, 0, buf_len(rb)))
+        buf_free(move rb)
+        mut tmpl := tmpl_raw
+        if str_len(tmpl) >= 2 and str_byte(tmpl, 0) == 34 and str_byte(tmpl, str_len(tmpl) - 1) == 34 {
+            tmpl = str_slice(tmpl, 1, str_len(tmpl) - 1)
+        }
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        tln := _otui_parse_int(ln_s, okb)
+        ok := ibuf_get(okb, 0)
+        buf_free(move okb)
+        if ok == 1 and tln > 0 {
+            hits := ott_retro_logpoint(tr, tln, tmpl, out)
+            buf_push_str(out, f"[retro-log] Replayed {hits} historical hit(s) at L{tln}.\n")
+        } else {
+            buf_push_str(out, "Usage: retro <line> \"msg={var}\"\n")
+        }
+        return 1
+    }
+    if cmd == "flame" or cmd == "profile" {
+        ott_flamegraph_report(tr, info, out)
+        return 1
+    }
+    if cmd == "timeline" or cmd == "tl" {
+        sc := ott_step_count(tr)
+        buf_push_str(out, f"=== Recorded Execution Timeline ({sc} steps, cursor=#{ott_cursor(tr)}) ===\n")
+        mut i := 0
+        while i < sc and i < 40 {
+            sb := i * 12
+            fidx := ibuf_get(tr.steps, sb + 3)
+            ln := ibuf_get(tr.steps, sb + 5)
+            ts := ibuf_get(tr.steps, sb + 1) / 1000
+            fni := odbg_find_fn_by_fidx(info, fidx)
+            fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
+            mk := if i == ott_cursor(tr) { "=>" } else { "  " }
+            buf_push_str(out, f" {mk} #{i}  +{ts}us  {fnm}() L{ln}\n")
+            i += 1
+        }
+        if sc > 40 { buf_push_str(out, f"  ... ({sc - 40} more steps; use `goto <N>` or `export-html`)\n") }
+        return 1
+    }
+    // --- Breakpoints & Logpoints ---
+    if cmd == "b" or cmd == "break" {
+        // Parse `<loc> [if <cond>] [hit <N>]`
+        mut loc_s := arg
+        mut cond_s := ""
+        mut hit_n := 0
+        if_pos := _otui_find_substr(arg, " if ")
+        hit_pos := _otui_find_substr(arg, " hit ")
+        if if_pos > 0 {
+            loc_s = _otui_trim(str_slice(arg, 0, if_pos))
+            cond_s = _otui_trim(str_slice(arg, if_pos + 4, str_len(arg)))
+        } else if hit_pos > 0 {
+            loc_s = _otui_trim(str_slice(arg, 0, hit_pos))
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            hit_n = _otui_parse_int(str_slice(arg, hit_pos + 5, str_len(arg)), okb)
+            buf_free(move okb)
+        }
+        va := otui_resolve_target_va(loc_s, sess, info)
+        if va <= 0 {
+            buf_push_str(out, f"[break] Cannot resolve location `{loc_s}`.\n")
+            return 1
+        }
+        bpid := onat_add_bp(sess, va, false, cond_s, hit_n, "")
+        if bpid > 0 {
+            buf_push_str(out, f"[BP #{bpid}] Set breakpoint at `{loc_s}` (VA=")
+            odis_push_hex_min(out, va)
+            if str_len(cond_s) > 0 { buf_push_str(out, f", if `{cond_s}`") }
+            if hit_n > 0 { buf_push_str(out, f", hit>={hit_n}") }
+            buf_push_str(out, ")\n")
+        } else {
+            buf_push_str(out, f"[break] Failed to patch INT3 at `{loc_s}`.\n")
+        }
+        return 1
+    }
+    if cmd == "log" or cmd == "logpoint" {
+        rb := buf_new(256)
+        loc_s := "" + _otui_split_head(arg, rb)
+        tmpl_raw := "" + _otui_trim(buf_slice_str(rb, 0, buf_len(rb)))
+        buf_free(move rb)
+        mut tmpl := tmpl_raw
+        if str_len(tmpl) >= 2 and str_byte(tmpl, 0) == 34 and str_byte(tmpl, str_len(tmpl) - 1) == 34 {
+            tmpl = str_slice(tmpl, 1, str_len(tmpl) - 1)
+        }
+        va := otui_resolve_target_va(loc_s, sess, info)
+        if va <= 0 or str_len(tmpl) == 0 {
+            buf_push_str(out, "Usage: log <fn|line> \"iter={i} acc={acc}\"\n")
+            return 1
+        }
+        bpid := onat_add_bp(sess, va, false, "", 0, tmpl)
+        buf_push_str(out, f"[LOGPOINT #{bpid}] Armed non-stopping logpoint at `{loc_s}`: \"{tmpl}\"\n")
+        return 1
+    }
+    if cmd == "bl" or cmd == "breakpoints" {
+        cnt := onat_bp_count(sess)
+        buf_push_str(out, "=== Active Breakpoints & Logpoints ===\n")
+        mut shown := 0
+        mut i := 0
+        while i < cnt {
+            b := i * 10
+            if ibuf_get(sess.bps, b + 3) == 1 and ibuf_get(sess.bps, b + 4) == 0 {
+                buf_push_str(out, f"  #{ibuf_get(sess.bps, b)}  VA=")
+                odis_push_hex_min(out, ibuf_get(sess.bps, b + 1))
+                buf_push_str(out, f"  hits={ibuf_get(sess.bps, b + 5)}\n")
+                shown += 1
+            }
+            i += 1
+        }
+        if shown == 0 { buf_push_str(out, "  (none)\n") }
+        return 1
+    }
+    if cmd == "d" or cmd == "del" or cmd == "delete" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        bpid := _otui_parse_int(arg, okb)
+        buf_free(move okb)
+        if onat_remove_bp_by_id(sess, bpid) { buf_push_str(out, f"[BP #{bpid}] Removed.\n") }
+        else { buf_push_str(out, f"[delete] Breakpoint #{bpid} not found.\n") }
+        return 1
+    }
+    // --- Hardware Watchpoints (`DR0..DR3`) ---
+    if cmd == "w" or cmd == "watch" or cmd == "rw" or cmd == "rwatch" {
+        kind := if cmd == "rw" or cmd == "rwatch" { 3 } else { 1 }
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        val := oeval_expr(arg, sess.ctx, info, rm)
+        mut waddr := ibuf_get(rm, 2)
+        if waddr <= 0 and ibuf_get(rm, 0) == 1 and val > 4096 { waddr = val }
+        buf_free(move rm)
+        if waddr <= 0 {
+            buf_push_str(out, f"[watch] Cannot determine address of `{arg}`.\n")
+            return 1
+        }
+        slot := onat_set_watchpoint(sess, waddr, 8, kind, arg)
+        if slot >= 0 {
+            kstr := if kind == 3 { "READ/WRITE" } else { "WRITE" }
+            buf_push_str(out, f"[HW WATCHPOINT DR{slot}] Armed {kstr} watch on `{arg}` @ ")
+            odis_push_hex_min(out, waddr)
+            buf_push(out, 10)
+        } else {
+            buf_push_str(out, "[watch] All 4 hardware debug registers (DR0..DR3) are in use. Free one with `wd <0..3>`.\n")
+        }
+        return 1
+    }
+    if cmd == "wd" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        sl := _otui_parse_int(arg, okb)
+        buf_free(move okb)
+        if onat_clear_watchpoint(sess, sl) { buf_push_str(out, f"[HW WATCHPOINT DR{sl}] Cleared.\n") }
+        else { buf_push_str(out, "Usage: wd <0..3>\n") }
+        return 1
+    }
+    if cmd == "we" or cmd == "watch-expr" {
+        if str_len(arg) == 0 { buf_push_str(out, "Usage: we <expr>\n"); return 1 }
+        idx := onat_add_watch_expr(sess, arg)
+        if idx >= 0 {
+            buf_push_str(out, f"[WATCH #{idx}] Added `{arg}`")
+            if ibuf_get(sess.ctrl, 1) == 1 {
+                rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+                v := oeval_expr(arg, sess.ctx, info, rm)
+                if ibuf_get(rm, 0) == 1 {
+                    tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+                    eff_ty := if str_len(tname) > 0 { tname } else { "i64" }
+                    buf_push_str(out, " = ")
+                    oeval_format_value(sess.ctx, info, eff_ty, v, ibuf_get(rm, 2), ibuf_get(rm, 5), out, 0)
+                }
+                buf_free(move rm)
+            }
+            buf_push(out, 10)
+        } else {
+            buf_push_str(out, "[watch-expr] Limit of 16 persistent watch expressions reached.\n")
+        }
+        return 1
+    }
+    if cmd == "wl" or cmd == "watches" {
+        wcnt := ibuf_len(sess.watch_exprs) / 2
+        buf_push_str(out, "=== Persistent Watch Expressions ===\n")
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        mut wi := 0
+        mut shown := 0
+        while wi < wcnt {
+            wlen := ibuf_get(sess.watch_exprs, wi * 2 + 1)
+            if wlen > 0 {
+                woff := ibuf_get(sess.watch_exprs, wi * 2)
+                wexpr := "" + buf_slice_str(sess.str_pool, woff, woff + wlen)
+                buf_push_str(out, f"  #{wi} {wexpr} = ")
+                if ibuf_get(sess.ctrl, 1) == 1 {
+                    v := oeval_expr(wexpr, sess.ctx, info, rm)
+                    if ibuf_get(rm, 0) == 1 {
+                        tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+                        eff_ty := if str_len(tname) > 0 { tname } else { "i64" }
+                        oeval_format_value(sess.ctx, info, eff_ty, v, ibuf_get(rm, 2), ibuf_get(rm, 5), out, 0)
+                    } else { buf_push_str(out, "<unavailable>") }
+                } else { buf_push_str(out, "<not running>") }
+                buf_push(out, 10)
+                shown += 1
+            }
+            wi += 1
+        }
+        if shown == 0 { buf_push_str(out, "  (none)\n") }
+        buf_free(move rm)
+        return 1
+    }
+    if cmd == "wd-expr" or cmd == "unwatch" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        idx := _otui_parse_int(arg, okb)
+        ok := ibuf_get(okb, 0) == 1
+        buf_free(move okb)
+        if ok and onat_remove_watch_expr(sess, idx) { buf_push_str(out, f"[WATCH #{idx}] Removed.\n") }
+        else { buf_push_str(out, "Usage: wd-expr <idx>\n") }
+        return 1
+    }
+    // --- Expression Eval, Inspection & Live Mutation ---
+    if cmd == "p" or cmd == "print" or cmd == "eval" {
+        if ott_in_replay(tr) {
+            vi := ott_find_var_at_step(tr, ott_cursor(tr), arg)
+            if vi >= 0 {
+                vb := vi * 6
+                vfl := ibuf_get(tr.var_snaps, vb + 5)
+                vty := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb + 3), ibuf_get(tr.var_snaps, vb + 4))
+                buf_push_str(out, f"{arg}: {vty} = ")
+                if (vfl & odbg_vf_secret()) != 0 { buf_push_str(out, "[REDACTED @secret]\n") }
+                else { buf_push_str(out, f"{ibuf_get(tr.var_snaps, vb + 2)}\n") }
+                return 1
+            }
+        }
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        v := oeval_expr(arg, sess.ctx, info, rm)
+        if ibuf_get(rm, 0) == 1 {
+            tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+            eff_ty := if str_len(tname) > 0 { tname } else { "i64" }
+            buf_push_str(out, f"{arg} ({eff_ty}) = ")
+            oeval_format_value(sess.ctx, info, eff_ty, v, ibuf_get(rm, 2), ibuf_get(rm, 5), out, 0)
+            buf_push(out, 10)
+        } else {
+            buf_push_str(out, f"[eval] Cannot evaluate `{arg}` (err={ibuf_get(rm, 1)}).\n")
+        }
+        buf_free(move rm)
+        return 1
+    }
+    if cmd == "set" {
+        eqp := _otui_find_substr(arg, "=")
+        if eqp <= 0 { buf_push_str(out, "Usage: set <var|$reg> = <expr>\n"); return 1 }
+        lhs := _otui_trim(str_slice(arg, 0, eqp))
+        rhs := _otui_trim(str_slice(arg, eqp + 1, str_len(arg)))
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        rval := oeval_expr(rhs, sess.ctx, info, rm)
+        rok := ibuf_get(rm, 0)
+        if rok == 0 { buf_free(move rm); buf_push_str(out, f"[set] Invalid RHS `{rhs}`.\n"); return 1 }
+        if str_len(lhs) >= 2 and str_byte(lhs, 0) == 36 {
+            rnm := str_slice(lhs, 1, str_len(lhs))
+            mut ridx := -1
+            mut k := 0
+            while k < 16 { if odis_gpr64_name(k) == rnm { ridx = k; break }; k += 1 }
+            if rnm == "rip" { ridx = 16 }
+            if ridx >= 0 and onat_apply_reg_or_hw_wp(sess, ridx, rval, 0, false, false) {
+                buf_push_str(out, f"[set] {lhs} = {rval}\n")
+            } else { buf_push_str(out, f"[set] Failed updating register `{lhs}`.\n") }
+        } else {
+            _ := oeval_expr(lhs, sess.ctx, info, rm)
+            laddr := ibuf_get(rm, 2)
+            if laddr > 0 and onat_write_i64(sess, laddr, rval) {
+                buf_push_str(out, f"[set] {lhs} @ "); odis_push_hex_min(out, laddr); buf_push_str(out, f" = {rval}\n")
+            } else {
+                buf_push_str(out, f"[set] Cannot mutate `{lhs}` (not writable in stack memory).\n")
+            }
+        }
+        buf_free(move rm)
+        return 1
+    }
+    if cmd == "locals" or cmd == "vars" {
+        otui_render_dashboard(sess, tr, info, 2, out)
+        return 1
+    }
+    if cmd == "regs" or cmd == "registers" {
+        otui_render_dashboard(sess, tr, info, 8, out)
+        return 1
+    }
+    if cmd == "bt" or cmd == "backtrace" {
+        otui_render_dashboard(sess, tr, info, 4, out)
+        return 1
+    }
+    if cmd == "up" or cmd == "down" or cmd == "frame" or cmd == "f" {
+        cur_fr := ibuf_get(sess.ctrl, 19)
+        mut tgt_fr := cur_fr
+        if cmd == "up" { tgt_fr = cur_fr + 1 }
+        else if cmd == "down" { tgt_fr = cur_fr - 1 }
+        else {
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            parsed := _otui_parse_int(arg, okb)
+            if ibuf_get(okb, 0) == 1 { tgt_fr = parsed }
+            buf_free(move okb)
+        }
+        res_f := onat_select_frame(sess, info, tgt_fr)
+        if res_f >= 0 {
+            buf_push_str(out, f"[FRAME #{res_f}] Switched active frame.\n")
+            otui_render_dashboard(sess, tr, info, 1 | 2 | 4, out)
+        } else {
+            buf_push_str(out, f"[frame] Frame #{tgt_fr} out of stack range.\n")
+        }
+        return 1
+    }
+    if cmd == "tele" or cmd == "telescope" {
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        val := oeval_expr(arg, sess.ctx, info, rm)
+        if ibuf_get(rm, 0) == 1 {
+            buf_push_str(out, f"[TELE] {arg}: ")
+            oeval_telescope_addr(sess.ctx, info, val, out)
+            buf_push(out, 10)
+        } else {
+            buf_push_str(out, f"[tele] Cannot resolve `{arg}`.\n")
+        }
+        buf_free(move rm)
+        return 1
+    }
+    if cmd == "find" {
+        rb1 := buf_new(256)
+        n_s := "" + _otui_split_head(arg, rb1)
+        rest1 := "" + _otui_trim(buf_slice_str(rb1, 0, buf_len(rb1)))
+        buf_free(move rb1)
+        rb2 := buf_new(256)
+        a_s := "" + _otui_split_head(rest1, rb2)
+        l_s := "" + _otui_trim(buf_slice_str(rb2, 0, buf_len(rb2)))
+        buf_free(move rb2)
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        needle := oeval_expr(n_s, sess.ctx, info, rm)
+        nok := ibuf_get(rm, 0)
+        addr := oeval_expr(a_s, sess.ctx, info, rm)
+        aok := ibuf_get(rm, 0)
+        buf_free(move rm)
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        slen := _otui_parse_int(l_s, okb)
+        eff_len := if ibuf_get(okb, 0) == 1 and slen > 0 and slen <= 4096 { slen } else { 256 }
+        buf_free(move okb)
+        if nok == 1 and aok == 1 and addr > 0 {
+            hits := ibuf_new(64)
+            fc := onat_mem_find_i64(sess, addr, eff_len, needle, hits)
+            buf_push_str(out, f"[FIND] Searched {eff_len}B @ "); odis_push_hex_min(out, addr); buf_push_str(out, f" for {needle}: {fc} hit(s)\n")
+            mut hi := 0
+            while hi < fc {
+                buf_push_str(out, "  match @ "); oeval_telescope_addr(sess.ctx, info, ibuf_get(hits, hi), out); buf_push(out, 10)
+                hi += 1
+            }
+            buf_free(move hits)
+        } else {
+            buf_push_str(out, "Usage: find <i64_value> <start_addr_expr> [len_bytes<=4096]\n")
+        }
+        return 1
+    }
+    if cmd == "dis" or cmd == "disasm" {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        cnt := _otui_parse_int(arg, okb)
+        n_insns := if ibuf_get(okb, 0) == 1 and cnt > 0 and cnt <= 64 { cnt } else { 12 }
+        buf_free(move okb)
+        rip := ibuf_get(sess.ctx.regs, 16)
+        cb := buf_new(n_insns * 16 + 32)
+        if rip > 0 and oeval_read_bytes(sess.ctx, rip, cb, n_insns * 12) {
+            odis_format_block(cb, rip, rip, n_insns, info, ibuf_get(sess.ctrl, 6), ibuf_get(info.meta, 0), out)
+        } else {
+            buf_push_str(out, "[disasm] No readable code at RIP.\n")
+        }
+        buf_free(move cb)
+        return 1
+    }
+    if cmd == "x" or cmd == "mem" or cmd == "memdiff" {
+        rb := buf_new(128)
+        a_expr := "" + _otui_split_head(arg, rb)
+        cnt_s := "" + _otui_trim(buf_slice_str(rb, 0, buf_len(rb)))
+        buf_free(move rb)
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        v := oeval_expr(a_expr, sess.ctx, info, rm)
+        addr := if ibuf_get(rm, 0) == 1 { if v > 4096 { v } else { ibuf_get(rm, 2) } } else { 0 }
+        buf_free(move rm)
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        nreq := _otui_parse_int(cnt_s, okb)
+        nbytes := if ibuf_get(okb, 0) == 1 and nreq > 0 and nreq <= 512 { nreq } else { 64 }
+        buf_free(move okb)
+        if addr <= 0 { buf_push_str(out, "Usage: mem <addr|var> [bytes<=512]\n"); return 1 }
+        cur := buf_new(nbytes + 16)
+        if oeval_read_bytes(sess.ctx, addr, cur, nbytes) {
+            oeval_format_hexdump_diff(addr, cur, if ibuf_get(state_box, 1) == addr { prev_mem } else { buf_new(0) }, out)
+            // Save snapshot for next `memdiff`!
+            buf_truncate(prev_mem, 0)
+            mut mi := 0
+            while mi < buf_len(cur) { buf_push(prev_mem, buf_get(cur, mi)); mi += 1 }
+            ibuf_set(state_box, 1, addr)
+        } else {
+            buf_push_str(out, "[mem] Unreadable address.\n")
+        }
+        buf_free(move cur)
+        return 1
+    }
+    if cmd == "heap" or cmd == "owners" {
+        oeval_inspect_owners(sess.ctx, info, ibuf_get(sess.ctx.regs, 19), out)
+        return 1
+    }
+    if cmd == "fault" or cmd == "explain" {
+        ott_auto_diagnose_crash(sess, tr, info, out)
+        return 1
+    }
+    if cmd == "threads" {
+        tc := ibuf_len(sess.threads) / 3
+        buf_push_str(out, f"=== Threads ({tc}) ===\n")
+        mut ti := 0
+        while ti < tc {
+            tid := ibuf_get(sess.threads, ti * 3)
+            alv := ibuf_get(sess.threads, ti * 3 + 2)
+            mk := if tid == ibuf_get(sess.ctrl, 3) { "=>" } else { "  " }
+            st_s := if alv == 1 { "running" } else { "exited" }
+            buf_push_str(out, f" {mk} TID={tid} ({st_s})\n")
+            ti += 1
+        }
+        return 1
+    }
+    if cmd == "save" or cmd == "save-trace" {
+        p_out := if str_len(arg) > 0 { arg } else { "vyn_session.vyntrace" }
+        w := ott_save_binary(tr, p_out)
+        if w > 0 { buf_push_str(out, f"[SAVE] Wrote integrity-checked trace `{p_out}` ({w} bytes, {ott_step_count(tr)} steps).\n") }
+        else { buf_push_str(out, f"[SAVE] Failed writing `{p_out}`.\n") }
+        return 1
+    }
+    if cmd == "export-html" or cmd == "notebook" {
+        p_out := if str_len(arg) > 0 { arg } else { "vyn_debug_notebook.html" }
+        w := ott_export_html_notebook(tr, info, p_out)
+        if w > 0 { buf_push_str(out, f"[NOTEBOOK] Exported interactive Time-Travel HTML `{p_out}` ({w} bytes, {ott_step_count(tr)} steps).\n") }
+        else { buf_push_str(out, f"[NOTEBOOK] Failed writing `{p_out}`.\n") }
+        return 1
+    }
+    if cmd == "layout" {
+        mut pmask := ibuf_get(state_box, 0)
+        if arg == "all" { pmask = 1 | 2 | 4 | 8 | 16 | 32 }
+        else if arg == "compact" { pmask = 1 | 2 | 32 }
+        else if arg == "regs" { pmask = pmask ^ 8 }
+        else if arg == "disasm" { pmask = pmask ^ 16 }
+        else if arg == "stack" { pmask = pmask ^ 4 }
+        else if arg == "locals" { pmask = pmask ^ 2 }
+        else if arg == "src" { pmask = pmask ^ 1 }
+        ibuf_set(state_box, 0, pmask)
+        otui_render_dashboard(sess, tr, info, pmask, out)
+        return 1
+    }
+    // Helpful fuzzy suggestion on typos
+    buf_push_str(out, f"Unknown command `{cmd}`. Type `help` for commands (common: b, c, n, s, sb, why, hist, p, bt, dis, w, heap, export-html, q).\n")
+    return 1
+}
+
+// Run scripted batch commands separated by `;` (for CI, AI agents, and automated testing!)
+fn otui_run_batch(batch_cmds: str, sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, out: ByteBuf) {
+    st_box := ibuf_new(4); ibuf_push(st_box, otui_default_panels()); ibuf_push(st_box, 0); ibuf_push(st_box, 1)
+    pmem := buf_new(512)
+    n := str_len(batch_cmds)
+    mut i := 0
+    while i < n {
+        mut j := i
+        mut in_q := false
+        while j < n {
+            ch := str_byte(batch_cmds, j)
+            if ch == 34 { in_q = not in_q }
+            else if not in_q and (ch == 59 or ch == 10) { break }
+            j += 1
+        }
+        one := _otui_trim(str_slice(batch_cmds, i, j))
+        if str_len(one) > 0 {
+            cont := otui_exec_cmd(one, sess, tr, info, st_box, pmem, out)
+            if cont == 0 { break }
+        }
+        i = j + 1
+    }
+    buf_free(move pmem)
+    buf_free(move st_box)
+}
+
+// Interactive TUI Read-Eval-Print-Dashboard Loop!
+fn otui_run_interactive(sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo) {
+    st_box := ibuf_new(4); ibuf_push(st_box, otui_default_panels()); ibuf_push(st_box, 0); ibuf_push(st_box, 1)
+    pmem := buf_new(512)
+    out := buf_new(16384)
+    in_line := buf_new(1024)
+    mut last_cmd := "n"
+
+    otui_render_dashboard(sess, tr, info, ibuf_get(st_box, 0), out)
+    print(buf_slice_str(out, 0, buf_len(out)))
+    buf_truncate(out, 0)
+
+    while true {
+        print("(vyndbg) ")
+        buf_truncate(in_line, 0)
+        got := odbg_stdin_line(in_line)
+        if got <= 0 { break }
+        raw := "" + _otui_trim(buf_slice_str(in_line, 0, buf_len(in_line)))
+        eff := if str_len(raw) == 0 { last_cmd } else { raw }
+        if str_len(raw) > 0 { last_cmd = raw }
+        buf_truncate(out, 0)
+        cont := otui_exec_cmd(eff, sess, tr, info, st_box, pmem, out)
+        if buf_len(out) > 0 { print(buf_slice_str(out, 0, buf_len(out))) }
+        if cont == 0 { break }
+    }
+    buf_free(move in_line)
+    buf_free(move out)
+    buf_free(move pmem)
+    buf_free(move st_box)
+}

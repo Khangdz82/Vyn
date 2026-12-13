@@ -1,0 +1,842 @@
+// Vyn Omni-Debugger — Full Debug Adapter Protocol (DAP) Server (`vync dap`),
+// Zero-Config CLI Driver (`vync debug`) & AI-Native MCP Debug Tools (`vyn_debug_*`)
+// (`compiler/debug/dap_mcp.vyn`) - 100% Pure Vyn v1.2.5, Zero External Deps, Zero GC.
+
+use compiler::debug::dbg_io
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+use compiler::debug::expr_eval
+use compiler::debug::os_native
+use compiler::debug::omni_trace
+use compiler::debug::tui_cli
+
+// --- Safe Helper: Auto-Compile `.vyn` Source to `-g -O0` Debuggable Binary + `.vyndbg.json` ---
+fn odbg_is_vyn_source_path(p: str) -> bool {
+    n := str_len(p)
+    return n > 4 and str_slice(p, n - 4, n) == ".vyn"
+}
+
+fn odbg_find_vync_bin(override_vync: str) -> str {
+    if str_len(override_vync) > 0 and odbg_is_safe_path(override_vync) { return override_vync }
+    b1 := fs_read_file("bin/vync.exe") or buf_new(0)
+    if buf_len(b1) > 0 { buf_free(move b1); return "bin/vync.exe" }
+    buf_free(move b1)
+    b2 := fs_read_file("bin/vync-linux-x64") or buf_new(0)
+    if buf_len(b2) > 0 { buf_free(move b2); return "bin/vync-linux-x64" }
+    buf_free(move b2)
+    return "vync"
+}
+
+fn odbg_auto_compile_debug(src_path: str, out_exe: str, vync_bin: str = "", quiet: bool = false) -> bool {
+    if not odbg_is_safe_path(src_path) or not odbg_is_safe_path(out_exe) { return false }
+    compiler_bin := odbg_find_vync_bin(vync_bin)
+    if str_len(compiler_bin) == 0 or not odbg_is_safe_path(compiler_bin) { return false }
+    cmd := buf_new(str_len(compiler_bin) + str_len(src_path) + str_len(out_exe) + 64)
+    buf_push_str(cmd, "\"")
+    buf_push_str(cmd, compiler_bin)
+    buf_push_str(cmd, "\" build \"")
+    buf_push_str(cmd, src_path)
+    buf_push_str(cmd, "\" -g -O0 -o \"")
+    buf_push_str(cmd, out_exe)
+    buf_push_str(cmd, "\"")
+    c_str := buf_slice_str(cmd, 0, buf_len(cmd))
+    rc := if quiet { odbg_os_exec_silent(c_str) } else { odbg_os_exec(c_str) }
+    buf_free(move cmd)
+    return rc == 0
+}
+
+fn odbg_cleanup_temp_debug_files(exe_path: str) {
+    if str_len(exe_path) == 0 { return }
+    odbg_remove_file(exe_path)
+    odbg_remove_file(exe_path + ".vyndbg.json")
+    odbg_remove_file(exe_path + ".pdb")
+    odbg_remove_file(exe_path + ".dwarf5")
+    n := str_len(exe_path)
+    stem := if n > 4 and str_slice(exe_path, n - 4, n) == ".exe" { str_slice(exe_path, 0, n - 4) } else { exe_path }
+    odbg_remove_file(stem + ".map")
+    odbg_remove_file(stem + ".axdbg.json")
+}
+
+// Record up to `max_steps` source-level steps into `tr` from live `sess` (auto-stops on exit/exception/cap)!
+fn odbg_record_live_steps(sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, max_steps_in: i64) -> i64 {
+    lim := if max_steps_in < 1 { 1 } else if max_steps_in > 2048 { 2048 } else { max_steps_in }
+    img := ibuf_get(sess.ctrl, 6)
+    trva := ibuf_get(info.meta, 0)
+    mut steps := 0
+    mut guard := 0
+    while steps < lim and guard < lim * 4 and ibuf_get(sess.ctrl, 1) == 1 {
+        st := onat_step_into(sess, info)
+        guard += 1
+        if st == onat_stop_exit() { break }
+        rip := ibuf_get(sess.ctx.regs, 16)
+        if odbg_find_fn_by_pc(info, rip - (img + trva)) >= 0 {
+            _ := ott_capture_live_step(tr, sess, info)
+            steps += 1
+        }
+        if st == onat_stop_exception() or st == onat_stop_watchpoint() { break }
+    }
+    return steps
+}
+
+// ============================================================================
+// 1. Full Content-Length Framed Debug Adapter Protocol (DAP) Server (`vync dap`)
+// ============================================================================
+fn odap_emit_framed(payload: str) {
+    print("Content-Length: ")
+    print(f"{str_len(payload)}")
+    print("\r\n\r\n")
+    print(payload)
+}
+
+fn odap_build_resp(seq: i64, req_seq: i64, cmd: str, ok: bool, body_json: str, err_msg: str, out: ByteBuf) {
+    buf_push_str(out, f"{{\"seq\":{seq},\"type\":\"response\",\"request_seq\":{req_seq},\"success\":")
+    buf_push_str(out, if ok { "true" } else { "false" })
+    buf_push_str(out, ",\"command\":\"")
+    odbg_push_json_esc(out, cmd)
+    buf_push_str(out, "\"")
+    if ok and str_len(body_json) > 0 {
+        buf_push_str(out, ",\"body\":")
+        buf_push_str(out, body_json)
+    } else if not ok {
+        buf_push_str(out, ",\"message\":\"")
+        odbg_push_json_esc(out, err_msg)
+        buf_push_str(out, "\"")
+    }
+    buf_push_str(out, "}")
+}
+
+fn odap_build_event(seq: i64, ev_name: str, body_json: str, out: ByteBuf) {
+    buf_push_str(out, f"{{\"seq\":{seq},\"type\":\"event\",\"event\":\"")
+    odbg_push_json_esc(out, ev_name)
+    buf_push_str(out, "\"")
+    if str_len(body_json) > 0 {
+        buf_push_str(out, ",\"body\":")
+        buf_push_str(out, body_json)
+    }
+    buf_push_str(out, "}")
+}
+
+// Pure, Unit-Testable DAP JSON-RPC Request Dispatcher!
+// Writes response JSON into `resp_out`, optional follow-up event JSON into `ev_out`.
+// Returns `1` to continue server loop, `0` on `disconnect`/`terminate`.
+fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, dap_state: IntBuf, resp_out: ByteBuf, ev_out: ByteBuf) -> i64 {
+    // `dap_state`: [0]=next_seq, [1]=temp_exe_off, [2]=temp_exe_len, [3]=stop_on_entry
+    sc := buf_new(1024)
+    cmd := odbg_json_get_str(req_json, "command", sc)
+    req_seq := odbg_json_get_num(req_json, "seq")
+    rseq := if req_seq >= 0 { req_seq } else { 1 }
+    seq := ibuf_get(dap_state, 0)
+    ibuf_set(dap_state, 0, seq + 2)
+    buf_truncate(resp_out, 0)
+    buf_truncate(ev_out, 0)
+
+    if cmd == "initialize" {
+        caps := "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsLogPoints\":true,\"supportsStepBack\":true,\"supportsReverseContinue\":true,\"supportsDataBreakpoints\":true,\"supportsFunctionBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsDisassembleRequest\":true,\"supportsReadMemoryRequest\":true,\"supportsSetVariable\":true,\"supportsTerminateRequest\":true}"
+        odap_build_resp(seq, rseq, cmd, true, caps, "", resp_out)
+        odap_build_event(seq + 1, "initialized", "", ev_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "launch" {
+        prog := odbg_json_get_str(req_json, "program", sc)
+        stop_entry := odbg_json_get_bool(req_json, "stopOnEntry")
+        ibuf_set(dap_state, 3, if stop_entry { 1 } else { 0 })
+        if str_len(prog) == 0 {
+            odap_build_resp(seq, rseq, cmd, false, "", "Missing `program` path in DAP launch config", resp_out)
+            buf_free(move sc)
+            return 1
+        }
+        mut exe_path := prog
+        if odbg_is_vyn_source_path(prog) {
+            exe_path = f"_vyn_dap_{clock_ns() & 0xFFFFFF}.exe"
+            vbin := if ibuf_len(dap_state) >= 6 and ibuf_get(dap_state, 5) > 0 {
+                "" + odbg_pool_str(sess.str_pool, ibuf_get(dap_state, 4), ibuf_get(dap_state, 5))
+            } else { "" }
+            if not odbg_auto_compile_debug(prog, exe_path, vbin, true) {
+                odap_build_resp(seq, rseq, cmd, false, "", f"Failed compiling `{prog}` with `-g -O0`", resp_out)
+                buf_free(move sc)
+                return 1
+            }
+            off := odbg_intern(sess.str_pool, exe_path)
+            ibuf_set(dap_state, 1, off); ibuf_set(dap_state, 2, str_len(exe_path))
+        }
+        _ := odbg_load_sidecar_file(exe_path + ".vyndbg.json", info)
+        if not onat_launch_win64(sess, "\"" + exe_path + "\"", info) {
+            odap_build_resp(seq, rseq, cmd, false, "", f"Failed launching debug target `{exe_path}`", resp_out)
+            buf_free(move sc)
+            return 1
+        }
+        // Auto-arm breakpoint at `main` first statement if `stopOnEntry` is requested!
+        if stop_entry {
+            mfni := odbg_find_fn_by_name(info, "main")
+            if mfni >= 0 {
+                mpc := odbg_fn_first_stmt_pc(info, mfni)
+                if mpc >= 0 {
+                    _ := onat_add_bp(sess, ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + mpc, true, "", 0, "")
+                }
+            }
+        }
+        odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "attach" {
+        pid := odbg_json_get_num(req_json, "processId")
+        syms := odbg_json_get_str(req_json, "symbols", sc)
+        if str_len(syms) > 0 { _ := odbg_load_sidecar_file(syms, info) }
+        if pid <= 0 or not onat_attach_win64(sess, pid, info) {
+            odap_build_resp(seq, rseq, cmd, false, "", "Failed attaching to target processId", resp_out)
+        } else {
+            _ := ott_capture_live_step(tr, sess, info)
+            odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
+            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"attach\",\"threadId\":{ibuf_get(sess.ctrl, 3)},\"allThreadsStopped\":true}}", ev_out)
+        }
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "setBreakpoints" {
+        src_path := odbg_json_get_str(req_json, "path", sc)
+        cond_s := odbg_json_get_str(req_json, "condition", sc)
+        log_s := odbg_json_get_str(req_json, "logMessage", sc)
+        ln := odbg_json_get_num(req_json, "line")
+        b_out := buf_new(512)
+        buf_push_str(b_out, "{\"breakpoints\":[")
+        if ln > 0 {
+            off := odbg_resolve_line_to_pc(info, src_path, ln)
+            if off >= 0 {
+                va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                bpid := onat_add_bp(sess, va, false, cond_s, 0, log_s)
+                buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ln}}}")
+            } else {
+                buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+            }
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "setFunctionBreakpoints" {
+        fn_nm := odbg_json_get_str(req_json, "name", sc)
+        b_out := buf_new(256)
+        buf_push_str(b_out, "{\"breakpoints\":[")
+        fni := odbg_find_fn_by_name(info, fn_nm)
+        if fni >= 0 {
+            off := odbg_fn_first_stmt_pc(info, fni)
+            va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+            bpid := onat_add_bp(sess, va, false, "", 0, "")
+            buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ibuf_get(info.fns, fni * 8 + 4)}}}")
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "dataBreakpointInfo" {
+        vnm := odbg_json_get_str(req_json, "name", sc)
+        b_out := buf_new(256)
+        buf_push_str(b_out, "{\"dataId\":\"")
+        odbg_push_json_esc(b_out, vnm)
+        buf_push_str(b_out, "\",\"description\":\"Hardware DR0-DR3 watchpoint on ")
+        odbg_push_json_esc(b_out, vnm)
+        buf_push_str(b_out, "\",\"accessTypes\":[\"write\",\"readWrite\"]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "setDataBreakpoints" {
+        did := odbg_json_get_str(req_json, "dataId", sc)
+        b_out := buf_new(256)
+        buf_push_str(b_out, "{\"breakpoints\":[")
+        if str_len(did) > 0 {
+            rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+            _ := oeval_expr(did, sess.ctx, info, rm)
+            waddr := ibuf_get(rm, 2)
+            buf_free(move rm)
+            slot := if waddr > 0 { onat_set_watchpoint(sess, waddr, 8, 1, did) } else { -1 }
+            v_str := if slot >= 0 { "true" } else { "false" }
+            buf_push_str(b_out, f"{{\"verified\":{v_str}}}")
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "configurationDone" or cmd == "continue" or cmd == "next" or cmd == "stepIn" or cmd == "stepOut" {
+        odap_build_resp(seq, rseq, cmd, true, if cmd == "continue" { "{\"allThreadsContinued\":true}" } else { "{}" }, "", resp_out)
+        mut st := onat_stop_exit()
+        if cmd == "configurationDone" or cmd == "continue" { st = onat_continue(sess, info) }
+        else if cmd == "next" { st = onat_step_over(sess, info) }
+        else if cmd == "stepIn" { st = onat_step_into(sess, info) }
+        else { st = onat_step_out(sess, info) }
+        if st == onat_stop_exit() {
+            odap_build_event(seq + 1, "terminated", "{}", ev_out)
+        } else {
+            _ := ott_capture_live_step(tr, sess, info)
+            rsn := if st == onat_stop_breakpoint() { "breakpoint" } else if st == onat_stop_watchpoint() { "data breakpoint" } else if st == onat_stop_exception() { "exception" } else { "step" }
+            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"{rsn}\",\"threadId\":{ibuf_get(sess.ctrl, 3)},\"allThreadsStopped\":true}}", ev_out)
+        }
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "stepBack" or cmd == "reverseContinue" {
+        moved := if cmd == "stepBack" { ott_step_back(tr) } else { ott_reverse_next(tr) }
+        if moved {
+            _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
+            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"step\",\"description\":\"Time-Travel Step #{ott_cursor(tr)}\",\"threadId\":1,\"allThreadsStopped\":true}}", ev_out)
+        } else {
+            odap_build_resp(seq, rseq, cmd, false, "", "Already at step #0 of recorded execution history", resp_out)
+        }
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "threads" {
+        tid := if ibuf_get(sess.ctrl, 3) > 0 { ibuf_get(sess.ctrl, 3) } else { 1 }
+        odap_build_resp(seq, rseq, cmd, true, f"{{\"threads\":[{{\"id\":{tid},\"name\":\"Vyn Main Thread\"}}]}}", "", resp_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "stackTrace" {
+        b_out := buf_new(2048)
+        buf_push_str(b_out, "{\"stackFrames\":[")
+        if ott_in_replay(tr) and ott_cursor(tr) >= 0 {
+            sb := ott_cursor(tr) * 12
+            fidx := ibuf_get(tr.steps, sb + 3)
+            fid := ibuf_get(tr.steps, sb + 4)
+            ln := ibuf_get(tr.steps, sb + 5)
+            fni := odbg_find_fn_by_fidx(info, fidx)
+            fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
+            fp := odbg_file_path_at(info, fid)
+            buf_push_str(b_out, "{\"id\":0,\"name\":\""); odbg_push_json_esc(b_out, fnm)
+            buf_push_str(b_out, "\",\"source\":{\"path\":\""); odbg_push_json_esc(b_out, fp)
+            buf_push_str(b_out, f"\"}},\"line\":{ln},\"column\":1}}")
+            buf_push_str(b_out, "],\"totalFrames\":1}")
+        } else {
+            frames := ibuf_new(64)
+            fc := onat_unwind_stack(sess, info, 16, frames)
+            mut i := 0
+            while i < fc {
+                if i > 0 { buf_push_str(b_out, ",") }
+                fb := i * 4
+                fni := ibuf_get(frames, fb + 2)
+                ln := ibuf_get(frames, fb + 3)
+                fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { "<external>" }
+                fp := if fni >= 0 { odbg_file_path_at(info, ibuf_get(info.fns, fni * 8 + 3)) } else { "" }
+                buf_push_str(b_out, f"{{\"id\":{i},\"name\":\""); odbg_push_json_esc(b_out, fnm)
+                buf_push_str(b_out, "\",\"source\":{\"path\":\""); odbg_push_json_esc(b_out, fp)
+                buf_push_str(b_out, f"\"}},\"line\":{if ln > 0 { ln } else { 1 }},\"column\":1}}")
+                i += 1
+            }
+            buf_push_str(b_out, f"],\"totalFrames\":{fc}}}")
+            buf_free(move frames)
+        }
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "scopes" {
+        body := "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false},{\"name\":\"Registers\",\"variablesReference\":2,\"expensive\":false}]}"
+        odap_build_resp(seq, rseq, cmd, true, body, "", resp_out)
+        buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "variables" {
+        vref := odbg_json_get_num(req_json, "variablesReference")
+        b_out := buf_new(4096)
+        vfmt := buf_new(256)
+        buf_push_str(b_out, "{\"variables\":[")
+        mut emitted := 0
+        if vref == 2 {
+            mut ri := 0
+            while ri < 17 {
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                rnm := if ri == 16 { "rip" } else { odis_gpr64_name(ri) }
+                buf_truncate(vfmt, 0)
+                odis_push_hex_min(vfmt, ibuf_get(sess.ctx.regs, ri))
+                buf_push_str(b_out, f"{{\"name\":\"${rnm}\",\"value\":\"{buf_slice_str(vfmt, 0, buf_len(vfmt))}\",\"type\":\"u64\",\"variablesReference\":0}}")
+                emitted += 1
+                ri += 1
+            }
+        } else if ott_in_replay(tr) and ott_cursor(tr) >= 0 {
+            sb := ott_cursor(tr) * 12
+            vs := ibuf_get(tr.steps, sb + 10); vc := ibuf_get(tr.steps, sb + 11)
+            mut vi := 0
+            while vi < vc {
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                vb := (vs + vi) * 6
+                vnm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
+                vty := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb + 3), ibuf_get(tr.var_snaps, vb + 4))
+                vfl := ibuf_get(tr.var_snaps, vb + 5)
+                val_s := if (vfl & odbg_vf_secret()) != 0 { "[REDACTED @secret]" } else { f"{ibuf_get(tr.var_snaps, vb + 2)}" }
+                buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
+                buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, val_s)
+                buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
+                buf_push_str(b_out, "\",\"variablesReference\":0}")
+                emitted += 1
+                vi += 1
+            }
+        } else {
+            fidx := ibuf_get(sess.ctx.regs, 19)
+            lcnt := odbg_local_count(info)
+            mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+            mut li := 0
+            while li < lcnt {
+                lb := li * 10
+                if ibuf_get(info.locals, lb) == fidx {
+                    vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
+                    vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
+                    vfl := ibuf_get(info.locals, lb + 8)
+                    val := oeval_read_local(sess.ctx, info, li, mo)
+                    buf_truncate(vfmt, 0)
+                    if ibuf_get(mo, 0) == 1 {
+                        oeval_format_value(sess.ctx, info, vty, val, ibuf_get(mo, 1), vfl, vfmt, 0)
+                    } else { buf_push_str(vfmt, "<unreadable>") }
+                    if emitted > 0 { buf_push_str(b_out, ",") }
+                    buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
+                    buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
+                    buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
+                    buf_push_str(b_out, "\",\"variablesReference\":0}")
+                    emitted += 1
+                }
+                li += 1
+            }
+            buf_free(move mo)
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move vfmt); buf_free(move b_out); buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "evaluate" {
+        expr := _otui_trim(odbg_json_get_str(req_json, "expression", sc))
+        res_txt := buf_new(2048)
+        // Slash-command power features right inside VS Code Debug Console (`/why`, `/why-not`, `/hist`, `/flame`, `/heap`)!
+        if str_len(expr) > 1 and str_byte(expr, 0) == 47 {
+            st_b := ibuf_new(4); ibuf_push(st_b, otui_default_panels()); ibuf_push(st_b, 0); ibuf_push(st_b, 0)
+            pm := buf_new(64)
+            _ := otui_exec_cmd(str_slice(expr, 1, str_len(expr)), sess, tr, info, st_b, pm, res_txt)
+            buf_free(move pm); buf_free(move st_b)
+        } else {
+            rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+            v := oeval_expr(expr, sess.ctx, info, rm)
+            if ibuf_get(rm, 0) == 1 {
+                tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+                oeval_format_value(sess.ctx, info, if str_len(tname) > 0 { tname } else { "i64" }, v, ibuf_get(rm, 2), ibuf_get(rm, 5), res_txt, 0)
+            } else {
+                buf_push_str(res_txt, f"<cannot evaluate `{expr}`>")
+            }
+            buf_free(move rm)
+        }
+        b_out := buf_new(buf_len(res_txt) * 2 + 128)
+        buf_push_str(b_out, "{\"result\":\"")
+        odbg_push_json_esc(b_out, buf_slice_str(res_txt, 0, buf_len(res_txt)))
+        buf_push_str(b_out, "\",\"variablesReference\":0}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move res_txt); buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "disassemble" {
+        cnt := odbg_json_get_num(req_json, "instructionCount")
+        n_insns := if cnt > 0 and cnt <= 64 { cnt } else { 8 }
+        rip := ibuf_get(sess.ctx.regs, 16)
+        cb := buf_new(n_insns * 16 + 32)
+        b_out := buf_new(n_insns * 128 + 256)
+        mn := buf_new(128)
+        tgt := ibuf_new(4); ibuf_push(tgt, 0)
+        buf_push_str(b_out, "{\"instructions\":[")
+        if rip > 0 and oeval_read_bytes(sess.ctx, rip, cb, n_insns * 12) {
+            mut off := 0
+            mut i := 0
+            while i < n_insns and off < buf_len(cb) {
+                if i > 0 { buf_push_str(b_out, ",") }
+                buf_truncate(mn, 0)
+                ln := odis_decode_one(cb, off, rip + off, mn, tgt)
+                addr_b := buf_new(32); odis_push_hex_min(addr_b, rip + off)
+                buf_push_str(b_out, "{\"address\":\"")
+                buf_push_str(b_out, buf_slice_str(addr_b, 0, buf_len(addr_b)))
+                buf_push_str(b_out, "\",\"instruction\":\"")
+                odbg_push_json_esc(b_out, buf_slice_str(mn, 0, buf_len(mn)))
+                buf_push_str(b_out, "\"}")
+                buf_free(move addr_b)
+                off += ln
+                i += 1
+            }
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move tgt); buf_free(move mn); buf_free(move b_out); buf_free(move cb); buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "disconnect" or cmd == "terminate" {
+        onat_close_handles(sess)
+        tlen := ibuf_get(dap_state, 2)
+        if tlen > 0 {
+            texe := odbg_pool_str(sess.str_pool, ibuf_get(dap_state, 1), tlen)
+            odbg_cleanup_temp_debug_files(texe)
+            ibuf_set(dap_state, 2, 0)
+        }
+        odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
+        buf_free(move sc)
+        return 0
+    }
+
+    odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
+    buf_free(move sc)
+    return 1
+}
+
+// Stdio Content-Length Framed DAP Server Entrypoint (`vync dap`)
+fn odap_run_server_stdio(vync_bin: str = "") -> i32 {
+    sess := onat_session_new()
+    ibuf_set(sess.ctrl, 26, 1) // keep stdout strictly JSON-RPC framed (no raw logpoint print)
+    tr := ott_trace_new(8192)
+    info := odbg_info_new()
+    voff := if str_len(vync_bin) > 0 { odbg_intern(sess.str_pool, vync_bin) } else { 0 }
+    dap_state := ibuf_new(8); ibuf_push(dap_state, 1); ibuf_push(dap_state, 0); ibuf_push(dap_state, 0); ibuf_push(dap_state, 1); ibuf_push(dap_state, voff); ibuf_push(dap_state, str_len(vync_bin))
+    hdr_line := buf_new(512)
+    body_buf := buf_new(65536)
+    resp_out := buf_new(16384)
+    ev_out := buf_new(4096)
+
+    while true {
+        nread := odbg_stdin_line(hdr_line)
+        if nread < 0 { break }
+        if nread == 0 { continue }
+        ls := _otui_trim(buf_slice_str(hdr_line, 0, nread))
+        mut req_s := ""
+        if str_len(ls) >= 15 and (str_slice(ls, 0, 15) == "Content-Length:" or str_slice(ls, 0, 15) == "content-length:") {
+            content_len := odbg_parse_i64(str_slice(ls, 15, str_len(ls)))
+            while true {
+                h2 := odbg_stdin_line(hdr_line)
+                if h2 <= 0 { break }
+                if str_len(_otui_trim(buf_slice_str(hdr_line, 0, h2))) == 0 { break }
+            }
+            if content_len <= 0 or content_len > 65000 { break }
+            buf_truncate(body_buf, 0)
+            rd := odbg_stdin_read_exact(body_buf, content_len)
+            if rd <= 0 { break }
+            req_s = buf_slice_str(body_buf, 0, rd)
+        } else if str_len(ls) > 0 and str_byte(ls, 0) == 123 {
+            req_s = ls
+        } else {
+            continue
+        }
+        cont := odap_handle_request(req_s, sess, tr, info, dap_state, resp_out, ev_out)
+        if buf_len(resp_out) > 0 { odap_emit_framed(buf_slice_str(resp_out, 0, buf_len(resp_out))) }
+        if buf_len(ev_out) > 0 { odap_emit_framed(buf_slice_str(ev_out, 0, buf_len(ev_out))) }
+        if cont == 0 { break }
+    }
+
+    buf_free(move ev_out); buf_free(move resp_out); buf_free(move body_buf); buf_free(move hdr_line)
+    buf_free(move dap_state)
+    odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+    return 0
+}
+
+// ============================================================================
+// 2. Zero-Config Top-Level CLI Entry (`vync debug ...`)
+// ============================================================================
+fn odbg_cmd_debug_inspect_buf(target_path: str, out: ByteBuf) -> i32 {
+    info := odbg_info_new()
+    mut dbg_p := target_path
+    if not odbg_load_sidecar_file(dbg_p, info) {
+        dbg_p = target_path + ".vyndbg.json"
+        if not odbg_load_sidecar_file(dbg_p, info) {
+            buf_push_str(out, f"Error: cannot load Omni-Debug sidecar `{target_path}` or `{dbg_p}`. Build with `-g` first.\n")
+            odbg_info_free(move info)
+            return 1
+        }
+    }
+    buf_push_str(out, f"=== Vyn Omni-Debug Symbol Inspector (`{dbg_p}`) ===\n")
+    buf_push_str(out, f"  Files      : {odbg_file_count(info)}\n")
+    buf_push_str(out, f"  Functions  : {odbg_fn_count(info)}\n")
+    buf_push_str(out, f"  Statements : {odbg_stmt_count(info)}\n")
+    buf_push_str(out, f"  Locals     : {odbg_local_count(info)}\n")
+    buf_push_str(out, f"  Structs    : {odbg_struct_count(info)}\n")
+    mut fi := 0
+    while fi < odbg_fn_count(info) and fi < 25 {
+        b := fi * 8
+        fnm := odbg_fn_name_at(info, fi)
+        fp := odbg_file_path_at(info, ibuf_get(info.fns, b + 3))
+        buf_push_str(out, f"  fn {fnm}()  off={ibuf_get(info.fns, b + 5)}  sz={ibuf_get(info.fns, b + 6)}  @ {fp}:{ibuf_get(info.fns, b + 4)}\n")
+        fi += 1
+    }
+    odbg_info_free(move info)
+    return 0
+}
+
+fn odbg_cmd_debug_inspect(target_path: str) -> i32 {
+    out := buf_new(8192)
+    rc := odbg_cmd_debug_inspect_buf(target_path, out)
+    print(buf_slice_str(out, 0, buf_len(out)))
+    buf_free(move out)
+    return rc
+}
+
+fn odbg_cmd_debug_diff_buf(path_a: str, path_b: str, sym_path: str, out: ByteBuf) -> i32 {
+    tr_a := ott_trace_new(8192)
+    tr_b := ott_trace_new(8192)
+    info := odbg_info_new()
+    if str_len(sym_path) > 0 { _ := odbg_load_sidecar_file(sym_path, info) }
+    if not ott_load_binary(path_a, tr_a) or not ott_load_binary(path_b, tr_b) {
+        buf_push_str(out, f"Error: failed loading traces `{path_a}` and/or `{path_b}`\n")
+        odbg_info_free(move info); ott_trace_free(move tr_b); ott_trace_free(move tr_a)
+        return 1
+    }
+    _ := ott_diff_traces(tr_a, tr_b, info, out)
+    odbg_info_free(move info); ott_trace_free(move tr_b); ott_trace_free(move tr_a)
+    return 0
+}
+
+fn odbg_cmd_debug_diff(path_a: str, path_b: str, sym_path: str) -> i32 {
+    out := buf_new(8192)
+    rc := odbg_cmd_debug_diff_buf(path_a, path_b, sym_path, out)
+    print(buf_slice_str(out, 0, buf_len(out)))
+    buf_free(move out)
+    return rc
+}
+
+fn odbg_cmd_debug_entry_standalone(argc: i64) -> i32 {
+    arg_start := if argc >= 2 and args_get(1) == "debug" { 2 } else { 1 }
+    if argc <= arg_start {
+        println("Vyn Omni-Debugger v1.2.5 — Zero-Config Native + Time-Travel + Whyline Debugger")
+        println("Usage:")
+        println("  vync debug <file.vyn|app.exe> [--batch \"b main; c; why x; q\"] [--script cmds.txt] [--record N]")
+        println("  vync debug --replay <trace.vyntrace> [--symbols <app.exe.vyndbg.json>] [--batch \"...\"]")
+        println("  vync debug --attach <pid> --symbols <app.exe.vyndbg.json>")
+        println("  vync debug diff <good.vyntrace> <bad.vyntrace> [--symbols <app.exe.vyndbg.json>]")
+        println("  vync debug inspect <app.exe|app.exe.vyndbg.json>")
+        println("  vync dap                              Start JSON-RPC Debug Adapter Protocol server (VS Code/Neovim)")
+        return 1
+    }
+    sub := args_get(arg_start)
+    if sub == "inspect" and argc >= arg_start + 2 {
+        return odbg_cmd_debug_inspect(args_get(arg_start + 1))
+    }
+    if sub == "diff" and argc >= arg_start + 3 {
+        mut sym_p := ""
+        if argc >= arg_start + 5 and args_get(arg_start + 3) == "--symbols" { sym_p = args_get(arg_start + 4) }
+        return odbg_cmd_debug_diff(args_get(arg_start + 1), args_get(arg_start + 2), sym_p)
+    }
+
+    mut target := ""
+    mut replay_path := ""
+    mut sym_path := ""
+    mut vync_override := ""
+    mut batch_cmds := ""
+    mut script_path := ""
+    mut save_path := ""
+    mut html_path := ""
+    mut attach_pid := 0
+    mut record_n := 0
+    mut i := arg_start
+    while i < argc {
+        a := args_get(i)
+        if a == "--" { break }
+        else if a == "--vync" and i + 1 < argc { vync_override = args_get(i + 1); i += 2 }
+        else if a == "--replay" and i + 1 < argc { replay_path = args_get(i + 1); i += 2 }
+        else if a == "--symbols" and i + 1 < argc { sym_path = args_get(i + 1); i += 2 }
+        else if a == "--batch" and i + 1 < argc { batch_cmds = args_get(i + 1); i += 2 }
+        else if a == "--script" and i + 1 < argc { script_path = args_get(i + 1); i += 2 }
+        else if a == "--save" and i + 1 < argc { save_path = args_get(i + 1); i += 2 }
+        else if a == "--export-html" and i + 1 < argc { html_path = args_get(i + 1); i += 2 }
+        else if a == "--attach" and i + 1 < argc { attach_pid = odbg_parse_i64(args_get(i + 1)); i += 2 }
+        else if a == "--record" and i + 1 < argc { record_n = odbg_parse_i64(args_get(i + 1)); i += 2 }
+        else if str_len(target) == 0 { target = a; i += 1 }
+        else { i += 1 }
+    }
+
+    if str_len(script_path) > 0 {
+        sb := fs_read_file(script_path) or buf_new(0)
+        if buf_len(sb) > 0 { batch_cmds = "" + buf_slice_str(sb, 0, buf_len(sb)) }
+        buf_free(move sb)
+    }
+
+    sess := onat_session_new()
+    tr := ott_trace_new(8192)
+    info := odbg_info_new()
+
+    // Mode A: Pure Time-Travel Replay of saved `.vyntrace`
+    if str_len(replay_path) > 0 {
+        if str_len(sym_path) > 0 { _ := odbg_load_sidecar_file(sym_path, info) }
+        if not ott_load_binary(replay_path, tr) {
+            println(f"Error: invalid or corrupted `.vyntrace` file `{replay_path}`")
+            odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+            return 1
+        }
+        println(f"[VYN OMNI-DEBUGGER] Loaded Time-Travel trace `{replay_path}` ({ott_step_count(tr)} steps).")
+        if str_len(batch_cmds) > 0 {
+            out := buf_new(16384)
+            otui_run_batch(batch_cmds, sess, tr, info, out)
+            print(buf_slice_str(out, 0, buf_len(out)))
+            buf_free(move out)
+        } else {
+            otui_run_interactive(sess, tr, info)
+        }
+        odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+        return 0
+    }
+
+    // Mode B: Live Native Process (Auto-Compile `.vyn`, Existing `.exe`, or `--attach PID`)
+    mut exe_path := target
+    mut is_temp_exe := false
+    if attach_pid <= 0 {
+        if str_len(target) == 0 {
+            println("Error: specify a `.vyn` source file, `.exe` binary, `--replay`, or `--attach <pid>`.")
+            odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+            return 1
+        }
+        if odbg_is_vyn_source_path(target) {
+            exe_path = f"_vyn_dbg_{clock_ns() & 0xFFFFFF}.exe"
+            is_temp_exe = true
+            println(f"[VYN OMNI-DEBUGGER] Auto-compiling `{target}` with `-g -O0`...")
+            if not odbg_auto_compile_debug(target, exe_path, vync_override) {
+                println(f"Error: debug build failed for `{target}`")
+                odbg_cleanup_temp_debug_files(exe_path)
+                odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+                return 1
+            }
+        }
+        eff_sym := if str_len(sym_path) > 0 { sym_path } else { exe_path + ".vyndbg.json" }
+        _ := odbg_load_sidecar_file(eff_sym, info)
+        if not onat_launch_win64(sess, "\"" + exe_path + "\"", info) {
+            println(f"Error: failed to launch `{exe_path}` under native debugger.")
+            if is_temp_exe { odbg_cleanup_temp_debug_files(exe_path) }
+            odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+            return 1
+        }
+        // Automatically break at `main()`'s first executable statement!
+        mfni := odbg_find_fn_by_name(info, "main")
+        if mfni >= 0 {
+            mpc := odbg_fn_first_stmt_pc(info, mfni)
+            if mpc >= 0 {
+                _ := onat_add_bp(sess, ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + mpc, true, "", 0, "")
+                st0 := onat_continue(sess, info)
+                if st0 != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+            }
+        }
+    } else {
+        if str_len(sym_path) > 0 { _ := odbg_load_sidecar_file(sym_path, info) }
+        if not onat_attach_win64(sess, attach_pid, info) {
+            println(f"Error: failed to attach to PID {attach_pid}.")
+            odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+            return 1
+        }
+        _ := ott_capture_live_step(tr, sess, info)
+    }
+
+    if record_n > 0 {
+        got_s := odbg_record_live_steps(sess, tr, info, record_n)
+        println(f"[VYN OMNI-DEBUGGER] Recorded {got_s} omniscient time-travel step(s) (total={ott_step_count(tr)}).")
+    }
+    if str_len(save_path) > 0 {
+        w := ott_save_binary(tr, save_path)
+        println(f"[VYN OMNI-DEBUGGER] Saved `.vyntrace` `{save_path}` ({w} bytes).")
+    }
+    if str_len(html_path) > 0 {
+        w := ott_export_html_notebook(tr, info, html_path)
+        println(f"[VYN OMNI-DEBUGGER] Exported HTML Time-Travel Notebook `{html_path}` ({w} bytes).")
+    }
+
+    if str_len(batch_cmds) > 0 {
+        out := buf_new(32768)
+        otui_run_batch(batch_cmds, sess, tr, info, out)
+        print(buf_slice_str(out, 0, buf_len(out)))
+        buf_free(move out)
+    } else if record_n == 0 and str_len(save_path) == 0 and str_len(html_path) == 0 {
+        otui_run_interactive(sess, tr, info)
+    }
+
+    onat_close_handles(sess)
+    if is_temp_exe { odbg_cleanup_temp_debug_files(exe_path) }
+    odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+    return 0
+}
+
+// ============================================================================
+// 3. AI-Native MCP Debugger Tools (`vyn_debug_run`, `vyn_debug_why`, `vyn_debug_inspect`, `vyn_debug_diff`)
+// ============================================================================
+fn odbg_mcp_run(src_path: str, batch_cmds: str, record_steps: i64, out: ByteBuf, vync_bin: str = "") -> bool {
+    if str_len(src_path) == 0 or not odbg_is_safe_path(src_path) {
+        buf_push_str(out, "Error: invalid or missing `path` for `vyn_debug_run`.")
+        return false
+    }
+    exe_p := f"_vyn_mcp_dbg_{clock_ns() & 0xFFFFFF}.exe"
+    if not odbg_auto_compile_debug(src_path, exe_p, vync_bin, true) {
+        odbg_cleanup_temp_debug_files(exe_p)
+        buf_push_str(out, f"Error: failed compiling `{src_path}` with `-g -O0`.")
+        return false
+    }
+    sess := onat_session_new()
+    ibuf_set(sess.ctrl, 26, 1) // buffer logpoints into `sess.out_log` cleanly
+    tr := ott_trace_new(4096)
+    info := odbg_info_new()
+    _ := odbg_load_sidecar_file(exe_p + ".vyndbg.json", info)
+    mut ok := onat_launch_win64(sess, "\"" + exe_p + "\"", info)
+    if ok {
+        mfni := odbg_find_fn_by_name(info, "main")
+        if mfni >= 0 {
+            mpc := odbg_fn_first_stmt_pc(info, mfni)
+            if mpc >= 0 {
+                _ := onat_add_bp(sess, ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + mpc, true, "", 0, "")
+                st0 := onat_continue(sess, info)
+                if st0 != onat_stop_exit() { _ := ott_capture_live_step(tr, sess, info) }
+            }
+        }
+        if record_steps > 0 {
+            _ := odbg_record_live_steps(sess, tr, info, record_steps)
+        }
+        if str_len(batch_cmds) > 0 {
+            otui_run_batch(batch_cmds, sess, tr, info, out)
+        } else {
+            otui_render_dashboard(sess, tr, info, otui_default_panels(), out)
+            ott_flamegraph_report(tr, info, out)
+        }
+        if buf_len(sess.out_log) > 0 {
+            buf_push_str(out, buf_slice_str(sess.out_log, 0, buf_len(sess.out_log)))
+        }
+        if ibuf_get(sess.ctrl, 10) == onat_stop_exception() or (ibuf_get(sess.ctrl, 10) == onat_stop_exit() and ibuf_get(sess.ctrl, 11) == 101) {
+            ott_auto_diagnose_crash(sess, tr, info, out)
+        }
+    } else {
+        buf_push_str(out, "Error: failed launching target binary under native debugger.")
+    }
+    onat_close_handles(sess)
+    odbg_cleanup_temp_debug_files(exe_p)
+    odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+    return ok
+}
+
+fn odbg_mcp_why(src_path: str, var_name: str, why_not_line: i64, max_steps: i64, out: ByteBuf, vync_bin: str = "") -> bool {
+    eff_steps := if max_steps > 0 and max_steps <= 1024 { max_steps } else { 128 }
+    mut cmds := ""
+    if str_len(var_name) > 0 {
+        cmds = f"why {var_name}; hist {var_name}"
+    } else if why_not_line > 0 {
+        cmds = f"why-not {why_not_line}"
+    } else {
+        cmds = "timeline; flame"
+    }
+    return odbg_mcp_run(src_path, cmds, eff_steps, out, vync_bin)
+}

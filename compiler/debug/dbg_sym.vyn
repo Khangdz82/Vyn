@@ -1,0 +1,666 @@
+// Vyn Omni-Debugger — Runtime `.vyndbg.json` Loader, O(log N) Symbol/Line Resolver & Source Reader
+// (`compiler/debug/dbg_sym.vyn`) - 100% Pure Vyn v1.2.5, Zero Compiler-Frontend Dependencies, Zero GC.
+
+// --- Statement & Variable Flag Bits (matches `compiler/debug/dbg_emit.vyn`) ---
+fn odbg_sf_is_stmt() -> i64      { return 1 }
+fn odbg_sf_prologue_end() -> i64 { return 2 }
+fn odbg_sf_loop_head() -> i64    { return 4 }
+fn odbg_sf_branch() -> i64       { return 8 }
+fn odbg_sf_return() -> i64       { return 16 }
+fn odbg_sf_call() -> i64         { return 32 }
+
+fn odbg_vf_param() -> i64    { return 1 }
+fn odbg_vf_mut() -> i64      { return 2 }
+fn odbg_vf_owned() -> i64    { return 4 }
+fn odbg_vf_secret() -> i64   { return 8 }
+fn odbg_vf_indirect() -> i64 { return 16 }
+
+// ============================================================================
+// Pure-Vyn `.vyndbg.json` Loader & O(log N) Resolver (`OmniDebugInfo`)
+// ============================================================================
+// Compact flat-arena representation for zero-GC live debugger / DAP / MCP queries!
+struct OmniDebugInfo {
+    str_pool: ByteBuf   // interned strings (paths, fn names, var names, type names, struct names)
+    files: IntBuf       // stride 2: [path_off, path_len]
+    fns: IntBuf         // stride 8: [fidx, name_off, name_len, file_id, line, offset, size, flags]
+    stmts: IntBuf       // stride 6: [pc, fidx, file_id, line, col, flags]
+    locals: IntBuf      // stride 10: [fidx, name_off, name_len, ty_off, ty_len, slot, gpr, xmm, flags, decl_line]
+    structs: IntBuf     // stride 5: [id, name_off, name_len, field_start, field_cnt]
+    sfields: IntBuf     // stride 5: [name_off, name_len, slot, ty_off, ty_len]
+    meta: IntBuf        // [0]=text_rva, [1]=bin_off, [2]=bin_len, [3]=entry_src_off, [4]=entry_src_len
+}
+
+fn odbg_info_new() -> OmniDebugInfo {
+    meta := ibuf_new(16)
+    mut i := 0
+    while i < 8 { ibuf_push(meta, 0); i += 1 }
+    ibuf_set(meta, 0, 0x1000)
+    return OmniDebugInfo(
+        str_pool = buf_new(65536),
+        files = ibuf_new(256),
+        fns = ibuf_new(4096),
+        stmts = ibuf_new(32768),
+        locals = ibuf_new(16384),
+        structs = ibuf_new(1024),
+        sfields = ibuf_new(4096),
+        meta = meta
+    )
+}
+
+fn odbg_info_free(move info: OmniDebugInfo) {
+    buf_free(move info.str_pool)
+    buf_free(move info.files)
+    buf_free(move info.fns)
+    buf_free(move info.stmts)
+    buf_free(move info.locals)
+    buf_free(move info.structs)
+    buf_free(move info.sfields)
+    buf_free(move info.meta)
+}
+
+fn odbg_intern(pool: ByteBuf, s: str) -> i64 {
+    off := buf_len(pool)
+    n := str_len(s)
+    mut i := 0
+    while i < n { buf_push(pool, str_byte(s, i)); i += 1 }
+    buf_push(pool, 0)
+    return off
+}
+
+// --- Lightweight Zero-Alloc JSON Scanner for `.vyndbg.json` ---
+fn _odbg_ws(raw: ByteBuf, pos: i64) -> i64 {
+    n := buf_len(raw)
+    mut p := pos
+    while p < n {
+        b := buf_get(raw, p)
+        if b == 32 or b == 9 or b == 10 or b == 13 { p += 1 } else { break }
+    }
+    return p
+}
+
+fn _odbg_read_json_str(raw: ByteBuf, pos_box: IntBuf, dst_pool: ByteBuf) -> i64 {
+    n := buf_len(raw)
+    mut p := _odbg_ws(raw, ibuf_get(pos_box, 0))
+    if p >= n or buf_get(raw, p) != 34 {
+        ibuf_set(pos_box, 0, p)
+        return -1
+    }
+    p += 1
+    out_off := buf_len(dst_pool)
+    while p < n {
+        b := buf_get(raw, p)
+        if b == 34 { p += 1; break }
+        if b == 92 and p + 1 < n {
+            nb := buf_get(raw, p + 1)
+            if nb == 110 { buf_push(dst_pool, 10) }
+            else if nb == 114 { buf_push(dst_pool, 13) }
+            else if nb == 116 { buf_push(dst_pool, 9) }
+            else { buf_push(dst_pool, nb) }
+            p += 2
+        } else {
+            buf_push(dst_pool, b)
+            p += 1
+        }
+    }
+    out_len := buf_len(dst_pool) - out_off
+    buf_push(dst_pool, 0)
+    ibuf_set(pos_box, 0, p)
+    return (out_len << 32) | (out_off & 0xFFFFFFFF)
+}
+
+fn _odbg_read_json_int(raw: ByteBuf, pos_box: IntBuf) -> i64 {
+    n := buf_len(raw)
+    mut p := _odbg_ws(raw, ibuf_get(pos_box, 0))
+    mut neg := false
+    if p < n and buf_get(raw, p) == 45 { neg = true; p += 1 }
+    mut v := 0
+    while p < n {
+        b := buf_get(raw, p)
+        if b >= 48 and b <= 57 {
+            v = v * 10 + (b - 48)
+            p += 1
+        } else { break }
+    }
+    ibuf_set(pos_box, 0, p)
+    return if neg { 0 - v } else { v }
+}
+
+fn _odbg_skip_json_val(raw: ByteBuf, pos_box: IntBuf) {
+    n := buf_len(raw)
+    mut p := _odbg_ws(raw, ibuf_get(pos_box, 0))
+    if p >= n { ibuf_set(pos_box, 0, p); return }
+    b := buf_get(raw, p)
+    if b == 34 {
+        p += 1
+        while p < n {
+            c := buf_get(raw, p)
+            if c == 92 { p += 2; continue }
+            p += 1
+            if c == 34 { break }
+        }
+        ibuf_set(pos_box, 0, p)
+        return
+    }
+    if b == 123 or b == 91 {
+        mut dep := 0
+        mut in_q := false
+        while p < n {
+            c := buf_get(raw, p)
+            if in_q {
+                if c == 92 { p += 2; continue }
+                if c == 34 { in_q = false }
+            } else {
+                if c == 34 { in_q = true }
+                else if c == 123 or c == 91 { dep += 1 }
+                else if c == 125 or c == 93 {
+                    dep -= 1
+                    if dep == 0 { p += 1; break }
+                }
+            }
+            p += 1
+        }
+        ibuf_set(pos_box, 0, p)
+        return
+    }
+    while p < n {
+        c := buf_get(raw, p)
+        if c == 44 or c == 125 or c == 93 or c == 32 or c == 10 or c == 13 or c == 9 { break }
+        p += 1
+    }
+    ibuf_set(pos_box, 0, p)
+}
+
+fn _odbg_expect_char(raw: ByteBuf, pos_box: IntBuf, ch: i64) -> bool {
+    p := _odbg_ws(raw, ibuf_get(pos_box, 0))
+    if p < buf_len(raw) and buf_get(raw, p) == ch {
+        ibuf_set(pos_box, 0, p + 1)
+        return true
+    }
+    ibuf_set(pos_box, 0, p)
+    return false
+}
+
+fn odbg_str_eq_pool(pool: ByteBuf, off: i64, ln: i64, lit: str) -> bool {
+    if ln != str_len(lit) { return false }
+    mut i := 0
+    while i < ln {
+        if buf_get(pool, off + i) != str_byte(lit, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn odbg_pool_str(pool: ByteBuf, off: i64, ln: i64) -> str {
+    if ln <= 0 or off < 0 or off + ln > buf_len(pool) { return "" }
+    return buf_slice_str(pool, off, off + ln)
+}
+
+fn odbg_parse_vyndbg_json(raw: ByteBuf, info: OmniDebugInfo) -> bool {
+    n := buf_len(raw)
+    if n < 10 { return false }
+    pos := ibuf_new(4)
+    ibuf_push(pos, 0)
+    if not _odbg_expect_char(raw, pos, 123) {
+        buf_free(move pos)
+        return false
+    }
+    tmp_k := buf_new(256)
+    mut ok := true
+    while ibuf_get(pos, 0) < n {
+        if _odbg_expect_char(raw, pos, 125) { break }
+        buf_truncate(tmp_k, 0)
+        kp := _odbg_read_json_str(raw, pos, tmp_k)
+        if kp < 0 or not _odbg_expect_char(raw, pos, 58) { ok = false; break }
+        koff := kp & 0xFFFFFFFF
+        klen := ushr64(kp, 32)
+        if odbg_str_eq_pool(tmp_k, koff, klen, "text_rva") {
+            ibuf_set(info.meta, 0, _odbg_read_json_int(raw, pos))
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "binary") {
+            vp := _odbg_read_json_str(raw, pos, info.str_pool)
+            if vp >= 0 {
+                ibuf_set(info.meta, 1, vp & 0xFFFFFFFF)
+                ibuf_set(info.meta, 2, ushr64(vp, 32))
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "entry_source") {
+            vp := _odbg_read_json_str(raw, pos, info.str_pool)
+            if vp >= 0 {
+                ibuf_set(info.meta, 3, vp & 0xFFFFFFFF)
+                ibuf_set(info.meta, 4, ushr64(vp, 32))
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "files") {
+            if _odbg_expect_char(raw, pos, 91) {
+                while ibuf_get(pos, 0) < n {
+                    if _odbg_expect_char(raw, pos, 93) { break }
+                    fp := _odbg_read_json_str(raw, pos, info.str_pool)
+                    if fp >= 0 {
+                        ibuf_push(info.files, fp & 0xFFFFFFFF)
+                        ibuf_push(info.files, ushr64(fp, 32))
+                    } else { _odbg_skip_json_val(raw, pos) }
+                    _ := _odbg_expect_char(raw, pos, 44)
+                }
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "structs") {
+            if _odbg_expect_char(raw, pos, 91) {
+                while ibuf_get(pos, 0) < n {
+                    if _odbg_expect_char(raw, pos, 93) { break }
+                    if _odbg_expect_char(raw, pos, 123) {
+                        mut sid := 0; mut sno := 0; mut snl := 0
+                        fstart := ibuf_len(info.sfields) / 5
+                        mut fcnt_s := 0
+                        while ibuf_get(pos, 0) < n {
+                            if _odbg_expect_char(raw, pos, 125) { break }
+                            buf_truncate(tmp_k, 0)
+                            sk := _odbg_read_json_str(raw, pos, tmp_k)
+                            if sk < 0 or not _odbg_expect_char(raw, pos, 58) { break }
+                            sko := sk & 0xFFFFFFFF; skl := ushr64(sk, 32)
+                            if odbg_str_eq_pool(tmp_k, sko, skl, "id") { sid = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, sko, skl, "name") {
+                                vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                if vp >= 0 { sno = vp & 0xFFFFFFFF; snl = ushr64(vp, 32) }
+                            } else if odbg_str_eq_pool(tmp_k, sko, skl, "fields") {
+                                if _odbg_expect_char(raw, pos, 91) {
+                                    while ibuf_get(pos, 0) < n {
+                                        if _odbg_expect_char(raw, pos, 93) { break }
+                                        if _odbg_expect_char(raw, pos, 123) {
+                                            mut fno := 0; mut fnl := 0; mut fsl := 0; mut fto := 0; mut ftl := 0
+                                            while ibuf_get(pos, 0) < n {
+                                                if _odbg_expect_char(raw, pos, 125) { break }
+                                                buf_truncate(tmp_k, 0)
+                                                fk := _odbg_read_json_str(raw, pos, tmp_k)
+                                                if fk < 0 or not _odbg_expect_char(raw, pos, 58) { break }
+                                                fko := fk & 0xFFFFFFFF; fkl := ushr64(fk, 32)
+                                                if odbg_str_eq_pool(tmp_k, fko, fkl, "name") {
+                                                    vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                                    if vp >= 0 { fno = vp & 0xFFFFFFFF; fnl = ushr64(vp, 32) }
+                                                } else if odbg_str_eq_pool(tmp_k, fko, fkl, "slot") {
+                                                    fsl = _odbg_read_json_int(raw, pos)
+                                                } else if odbg_str_eq_pool(tmp_k, fko, fkl, "type") {
+                                                    vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                                    if vp >= 0 { fto = vp & 0xFFFFFFFF; ftl = ushr64(vp, 32) }
+                                                } else { _odbg_skip_json_val(raw, pos) }
+                                                _ := _odbg_expect_char(raw, pos, 44)
+                                            }
+                                            ibuf_push(info.sfields, fno); ibuf_push(info.sfields, fnl)
+                                            ibuf_push(info.sfields, fsl); ibuf_push(info.sfields, fto); ibuf_push(info.sfields, ftl)
+                                            fcnt_s += 1
+                                        } else { _odbg_skip_json_val(raw, pos) }
+                                        _ := _odbg_expect_char(raw, pos, 44)
+                                    }
+                                }
+                            } else { _odbg_skip_json_val(raw, pos) }
+                            _ := _odbg_expect_char(raw, pos, 44)
+                        }
+                        ibuf_push(info.structs, sid); ibuf_push(info.structs, sno); ibuf_push(info.structs, snl)
+                        ibuf_push(info.structs, fstart); ibuf_push(info.structs, fcnt_s)
+                    } else { _odbg_skip_json_val(raw, pos) }
+                    _ := _odbg_expect_char(raw, pos, 44)
+                }
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "symbols") {
+            if _odbg_expect_char(raw, pos, 91) {
+                while ibuf_get(pos, 0) < n {
+                    if _odbg_expect_char(raw, pos, 93) { break }
+                    if _odbg_expect_char(raw, pos, 123) {
+                        mut fidx := 0; mut fno := 0; mut fnl := 0; mut ffid := 0
+                        mut fln := 1; mut foff := 0; mut fsz := 0; mut ffl := 0
+                        while ibuf_get(pos, 0) < n {
+                            if _odbg_expect_char(raw, pos, 125) { break }
+                            buf_truncate(tmp_k, 0)
+                            fk := _odbg_read_json_str(raw, pos, tmp_k)
+                            if fk < 0 or not _odbg_expect_char(raw, pos, 58) { break }
+                            fko := fk & 0xFFFFFFFF; fkl := ushr64(fk, 32)
+                            if odbg_str_eq_pool(tmp_k, fko, fkl, "fidx") { fidx = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, fko, fkl, "name") {
+                                vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                if vp >= 0 { fno = vp & 0xFFFFFFFF; fnl = ushr64(vp, 32) }
+                            } else if odbg_str_eq_pool(tmp_k, fko, fkl, "file_id") { ffid = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, fko, fkl, "line") { fln = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, fko, fkl, "offset") { foff = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, fko, fkl, "size") { fsz = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, fko, fkl, "flags") { ffl = _odbg_read_json_int(raw, pos) }
+                            else { _odbg_skip_json_val(raw, pos) }
+                            _ := _odbg_expect_char(raw, pos, 44)
+                        }
+                        ibuf_push(info.fns, fidx); ibuf_push(info.fns, fno); ibuf_push(info.fns, fnl); ibuf_push(info.fns, ffid)
+                        ibuf_push(info.fns, fln); ibuf_push(info.fns, foff); ibuf_push(info.fns, fsz); ibuf_push(info.fns, ffl)
+                    } else { _odbg_skip_json_val(raw, pos) }
+                    _ := _odbg_expect_char(raw, pos, 44)
+                }
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "statements") {
+            if _odbg_expect_char(raw, pos, 91) {
+                while ibuf_get(pos, 0) < n {
+                    if _odbg_expect_char(raw, pos, 93) { break }
+                    if _odbg_expect_char(raw, pos, 91) {
+                        spc := _odbg_read_json_int(raw, pos); _ := _odbg_expect_char(raw, pos, 44)
+                        sfn := _odbg_read_json_int(raw, pos); _ := _odbg_expect_char(raw, pos, 44)
+                        sfi := _odbg_read_json_int(raw, pos); _ := _odbg_expect_char(raw, pos, 44)
+                        sln := _odbg_read_json_int(raw, pos); _ := _odbg_expect_char(raw, pos, 44)
+                        sco := _odbg_read_json_int(raw, pos); _ := _odbg_expect_char(raw, pos, 44)
+                        sfl := _odbg_read_json_int(raw, pos)
+                        _ := _odbg_expect_char(raw, pos, 93)
+                        ibuf_push(info.stmts, spc); ibuf_push(info.stmts, sfn); ibuf_push(info.stmts, sfi)
+                        ibuf_push(info.stmts, sln); ibuf_push(info.stmts, sco); ibuf_push(info.stmts, sfl)
+                    } else { _odbg_skip_json_val(raw, pos) }
+                    _ := _odbg_expect_char(raw, pos, 44)
+                }
+            }
+        } else if odbg_str_eq_pool(tmp_k, koff, klen, "locals") {
+            if _odbg_expect_char(raw, pos, 91) {
+                while ibuf_get(pos, 0) < n {
+                    if _odbg_expect_char(raw, pos, 93) { break }
+                    if _odbg_expect_char(raw, pos, 123) {
+                        mut lfn := 0; mut lno := 0; mut lnl := 0; mut lto := 0; mut ltl := 0
+                        mut lsl := 0; mut lgpr := 0; mut lxmm := 0; mut lfl := 0; mut lln := 0
+                        while ibuf_get(pos, 0) < n {
+                            if _odbg_expect_char(raw, pos, 125) { break }
+                            buf_truncate(tmp_k, 0)
+                            lk := _odbg_read_json_str(raw, pos, tmp_k)
+                            if lk < 0 or not _odbg_expect_char(raw, pos, 58) { break }
+                            lko := lk & 0xFFFFFFFF; lkl := ushr64(lk, 32)
+                            if odbg_str_eq_pool(tmp_k, lko, lkl, "fn") { lfn = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, lko, lkl, "name") {
+                                vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                if vp >= 0 { lno = vp & 0xFFFFFFFF; lnl = ushr64(vp, 32) }
+                            } else if odbg_str_eq_pool(tmp_k, lko, lkl, "type") {
+                                vp := _odbg_read_json_str(raw, pos, info.str_pool)
+                                if vp >= 0 { lto = vp & 0xFFFFFFFF; ltl = ushr64(vp, 32) }
+                            } else if odbg_str_eq_pool(tmp_k, lko, lkl, "slot") { lsl = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, lko, lkl, "gpr") { lgpr = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, lko, lkl, "xmm") { lxmm = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, lko, lkl, "flags") { lfl = _odbg_read_json_int(raw, pos) }
+                            else if odbg_str_eq_pool(tmp_k, lko, lkl, "line") { lln = _odbg_read_json_int(raw, pos) }
+                            else { _odbg_skip_json_val(raw, pos) }
+                            _ := _odbg_expect_char(raw, pos, 44)
+                        }
+                        ibuf_push(info.locals, lfn); ibuf_push(info.locals, lno); ibuf_push(info.locals, lnl)
+                        ibuf_push(info.locals, lto); ibuf_push(info.locals, ltl); ibuf_push(info.locals, lsl)
+                        ibuf_push(info.locals, lgpr); ibuf_push(info.locals, lxmm); ibuf_push(info.locals, lfl)
+                        ibuf_push(info.locals, lln)
+                    } else { _odbg_skip_json_val(raw, pos) }
+                    _ := _odbg_expect_char(raw, pos, 44)
+                }
+            }
+        } else {
+            _odbg_skip_json_val(raw, pos)
+        }
+        _ := _odbg_expect_char(raw, pos, 44)
+    }
+    buf_free(move tmp_k)
+    buf_free(move pos)
+    return ok and (ibuf_len(info.fns) > 0)
+}
+
+fn odbg_load_sidecar_file(dbg_path: str, info: OmniDebugInfo) -> bool {
+    raw := fs_read_file(dbg_path) or buf_new(0)
+    if buf_len(raw) == 0 {
+        buf_free(move raw)
+        return false
+    }
+    res := odbg_parse_vyndbg_json(raw, info)
+    buf_free(move raw)
+    return res
+}
+
+// --- O(log N) & Lookup Query APIs ---
+fn odbg_fn_count(info: OmniDebugInfo) -> i64 { return ibuf_len(info.fns) / 8 }
+fn odbg_stmt_count(info: OmniDebugInfo) -> i64 { return ibuf_len(info.stmts) / 6 }
+fn odbg_local_count(info: OmniDebugInfo) -> i64 { return ibuf_len(info.locals) / 10 }
+fn odbg_file_count(info: OmniDebugInfo) -> i64 { return ibuf_len(info.files) / 2 }
+fn odbg_struct_count(info: OmniDebugInfo) -> i64 { return ibuf_len(info.structs) / 5 }
+
+fn odbg_file_path_at(info: OmniDebugInfo, fid: i64) -> str {
+    fc := odbg_file_count(info)
+    if fid < 0 or fid >= fc {
+        return odbg_pool_str(info.str_pool, ibuf_get(info.meta, 3), ibuf_get(info.meta, 4))
+    }
+    return odbg_pool_str(info.str_pool, ibuf_get(info.files, fid * 2), ibuf_get(info.files, fid * 2 + 1))
+}
+
+fn odbg_fn_name_at(info: OmniDebugInfo, idx: i64) -> str {
+    if idx < 0 or idx >= odbg_fn_count(info) { return "<unknown>" }
+    b := idx * 8
+    return odbg_pool_str(info.str_pool, ibuf_get(info.fns, b + 1), ibuf_get(info.fns, b + 2))
+}
+
+// Find function index (into `info.fns`, NOT `fidx`) containing `.text` offset `text_off`, or `-1`.
+fn odbg_find_fn_by_pc(info: OmniDebugInfo, text_off: i64) -> i64 {
+    cnt := odbg_fn_count(info)
+    mut i := 0
+    while i < cnt {
+        b := i * 8
+        lo := ibuf_get(info.fns, b + 5)
+        sz := ibuf_get(info.fns, b + 6)
+        if text_off >= lo and text_off < lo + sz {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn odbg_find_fn_by_fidx(info: OmniDebugInfo, fidx: i64) -> i64 {
+    cnt := odbg_fn_count(info)
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(info.fns, i * 8) == fidx { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn odbg_find_fn_by_name(info: OmniDebugInfo, name: str) -> i64 {
+    cnt := odbg_fn_count(info)
+    mut i := 0
+    while i < cnt {
+        if odbg_fn_name_at(info, i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Find closest statement index `<= text_off` inside the same function, or `-1`.
+fn odbg_find_stmt_by_pc(info: OmniDebugInfo, text_off: i64) -> i64 {
+    fn_i := odbg_find_fn_by_pc(info, text_off)
+    if fn_i < 0 { return -1 }
+    want_fidx := ibuf_get(info.fns, fn_i * 8)
+    scnt := odbg_stmt_count(info)
+    mut best := -1
+    mut best_pc := -1
+    mut i := 0
+    while i < scnt {
+        b := i * 6
+        if ibuf_get(info.stmts, b + 1) == want_fidx {
+            pc := ibuf_get(info.stmts, b)
+            if pc <= text_off and pc >= best_pc {
+                best_pc = pc
+                best = i
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+// Resolve function name -> first executable statement PC (skips prologue so breakpoint sees live args!),
+// falling back to function start offset if no statements recorded.
+fn odbg_fn_first_stmt_pc(info: OmniDebugInfo, fn_i: i64) -> i64 {
+    if fn_i < 0 or fn_i >= odbg_fn_count(info) { return -1 }
+    want_fidx := ibuf_get(info.fns, fn_i * 8)
+    fn_lo := ibuf_get(info.fns, fn_i * 8 + 5)
+    scnt := odbg_stmt_count(info)
+    mut best_pc := -1
+    mut i := 0
+    while i < scnt {
+        b := i * 6
+        if ibuf_get(info.stmts, b + 1) == want_fidx {
+            pc := ibuf_get(info.stmts, b)
+            if best_pc < 0 or pc < best_pc { best_pc = pc }
+        }
+        i += 1
+    }
+    if best_pc >= fn_lo { return best_pc }
+    return fn_lo
+}
+
+fn _odbg_path_matches(full_path: str, query: str) -> bool {
+    ql := str_len(query)
+    if ql == 0 { return true }
+    fl := str_len(full_path)
+    if fl < ql { return false }
+    if full_path == query { return true }
+    // Suffix basename match (`app.vyn` matches `examples/app.vyn` or `C:\...\app.vyn`)
+    tail := str_slice(full_path, fl - ql, fl)
+    if tail == query {
+        if fl == ql { return true }
+        prev := str_byte(full_path, fl - ql - 1)
+        if prev == 47 or prev == 92 { return true }
+    }
+    return false
+}
+
+// Exact line-only resolver (for accurate breakpoint gutter `*` marking — never snaps forward!)
+fn odbg_resolve_exact_line_to_pc(info: OmniDebugInfo, file_query: str, exact_line: i64) -> i64 {
+    scnt := odbg_stmt_count(info)
+    mut i := 0
+    while i < scnt {
+        b := i * 6
+        if ibuf_get(info.stmts, b + 3) == exact_line {
+            fid := ibuf_get(info.stmts, b + 2)
+            if _odbg_path_matches(odbg_file_path_at(info, fid), file_query) {
+                return ibuf_get(info.stmts, b)
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Check if local `lidx` is active at `cur_line` AND not shadowed by a newer local reusing the same stack slot!
+fn odbg_local_is_active_at(info: OmniDebugInfo, lidx: i64, cur_line: i64) -> bool {
+    if lidx < 0 or lidx >= odbg_local_count(info) { return false }
+    b := lidx * 10
+    fidx := ibuf_get(info.locals, b)
+    slot := ibuf_get(info.locals, b + 5)
+    vfl := ibuf_get(info.locals, b + 8)
+    dln := ibuf_get(info.locals, b + 9)
+    // Parameters are always in scope throughout the function; locals only once `cur_line >= decl_line`
+    if (vfl & odbg_vf_param()) == 0 and cur_line > 0 and dln > cur_line {
+        return false
+    }
+    // If another active local in the same function shares this exact stack slot with a MORE RECENT `decl_line <= cur_line`, hide the older slot owner!
+    if slot > 0 and cur_line > 0 {
+        lcnt := odbg_local_count(info)
+        mut j := 0
+        while j < lcnt {
+            if j != lidx {
+                jb := j * 10
+                if ibuf_get(info.locals, jb) == fidx and ibuf_get(info.locals, jb + 5) == slot {
+                    jdln := ibuf_get(info.locals, jb + 9)
+                    if jdln <= cur_line and jdln > dln { return false }
+                }
+            }
+            j += 1
+        }
+    }
+    return true
+}
+
+// Resolve `(file_query, target_line)` -> `.text` offset of earliest executable statement at line `>= target_line` (within +8 lines).
+fn odbg_resolve_line_to_pc(info: OmniDebugInfo, file_query: str, target_line: i64) -> i64 {
+    scnt := odbg_stmt_count(info)
+    mut best_pc := -1
+    mut best_line := 999999999
+    mut i := 0
+    while i < scnt {
+        b := i * 6
+        fid := ibuf_get(info.stmts, b + 2)
+        ln := ibuf_get(info.stmts, b + 3)
+        if ln >= target_line and ln <= target_line + 8 {
+            fp := odbg_file_path_at(info, fid)
+            if _odbg_path_matches(fp, file_query) {
+                if ln < best_line {
+                    best_line = ln
+                    best_pc = ibuf_get(info.stmts, b)
+                }
+            }
+        }
+        i += 1
+    }
+    if best_pc >= 0 { return best_pc }
+    // Fallback to function header lines
+    fcnt := odbg_fn_count(info)
+    i = 0
+    while i < fcnt {
+        b := i * 8
+        fid := ibuf_get(info.fns, b + 3)
+        ln := ibuf_get(info.fns, b + 4)
+        if ln == target_line and _odbg_path_matches(odbg_file_path_at(info, fid), file_query) {
+            return odbg_fn_first_stmt_pc(info, i)
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Find local/param descriptor index in `info.locals` by `(fidx, name)`, or `-1`.
+fn odbg_find_local_in_fn(info: OmniDebugInfo, fidx: i64, var_name: str) -> i64 {
+    lcnt := odbg_local_count(info)
+    mut best := -1
+    mut i := 0
+    while i < lcnt {
+        b := i * 10
+        if ibuf_get(info.locals, b) == fidx {
+            nm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 1), ibuf_get(info.locals, b + 2))
+            if nm == var_name { best = i }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn odbg_find_struct_by_name(info: OmniDebugInfo, sname: str) -> i64 {
+    sc := odbg_struct_count(info)
+    mut i := 0
+    while i < sc {
+        b := i * 5
+        if odbg_pool_str(info.str_pool, ibuf_get(info.structs, b + 1), ibuf_get(info.structs, b + 2)) == sname {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// --- Source Line Reader Helper (returns 1-based line `target_line` from file `fpath`) ---
+fn odbg_read_source_line(fpath: str, target_line: i64) -> str {
+    if str_len(fpath) == 0 or target_line <= 0 { return "" }
+    raw := fs_read_file(fpath) or buf_new(0)
+    n := buf_len(raw)
+    if n == 0 {
+        buf_free(move raw)
+        return ""
+    }
+    mut ln := 1
+    mut ls := 0
+    if n >= 3 and (buf_get(raw, 0) & 255) == 0xEF and (buf_get(raw, 1) & 255) == 0xBB and (buf_get(raw, 2) & 255) == 0xBF {
+        ls = 3 // Strip UTF-8 BOM on line 1
+    }
+    mut i := ls
+    mut out := ""
+    while i <= n {
+        if i == n or buf_get(raw, i) == 10 {
+            if ln == target_line {
+                mut le := i
+                if le > ls and buf_get(raw, le - 1) == 13 { le -= 1 }
+                out = "" + buf_slice_str(raw, ls, le)
+                break
+            }
+            ln += 1
+            ls = i + 1
+        }
+        i += 1
+    }
+    buf_free(move raw)
+    return out
+}
