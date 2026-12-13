@@ -1,0 +1,863 @@
+// Vyn Fortress Ultra-Strict Security & Side-Channel Verification Engine
+// (`compiler/sema/fortress.vyn`) - 100% Pure Vyn, Zero GC, Zero `unsafe`.
+//
+// Diagnostics:
+//   E0830 - Constant-time violation (`@constant_time`): secret-dependent branch/loop (`if`/`while`/`for`/`match`)
+//   E0831 - Constant-time violation (`@constant_time`): secret-dependent memory index or variable-time `/` / `%`
+//   E0832 - Secret exfiltration: `secret"..."` / `@zeroize` / `@constant_time` secret flows to log/f-str/file/net sink
+//   E0833 - Transitive Zero-Unsafe violation (`@forbid_unsafe` / `--forbid-unsafe`)
+//   E0834 - Ignored `@must_use` / Error Union (`T ! E`) / RAII lock-guard return value
+//   E0835 - Strict-mode safety (`@strict` / `--strict`): nested variable shadowing or lossy float/narrowing cast
+//   E0836 - Strict pointer/FFI guard (`@strict` / `--strict`): uninitialized `mem_alloc_raw` or dynamic `dll_load`/`c_call_v`
+//   E0837 - Hardcoded plaintext credential/key literal detected in `@strict` / `--strict` / `--fortress` mode
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+use compiler::sema::types
+
+fn ft_fn_btmeta(nodes: IntBuf, extra: IntBuf, fnid: i64) -> i64 {
+    if fnid <= 0 { return 0 }
+    raw_s4 := ast_get(nodes, fnid, 4)
+    moff := ushr64(raw_s4, 16)
+    if moff > 0 and moff + 14 < ibuf_len(extra) {
+        return ibuf_get(extra, moff + 14)
+    }
+    return 0
+}
+
+fn ft_struct_btmeta(nodes: IntBuf, extra: IntBuf, snid: i64) -> i64 {
+    if snid <= 0 { return 0 }
+    s6 := ast_get(nodes, snid, 6)
+    moff := ushr64(s6, 16) & 0xFFFFFFFFFF
+    if moff > 0 and moff + 14 < ibuf_len(extra) {
+        return ibuf_get(extra, moff + 14)
+    }
+    return 0
+}
+
+// Compute per-struct zeroize & lock-guard flags (`st_fl`: bit0=ZEROIZE, bit1=MUST_USE_GUARD)
+fn ft_build_struct_sec_table(nodes: IntBuf, extra: IntBuf, sym: IntBuf, st_fl: IntBuf) -> bool {
+    s_base := ibuf_get(sym, 3)
+    s_cnt := ibuf_get(sym, 4)
+    mut any_sec := false
+    mut si := 0
+    while si < s_cnt {
+        so := s_base + si * 6
+        snid := ibuf_get(sym, so + 5)
+        bm := ft_struct_btmeta(nodes, extra, snid)
+        mut fl := 0
+        if (bm & btmeta_zeroize()) != 0 { fl = fl | 1; any_sec = true }
+        if (bm & btmeta_must_use()) != 0 { fl = fl | 2; any_sec = true }
+        // Lock guards (`@not_send` + `Drop` or `MutexI64Guard`/`Rw*Guard*`) are implicitly `@must_use`!
+        if (bm & btmeta_not_send()) != 0 { fl = fl | 2 }
+        ibuf_push(st_fl, fl)
+        si += 1
+    }
+    // Transitive structural propagation: struct containing a `@zeroize` field is itself `@zeroize`!
+    mut round := 0
+    while round < 10 {
+        mut changed := false
+        si = 0
+        while si < s_cnt {
+            so := s_base + si * 6
+            fmeta := ibuf_get(sym, so + 3)
+            fcnt := ibuf_get(sym, so + 4)
+            mut cur := ibuf_get(st_fl, si)
+            mut fi := 0
+            while fi < fcnt {
+                fty := ibuf_get(sym, fmeta + fi * 4 + 3)
+                if ty_tag(fty) == 10 {
+                    sub := ty_pay(fty)
+                    if sub >= 0 and sub < s_cnt and (ibuf_get(st_fl, sub) & 1) != 0 and (cur & 1) == 0 {
+                        cur = cur | 1
+                        ibuf_set(st_fl, si, cur)
+                        changed = true
+                        any_sec = true
+                    }
+                }
+                fi += 1
+            }
+            si += 1
+        }
+        if not changed { break }
+        round += 1
+    }
+    return any_sec
+}
+
+// --- Secret-variable environment (`sec_vars`: 3 words `[v_so, v_sl, origin_sp]`) ---
+fn ft_sec_find(pool: ByteBuf, sec_vars: IntBuf, so: i64, sl: i64) -> i64 {
+    cnt := ibuf_len(sec_vars) / 3
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 3
+        if ibuf_get(sec_vars, b + 1) == sl and pool_str_eq2(pool, ibuf_get(sec_vars, b), sl, so) {
+            return ibuf_get(sec_vars, b + 2)
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn ft_sec_add(sec_vars: IntBuf, so: i64, sl: i64, sp: i64) {
+    if ibuf_len(sec_vars) + 3 <= 768 {
+        ibuf_push(sec_vars, so)
+        ibuf_push(sec_vars, sl)
+        ibuf_push(sec_vars, if sp != 0 { sp } else { 1 })
+    }
+}
+
+fn ft_is_sink_fn(pool: ByteBuf, so: i64, sl: i64) -> bool {
+    if sl < 5 or sl > 20 { return false }
+    if pool_str_eq_lit(pool, so, sl, "print") or pool_str_eq_lit(pool, so, sl, "println") or pool_str_eq_lit(pool, so, sl, "eprintln") { return true }
+    if pool_str_eq_lit(pool, so, sl, "fs_write_file") or pool_str_eq_lit(pool, so, sl, "fs_write_text") or pool_str_eq_lit(pool, so, sl, "fs_atomic_write") { return true }
+    if pool_str_eq_lit(pool, so, sl, "tcp_send_str") or pool_str_eq_lit(pool, so, sl, "tcp_send_bytes") or pool_str_eq_lit(pool, so, sl, "udp_send") or pool_str_eq_lit(pool, so, sl, "udp_send_to") { return true }
+    if pool_str_eq_lit(pool, so, sl, "https_post_json") or pool_str_eq_lit(pool, so, sl, "http_post") { return true }
+    return false
+}
+
+fn ft_is_public_len_fn(pool: ByteBuf, so: i64, sl: i64) -> bool {
+    return pool_str_eq_lit(pool, so, sl, "buf_len") or pool_str_eq_lit(pool, so, sl, "ibuf_len") or pool_str_eq_lit(pool, so, sl, "str_len") or pool_str_eq_lit(pool, so, sl, "len")
+}
+
+fn ft_is_mem_index_fn(pool: ByteBuf, so: i64, sl: i64) -> bool {
+    if pool_str_eq_lit(pool, so, sl, "buf_get") or pool_str_eq_lit(pool, so, sl, "ibuf_get") or pool_str_eq_lit(pool, so, sl, "buf_set") or pool_str_eq_lit(pool, so, sl, "ibuf_set") or pool_str_eq_lit(pool, so, sl, "str_byte") { return true }
+    if pool_str_eq_lit(pool, so, sl, "ptr_read_i64") or pool_str_eq_lit(pool, so, sl, "ptr_read_u8") or pool_str_eq_lit(pool, so, sl, "ptr_read_u32") or pool_str_eq_lit(pool, so, sl, "ptr_read_f64") or pool_str_eq_lit(pool, so, sl, "ptr_write_i64") or pool_str_eq_lit(pool, so, sl, "ptr_write_u8") or pool_str_eq_lit(pool, so, sl, "ptr_write_u32") { return true }
+    return false
+}
+
+fn ft_str_starts_with(pool: ByteBuf, so: i64, sl: i64, lit: str) -> bool {
+    ll := str_len(lit)
+    if sl < ll { return false }
+    return pool_str_eq_lit(pool, so, ll, lit)
+}
+
+fn ft_str_contains_lit(pool: ByteBuf, so: i64, sl: i64, lit: str) -> bool {
+    ll := str_len(lit)
+    if sl < ll { return false }
+    lim := sl - ll
+    mut i := 0
+    while i <= lim {
+        if pool_str_eq_lit(pool, so + i, ll, lit) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ft_is_hardcoded_secret_lit(pool: ByteBuf, so: i64, sl: i64) -> bool {
+    if sl < 16 { return false }
+    if ft_str_starts_with(pool, so, sl, "sk_live_") or ft_str_starts_with(pool, so, sl, "sk_test_") { return true }
+    if ft_str_starts_with(pool, so, sl, "ghp_") or ft_str_starts_with(pool, so, sl, "github_pat_") { return true }
+    if ft_str_starts_with(pool, so, sl, "AKIA") and sl == 20 { return true }
+    if ft_str_starts_with(pool, so, sl, "-----BEGIN ") and ft_str_contains_lit(pool, so, sl, "PRIVATE KEY-----") { return true }
+    if ft_str_starts_with(pool, so, sl, "eyJhbGci") and sl >= 36 { return true }
+    return false
+}
+
+fn ft_is_verify_fn_name(pool: ByteBuf, so: i64, sl: i64) -> bool {
+    if sl < 6 { return false }
+    if ft_str_starts_with(pool, so, sl, "ct_eq_") or ft_str_starts_with(pool, so, sl, "jwt_verify") or ft_str_starts_with(pool, so, sl, "totp_verify") or ft_str_starts_with(pool, so, sl, "argon2id_verify") or ft_str_starts_with(pool, so, sl, "sig_verify") or ft_str_starts_with(pool, so, sl, "ed25519_verify") { return true }
+    return false
+}
+
+// Check if expression `nid` carries secret information (`>= 0` origin span, or `-1` if public).
+// Simultaneously checks `E0830` (if_expr), `E0831` (secret index / div / mod), `E0832` (secret exfiltration),
+// `E0835` (lossy cast), `E0836` (mem_alloc_raw / dynamic dll_load), and `E0837` (hardcoded creds)!
+fn ft_check_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, st_fl: IntBuf, sec_vars: IntBuf, is_ct: bool, is_strict: bool, nid: i64, checks_box: IntBuf, depth: i64) -> i64 {
+    if nid <= 0 or depth > 48 { return -1 }
+    k := ast_kind(nodes, nid)
+    sp := ast_span(nodes, nid)
+
+    if k == nk_secret_str() {
+        ibuf_set(checks_box, 0, ibuf_get(checks_box, 0) + 1)
+        return if sp != 0 { sp } else { 1 }
+    }
+    if k == nk_str() {
+        if is_strict {
+            so := ast_get(nodes, nid, 1); sl := ast_get(nodes, nid, 2)
+            if ft_is_hardcoded_secret_lit(pool, so, sl) {
+                bt_record_err_ex(sym, sp, 837, 0)
+            }
+        }
+        return -1
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        return ft_sec_find(pool, sec_vars, ast_get(nodes, nid, 1), ast_get(nodes, nid, 2))
+    }
+    if k == nk_fstr() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            part := ibuf_get(extra, off + i)
+            s_orig := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, part, checks_box, depth + 1)
+            if s_orig >= 0 {
+                // E0832: Secret interpolated into formatted string!
+                bt_record_err_ex(sym, ast_span(nodes, part), 832, s_orig)
+            }
+            i += 1
+        }
+        return -1
+    }
+    if k == nk_unary() {
+        return ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 2), checks_box, depth + 1)
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, nid, 1)
+        ls := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 2), checks_box, depth + 1)
+        rs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 3), checks_box, depth + 1)
+        sec := if ls >= 0 { ls } else { rs }
+        if is_ct and sec >= 0 and (op == op_div() or op == op_mod()) {
+            // E0831: Variable-time hardware division/modulo on secret operand (KyberSlash class!)
+            bt_record_err_ex(sym, sp, 831, sec)
+        }
+        if is_ct and sec >= 0 and (op == op_and() or op == op_or()) {
+            // E0830: Short-circuit boolean `and`/`or` compiles to conditional branch on secret!
+            bt_record_err_ex(sym, sp, 830, sec)
+        }
+        return sec
+    }
+    if k == nk_if_expr() {
+        cs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 1), checks_box, depth + 1)
+        if is_ct and cs >= 0 {
+            bt_record_err_ex(sym, sp, 830, cs)
+        }
+        ts := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 2), checks_box, depth + 1)
+        es := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 3), checks_box, depth + 1)
+        if cs >= 0 { return cs }
+        if ts >= 0 { return ts }
+        return es
+    }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_unsafe_block() or k == nk_await() {
+        return ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 1), checks_box, depth + 1)
+    }
+    if k == nk_cast() {
+        src_e := ast_get(nodes, nid, 1)
+        dst_tn := ast_get(nodes, nid, 2)
+        ss := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, src_e, checks_box, depth + 1)
+        if is_strict and dst_tn > 0 and ast_kind(nodes, dst_tn) == nk_ty_named() {
+            dso := ast_get(nodes, dst_tn, 1); dsl := ast_get(nodes, dst_tn, 2)
+            // Lossy narrowing (`as u8`, `as i8`, `as i16`, `as u16`, `as i32`, `as u32`) or float->int truncation
+            is_narrow := pool_str_eq_lit(pool, dso, dsl, "u8") or pool_str_eq_lit(pool, dso, dsl, "i8") or pool_str_eq_lit(pool, dso, dsl, "i16") or pool_str_eq_lit(pool, dso, dsl, "u16")
+            is_flt_to_int := ast_kind(nodes, src_e) == nk_float() and (pool_str_eq_lit(pool, dso, dsl, "i64") or pool_str_eq_lit(pool, dso, dsl, "i32") or pool_str_eq_lit(pool, dso, dsl, "u64"))
+            if is_narrow or is_flt_to_int {
+                bt_record_err_ex(sym, sp, 835, 0)
+            }
+        }
+        return ss
+    }
+    if k == nk_index() {
+        bs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 1), checks_box, depth + 1)
+        is_s := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 2), checks_box, depth + 1)
+        if is_ct and is_s >= 0 {
+            // E0831: Secret-dependent memory index (cache side-channel!)
+            bt_record_err_ex(sym, sp, 831, is_s)
+        }
+        return if bs >= 0 { bs } else { is_s }
+    }
+    if k == nk_or_return() {
+        s1 := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 1), checks_box, depth + 1)
+        s2 := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 2), checks_box, depth + 1)
+        return if s1 >= 0 { s1 } else { s2 }
+    }
+    if k == nk_call() {
+        cso := ast_get(nodes, nid, 1); csl := ast_get(nodes, nid, 2)
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+
+        // E0836: Strict pointer & FFI guards (`mem_alloc_raw`, dynamic `dll_load`, raw `c_call_v`)
+        if is_strict {
+            if pool_str_eq_lit(pool, cso, csl, "mem_alloc_raw") or pool_str_eq_lit(pool, cso, csl, "c_call_v") {
+                bt_record_err_ex(sym, sp, 836, 0)
+            } else if pool_str_eq_lit(pool, cso, csl, "dll_load") and acnt >= 1 {
+                ae0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+                if ast_kind(nodes, ae0) != nk_str() {
+                    bt_record_err_ex(sym, sp, 836, 0)
+                }
+            }
+        }
+
+        is_sink := ft_is_sink_fn(pool, cso, csl)
+        is_pub_len := ft_is_public_len_fn(pool, cso, csl)
+        is_mem_idx := ft_is_mem_index_fn(pool, cso, csl)
+        mut any_sec := -1
+        mut i := 0
+        while i < acnt {
+            ae := ast_get(nodes, ibuf_get(extra, aoff + i), 4)
+            as_o := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ae, checks_box, depth + 1)
+            if as_o >= 0 {
+                if any_sec < 0 { any_sec = as_o }
+                if is_sink {
+                    // E0832: Secret leaked to I/O / log / network sink!
+                    bt_record_err_ex(sym, sp, 832, as_o)
+                }
+                if is_ct and is_mem_idx and i == 1 {
+                    // E0831: Secret index passed to `buf_get`/`ibuf_get`/`ptr_read_*`!
+                    bt_record_err_ex(sym, sp, 831, as_o)
+                }
+            }
+            i += 1
+        }
+        // Public buffer length (`buf_len(secret_buf)`) does not leak secret byte contents!
+        if is_pub_len { return -1 }
+        // Struct constructor of `@zeroize` struct produces a secret!
+        si := find_struct_idx(pool, sym, cso, csl)
+        if si >= 0 and si < ibuf_len(st_fl) and (ibuf_get(st_fl, si) & 1) != 0 {
+            return if sp != 0 { sp } else { 1 }
+        }
+        // Function returning a `@zeroize` struct produces a secret!
+        fi := find_fn_idx(pool, sym, cso, csl)
+        if fi >= 0 {
+            rty := ibuf_get(sym, ibuf_get(sym, 7) + fi * 10 + 5)
+            if ty_tag(rty) == 10 and ty_pay(rty) >= 0 and ty_pay(rty) < ibuf_len(st_fl) and (ibuf_get(st_fl, ty_pay(rty)) & 1) != 0 {
+                return if sp != 0 { sp } else { 1 }
+            }
+            // Outside `@constant_time`, a 1-bit `bool` verification predicate (e.g. `ct_eq_bytes`) is a public decision
+            if not is_ct and rty == ty_bool() {
+                return -1
+            }
+        }
+        return any_sec
+    }
+    if k == nk_method_call() {
+        rs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, nid, 1), checks_box, depth + 1)
+        mso := ast_get(nodes, nid, 2); msl := ast_get(nodes, nid, 3)
+        aoff := ast_get(nodes, nid, 4); acnt := ast_get(nodes, nid, 5)
+        mut any_sec := rs
+        mut i := 0
+        while i < acnt {
+            as_o := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, ibuf_get(extra, aoff + i), 4), checks_box, depth + 1)
+            if as_o >= 0 and any_sec < 0 { any_sec = as_o }
+            i += 1
+        }
+        if not is_ct and (pool_str_eq_lit(pool, mso, msl, "ct_eq") or pool_str_eq_lit(pool, mso, msl, "len") or pool_str_eq_lit(pool, mso, msl, "is_empty")) {
+            return -1
+        }
+        return any_sec
+    }
+    if k == nk_tuple() or k == nk_list_lit() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut any_sec := -1
+        mut i := 0
+        while i < cnt {
+            es := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ibuf_get(extra, off + i), checks_box, depth + 1)
+            if es >= 0 and any_sec < 0 { any_sec = es }
+            i += 1
+        }
+        return any_sec
+    }
+    if k == nk_block() {
+        tl := ast_get(nodes, nid, 3)
+        if tl > 0 { return ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, tl, checks_box, depth + 1) }
+        return -1
+    }
+    return -1
+}
+
+// Resolve struct index of expression `enid` using `names` (`[v_so, v_sl, decl_sp, s_idx]` * N)
+fn ft_infer_sidx(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, names: IntBuf, enid: i64) -> i64 {
+    if enid <= 0 { return -1 }
+    k := ast_kind(nodes, enid)
+    if k == nk_ident() or k == nk_move_ident() {
+        so := ast_get(nodes, enid, 1); sl := ast_get(nodes, enid, 2)
+        cnt := ibuf_len(names) / 4
+        mut i := cnt - 1
+        while i >= 0 {
+            b := i * 4
+            if ibuf_get(names, b + 1) == sl and pool_str_eq2(pool, ibuf_get(names, b), sl, so) {
+                return ibuf_get(names, b + 3)
+            }
+            i -= 1
+        }
+        return -1
+    }
+    if k == nk_call() {
+        cso := ast_get(nodes, enid, 1); csl := ast_get(nodes, enid, 2)
+        si := find_struct_idx(pool, sym, cso, csl)
+        if si >= 0 { return si }
+        fi := find_fn_idx(pool, sym, cso, csl)
+        if fi >= 0 {
+            rty := ibuf_get(sym, ibuf_get(sym, 7) + fi * 10 + 5)
+            if ty_tag(rty) == 10 { return ty_pay(rty) }
+        }
+    }
+    if k == nk_method_call() {
+        rsi := ft_infer_sidx(pool, nodes, sym, names, ast_get(nodes, enid, 1))
+        if rsi >= 0 {
+            mfi := find_struct_method_idx(pool, sym, rsi, ast_get(nodes, enid, 2), ast_get(nodes, enid, 3))
+            if mfi >= 0 {
+                rty := ibuf_get(sym, ibuf_get(sym, 7) + mfi * 10 + 5)
+                if ty_tag(rty) == 10 { return ty_pay(rty) }
+            }
+        }
+    }
+    return -1
+}
+
+// Check if bare expression statement `e1` discards a `@must_use`, RAII lock guard, or (in strict) `T ! E` / verify return!
+fn ft_check_ignored_return(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, st_fl: IntBuf, names: IntBuf, is_strict: bool, e1: i64) {
+    if e1 <= 0 { return }
+    k := ast_kind(nodes, e1)
+    sp := ast_span(nodes, e1)
+    mut fi := -1
+    mut cso := 0
+    mut csl := 0
+    if k == nk_call() {
+        cso = ast_get(nodes, e1, 1); csl = ast_get(nodes, e1, 2)
+        fi = find_fn_idx(pool, sym, cso, csl)
+    } else if k == nk_method_call() {
+        rsi := ft_infer_sidx(pool, nodes, sym, names, ast_get(nodes, e1, 1))
+        if rsi >= 0 {
+            cso = ast_get(nodes, e1, 2); csl = ast_get(nodes, e1, 3)
+            fi = find_struct_method_idx(pool, sym, rsi, cso, csl)
+        }
+    }
+    if fi >= 0 {
+        fo := ibuf_get(sym, 7) + fi * 10
+        fnid := ibuf_get(sym, fo + 2)
+        rty := ibuf_get(sym, fo + 5)
+        fbm := ft_fn_btmeta(nodes, extra, fnid)
+        if (fbm & btmeta_must_use()) != 0 {
+            bt_record_err_ex(sym, sp, 834, ast_span(nodes, fnid))
+            return
+        }
+        if ty_tag(rty) == 10 and ty_pay(rty) >= 0 and ty_pay(rty) < ibuf_len(st_fl) and (ibuf_get(st_fl, ty_pay(rty)) & 2) != 0 {
+            bt_record_err_ex(sym, sp, 834, ast_span(nodes, fnid))
+            return
+        }
+        if is_strict {
+            if ty_tag(rty) == 13 or ft_is_verify_fn_name(pool, cso, csl) {
+                bt_record_err_ex(sym, sp, 834, ast_span(nodes, fnid))
+                return
+            }
+        }
+    }
+}
+
+// Scope table for strict variable-shadowing & receiver struct tracking (`names`: 4 words `[v_so, v_sl, decl_sp, s_idx]`)
+fn ft_name_find(pool: ByteBuf, names: IntBuf, so: i64, sl: i64) -> i64 {
+    cnt := ibuf_len(names) / 4
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 4
+        if ibuf_get(names, b + 1) == sl and pool_str_eq2(pool, ibuf_get(names, b), sl, so) {
+            return ibuf_get(names, b + 2)
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn ft_check_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, st_fl: IntBuf, sec_vars: IntBuf, names: IntBuf, is_ct: bool, is_strict: bool, bnid: i64, checks_box: IntBuf, depth: i64) {
+    if bnid <= 0 or depth > 48 or ast_kind(nodes, bnid) != nk_block() { return }
+    old_sec := ibuf_len(sec_vars)
+    old_nm := ibuf_len(names)
+    off := ast_get(nodes, bnid, 1)
+    cnt := ast_get(nodes, bnid, 2)
+    mut si := 0
+    while si < cnt {
+        st := ibuf_get(extra, off + si)
+        sk := ast_kind(nodes, st)
+        sp := ast_span(nodes, st)
+
+        if sk == nk_var_decl() {
+            vso := ast_get(nodes, st, 1); vsl := ast_get(nodes, st, 2)
+            init_e := ast_get(nodes, st, 5)
+            // E0835: Strict mode forbids variable shadowing (except `_` and compiler-synthesized `__vyn_*` temps!)
+            mut vsi := -1
+            vty_n := ast_get(nodes, st, 4)
+            if vty_n > 0 and ast_kind(nodes, vty_n) == nk_ty_named() {
+                vsi = find_struct_idx(pool, sym, ast_get(nodes, vty_n, 1), ast_get(nodes, vty_n, 2))
+            }
+            if vsi < 0 { vsi = ft_infer_sidx(pool, nodes, sym, names, init_e) }
+            if is_strict and not (vsl == 1 and buf_get(pool, vso) == 95) and not ft_str_starts_with(pool, vso, vsl, "__") {
+                prev_sp := ft_name_find(pool, names, vso, vsl)
+                if prev_sp >= 0 {
+                    bt_record_err_ex(sym, sp, 835, prev_sp)
+                }
+            }
+            if not (vsl == 1 and buf_get(pool, vso) == 95) and ibuf_len(names) + 4 <= 2048 {
+                ibuf_push(names, vso); ibuf_push(names, vsl); ibuf_push(names, sp); ibuf_push(names, vsi)
+            }
+            s_orig := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, init_e, checks_box, 0)
+            is_z_ty := vsi >= 0 and vsi < ibuf_len(st_fl) and (ibuf_get(st_fl, vsi) & 1) != 0
+            if s_orig >= 0 or is_z_ty {
+                ft_sec_add(sec_vars, vso, vsl, if s_orig >= 0 { s_orig } else { sp })
+            }
+        } else if sk == nk_assign() {
+            lhs := ast_get(nodes, st, 2)
+            rhs := ast_get(nodes, st, 3)
+            rs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, rhs, checks_box, 0)
+            _ := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, lhs, checks_box, 0)
+            if rs >= 0 and ast_kind(nodes, lhs) == nk_ident() {
+                ft_sec_add(sec_vars, ast_get(nodes, lhs, 1), ast_get(nodes, lhs, 2), rs)
+            }
+        } else if sk == nk_expr_stmt() {
+            e1 := ast_get(nodes, st, 1)
+            _ := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, e1, checks_box, 0)
+            ft_check_ignored_return(pool, nodes, extra, sym, st_fl, names, is_strict, e1)
+        } else if sk == nk_return() {
+            _ := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, st, 1), checks_box, 0)
+        } else if sk == nk_if() {
+            cs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, st, 1), checks_box, 0)
+            if is_ct and cs >= 0 {
+                bt_record_err_ex(sym, sp, 830, cs)
+            }
+            ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, ast_get(nodes, st, 2), checks_box, depth + 1)
+            ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, ast_get(nodes, st, 3), checks_box, depth + 1)
+        } else if sk == nk_while() {
+            cs := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, st, 1), checks_box, 0)
+            if is_ct and cs >= 0 {
+                bt_record_err_ex(sym, sp, 830, cs)
+            }
+            ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, ast_get(nodes, st, 2), checks_box, depth + 1)
+        } else if sk == nk_for_range() or sk == nk_par_for_range() {
+            s1 := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, st, 3), checks_box, 0)
+            s2 := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, ast_get(nodes, st, 4), checks_box, 0)
+            if is_ct and (s1 >= 0 or s2 >= 0) {
+                bt_record_err_ex(sym, sp, 830, if s1 >= 0 { s1 } else { s2 })
+            }
+            ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, ast_get(nodes, st, 5), checks_box, depth + 1)
+        } else if sk == nk_block() or sk == nk_unsafe_block() {
+            inner := if sk == nk_unsafe_block() { ast_get(nodes, st, 1) } else { st }
+            ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, inner, checks_box, depth + 1)
+        }
+        si += 1
+    }
+    tl := ast_get(nodes, bnid, 3)
+    if tl > 0 {
+        _ := ft_check_expr(pool, nodes, extra, sym, st_fl, sec_vars, is_ct, is_strict, tl, checks_box, 0)
+    }
+    ibuf_truncate(names, old_nm)
+    ibuf_truncate(sec_vars, old_sec)
+}
+
+// --- Transitive Zero-Unsafe Call-Graph Scanner (`E0833`) ---
+// Scans AST subtree for `nk_unsafe_block()` or direct calls to `unsafe` intrinsics/fns.
+// Returns first offending span (`!= 0`) or `0`.
+fn ft_scan_direct_unsafe(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, nid: i64, depth: i64) -> i64 {
+    if nid <= 0 or depth > 48 { return 0 }
+    k := ast_kind(nodes, nid)
+    if k == nk_unsafe_block() { return ast_span(nodes, nid) }
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            r := ft_scan_direct_unsafe(pool, nodes, extra, sym, ibuf_get(extra, off + i), depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 3), depth + 1)
+    }
+    if k == nk_var_decl() { return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 5), depth + 1) }
+    if k == nk_assign() or k == nk_binary() {
+        r1 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 2), depth + 1)
+        if r1 != 0 { return r1 }
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 3), depth + 1)
+    }
+    if k == nk_unary() { return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 2), depth + 1) }
+    if k == nk_if() or k == nk_if_expr() {
+        r1 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 1), depth + 1)
+        if r1 != 0 { return r1 }
+        r2 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 2), depth + 1)
+        if r2 != 0 { return r2 }
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 3), depth + 1)
+    }
+    if k == nk_while() {
+        r1 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 1), depth + 1)
+        if r1 != 0 { return r1 }
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 2), depth + 1)
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 5), depth + 1)
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_field() or k == nk_cast() or k == nk_spawn() or k == nk_await() {
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 1), depth + 1)
+    }
+    if k == nk_or_return() {
+        r1 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 1), depth + 1)
+        if r1 != 0 { return r1 }
+        return ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 2), depth + 1)
+    }
+    if k == nk_tuple() or k == nk_list_lit() or k == nk_fstr() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            r := ft_scan_direct_unsafe(pool, nodes, extra, sym, ibuf_get(extra, off + i), depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_call() {
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            r := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, ibuf_get(extra, aoff + i), 4), depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_method_call() {
+        r0 := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, nid, 1), depth + 1)
+        if r0 != 0 { return r0 }
+        aoff := ast_get(nodes, nid, 4); acnt := ast_get(nodes, nid, 5)
+        mut i := 0
+        while i < acnt {
+            r := ft_scan_direct_unsafe(pool, nodes, extra, sym, ast_get(nodes, ibuf_get(extra, aoff + i), 4), depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+        return 0
+    }
+    return 0
+}
+
+// Check if AST calls any user function marked in `fn_unsafe_sp[cfidx] != 0` (excluding `fnflag_std_trusted()` stdlib wrappers!)
+fn ft_scan_transitive_unsafe_call(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fn_unsafe_sp: IntBuf, nid: i64, out_pair: IntBuf, depth: i64) -> bool {
+    if nid <= 0 or depth > 48 { return false }
+    k := ast_kind(nodes, nid)
+    if k == nk_call() {
+        cf := find_fn_idx(pool, sym, ast_get(nodes, nid, 1), ast_get(nodes, nid, 2))
+        if cf >= 0 and cf < ibuf_len(fn_unsafe_sp) and ibuf_get(fn_unsafe_sp, cf) != 0 {
+            cfl := ibuf_get(sym, ibuf_get(sym, 7) + cf * 10 + 9)
+            if (cfl & fnflag_std_trusted()) == 0 {
+                ibuf_set(out_pair, 0, ast_span(nodes, nid))
+                ibuf_set(out_pair, 1, ibuf_get(fn_unsafe_sp, cf))
+                return true
+            }
+        }
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, ibuf_get(extra, aoff + i), 4), out_pair, depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ibuf_get(extra, off + i), out_pair, depth + 1) { return true }
+            i += 1
+        }
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 3), out_pair, depth + 1)
+    }
+    if k == nk_var_decl() { return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 5), out_pair, depth + 1) }
+    if k == nk_assign() or k == nk_binary() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 2), out_pair, depth + 1) or ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 3), out_pair, depth + 1)
+    }
+    if k == nk_unary() { return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 2), out_pair, depth + 1) }
+    if k == nk_if() or k == nk_if_expr() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 1), out_pair, depth + 1) or ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 2), out_pair, depth + 1) or ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 3), out_pair, depth + 1)
+    }
+    if k == nk_while() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 1), out_pair, depth + 1) or ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 2), out_pair, depth + 1)
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 5), out_pair, depth + 1)
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_field() or k == nk_cast() or k == nk_spawn() or k == nk_await() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 1), out_pair, depth + 1)
+    }
+    if k == nk_or_return() {
+        return ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 1), out_pair, depth + 1) or ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 2), out_pair, depth + 1)
+    }
+    if k == nk_tuple() or k == nk_list_lit() or k == nk_fstr() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ibuf_get(extra, off + i), out_pair, depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == nk_method_call() {
+        if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, nid, 1), out_pair, depth + 1) { return true }
+        aoff := ast_get(nodes, nid, 4); acnt := ast_get(nodes, nid, 5)
+        mut i := 0
+        while i < acnt {
+            if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, ast_get(nodes, ibuf_get(extra, aoff + i), 4), out_pair, depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
+// Fast check: does AST contain any `nk_secret_str()`? (zero-unsafe!)
+fn ft_has_secret_str(nodes: IntBuf) -> bool {
+    nlim := ibuf_len(nodes)
+    k_ss := nk_secret_str()
+    mut off := 16
+    while off < nlim {
+        if ibuf_get(nodes, off) == k_ss { return true }
+        off += 8
+    }
+    return false
+}
+
+// Top-Level Fortress Security Verification Gate (`E0830`..`E0837`)
+// Returns `true` if 0 Fortress security errors; `false` on any violation.
+fn fusion_fortress_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> bool {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    s_cnt := ibuf_get(sym, 4)
+
+    cli_strict := bt_flag_has(sym, btflag_strict()) or bt_flag_has(sym, btflag_fortress())
+    cli_forbid_unsafe := bt_flag_has(sym, btflag_forbid_unsafe())
+
+    st_fl := ibuf_new(s_cnt + 8)
+    has_sec_struct := ft_build_struct_sec_table(nodes, extra, sym, st_fl)
+
+    // Fast-path scan: check if ANY function has Fortress decorators or CLI flags or `secret"..."`
+    mut any_fn_fortress := false
+    mut any_forbid_unsafe := cli_forbid_unsafe
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        bm := ft_fn_btmeta(nodes, extra, ibuf_get(sym, fo + 2))
+        if (bm & (btmeta_constant_time() | btmeta_forbid_unsafe() | btmeta_must_use() | btmeta_strict())) != 0 {
+            any_fn_fortress = true
+            if (bm & btmeta_forbid_unsafe()) != 0 { any_forbid_unsafe = true }
+        }
+        fi += 1
+    }
+
+    has_sstr := if not any_fn_fortress and not has_sec_struct and not cli_strict and not cli_forbid_unsafe { ft_has_secret_str(nodes) } else { true }
+    if not any_fn_fortress and not has_sec_struct and not cli_strict and not cli_forbid_unsafe and not has_sstr {
+        buf_free(move st_fl)
+        return true
+    }
+
+    err_before := ibuf_get(sym, 0)
+    checks_box := ibuf_new(2); ibuf_push(checks_box, 0)
+
+    // 1. Transitive Zero-Unsafe Analysis (`E0833`) + user unsafe telemetry count
+    mut user_unsafe_cnt := 0
+    if any_forbid_unsafe or bt_flag_has(sym, btflag_fortress()) {
+        fn_unsafe_sp := ibuf_new(f_cnt + 8)
+        fi = 0
+        while fi < f_cnt {
+            fo := f_base + fi * 10
+            fnid := ibuf_get(sym, fo + 2)
+            flags := ibuf_get(sym, fo + 9)
+            body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+            mut usp := 0
+            if (flags & fnflag_std_trusted()) == 0 and (flags & fnflag_extern()) == 0 {
+                if (flags & fnflag_unsafe()) != 0 {
+                    usp = ast_span(nodes, fnid)
+                } else if body > 0 {
+                    usp = ft_scan_direct_unsafe(pool, nodes, extra, sym, body, 0)
+                }
+                if usp != 0 { user_unsafe_cnt += 1 }
+            }
+            ibuf_push(fn_unsafe_sp, usp)
+            fi += 1
+        }
+        // Transitive fixed-point propagation across user call graph
+        pair := ibuf_new(2); ibuf_push(pair, 0); ibuf_push(pair, 0)
+        mut round := 0
+        while round < 8 {
+            mut ch := false
+            fi = 0
+            while fi < f_cnt {
+                if ibuf_get(fn_unsafe_sp, fi) == 0 {
+                    fo := f_base + fi * 10
+                    flags := ibuf_get(sym, fo + 9)
+                    if (flags & fnflag_std_trusted()) == 0 and (flags & fnflag_extern()) == 0 {
+                        body := ast_get(nodes, ibuf_get(sym, fo + 2), 6) & 0xFFFFFFFF
+                        if body > 0 and ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, body, pair, 0) {
+                            ibuf_set(fn_unsafe_sp, fi, ibuf_get(pair, 1))
+                            ch = true
+                        }
+                    }
+                }
+                fi += 1
+            }
+            if not ch { break }
+            round += 1
+        }
+        // Enforce `E0833` on `@forbid_unsafe` functions or ALL user functions under `--forbid-unsafe`
+        if any_forbid_unsafe {
+            fi = 0
+            while fi < f_cnt {
+                fo := f_base + fi * 10
+                fnid := ibuf_get(sym, fo + 2)
+                flags := ibuf_get(sym, fo + 9)
+                bm := ft_fn_btmeta(nodes, extra, fnid)
+                is_std := (flags & fnflag_std_trusted()) != 0
+                enforce := (bm & btmeta_forbid_unsafe()) != 0 or (cli_forbid_unsafe and not is_std)
+                if enforce and (flags & fnflag_extern()) == 0 {
+                    ibuf_set(checks_box, 0, ibuf_get(checks_box, 0) + 1)
+                    usp := ibuf_get(fn_unsafe_sp, fi)
+                    if usp != 0 {
+                        // Distinguish direct unsafe vs transitive unsafe call for pinpoint primary + secondary span!
+                        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+                        dir_sp := if (flags & fnflag_unsafe()) != 0 { ast_span(nodes, fnid) } else { ft_scan_direct_unsafe(pool, nodes, extra, sym, body, 0) }
+                        if dir_sp != 0 {
+                            bt_record_err_ex(sym, dir_sp, 833, ast_span(nodes, fnid))
+                        } else if ft_scan_transitive_unsafe_call(pool, nodes, extra, sym, fn_unsafe_sp, body, pair, 0) {
+                            bt_record_err_ex(sym, ibuf_get(pair, 0), 833, ibuf_get(pair, 1))
+                        } else {
+                            bt_record_err_ex(sym, ast_span(nodes, fnid), 833, usp)
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+        buf_free(move pair)
+        buf_free(move fn_unsafe_sp)
+    }
+
+    // 2. Per-Function Constant-Time (`E0830`/`E0831`), Secret Exfiltration (`E0832`),
+    //    `@must_use` (`E0834`), & Strict Mode (`E0835`..`E0837`) Verification
+    sec_vars := ibuf_new(768)
+    names := ibuf_new(2048)
+    fi = 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        fnid := ibuf_get(sym, fo + 2)
+        flags := ibuf_get(sym, fo + 9)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 and (flags & fnflag_extern()) == 0 {
+            is_std := (flags & fnflag_std_trusted()) != 0
+            bm := ft_fn_btmeta(nodes, extra, fnid)
+            is_ct := (bm & btmeta_constant_time()) != 0
+            is_strict := (bm & btmeta_strict()) != 0 or (cli_strict and not is_std)
+            if is_ct or is_strict or not is_std or has_sec_struct {
+                ibuf_truncate(sec_vars, 0)
+                ibuf_truncate(names, 0)
+                p_base := ibuf_get(sym, fo + 3)
+                p_cnt := ibuf_get(sym, fo + 4)
+                fsp := ast_span(nodes, fnid)
+                mut pi := 0
+                while pi < p_cnt {
+                    po := p_base + pi * 6
+                    pso := ibuf_get(sym, po); psl := ibuf_get(sym, po + 1); pty := ibuf_get(sym, po + 3)
+                    psi := if ty_tag(pty) == 10 { ty_pay(pty) } else { -1 }
+                    if ibuf_len(names) + 4 <= 2048 {
+                        ibuf_push(names, pso); ibuf_push(names, psl); ibuf_push(names, fsp); ibuf_push(names, psi)
+                    }
+                    is_z_param := psi >= 0 and psi < ibuf_len(st_fl) and (ibuf_get(st_fl, psi) & 1) != 0
+                    if is_ct or is_z_param {
+                        ft_sec_add(sec_vars, pso, psl, fsp)
+                    }
+                    pi += 1
+                }
+                if is_ct or is_strict { ibuf_set(checks_box, 0, ibuf_get(checks_box, 0) + 1) }
+                ft_check_block(pool, nodes, extra, sym, st_fl, sec_vars, names, is_ct, is_strict, body, checks_box, 0)
+            }
+        }
+        fi += 1
+    }
+
+    bt_ext_set(sym, btext_fortress_checks(), ibuf_get(checks_box, 0))
+    bt_ext_set(sym, btext_fortress_unsafe(), user_unsafe_cnt)
+    buf_free(move names)
+    buf_free(move sec_vars)
+    buf_free(move checks_box)
+    buf_free(move st_fl)
+    return ibuf_get(sym, 0) == err_before
+}
