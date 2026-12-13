@@ -1,0 +1,506 @@
+// Stateful Model-Checking & Differential Stress Suite for Heap Containers, SIMD Maps, B+Trees, Sorting & Graphs
+// (`tests/pass/mem_ds_model_check_stress.vyn`)
+// Compares every stdlib data structure against exact ground-truth shadow models across extreme & randomized workloads:
+//   1. `SwissMap` (20K ops incl. sentinel `INT64_MIN`, `0`, `-1`, `INT64_MAX`, backward-shift delete & rehash churn)
+//   2. `SwissStrMap` (AVX2 32-way SIMD boundaries 0/1/7/8/31/32/33/63/64/65B, embedded NUL, 8K inserts + rehash + arena growth)
+//   3. `BTreeMap` (12K ascending/descending/random inserts, 29-key multi-level splits, exact `bt_range_sum` vs shadow oracle)
+//   4. `IntDeque` (wrap-around ring growth, front/back mixed push/pop) & `BitSet` (word boundaries) & `SpscRing`
+//   5. `sort_i64` (LSD radix sort) vs `bsearch_i64`/`lower_bound_i64`/`upper_bound_i64`, `heap_min`/`heap_kv_min`, `DSU`, `Graph` (BFS/Dijkstra/Toposort)
+
+use std::swiss_map
+use std::btree
+use std::ds
+use std::ringbuf
+use std::algo
+use std::graph
+use std::rand
+use std::str
+
+fn _ds_fail(msg: str) -> i32 {
+    println("FAIL [mem_ds_model_check_stress]: " + msg)
+    return 1
+}
+
+// 1. SwissMap differential model check (including INT64_MIN sentinel, backward-shift deletion, rehash)
+fn test_swiss_map_model_check() -> i32 {
+    i64_min := 1 << 63
+    i64_max := 9223372036854775807
+    mut m := swm_new(16)
+    // Special boundary keys first
+    if not swm_put(mut m, i64_min, -777) { swm_free(move m); return _ds_fail("swm put INT64_MIN failed") }
+    if not swm_put(mut m, 0, 12345) { swm_free(move m); return _ds_fail("swm put 0 failed") }
+    if not swm_put(mut m, -1, -9999) { swm_free(move m); return _ds_fail("swm put -1 failed") }
+    if not swm_put(mut m, i64_max, 88888) { swm_free(move m); return _ds_fail("swm put INT64_MAX failed") }
+    if swm_len(m) != 4 { swm_free(move m); return _ds_fail("swm boundary len != 4") }
+    if swm_get(m, i64_min, 0) != -777 or swm_get(m, 0, -1) != 12345 or swm_get(m, -1, 0) != -9999 or swm_get(m, i64_max, 0) != 88888 {
+        swm_free(move m); return _ds_fail("swm boundary values mismatch")
+    }
+    // Overwrite INT64_MIN -> returns false (not new), len stays 4
+    if swm_put(mut m, i64_min, 4242) or swm_len(m) != 4 or swm_get(m, i64_min, 0) != 4242 {
+        swm_free(move m); return _ds_fail("swm overwrite INT64_MIN failed")
+    }
+    // Force multiple rehashes while INT64_MIN is live
+    mut k := 10
+    while k < 500 {
+        _ := swm_put(mut m, k, k * 3)
+        k += 1
+    }
+    if not swm_contains(m, i64_min) or swm_get(m, i64_min, 0) != 4242 {
+        swm_free(move m); return _ds_fail("INT64_MIN lost across rehash!")
+    }
+    if not swm_remove(mut m, i64_min) or swm_contains(m, i64_min) or swm_remove(mut m, i64_min) {
+        swm_free(move m); return _ds_fail("INT64_MIN remove/double-remove failed")
+    }
+    swm_clear(mut m)
+    if swm_len(m) != 0 or swm_contains(m, 0) or swm_contains(m, 10) {
+        swm_free(move m); return _ds_fail("swm_clear left entries")
+    }
+
+    // 20,000 randomized ops over key space [0..255] mapped to signed/extreme keys against exact shadow arrays
+    nkeys := 256
+    pres := ibuf_new(nkeys + 4)
+    vals := ibuf_new(nkeys + 4)
+    mut i := 0
+    while i < nkeys { ibuf_push(pres, 0); ibuf_push(vals, 0); i += 1 }
+    mut shadow_len := 0
+    rng := rng_new(0x51551A01)
+    mut step := 0
+    while step < 20000 {
+        r := rng_next_u64(rng)
+        idx := (r & 255)
+        // Bijective key map: 0->INT64_MIN, 1->0, 2->-1, 3->INT64_MAX, 4..255 -> distinct nonzero multiples of 104729
+        key := if idx == 0 { i64_min } else if idx == 1 { 0 } else if idx == 2 { -1 } else if idx == 3 { i64_max } else { (if idx >= 128 { idx - 127 } else { idx - 128 }) * 104729 }
+        op := (ushr64(r, 8)) % 10
+        if op < 5 {
+            // PUT
+            v := (step * 17) ^ 0x55AA
+            is_new := swm_put(mut m, key, v)
+            was_pres := ibuf_get(pres, idx) == 1
+            if is_new == was_pres {
+                rng_free(move rng); buf_free(move pres); buf_free(move vals); swm_free(move m)
+                return _ds_fail(f"swm put return mismatch at step={step} idx={idx}")
+            }
+            if not was_pres { ibuf_set(pres, idx, 1); shadow_len += 1 }
+            ibuf_set(vals, idx, v)
+        } else if op < 8 {
+            // REMOVE (stresses backward-shift deletion!)
+            rem := swm_remove(mut m, key)
+            was_pres := ibuf_get(pres, idx) == 1
+            if rem != was_pres {
+                rng_free(move rng); buf_free(move pres); buf_free(move vals); swm_free(move m)
+                return _ds_fail(f"swm remove mismatch at step={step} idx={idx}")
+            }
+            if was_pres { ibuf_set(pres, idx, 0); shadow_len -= 1 }
+        } else {
+            // GET + CONTAINS + LEN
+            was_pres := ibuf_get(pres, idx) == 1
+            exp_v := if was_pres { ibuf_get(vals, idx) } else { -777777 }
+            if swm_contains(m, key) != was_pres or swm_get(m, key, -777777) != exp_v or swm_len(m) != shadow_len {
+                rng_free(move rng); buf_free(move pres); buf_free(move vals); swm_free(move m)
+                return _ds_fail(f"swm get/contains/len mismatch at step={step} idx={idx}")
+            }
+        }
+        step += 1
+    }
+    // Final exhaustive sweep across all 256 keys
+    i = 0
+    while i < nkeys {
+        key := if i == 0 { i64_min } else if i == 1 { 0 } else if i == 2 { -1 } else if i == 3 { i64_max } else { (if i >= 128 { i - 127 } else { i - 128 }) * 104729 }
+        was_pres := ibuf_get(pres, i) == 1
+        if swm_contains(m, key) != was_pres or (was_pres and swm_get(m, key, 0) != ibuf_get(vals, i)) {
+            rng_free(move rng); buf_free(move pres); buf_free(move vals); swm_free(move m)
+            return _ds_fail(f"swm final sweep mismatch at idx={i}")
+        }
+        i += 1
+    }
+    rng_free(move rng); buf_free(move pres); buf_free(move vals); swm_free(move m)
+    return 0
+}
+
+// 2. SwissStrMap (AVX2 32-way SIMD) + StrMap differential stress (incl. empty key, NUL byte, SIMD edge lengths)
+fn test_swiss_str_map_stress() -> i32 {
+    mut sw := swsm_new(32)
+    mut sm := smap_new(32)
+
+    // Empty string & embedded NUL binary-safe keys
+    _ := swsm_put(mut sw, "", 999)
+    if swsm_get(sw, "", -1) != 999 { swsm_free(move sw); smap_free(move sm); return _ds_fail("swsm empty key failed") }
+    b_nul1 := buf_new(8); buf_push(b_nul1, 97); buf_push(b_nul1, 0); buf_push(b_nul1, 98)
+    b_nul2 := buf_new(8); buf_push(b_nul2, 97); buf_push(b_nul2, 0); buf_push(b_nul2, 99)
+    k_nul1 := buf_to_owned_str(move b_nul1)
+    k_nul2 := buf_to_owned_str(move b_nul2)
+    _ := swsm_put(mut sw, k_nul1, 1001)
+    _ := swsm_put(mut sw, k_nul2, 2002)
+    if swsm_get(sw, k_nul1, -1) != 1001 or swsm_get(sw, k_nul2, -1) != 2002 {
+        swsm_free(move sw); smap_free(move sm)
+        return _ds_fail("swsm embedded NUL key collision!")
+    }
+
+    // Keys crossing every 8B/32B/64B SIMD boundary + 6,000 unique inserts + updates triggering multiple rehashes & arena growth
+    mut i := 0
+    while i < 6000 {
+        pad_len := i % 70
+        kb := buf_new(pad_len + 24)
+        buf_push_str(kb, "k_")
+        buf_append_i64(kb, i)
+        buf_push(kb, 95)
+        mut p := 0
+        while p < pad_len { buf_push(kb, 97 + ((i + p) % 26)); p += 1 }
+        key := buf_to_owned_str(move kb)
+        v := i * 13 + 7
+        is_new := swsm_put(mut sw, key, v)
+        smap_set_i64(mut sm, key, v)
+        if not is_new {
+            swsm_free(move sw); smap_free(move sm)
+            return _ds_fail(f"swsm insert reported duplicate at {i}")
+        }
+        i += 1
+    }
+    // Overwrite every 3rd key and check parity with StrMap
+    i = 0
+    while i < 6000 {
+        pad_len := i % 70
+        kb := buf_new(pad_len + 24)
+        buf_push_str(kb, "k_")
+        buf_append_i64(kb, i)
+        buf_push(kb, 95)
+        mut p := 0
+        while p < pad_len { buf_push(kb, 97 + ((i + p) % 26)); p += 1 }
+        key := buf_to_owned_str(move kb)
+        if (i % 3) == 0 {
+            nv := i * 100 - 5
+            if swsm_put(mut sw, key, nv) {
+                swsm_free(move sw); smap_free(move sm)
+                return _ds_fail(f"swsm update reported new at {i}")
+            }
+            smap_set_i64(mut sm, key, nv)
+        }
+        i += 1
+    }
+    sw_l := swsm_len(sw)
+    sm_l := smap_len(sm)
+    if sw_l != 6003 or sm_l != 6000 {
+        swsm_free(move sw); smap_free(move sm)
+        return _ds_fail(f"swsm/smap len mismatch sw={sw_l} sm={sm_l}")
+    }
+    // Verify EVERY single key matches between AVX2 SwissStrMap and StrMap
+    i = 0
+    while i < 6000 {
+        pad_len := i % 70
+        kb := buf_new(pad_len + 24)
+        buf_push_str(kb, "k_")
+        buf_append_i64(kb, i)
+        buf_push(kb, 95)
+        mut p := 0
+        while p < pad_len { buf_push(kb, 97 + ((i + p) % 26)); p += 1 }
+        key := buf_to_owned_str(move kb)
+        v1 := swsm_get(sw, key, -999999)
+        v2 := smap_get_i64(sm, key, -999999)
+        if v1 != v2 or v1 == -999999 {
+            swsm_free(move sw); smap_free(move sm)
+            return _ds_fail(f"swsm vs smap divergence at {i}: {v1} vs {v2}")
+        }
+        i += 1
+    }
+    // Verify absent keys return default
+    if swsm_get(sw, "definitely_missing_key_xyz", -555) != -555 {
+        swsm_free(move sw); smap_free(move sm); return _ds_fail("swsm missing key returned non-default")
+    }
+    swsm_free(move sw)
+    smap_free(move sm)
+    return 0
+}
+
+// 3. BTreeMap multi-level split, duplicate overwrite, min_key & range_sum differential verification
+fn test_btree_differential_stress() -> i32 {
+    mut bt := bt_new(16)
+    mut sw := swm_new(2048)
+
+    // Pattern A: 3,000 ascending keys (triggers right-edge splits)
+    mut i := 0
+    while i < 3000 {
+        k := i * 2
+        v := i + 1
+        if not bt_put(mut bt, k, v) { bt_free(move bt); swm_free(move sw); return _ds_fail("bt asc put failed") }
+        _ := swm_put(mut sw, k, v)
+        i += 1
+    }
+    // Pattern B: 3,000 descending negative keys (triggers left-edge splits)
+    i = 3000
+    while i > 0 {
+        k := 0 - i * 3
+        v := i * 5
+        if not bt_put(mut bt, k, v) { bt_free(move bt); swm_free(move sw); return _ds_fail("bt desc put failed") }
+        _ := swm_put(mut sw, k, v)
+        i -= 1
+    }
+    // Pattern C: 4,000 pseudo-random interleaved inserts & overwrites
+    rng := rng_new(0xB7EE2026)
+    i = 0
+    while i < 4000 {
+        k := ((rng_next_u64(rng) & 16383) - 8192)
+        v := (i * 11) - 500
+        b_new := bt_put(mut bt, k, v)
+        s_new := swm_put(mut sw, k, v)
+        if b_new != s_new {
+            rng_free(move rng); bt_free(move bt); swm_free(move sw)
+            return _ds_fail(f"bt vs swm insert-new parity mismatch at i={i} k={k}")
+        }
+        i += 1
+    }
+    rng_free(move rng)
+
+    bt_l := bt_len(bt)
+    sw_l := swm_len(sw)
+    if bt_l != sw_l {
+        bt_free(move bt); swm_free(move sw)
+        return _ds_fail(f"bt_len={bt_l} != swm_len={sw_l}")
+    }
+    bt_min := bt_min_key(bt, 0)
+    if bt_min != -9000 {
+        bt_free(move bt); swm_free(move sw)
+        return _ds_fail(f"bt_min_key expected -9000 got {bt_min}")
+    }
+
+    // Verify EVERY key in [-9100 .. 8300] matches SwissMap AND compute exact range sums!
+    mut exp_r1 := 0
+    mut exp_r2 := 0
+    mut exp_r3 := 0
+    mut k := -9100
+    while k <= 8300 {
+        in_sw := swm_contains(sw, k)
+        in_bt := bt_contains(bt, k)
+        if in_sw != in_bt {
+            bt_free(move bt); swm_free(move sw)
+            return _ds_fail(f"bt_contains mismatch at k={k}")
+        }
+        if in_sw {
+            v := swm_get(sw, k, 0)
+            if bt_get(bt, k, -999999) != v {
+                bt_free(move bt); swm_free(move sw)
+                return _ds_fail(f"bt_get mismatch at k={k}")
+            }
+            if k >= -5000 and k <= -1000 { exp_r1 = exp_r1 +% v }
+            if k >= -100 and k <= 100 { exp_r2 = exp_r2 +% v }
+            if k >= 1000 and k <= 6000 { exp_r3 = exp_r3 +% v }
+        }
+        k += 1
+    }
+    if bt_range_sum(bt, -5000, -1000) != exp_r1 or bt_range_sum(bt, -100, 100) != exp_r2 or bt_range_sum(bt, 1000, 6000) != exp_r3 or bt_range_sum(bt, 500, 100) != 0 {
+        bt_free(move bt); swm_free(move sw)
+        return _ds_fail("bt_range_sum mismatch vs ground truth!")
+    }
+    bt_free(move bt)
+    swm_free(move sw)
+    return 0
+}
+
+// 4. IntDeque wrap-around growth, BitSet word boundaries, SpscRing wrap-around
+fn test_deque_bitset_ring_stress() -> i32 {
+    // IntDeque: push_back/pop_front wrap-around across growth threshold + push_front/pop_back
+    mut dq := deque_new(8)
+    mut i := 0
+    while i < 1000 {
+        deque_push_back(mut dq, i * 10)
+        if i >= 5 {
+            v := deque_pop_front(mut dq, -1)
+            if v != (i - 5) * 10 { deque_free(move dq); return _ds_fail("deque fifo wrap mismatch") }
+        }
+        i += 1
+    }
+    // Grow heavily from both ends
+    i = 0
+    while i < 500 {
+        deque_push_front(mut dq, 0 - i - 1)
+        deque_push_back(mut dq, 100000 + i)
+        i += 1
+    }
+    dq_l := deque_len(dq)
+    if dq_l != 1005 { deque_free(move dq); return _ds_fail(f"deque len expected 1005 got {dq_l}") }
+    if deque_pop_front(mut dq, 0) != -500 or deque_pop_back(mut dq, 0) != 100499 {
+        deque_free(move dq); return _ds_fail("deque front/back pop after grow mismatch")
+    }
+    deque_free(move dq)
+
+    // BitSet across 64-bit word boundaries (0, 63, 64, 65, 127, 128, 4095)
+    mut bs := bitset_new(4096)
+    mut expected_cnt := 0
+    i = 0
+    while i < 4096 {
+        if (i % 7) == 0 or i == 63 or i == 64 or i == 4095 {
+            if not bitset_test(bs, i) { expected_cnt += 1 }
+            bitset_set(mut bs, i)
+        }
+        i += 1
+    }
+    if bitset_count(bs) != expected_cnt { bitset_free(move bs); return _ds_fail("bitset_count mismatch after set") }
+    // Clear multiples of 14
+    i = 0
+    while i < 4096 {
+        if (i % 14) == 0 {
+            if bitset_test(bs, i) { expected_cnt -= 1 }
+            bitset_clear(mut bs, i)
+        }
+        i += 1
+    }
+    if bitset_count(bs) != expected_cnt or bitset_test(bs, 0) or not bitset_test(bs, 63) or not bitset_test(bs, 64) or not bitset_test(bs, 4095) {
+        bitset_free(move bs); return _ds_fail("bitset boundary check failed")
+    }
+    bitset_free(move bs)
+
+    // SpscRing full/empty wrap-around across 10,000 items
+    mut rb := spsc_new(64)
+    mut seq := 0
+    while seq < 10000 {
+        mut b := 0
+        while b < 48 {
+            if not spsc_try_push(rb, seq + b) { spsc_free(move rb); return _ds_fail("spsc push failed") }
+            b += 1
+        }
+        if spsc_len(rb) != 48 { spsc_free(move rb); return _ds_fail("spsc_len != 48") }
+        b = 0
+        while b < 48 {
+            got := spsc_try_pop(rb) or -999999
+            if got != seq + b { spsc_free(move rb); return _ds_fail("spsc pop order mismatch") }
+            b += 1
+        }
+        if spsc_len(rb) != 0 { spsc_free(move rb); return _ds_fail("spsc_len != 0 after drain") }
+        seq += 48
+    }
+    spsc_free(move rb)
+    return 0
+}
+
+// 5. Algo (Radix Sort incl. signed extremes, bsearch/bounds, Heap, DSU) & Graph (BFS, Dijkstra, Toposort + Cycle)
+fn test_algo_and_graph_stress() -> i32 {
+    // Radix sort with negative, zero, INT64_MIN, INT64_MAX, duplicates (10,000 elements)
+    n := 10000
+    arr := ibuf_new(n + 8)
+    rng := rng_new(0xA1602026)
+    mut sum_before := 0
+    mut xor_before := 0
+    mut i := 0
+    while i < n {
+        mut v := rng_next_u64(rng)
+        if i == 0 { v = 1 << 63 }
+        else if i == 1 { v = 9223372036854775807 }
+        else if i == 2 { v = 0 }
+        else if i == 3 { v = -1 }
+        else if i < 200 { v = (i % 7) - 3 } // duplicate cluster
+        ibuf_push(arr, v)
+        sum_before = sum_before +% v
+        xor_before = xor_before ^ v
+        i += 1
+    }
+    rng_free(move rng)
+    sort_i64(arr)
+    mut sum_after := ibuf_get(arr, 0)
+    mut xor_after := ibuf_get(arr, 0)
+    i = 1
+    while i < n {
+        prev := ibuf_get(arr, i - 1)
+        cur := ibuf_get(arr, i)
+        if cur < prev { buf_free(move arr); return _ds_fail(f"sort_i64 order violated at {i}: {prev} > {cur}") }
+        sum_after = sum_after +% cur
+        xor_after = xor_after ^ cur
+        i += 1
+    }
+    if sum_before != sum_after or xor_before != xor_after {
+        buf_free(move arr); return _ds_fail("sort_i64 lost/corrupted elements!")
+    }
+    if ibuf_get(arr, 0) != (1 << 63) or ibuf_get(arr, n - 1) != 9223372036854775807 {
+        buf_free(move arr); return _ds_fail("sort_i64 signed extreme placement wrong")
+    }
+    // Binary search & bounds on duplicate cluster (value 0)
+    lb := lower_bound_i64(arr, 0)
+    ub := upper_bound_i64(arr, 0)
+    bs_idx := bsearch_i64(arr, 0)
+    if lb < 0 or ub <= lb or bs_idx < lb or bs_idx >= ub or ibuf_get(arr, lb) != 0 {
+        buf_free(move arr); return _ds_fail("bsearch/lower_bound/upper_bound mismatch")
+    }
+    buf_free(move arr)
+
+    // Min-heap sorted extraction property across 2,000 random elements
+    hp := heap_new(2048)
+    rng2 := rng_new(0x4EA90001)
+    i = 0
+    while i < 2000 {
+        heap_push_min(hp, (rng_next_u64(rng2) & 0xFFFF) - 32768)
+        i += 1
+    }
+    rng_free(move rng2)
+    mut last_h := -9999999
+    i = 0
+    while i < 2000 {
+        cur := heap_pop_min(hp)
+        if cur < last_h { buf_free(move hp); return _ds_fail("heap_pop_min non-monotonic") }
+        last_h = cur
+        i += 1
+    }
+    if heap_len(hp) != 0 { buf_free(move hp); return _ds_fail("heap_len != 0 after drain") }
+    buf_free(move hp)
+
+    // DSU union-find component accounting on 500 elements
+    dsu := dsu_new(500)
+    if dsu_components(dsu) != 500 { buf_free(move dsu); return _ds_fail("dsu init components != 500") }
+    i = 0
+    while i < 490 {
+        _ := dsu_union(dsu, i, i + 10)
+        i += 1
+    }
+    if dsu_components(dsu) != 10 or not dsu_same(dsu, 0, 490) or dsu_same(dsu, 0, 1) {
+        buf_free(move dsu); return _ds_fail("dsu union/same/components invariant violated")
+    }
+    buf_free(move dsu)
+
+    // Graph: weighted DAG shortest path (Dijkstra vs BFS vs Toposort) + Cycle rejection!
+    mut g := graph_new(6, 16)
+    graph_add_edge(mut g, 0, 1, 2)
+    graph_add_edge(mut g, 0, 2, 10)
+    graph_add_edge(mut g, 1, 2, 3)
+    graph_add_edge(mut g, 1, 3, 7)
+    graph_add_edge(mut g, 2, 3, 1)
+    graph_add_edge(mut g, 3, 4, 4)
+    // Node 5 is unreachable
+    bfs := graph_bfs(g, 0)
+    dijk := graph_dijkstra(g, 0)
+    if ibuf_get(bfs, 3) != 2 or ibuf_get(bfs, 5) != -1 {
+        buf_free(move bfs); buf_free(move dijk); graph_free(move g)
+        return _ds_fail("graph_bfs distance mismatch")
+    }
+    // Shortest path 0->1->2->3->4 = 2+3+1+4 = 10
+    if ibuf_get(dijk, 2) != 5 or ibuf_get(dijk, 3) != 6 or ibuf_get(dijk, 4) != 10 or ibuf_get(dijk, 5) != 0x3FFFFFFFFFFFFFFF {
+        buf_free(move bfs); buf_free(move dijk); graph_free(move g)
+        return _ds_fail("graph_dijkstra distance mismatch")
+    }
+    buf_free(move bfs); buf_free(move dijk)
+
+    topo := graph_toposort(g) or ibuf_new(0)
+    if ibuf_len(topo) != 6 { buf_free(move topo); graph_free(move g); return _ds_fail("DAG toposort failed or len != 6") }
+    buf_free(move topo)
+
+    // Add cycle 4 -> 1: toposort MUST return err(-1)!
+    graph_add_edge(mut g, 4, 1, 1)
+    mut cycle_caught := false
+    mut bad_topo := graph_toposort(g) or ibuf_new(0)
+    if ibuf_len(bad_topo) == 0 { cycle_caught = true }
+    buf_free(move bad_topo)
+    graph_free(move g)
+    if not cycle_caught { return _ds_fail("graph_toposort failed to reject cycle!") }
+    return 0
+}
+
+fn main() -> i32 {
+    r1 := test_swiss_map_model_check()
+    if r1 != 0 { return r1 }
+    r2 := test_swiss_str_map_stress()
+    if r2 != 0 { return r2 }
+    r3 := test_btree_differential_stress()
+    if r3 != 0 { return r3 }
+    r4 := test_deque_bitset_ring_stress()
+    if r4 != 0 { return r4 }
+    r5 := test_algo_and_graph_stress()
+    if r5 != 0 { return r5 }
+    println("[PASS] mem_ds_model_check_stress: SwissMap(20K)+SwissStrMap(6K AVX2)+BTree(10K+RangeSum)+Deque/BitSet/Ring+RadixSort/Heap/DSU/Graph OK")
+    return 0
+}

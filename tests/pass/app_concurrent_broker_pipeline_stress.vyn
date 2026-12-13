@@ -1,0 +1,364 @@
+// Real-World App Stress Suite #5: Multi-Threaded Message Broker, Concurrent Map Contention & Parallel Rayon Pipeline
+// (`tests/pass/app_concurrent_broker_pipeline_stress.vyn`)
+// Real OS multi-threaded stress proving race-freedom, exact-once delivery & parallel-vs-sequential bit parity:
+//   1. 4 Producer Threads x 4 Consumer Threads over bounded lock-free Vyukov `GoChan`:
+//      40,000 messages (incl. sentinel edge values `0`, `-1`, `INT64_MIN`, `INT64_MAX`) -> exact count, wrapping sum & XOR proof!
+//   2. Multi-channel `gselect_try` & `gselect_wait` multiplexer (4 channels, fairness, timeout, all-closed termination)
+//   3. 4 OS Threads concurrently hammering 64-shard `ConcurrentSwissMap` (12,000 puts/updates/gets/removes incl. INT64_MIN)
+//   4. `GoContext` hierarchical cancellation tree & nanosecond deadline expiry + `GoSyncPool` lock-free recycler
+//   5. Rayon `ry_par_sort_ptr` & `ry_par_sum_ptr` on 40,000 signed elements -> exact parity with sequential `sort_i64` & scalar sum!
+
+use std::goroutine
+use std::concurrent
+use std::rayon
+use std::threading
+use std::algo
+use std::rand
+use std::str
+
+fn _cc_fail(msg: str) -> i32 {
+    println("FAIL [app_concurrent_broker_pipeline_stress]: " + msg)
+    return 1
+}
+
+// Producer worker arg layout (i64[8]):
+//   [0]=ch.meta, [1]=ch.slots, [2]=ch.mask, [3]=worker_id, [4]=count, [5]=sent_sum_ptr, [6]=sent_xor_ptr, [7]=sent_cnt_ptr
+fn _broker_producer(arg: i64) -> i64 {
+    unsafe {
+        ch := GoChan(meta = ptr_read_i64(arg, 0), slots = ptr_read_i64(arg, 1), mask = ptr_read_i64(arg, 2))
+        wid := ptr_read_i64(arg, 3)
+        cnt := ptr_read_i64(arg, 4)
+        sum_p := ptr_read_i64(arg, 5)
+        xor_p := ptr_read_i64(arg, 6)
+        cnt_p := ptr_read_i64(arg, 7)
+        mut l_sum := 0
+        mut l_xor := 0
+        mut i := 0
+        while i < cnt {
+            mut v := (wid + 1) * 1000000 + i
+            if wid == 0 and i == 0 { v = 1 << 63 }        // INT64_MIN sentinel edge test
+            else if wid == 1 and i == 0 { v = 0 }         // 0 sentinel edge test
+            else if wid == 2 and i == 0 { v = -1 }        // -1 sentinel edge test
+            else if wid == 3 and i == 0 { v = 9223372036854775807 } // INT64_MAX
+            if not gchan_send(ch, v) { return -1 }
+            l_sum = l_sum +% v
+            l_xor = l_xor ^ v
+            i += 1
+        }
+        ptr_write_i64(sum_p, wid, l_sum)
+        ptr_write_i64(xor_p, wid, l_xor)
+        _ := atomic_add_i64(cnt_p, 0, cnt)
+        return 0
+    }
+}
+
+// Consumer worker arg layout (i64[8]):
+//   [0]=ch.meta, [1]=ch.slots, [2]=ch.mask, [3]=worker_id, [4]=recv_sum_ptr, [5]=recv_xor_ptr, [6]=recv_cnt_ptr, [7]=0
+fn _broker_consumer(arg: i64) -> i64 {
+    unsafe {
+        ch := GoChan(meta = ptr_read_i64(arg, 0), slots = ptr_read_i64(arg, 1), mask = ptr_read_i64(arg, 2))
+        wid := ptr_read_i64(arg, 3)
+        sum_p := ptr_read_i64(arg, 4)
+        xor_p := ptr_read_i64(arg, 5)
+        cnt_p := ptr_read_i64(arg, 6)
+        mut l_sum := 0
+        mut l_xor := 0
+        mut l_cnt := 0
+        while true {
+            r := _gchan_try_recv_res(ch)
+            if r.status == 1 {
+                l_sum = l_sum +% r.val
+                l_xor = l_xor ^ r.val
+                l_cnt += 1
+            } else if r.status < 0 {
+                break // closed + drained!
+            } else {
+                cpu_pause()
+            }
+        }
+        ptr_write_i64(sum_p, wid, l_sum)
+        ptr_write_i64(xor_p, wid, l_xor)
+        _ := atomic_add_i64(cnt_p, 0, l_cnt)
+        return 0
+    }
+}
+
+// 1. 4x4 Lock-Free MPMC Message Broker exact-once delivery proof (40,000 messages)
+fn test_mpmc_broker_4x4() -> i32 {
+    unsafe { mt_enable() }
+    ch := gchan_new(256) // intentionally small bounded channel -> high backpressure & wrap-around!
+    if ch.meta == 0 { return _cc_fail("gchan_new failed") }
+
+    per_prod := 10000
+    unsafe {
+        p_args := mem_alloc_aligned(4 * 64)
+        c_args := mem_alloc_aligned(4 * 64)
+        p_sums := mem_alloc_aligned(64)
+        p_xors := mem_alloc_aligned(64)
+        c_sums := mem_alloc_aligned(64)
+        c_xors := mem_alloc_aligned(64)
+        counters := mem_alloc_aligned(64) // [0]=sent_cnt, [1]=recv_cnt
+        mem_set(p_sums, 0, 64); mem_set(p_xors, 0, 64)
+        mem_set(c_sums, 0, 64); mem_set(c_xors, 0, 64)
+        atomic_store_i64(counters, 0, 0)
+        atomic_store_i64(counters, 1, 0)
+
+        p_fp := fn_addr(_broker_producer)
+        c_fp := fn_addr(_broker_consumer)
+
+        // Spawn 4 consumers first
+        mut i := 0
+        while i < 4 {
+            ca := c_args + i * 64
+            ptr_write_i64(ca, 0, ch.meta); ptr_write_i64(ca, 1, ch.slots); ptr_write_i64(ca, 2, ch.mask)
+            ptr_write_i64(ca, 3, i); ptr_write_i64(ca, 4, c_sums); ptr_write_i64(ca, 5, c_xors); ptr_write_i64(ca, 6, counters + 8)
+            i += 1
+        }
+        mut c0 := thread_spawn(c_fp, c_args + 0) or return _cc_fail("spawn c0")
+        mut c1 := thread_spawn(c_fp, c_args + 64) or return _cc_fail("spawn c1")
+        mut c2 := thread_spawn(c_fp, c_args + 128) or return _cc_fail("spawn c2")
+        mut c3 := thread_spawn(c_fp, c_args + 192) or return _cc_fail("spawn c3")
+
+        // Spawn 4 producers
+        i = 0
+        while i < 4 {
+            pa := p_args + i * 64
+            ptr_write_i64(pa, 0, ch.meta); ptr_write_i64(pa, 1, ch.slots); ptr_write_i64(pa, 2, ch.mask)
+            ptr_write_i64(pa, 3, i); ptr_write_i64(pa, 4, per_prod)
+            ptr_write_i64(pa, 5, p_sums); ptr_write_i64(pa, 6, p_xors); ptr_write_i64(pa, 7, counters)
+            i += 1
+        }
+        mut p0 := thread_spawn(p_fp, p_args + 0) or return _cc_fail("spawn p0")
+        mut p1 := thread_spawn(p_fp, p_args + 64) or return _cc_fail("spawn p1")
+        mut p2 := thread_spawn(p_fp, p_args + 128) or return _cc_fail("spawn p2")
+        mut p3 := thread_spawn(p_fp, p_args + 192) or return _cc_fail("spawn p3")
+
+        _ := thread_join(mut p0) or -1
+        _ := thread_join(mut p1) or -1
+        _ := thread_join(mut p2) or -1
+        _ := thread_join(mut p3) or -1
+
+        // Close channel cleanly -> all 4 consumers MUST drain remaining messages and exit!
+        gchan_close(ch)
+        // Post-close send MUST fail immediately (anti-TOCTOU check!)
+        if gchan_try_send(ch, 123) {
+            _ := thread_join(mut c0) or -1; _ := thread_join(mut c1) or -1
+            _ := thread_join(mut c2) or -1; _ := thread_join(mut c3) or -1
+            mem_free_aligned(p_args); mem_free_aligned(c_args); mem_free_aligned(p_sums); mem_free_aligned(p_xors)
+            mem_free_aligned(c_sums); mem_free_aligned(c_xors); mem_free_aligned(counters); gchan_free(move ch)
+            return _cc_fail("VULN: gchan_try_send succeeded after gchan_close!")
+        }
+
+        _ := thread_join(mut c0) or -1
+        _ := thread_join(mut c1) or -1
+        _ := thread_join(mut c2) or -1
+        _ := thread_join(mut c3) or -1
+
+        tot_sent := atomic_load_i64(counters, 0)
+        tot_recv := atomic_load_i64(counters, 1)
+        mut s_sum := 0; mut s_xor := 0; mut r_sum := 0; mut r_xor := 0
+        i = 0
+        while i < 4 {
+            s_sum = s_sum +% ptr_read_i64(p_sums, i)
+            s_xor = s_xor ^ ptr_read_i64(p_xors, i)
+            r_sum = r_sum +% ptr_read_i64(c_sums, i)
+            r_xor = r_xor ^ ptr_read_i64(c_xors, i)
+            i += 1
+        }
+        mem_free_aligned(p_args); mem_free_aligned(c_args); mem_free_aligned(p_sums); mem_free_aligned(p_xors)
+        mem_free_aligned(c_sums); mem_free_aligned(c_xors); mem_free_aligned(counters)
+        gchan_free(move ch)
+
+        if tot_sent != 40000 or tot_recv != 40000 or s_sum != r_sum or s_xor != r_xor {
+            return _cc_fail(f"MPMC broker integrity failure sent={tot_sent} recv={tot_recv} sum_eq={s_sum == r_sum} xor_eq={s_xor == r_xor}")
+        }
+    }
+    return 0
+}
+
+// ConcurrentSwissMap worker arg layout (i64[4]): [0]=cm.shards, [1]=worker_id, [2]=n_keys, [3]=err_ptr
+fn _cmap_worker(arg: i64) -> i64 {
+    unsafe {
+        cm := ConcurrentSwissMap(shards = ptr_read_i64(arg, 0))
+        wid := ptr_read_i64(arg, 1)
+        nk := ptr_read_i64(arg, 2)
+        err_p := ptr_read_i64(arg, 3)
+        base_k := wid * 100000
+        mut i := 0
+        while i < nk {
+            k := if wid == 0 and i == 0 { 1 << 63 } else { base_k + i }
+            _ := cmap_put(cm, k, k ^ 0x5A5A)
+            if cmap_get(cm, k, 0) != (k ^ 0x5A5A) {
+                atomic_store_i64(err_p, 0, 1)
+                return 1
+            }
+            // Overwrite with final value
+            _ := cmap_put(cm, k, (wid + 1) * 10000 + i)
+            // Delete every 4th key
+            if (i & 3) == 3 {
+                if not cmap_remove(cm, k) { atomic_store_i64(err_p, 0, 2); return 2 }
+            }
+            i += 1
+        }
+        return 0
+    }
+}
+
+// 2. 4-Thread ConcurrentSwissMap contention stress (12,000 puts + updates + removes across 64 shards)
+fn test_concurrent_swiss_map_4t() -> i32 {
+    mut cm := cmap_new(32)
+    if cm.shards == 0 { return _cc_fail("cmap_new failed") }
+    nk := 3000 // 4 * 3000 = 12,000 keys; 1/4 deleted -> exactly 9,000 surviving keys
+    unsafe {
+        args := mem_alloc_aligned(4 * 32)
+        err_p := mem_alloc_aligned(64)
+        atomic_store_i64(err_p, 0, 0)
+        mut i := 0
+        while i < 4 {
+            a := args + i * 32
+            ptr_write_i64(a, 0, cm.shards); ptr_write_i64(a, 1, i); ptr_write_i64(a, 2, nk); ptr_write_i64(a, 3, err_p)
+            i += 1
+        }
+        wfp := fn_addr(_cmap_worker)
+        mut t0 := thread_spawn(wfp, args + 0) or return _cc_fail("cmap spawn t0")
+        mut t1 := thread_spawn(wfp, args + 32) or return _cc_fail("cmap spawn t1")
+        mut t2 := thread_spawn(wfp, args + 64) or return _cc_fail("cmap spawn t2")
+        mut t3 := thread_spawn(wfp, args + 96) or return _cc_fail("cmap spawn t3")
+        _ := thread_join(mut t0) or -1
+        _ := thread_join(mut t1) or -1
+        _ := thread_join(mut t2) or -1
+        _ := thread_join(mut t3) or -1
+        w_err := atomic_load_i64(err_p, 0)
+        mem_free_aligned(args); mem_free_aligned(err_p)
+        if w_err != 0 { cmap_free(move cm); return _cc_fail(f"cmap worker observed race/corruption err={w_err}") }
+    }
+    tot_len := cmap_len(cm)
+    if tot_len != 9000 { cmap_free(move cm); return _cc_fail(f"cmap_len expected 9000 got {tot_len}") }
+    // Verify INT64_MIN key survived concurrent rehashes across 4 threads
+    if cmap_get(cm, 1 << 63, -1) != 10000 { cmap_free(move cm); return _cc_fail("cmap INT64_MIN corrupted") }
+    cmap_free(move cm)
+    return 0
+}
+
+// 3. Multi-channel `gselect`, `GoContext` tree cancellation & `GoSyncPool`
+fn test_select_context_pool() -> i32 {
+    c1 := gchan_new(16)
+    c2 := gchan_new(16)
+    c3 := gchan_new(16)
+    mut ss := gselect_new(8)
+    _ := gselect_add_recv(mut ss, c1)
+    _ := gselect_add_recv(mut ss, c2)
+    _ := gselect_add_recv(mut ss, c3)
+
+    // Empty channels -> non-blocking try returns -1, short timeout wait returns -1
+    if gselect_try(mut ss) != -1 or gselect_wait(mut ss, 2000000) != -1 {
+        gselect_free(move ss); gchan_free(move c1); gchan_free(move c2); gchan_free(move c3)
+        return _cc_fail("gselect did not return -1 on empty/timeout")
+    }
+    // Feed 10 items into each channel -> drain all 30 via gselect_try verifying exact sum
+    mut exp_s := 0
+    mut i := 1
+    while i <= 10 {
+        _ := gchan_try_send(c1, i)
+        _ := gchan_try_send(c2, i * 100)
+        _ := gchan_try_send(c3, i * 10000)
+        exp_s += i + i * 100 + i * 10000
+        i += 1
+    }
+    mut got_s := 0
+    mut got_n := 0
+    while true {
+        w := gselect_try(mut ss)
+        if w < 0 { break }
+        got_s += gselect_recv_val(ss, w)
+        got_n += 1
+    }
+    gchan_close(c1); gchan_close(c2); gchan_close(c3)
+    if gselect_wait(mut ss, 100000000) != -1 {
+        gselect_free(move ss); gchan_free(move c1); gchan_free(move c2); gchan_free(move c3)
+        return _cc_fail("gselect_wait did not immediately return -1 when all channels closed")
+    }
+    gselect_free(move ss); gchan_free(move c1); gchan_free(move c2); gchan_free(move c3)
+    if got_n != 30 or got_s != exp_s { return _cc_fail(f"gselect lost values n={got_n} sum={got_s}/{exp_s}") }
+
+    // GoContext hierarchical cancellation + deadline
+    root := gctx_background()
+    child := gctx_with_cancel(root)
+    grand := gctx_with_cancel(child)
+    timed := gctx_with_timeout_ns(root, 15000000) // 15ms
+    gctx_cancel(child)
+    ctx_ok := (not gctx_done(root)) and gctx_done(child) and gctx_done(grand)
+    sleep_ms(25)
+    dl_ok := gctx_done(timed) and gctx_err(timed) == 2
+    gctx_free(move timed); gctx_free(move grand); gctx_free(move child); gctx_free(move root)
+    if not ctx_ok or not dl_ok { return _cc_fail("GoContext cancellation/deadline propagation failed") }
+
+    // GoSyncPool recycler stress
+    pool := gpool_new(64)
+    mut sum_p := 0
+    i = 1
+    while i <= 50 { _ := gpool_put(pool, i * 7, i & 15); sum_p += i * 7; i += 1 }
+    mut got_p := 0
+    i = 1
+    while i <= 50 { got_p += gpool_get(pool, i & 15); i += 1 }
+    gpool_free(move pool)
+    if got_p != sum_p { return _cc_fail("GoSyncPool lost recycled items") }
+    return 0
+}
+
+// 4. Rayon Parallel Sort & Parallel Sum vs Sequential Exact Differential Parity (40,000 signed elements)
+fn test_rayon_parallel_parity() -> i32 {
+    sched := go_sched_new(4, 2048)
+    if sched.state == 0 { go_sched_shutdown(move sched); return _cc_fail("go_sched_new failed") }
+
+    n := 40000
+    seq_buf := ibuf_new(n + 8)
+    par_buf := ibuf_new(n + 8)
+    rng := rng_new(0xFA104026)
+    mut seq_sum := 0
+    mut i := 0
+    while i < n {
+        mut v := rng_next_u64(rng)
+        if i == 0 { v = 1 << 63 }
+        else if i == 1 { v = 9223372036854775807 }
+        else if i == 2 { v = 0 }
+        else if i == 3 { v = -1 }
+        ibuf_push(seq_buf, v)
+        ibuf_push(par_buf, v)
+        seq_sum = seq_sum +% v
+        i += 1
+    }
+    rng_free(move rng)
+
+    par_sum := unsafe { ry_par_sum_ptr(sched, (par_buf as i64) + 16, n) }
+    sort_i64(seq_buf)
+    unsafe { ry_par_sort_ptr(sched, (par_buf as i64) + 16, n) }
+    go_sched_shutdown(move sched)
+
+    if par_sum != seq_sum {
+        buf_free(move seq_buf); buf_free(move par_buf)
+        return _cc_fail("ry_par_sum_ptr diverged from sequential sum!")
+    }
+    mut diffs := 0
+    i = 0
+    while i < n {
+        if ibuf_get(seq_buf, i) != ibuf_get(par_buf, i) { diffs += 1; break }
+        i += 1
+    }
+    buf_free(move seq_buf); buf_free(move par_buf)
+    if diffs != 0 { return _cc_fail("ry_par_sort_ptr diverged from sequential sort_i64!") }
+    return 0
+}
+
+fn main() -> i32 {
+    r1 := test_mpmc_broker_4x4()
+    if r1 != 0 { return r1 }
+    r2 := test_concurrent_swiss_map_4t()
+    if r2 != 0 { return r2 }
+    r3 := test_select_context_pool()
+    if r3 != 0 { return r3 }
+    r4 := test_rayon_parallel_parity()
+    if r4 != 0 { return r4 }
+    println("[PASS] app_concurrent_broker_pipeline_stress: 4x4 GoChan(40K exact-once)+4T ConcurrentSwissMap(12K)+gselect+GoContext+RayonParSort/Sum(40K) OK")
+    return 0
+}

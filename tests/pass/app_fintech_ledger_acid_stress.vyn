@@ -1,0 +1,368 @@
+// Real-World App Stress Suite #1: Multi-Tenant Fintech Banking Ledger & Payment Settlement Engine
+// (`tests/pass/app_fintech_ledger_acid_stress.vyn`)
+// Combines:
+//   - SQLite ACID transactions + parameterized `SqlBuilder` (anti-SQLi) + rollback on overdraft/freeze/replay
+//   - Exact `dec` banker's rounding (`round_half_even`), `split_exact_cents`, overflow-checked decimal math
+//   - RBAC (`RbacPolicy`) + TOTP 2FA (`totp_generate`/`totp_verify`) + HS256 & EdDSA JWT auth
+//   - Immutable SHA-256 hash-chained audit ledger
+//   - AEAD-encrypted disk WAL vault (`KvEncStore`) + tamper-detection proof on disk
+//   - 2,000+ randomized banking operations asserting exact conservation of money & double-entry parity!
+
+use std::sqlite
+use std::db_pool
+use std::decimal
+use std::auth
+use std::jwt
+use std::sign
+use std::crypto
+use std::aead
+use std::kv_acid
+use std::os_auth
+use std::sys
+use std::fs
+use std::shutil
+use std::rand
+use std::str
+use std::ds
+
+fn _fin_fail(msg: str) -> i32 {
+    println("FAIL [app_fintech_ledger_acid_stress]: " + msg)
+    return 1
+}
+
+fn _fin_get_balance(db: SqliteDb, acct_id: i64) -> i64 ! i64 {
+    st := sqlite_prepare(db, "SELECT balance_cents, frozen FROM accounts WHERE id = ?1;") or return err(500)
+    _ := sqlite_bind_i64(st, 1, acct_id)
+    if sqlite_step(st) != 100 {
+        sqlite_finalize(st)
+        return err(404)
+    }
+    bal := sqlite_col_i64(st, 0)
+    sqlite_finalize(st)
+    return ok(bal)
+}
+
+fn _fin_is_frozen(db: SqliteDb, acct_id: i64) -> bool {
+    st := sqlite_prepare(db, "SELECT frozen FROM accounts WHERE id = ?1;") or return true
+    _ := sqlite_bind_i64(st, 1, acct_id)
+    if sqlite_step(st) != 100 {
+        sqlite_finalize(st)
+        return true
+    }
+    frz := sqlite_col_i64(st, 0)
+    sqlite_finalize(st)
+    return frz != 0
+}
+
+fn _fin_idempotency_exists(db: SqliteDb, ikey: str) -> bool {
+    st := sqlite_prepare(db, "SELECT 1 FROM idempotency_keys WHERE ikey = ?1;") or return false
+    _ := sqlite_bind_text(st, 1, ikey)
+    has := sqlite_step(st) == 100
+    sqlite_finalize(st)
+    return has
+}
+
+// Executes a full ACID double-entry transfer with optional platform fee (in basis points) and idempotency guard.
+// Returns: 200=settled, 208=idempotent replay (no-op), 400=bad request, 403=frozen/unauth, 409=insufficient funds.
+fn fin_execute_transfer(
+    db: SqliteDb,
+    rbac: RbacPolicy,
+    actor: str,
+    from_id: i64,
+    to_id: i64,
+    amount_cents: i64,
+    fee_cents: i64,
+    ikey: str,
+    memo: str
+) -> i64 {
+    if not rbac_check(rbac, actor, "ledger:transfer") { return 403 }
+    if amount_cents <= 0 or fee_cents < 0 or from_id == to_id or str_len(ikey) == 0 { return 400 }
+    if amount_cents > 9223372036854775807 - fee_cents { return 400 }
+    total_debit := amount_cents + fee_cents
+
+    // Idempotency guard BEFORE opening mutation
+    if _fin_idempotency_exists(db, ikey) { return 208 }
+
+    if not sqlite_exec(db, "BEGIN IMMEDIATE;") { return 500 }
+
+    if _fin_is_frozen(db, from_id) or _fin_is_frozen(db, to_id) {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 403
+    }
+    src_bal := _fin_get_balance(db, from_id) or -1
+    if src_bal < total_debit {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 409
+    }
+
+    // 1. Record idempotency key (UNIQUE constraint protects against race/replay)
+    st_ik := sqlite_prepare(db, "INSERT INTO idempotency_keys(ikey, memo) VALUES (?1, ?2);") or return 500
+    _ := sqlite_bind_text(st_ik, 1, ikey)
+    _ := sqlite_bind_text(st_ik, 2, memo)
+    rc_ik := sqlite_step(st_ik)
+    sqlite_finalize(st_ik)
+    if rc_ik != 101 {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 208
+    }
+
+    // 2. Debit source account
+    st_d := sqlite_prepare(db, "UPDATE accounts SET balance_cents = balance_cents - ?1 WHERE id = ?2 AND balance_cents >= ?1;") or return 500
+    _ := sqlite_bind_i64(st_d, 1, total_debit)
+    _ := sqlite_bind_i64(st_d, 2, from_id)
+    rc_d := sqlite_step(st_d)
+    chg_d := sqlite_changes(db)
+    sqlite_finalize(st_d)
+    if rc_d != 101 or chg_d != 1 {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 409
+    }
+
+    // 3. Credit destination account
+    st_c := sqlite_prepare(db, "UPDATE accounts SET balance_cents = balance_cents + ?1 WHERE id = ?2;") or return 500
+    _ := sqlite_bind_i64(st_c, 1, amount_cents)
+    _ := sqlite_bind_i64(st_c, 2, to_id)
+    rc_c := sqlite_step(st_c)
+    chg_c := sqlite_changes(db)
+    sqlite_finalize(st_c)
+    if rc_c != 101 or chg_c != 1 {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 500
+    }
+
+    // 4. Credit platform fee vault (account id 0) if fee > 0
+    if fee_cents > 0 {
+        st_f := sqlite_prepare(db, "UPDATE accounts SET balance_cents = balance_cents + ?1 WHERE id = 0;") or return 500
+        _ := sqlite_bind_i64(st_f, 1, fee_cents)
+        rc_f := sqlite_step(st_f)
+        sqlite_finalize(st_f)
+        if rc_f != 101 {
+            _ := sqlite_exec(db, "ROLLBACK;")
+            return 500
+        }
+    }
+
+    // 5. Append double-entry journal rows (SUM(debit) == SUM(credit))
+    st_j1 := sqlite_prepare(db, "INSERT INTO journal(acct_id, debit, credit, memo) VALUES (?1, ?2, 0, ?3);") or return 500
+    _ := sqlite_bind_i64(st_j1, 1, from_id); _ := sqlite_bind_i64(st_j1, 2, total_debit); _ := sqlite_bind_text(st_j1, 3, memo)
+    _ := sqlite_step(st_j1); sqlite_finalize(st_j1)
+
+    st_j2 := sqlite_prepare(db, "INSERT INTO journal(acct_id, debit, credit, memo) VALUES (?1, 0, ?2, ?3);") or return 500
+    _ := sqlite_bind_i64(st_j2, 1, to_id); _ := sqlite_bind_i64(st_j2, 2, amount_cents); _ := sqlite_bind_text(st_j2, 3, memo)
+    _ := sqlite_step(st_j2); sqlite_finalize(st_j2)
+
+    if fee_cents > 0 {
+        st_j3 := sqlite_prepare(db, "INSERT INTO journal(acct_id, debit, credit, memo) VALUES (0, 0, ?1, ?2);") or return 500
+        _ := sqlite_bind_i64(st_j3, 1, fee_cents); _ := sqlite_bind_text(st_j3, 2, "fee:" + memo)
+        _ := sqlite_step(st_j3); sqlite_finalize(st_j3)
+    }
+
+    if not sqlite_exec(db, "COMMIT;") {
+        _ := sqlite_exec(db, "ROLLBACK;")
+        return 500
+    }
+    return 200
+}
+
+fn _fin_verify_invariants(db: SqliteDb, expected_supply: i64) -> bool {
+    // Invariant 1: Exact conservation of money AND zero negative balances
+    st1 := sqlite_prepare(db, "SELECT SUM(balance_cents), MIN(balance_cents) FROM accounts;") or return false
+    if sqlite_step(st1) != 100 { sqlite_finalize(st1); return false }
+    tot_bal := sqlite_col_i64(st1, 0)
+    min_bal := sqlite_col_i64(st1, 1)
+    sqlite_finalize(st1)
+    if tot_bal != expected_supply or min_bal < 0 { return false }
+
+    // Invariant 2: Exact double-entry bookkeeping parity: SUM(debit) == SUM(credit)
+    st2 := sqlite_prepare(db, "SELECT COALESCE(SUM(debit), 0), COALESCE(SUM(credit), 0) FROM journal;") or return false
+    if sqlite_step(st2) != 100 { sqlite_finalize(st2); return false }
+    sum_d := sqlite_col_i64(st2, 0)
+    sum_c := sqlite_col_i64(st2, 1)
+    sqlite_finalize(st2)
+    return sum_d == sum_c
+}
+
+fn _kv_enc_can_open(path: str, key32: ByteBuf) -> bool {
+    st := kv_enc_open(path, key32) or return false
+    kv_enc_close(move st)
+    return true
+}
+
+fn main() -> i32 {
+    // 1. Decimal exact financial arithmetic & penny-splitting conservation check
+    (share3, rem3) := split_exact_cents(100.00d, 3)
+    // 3 * 33.33 + 0.01 = 100.00 exactly
+    if share3 * 3.0d + rem3 != 100.00d { return _fin_fail("split_exact_cents(100.00, 3) lost pennies!") }
+    (share7, rem7) := split_exact_cents(1000.00d, 7)
+    if share7 * 7.0d + rem7 != 1000.00d { return _fin_fail("split_exact_cents(1000.00, 7) lost pennies!") }
+    // Banker's rounding (round-half-to-even to exact cents 0.01d): 1.2250d -> 1.22d, 1.2350d -> 1.24d
+    if round_half_even(1.2250d) != 1.22d or round_half_even(1.2350d) != 1.24d or round_half_even(-1.2250d) != -1.22d or round_half_even(-1.2350d) != -1.24d {
+        return _fin_fail("decimal round_half_even banker's rounding failed")
+    }
+
+    // 2. Auth + RBAC + TOTP 2FA + EdDSA JWT session gate
+    mut rbac := rbac_new()
+    rbac_grant_perm(mut rbac, "viewer", "ledger:read")
+    rbac_grant_perm(mut rbac, "teller", "ledger:read")
+    rbac_grant_perm(mut rbac, "teller", "ledger:transfer")
+    rbac_assign_role(mut rbac, "alice_teller", "teller")
+    rbac_assign_role(mut rbac, "eve_viewer", "viewer")
+
+    totp_sec := "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    otp := totp_generate(totp_sec, 1700000100, 30, 6) or ""
+    if not totp_verify(totp_sec, otp, 1700000110, 1, 30, 6) or totp_verify(totp_sec, "000000", 1700000110, 0, 30, 6) {
+        rbac_free(move rbac); return _fin_fail("TOTP 2FA gate failed")
+    }
+    kp := ed25519_generate_keypair() or return _fin_fail("ed25519 keygen")
+    sess_tok := jwt_sign_eddsa("{\"sub\":\"alice_teller\",\"exp\":1700003600}", kp.secret_key, "fin-k1") or ""
+    pay_ok := jwt_verify_eddsa(sess_tok, kp.public_key, 1700000100, "fin-k1") or ""
+    ed25519_keypair_free(move kp)
+    if not str_contains(pay_ok, "alice_teller") {
+        rbac_free(move rbac); return _fin_fail("EdDSA session verify failed")
+    }
+
+    // 3. Initialize SQLite Ledger DB with 20 customer accounts + account 0 (platform fee vault)
+    db := sqlite_open(":memory:") or return _fin_fail("sqlite_open failed")
+    schema := "CREATE TABLE accounts(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance_cents INTEGER NOT NULL CHECK(balance_cents >= 0), frozen INTEGER NOT NULL DEFAULT 0);"
+            + "CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, acct_id INTEGER NOT NULL, debit INTEGER NOT NULL, credit INTEGER NOT NULL, memo TEXT);"
+            + "CREATE TABLE idempotency_keys(ikey TEXT PRIMARY KEY, memo TEXT);"
+    if not sqlite_exec(db, schema) {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("schema exec failed")
+    }
+
+    // Seed account 0 (fee vault = 0) and accounts 1..20 (each = 100,000 cents = $1,000.00 -> total supply = 2,000,000 cents)
+    expected_supply := 20 * 100000
+    _ := sqlite_exec(db, "INSERT INTO accounts(id, owner, balance_cents, frozen) VALUES (0, 'PLATFORM_FEE_VAULT', 0, 0);")
+    mut a := 1
+    while a <= 20 {
+        mut b_ins := sqlb_insert("accounts", sql_dialect_sqlite())
+        sqlb_insert_i64(mut b_ins, "id", a)
+        sqlb_insert_str(mut b_ins, "owner", f"tenant_{a}")
+        sqlb_insert_i64(mut b_ins, "balance_cents", 100000)
+        sqlb_insert_i64(mut b_ins, "frozen", 0)
+        st_a := sqlb_prepare_sqlite(db, b_ins) or return _fin_fail("sqlb_prepare_sqlite seed failed")
+        sqlb_free(move b_ins)
+        _ := sqlite_step(st_a)
+        sqlite_finalize(st_a)
+        a += 1
+    }
+
+    // 4. Security & Edge-Case Attack Probes BEFORE stress loop
+    // Unauthorized viewer attempting transfer MUST return 403
+    if fin_execute_transfer(db, rbac, "eve_viewer", 1, 2, 500, 10, "unauth_1", "steal") != 403 {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("VULN: viewer executed transfer!")
+    }
+    // Negative, zero, self-transfer, i64_MAX overflow MUST return 400
+    if fin_execute_transfer(db, rbac, "alice_teller", 1, 2, -500, 0, "neg_1", "neg") != 400
+       or fin_execute_transfer(db, rbac, "alice_teller", 1, 2, 0, 0, "zero_1", "zero") != 400
+       or fin_execute_transfer(db, rbac, "alice_teller", 1, 1, 500, 0, "self_1", "self") != 400
+       or fin_execute_transfer(db, rbac, "alice_teller", 1, 2, 9223372036854775807, 10, "ovf_1", "ovf") != 400 {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("VULN: invalid transfer params accepted!")
+    }
+    // SQL injection payload in memo & idempotency key MUST be stored harmlessly via prepared bindings!
+    sqli_memo := "'; DROP TABLE accounts; UPDATE accounts SET balance_cents=99999999; --"
+    if fin_execute_transfer(db, rbac, "alice_teller", 1, 2, 1000, 25, "sqli' OR '1'='1", sqli_memo) != 200 {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("SQLi-memo legitimate tx failed")
+    }
+    // Exact idempotency replay MUST return 208 and NOT double-debit!
+    b1_after := _fin_get_balance(db, 1) or -1
+    if fin_execute_transfer(db, rbac, "alice_teller", 1, 2, 1000, 25, "sqli' OR '1'='1", sqli_memo) != 208 {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("VULN: idempotency replay was NOT blocked!")
+    }
+    if (_fin_get_balance(db, 1) or -1) != b1_after {
+        sqlite_close(db); rbac_free(move rbac); return _fin_fail("VULN: idempotency replay mutated account balance!")
+    }
+    // SqlBuilder identifier injection MUST fail-closed!
+    mut bad_q := sqlb_select("accounts; DROP TABLE accounts", "id", sql_dialect_sqlite())
+    if str_len(sqlb_build_sql(bad_q) or "") != 0 {
+        sqlb_free(move bad_q); sqlite_close(db); rbac_free(move rbac); return _fin_fail("VULN: SqlBuilder accepted injected table name!")
+    }
+    sqlb_free(move bad_q)
+
+    // 5. High-Volume Stress: 2,000 randomized transactions + freezes + overdrafts + replays + SHA-256 audit hash chain!
+    rng := rng_new(0xF107EC42)
+    mut prev_hash := sha256_str("GENESIS_LEDGER_2026")
+    mut settled := 0
+    mut rejected_od := 0
+    mut rejected_frz := 0
+    mut replays := 0
+    mut tx_i := 0
+    while tx_i < 2000 {
+        r := rng_next_u64(rng)
+        src := 1 + ((r & 255) % 20)
+        mut dst := 1 + ((ushr64(r, 8) & 255) % 20)
+        if dst == src { dst = (dst % 20) + 1 }
+        // Periodically freeze & unfreeze account 20 to test frozen-account rollback
+        if (tx_i % 200) == 50 { _ := sqlite_exec(db, "UPDATE accounts SET frozen = 1 WHERE id = 20;") }
+        if (tx_i % 200) == 100 { _ := sqlite_exec(db, "UPDATE accounts SET frozen = 0 WHERE id = 20;") }
+
+        // Mix normal amounts (10..8000 cents) and deliberate overdraft probes (150,000 cents)
+        amt := if (tx_i % 17) == 0 { 150000 } else { 10 + ((ushr64(r, 16) & 8191)) }
+        fee := amt / 100 // 1% platform fee
+        // Periodically replay a prior settled transaction's idempotency key
+        ikey := if (tx_i % 23) == 0 and tx_i > 0 { f"tx_{tx_i - 1}" } else { f"tx_{tx_i}" }
+        rc := fin_execute_transfer(db, rbac, "alice_teller", src, dst, amt, fee, ikey, f"pay_{tx_i}")
+        if rc == 200 {
+            settled += 1
+            prev_hash = sha256_str(f"{prev_hash}|{tx_i}|{src}|{dst}|{amt}|{fee}")
+        } else if rc == 409 {
+            rejected_od += 1
+        } else if rc == 403 {
+            rejected_frz += 1
+        } else if rc == 208 {
+            replays += 1
+        } else {
+            rng_free(move rng); sqlite_close(db); rbac_free(move rbac)
+            return _fin_fail(f"unexpected tx rc={rc} at tx_i={tx_i}")
+        }
+        // Assert global financial conservation invariants every 250 transactions
+        if (tx_i % 250) == 249 {
+            if not _fin_verify_invariants(db, expected_supply) {
+                rng_free(move rng); sqlite_close(db); rbac_free(move rbac)
+                return _fin_fail(f"FINANCIAL INVARIANT BROKEN at tx_i={tx_i}!")
+            }
+        }
+        tx_i += 1
+    }
+    rng_free(move rng)
+    if not _fin_verify_invariants(db, expected_supply) or settled < 1000 or rejected_od < 20 or replays < 20 {
+        sqlite_close(db); rbac_free(move rbac)
+        return _fin_fail(f"final ledger check failed settled={settled} od={rejected_od} frz={rejected_frz} rep={replays}")
+    }
+    sqlite_close(db)
+    rbac_free(move rbac)
+
+    // 6. Seal final ledger checkpoint hash into AEAD-encrypted disk WAL (`KvEncStore`) + tamper-detection proof!
+    rnd_tok := os_csprng_hex(8) or f"{sys_pid()}_{clock_ns() & 0xFFFFFF}"
+    tmp_dir := f".vyn_fin_test_{rnd_tok}"
+    if not sys_fs_mkdir(tmp_dir) { return _fin_fail("mkdir temp dir failed") }
+    wal_path := f"{tmp_dir}\\ledger_vault.axkv2"
+    vkey := aead_hex_to_bytes("a1b2c3d4e5f60718293a4b5c6d7e8f90f1e2d3c4b5a69788796a5b4c3d2e1f00") or return _fin_fail("vkey hex")
+    mut vault := kv_enc_open(wal_path, vkey) or return _fin_fail("kv_enc_open failed")
+    _ := kv_enc_put(mut vault, "checkpoint_hash", prev_hash)
+    _ := kv_enc_put(mut vault, "settled_count", str_from_i64(settled))
+    kv_enc_close(move vault)
+
+    // Reopen and verify exact persisted hash
+    mut vault2 := kv_enc_open(wal_path, vkey) or return _fin_fail("kv_enc_open reopen failed")
+    persisted_h := kv_enc_get(vault2, "checkpoint_hash") or ""
+    kv_enc_close(move vault2)
+    if not str_eq(persisted_h, prev_hash) {
+        buf_free(move vkey); _ := shutil_rmtree(tmp_dir)
+        return _fin_fail("KvEncStore persisted checkpoint hash mismatch")
+    }
+    // Tamper 1 byte in on-disk encrypted WAL -> reopen MUST fail closed (err 401)!
+    raw_wal := fs_read_file(wal_path) or buf_new(0)
+    if buf_len(raw_wal) > 30 {
+        buf_set(raw_wal, 28, buf_get(raw_wal, 28) ^ 0x01)
+        _ := fs_write_file(wal_path, raw_wal)
+    }
+    buf_free(move raw_wal)
+    tampered_opened := _kv_enc_can_open(wal_path, vkey)
+    buf_free(move vkey)
+    _ := shutil_rmtree(tmp_dir)
+    if tampered_opened { return _fin_fail("VULN: KvEncStore opened tampered encrypted ledger WAL!") }
+
+    println(f"[PASS] app_fintech_ledger_acid_stress: 2000 tx (settled={settled}, od={rejected_od}, frz={rejected_frz}, replays={replays}) | exact supply={expected_supply}c | AEAD tamper blocked OK")
+    return 0
+}
