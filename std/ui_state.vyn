@@ -1,0 +1,475 @@
+// GPUI-Lite Reactive State Store, Generational Entities & FIFO Effect Queue (`std/ui_state.vyn`)
+// Lightweight, beginner-friendly reactive core modeled on GPUI's EntityMap + EffectQueue.
+
+use std::os
+use std::str
+use std::ds
+
+const UI_EFF_NOTIFY: i64 = 1
+const UI_EFF_EMIT: i64 = 2
+const UI_EFF_KEY: i64 = 3
+
+const UI_STATE_MAX_ENTITIES: i64 = 512
+const UI_STATE_ENT_STRIDE: i64 = 6
+const UI_STATE_MAX_EFFECTS: i64 = 1024
+const UI_STATE_MAX_FLUSH_STEPS: i64 = 2048
+
+struct UiEffect {
+    kind: i64
+    target_id: i64
+    key: str
+    event: str
+    payload: str
+    observer_tag: str
+}
+
+struct UiStore {
+    ints: StrMap
+    strs: StrMap
+    bools: StrMap
+    versions: StrMap
+    dirty_keys: StrVec
+    dirty_seen: StrMap
+
+    // Generational entity table: [alive, gen, kind, leased, version, val0]
+    entities: IntBuf
+    ent_strs: StrMap
+    entity_count: i64
+
+    // Subscriptions: parallel arrays [sub_kind, target_id] + strings [key, event, tag]
+    sub_kinds: DynIntVec
+    sub_targets: DynIntVec
+    sub_keys: StrVec
+    sub_events: StrVec
+    sub_tags: StrVec
+
+    // Pending FIFO effect queue
+    q_kinds: DynIntVec
+    q_targets: DynIntVec
+    q_keys: StrVec
+    q_events: StrVec
+    q_payloads: StrVec
+    q_head: i64
+
+    // Delivered effects from the most recent `ui_store_flush`
+    del_kinds: DynIntVec
+    del_targets: DynIntVec
+    del_keys: StrVec
+    del_events: StrVec
+    del_payloads: StrVec
+    del_tags: StrVec
+
+    dirty: bool
+    batch_depth: i64
+    flush_count: i64
+    reentrancy_blocked: i64
+}
+
+fn ui_store_new() -> UiStore {
+    ents := ibuf_new(UI_STATE_MAX_ENTITIES * UI_STATE_ENT_STRIDE)
+    mut i := 0
+    while i < UI_STATE_MAX_ENTITIES * UI_STATE_ENT_STRIDE {
+        ibuf_push(ents, 0)
+        i += 1
+    }
+    return UiStore(
+        ints = smap_new(32),
+        strs = smap_new(32),
+        bools = smap_new(32),
+        versions = smap_new(32),
+        dirty_keys = svec_new(16, 256),
+        dirty_seen = smap_new(32),
+        entities = ents,
+        ent_strs = smap_new(32),
+        entity_count = 0,
+        sub_kinds = dvec_new(16),
+        sub_targets = dvec_new(16),
+        sub_keys = svec_new(16, 256),
+        sub_events = svec_new(16, 256),
+        sub_tags = svec_new(16, 256),
+        q_kinds = dvec_new(32),
+        q_targets = dvec_new(32),
+        q_keys = svec_new(32, 512),
+        q_events = svec_new(32, 512),
+        q_payloads = svec_new(32, 512),
+        q_head = 0,
+        del_kinds = dvec_new(32),
+        del_targets = dvec_new(32),
+        del_keys = svec_new(32, 512),
+        del_events = svec_new(32, 512),
+        del_payloads = svec_new(32, 512),
+        del_tags = svec_new(32, 512),
+        dirty = false,
+        batch_depth = 0,
+        flush_count = 0,
+        reentrancy_blocked = 0
+    )
+}
+
+fn ui_store_free(move st: UiStore) {
+    smap_free(move st.ints)
+    smap_free(move st.strs)
+    smap_free(move st.bools)
+    smap_free(move st.versions)
+    svec_free(move st.dirty_keys)
+    smap_free(move st.dirty_seen)
+    buf_free(move st.entities)
+    smap_free(move st.ent_strs)
+    dvec_free(move st.sub_kinds)
+    dvec_free(move st.sub_targets)
+    svec_free(move st.sub_keys)
+    svec_free(move st.sub_events)
+    svec_free(move st.sub_tags)
+    dvec_free(move st.q_kinds)
+    dvec_free(move st.q_targets)
+    svec_free(move st.q_keys)
+    svec_free(move st.q_events)
+    svec_free(move st.q_payloads)
+    dvec_free(move st.del_kinds)
+    dvec_free(move st.del_targets)
+    svec_free(move st.del_keys)
+    svec_free(move st.del_events)
+    svec_free(move st.del_payloads)
+    svec_free(move st.del_tags)
+}
+
+fn _ui_store_queue_effect(mut st: UiStore, kind: i64, target_id: i64, key: str, event: str, payload: str) -> bool {
+    pending := dvec_len(st.q_kinds) - st.q_head
+    if pending >= UI_STATE_MAX_EFFECTS { return false }
+    dvec_push(mut st.q_kinds, kind)
+    dvec_push(mut st.q_targets, target_id)
+    svec_push(mut st.q_keys, key)
+    svec_push(mut st.q_events, event)
+    svec_push(mut st.q_payloads, payload)
+    st.dirty = true
+    return true
+}
+
+fn _ui_store_mark_key_dirty(mut st: UiStore, key: str, payload: str) {
+    next_ver := smap_get_i64(st.versions, key, 0) + 1
+    smap_set_i64(mut st.versions, key, next_ver)
+    if smap_get_i64(st.dirty_seen, key, 0) == 0 {
+        smap_set_i64(mut st.dirty_seen, key, 1)
+        svec_push(mut st.dirty_keys, key)
+    }
+    _ := _ui_store_queue_effect(mut st, UI_EFF_KEY, -1, key, "change", payload)
+}
+
+fn ui_store_set_int(mut st: UiStore, key: str, val: i64) -> bool {
+    if str_len(key) == 0 { return false }
+    if smap_has(st.ints, key) and smap_get_i64(st.ints, key, 0) == val {
+        return false
+    }
+    smap_set_i64(mut st.ints, key, val)
+    smap_set_str(mut st.strs, key, str_from_i64(val))
+    _ui_store_mark_key_dirty(mut st, key, str_from_i64(val))
+    return true
+}
+
+fn ui_store_inc(mut st: UiStore, key: str, delta: i64 = 1) -> i64 {
+    next_v := smap_get_i64(st.ints, key, 0) + delta
+    _ := ui_store_set_int(mut st, key, next_v)
+    return next_v
+}
+
+fn ui_store_get_int(st: UiStore, key: str, default_val: i64 = 0) -> i64 {
+    return smap_get_i64(st.ints, key, default_val)
+}
+
+fn ui_store_set_str(mut st: UiStore, key: str, val: str) -> bool {
+    if str_len(key) == 0 { return false }
+    if smap_has(st.strs, key) and str_eq(smap_get_str(st.strs, key, ""), val) {
+        return false
+    }
+    smap_set_str(mut st.strs, key, val)
+    _ui_store_mark_key_dirty(mut st, key, val)
+    return true
+}
+
+fn ui_store_get_str(st: UiStore, key: str, default_val: str = "") -> str {
+    return smap_get_str(st.strs, key, default_val)
+}
+
+fn ui_store_set_bool(mut st: UiStore, key: str, val: bool) -> bool {
+    if str_len(key) == 0 { return false }
+    iv := if val { 1 } else { 0 }
+    if smap_has(st.bools, key) and smap_get_i64(st.bools, key, 0) == iv {
+        return false
+    }
+    smap_set_i64(mut st.bools, key, iv)
+    sv := if val { "true" } else { "false" }
+    smap_set_str(mut st.strs, key, sv)
+    _ui_store_mark_key_dirty(mut st, key, sv)
+    return true
+}
+
+fn ui_store_toggle(mut st: UiStore, key: str) -> bool {
+    next_b := smap_get_i64(st.bools, key, 0) == 0
+    _ := ui_store_set_bool(mut st, key, next_b)
+    return next_b
+}
+
+fn ui_store_get_bool(st: UiStore, key: str, default_val: bool = false) -> bool {
+    if not smap_has(st.bools, key) { return default_val }
+    return smap_get_i64(st.bools, key, 0) != 0
+}
+
+fn ui_store_has(st: UiStore, key: str) -> bool {
+    return smap_has(st.versions, key)
+}
+
+fn ui_store_version(st: UiStore, key: str) -> i64 {
+    return smap_get_i64(st.versions, key, 0)
+}
+
+fn ui_store_dirty_count(st: UiStore) -> i64 {
+    return svec_len(st.dirty_keys)
+}
+
+fn ui_store_dirty_key(st: UiStore, idx: i64) -> str {
+    if idx < 0 or idx >= svec_len(st.dirty_keys) { return "" }
+    return svec_get(st.dirty_keys, idx)
+}
+
+fn ui_store_clear_dirty(mut st: UiStore) {
+    mut i := 0
+    n := svec_len(st.dirty_keys)
+    while i < n {
+        k := svec_get(st.dirty_keys, i)
+        smap_set_i64(mut st.dirty_seen, k, 0)
+        i += 1
+    }
+    svec_clear(mut st.dirty_keys)
+    st.dirty = false
+}
+
+// Generational Entity API (`EntityId = idx | (gen << 20)`)
+fn _ui_ent_idx(ent_id: i64) -> i64 { return ent_id & 0xFFFFF }
+fn _ui_ent_gen(ent_id: i64) -> i64 { return (ent_id >> 20) & 0xFFFFF }
+
+fn ui_entity_alive(st: UiStore, ent_id: i64) -> bool {
+    if ent_id <= 0 { return false }
+    idx := _ui_ent_idx(ent_id)
+    gen := _ui_ent_gen(ent_id)
+    if idx < 0 or idx >= UI_STATE_MAX_ENTITIES or gen <= 0 { return false }
+    base := idx * UI_STATE_ENT_STRIDE
+    return ibuf_get(st.entities, base) == 1 and ibuf_get(st.entities, base + 1) == gen
+}
+
+fn ui_entity_new(mut st: UiStore, kind: i64, init_val: i64 = 0, init_str: str = "") -> i64 {
+    mut idx := 0
+    while idx < UI_STATE_MAX_ENTITIES {
+        base := idx * UI_STATE_ENT_STRIDE
+        if ibuf_get(st.entities, base) == 0 {
+            next_gen := ibuf_get(st.entities, base + 1) + 1
+            ibuf_set(st.entities, base, 1)
+            ibuf_set(st.entities, base + 1, next_gen)
+            ibuf_set(st.entities, base + 2, kind)
+            ibuf_set(st.entities, base + 3, 0)
+            ibuf_set(st.entities, base + 4, 1)
+            ibuf_set(st.entities, base + 5, init_val)
+            smap_set_str(mut st.ent_strs, str_from_i64(idx), init_str)
+            st.entity_count += 1
+            return idx | (next_gen << 20)
+        }
+        idx += 1
+    }
+    return -1
+}
+
+fn ui_entity_get(st: UiStore, ent_id: i64, default_val: i64 = 0) -> i64 {
+    if not ui_entity_alive(st, ent_id) { return default_val }
+    base := _ui_ent_idx(ent_id) * UI_STATE_ENT_STRIDE
+    return ibuf_get(st.entities, base + 5)
+}
+
+fn ui_entity_get_str(st: UiStore, ent_id: i64) -> str {
+    if not ui_entity_alive(st, ent_id) { return "" }
+    return smap_get_str(st.ent_strs, str_from_i64(_ui_ent_idx(ent_id)), "")
+}
+
+fn ui_entity_version(st: UiStore, ent_id: i64) -> i64 {
+    if not ui_entity_alive(st, ent_id) { return 0 }
+    base := _ui_ent_idx(ent_id) * UI_STATE_ENT_STRIDE
+    return ibuf_get(st.entities, base + 4)
+}
+
+// Double-lease reentrancy guard mirrors GPUI's Entity::update borrow rule.
+fn ui_entity_begin_update(mut st: UiStore, ent_id: i64) -> bool {
+    if not ui_entity_alive(st, ent_id) { return false }
+    base := _ui_ent_idx(ent_id) * UI_STATE_ENT_STRIDE
+    if ibuf_get(st.entities, base + 3) != 0 {
+        st.reentrancy_blocked += 1
+        return false
+    }
+    ibuf_set(st.entities, base + 3, 1)
+    return true
+}
+
+fn ui_entity_end_update(mut st: UiStore, ent_id: i64) {
+    if not ui_entity_alive(st, ent_id) { return }
+    base := _ui_ent_idx(ent_id) * UI_STATE_ENT_STRIDE
+    ibuf_set(st.entities, base + 3, 0)
+}
+
+fn ui_entity_set(mut st: UiStore, ent_id: i64, val: i64, notify: bool = true) -> bool {
+    if not ui_entity_alive(st, ent_id) { return false }
+    base := _ui_ent_idx(ent_id) * UI_STATE_ENT_STRIDE
+    if ibuf_get(st.entities, base + 5) == val { return false }
+    ibuf_set(st.entities, base + 5, val)
+    ibuf_set(st.entities, base + 4, ibuf_get(st.entities, base + 4) + 1)
+    if notify {
+        _ := _ui_store_queue_effect(mut st, UI_EFF_NOTIFY, ent_id, "", "notify", str_from_i64(val))
+    }
+    return true
+}
+
+fn ui_entity_set_str(mut st: UiStore, ent_id: i64, val: str, notify: bool = true) -> bool {
+    if not ui_entity_alive(st, ent_id) { return false }
+    idx := _ui_ent_idx(ent_id)
+    k := str_from_i64(idx)
+    if str_eq(smap_get_str(st.ent_strs, k, ""), val) { return false }
+    smap_set_str(mut st.ent_strs, k, val)
+    base := idx * UI_STATE_ENT_STRIDE
+    ibuf_set(st.entities, base + 4, ibuf_get(st.entities, base + 4) + 1)
+    if notify {
+        _ := _ui_store_queue_effect(mut st, UI_EFF_NOTIFY, ent_id, "", "notify", val)
+    }
+    return true
+}
+
+fn ui_entity_drop(mut st: UiStore, ent_id: i64) -> bool {
+    if not ui_entity_alive(st, ent_id) { return false }
+    idx := _ui_ent_idx(ent_id)
+    base := idx * UI_STATE_ENT_STRIDE
+    ibuf_set(st.entities, base, 0)
+    ibuf_set(st.entities, base + 1, ibuf_get(st.entities, base + 1) + 1)
+    ibuf_set(st.entities, base + 3, 0)
+    smap_set_str(mut st.ent_strs, str_from_i64(idx), "")
+    if st.entity_count > 0 { st.entity_count -= 1 }
+    return true
+}
+
+// Subscriptions & FIFO Effect Queue
+fn ui_store_watch(mut st: UiStore, key: str, observer_tag: str) -> i64 {
+    if str_len(key) == 0 or str_len(observer_tag) == 0 { return -1 }
+    idx := dvec_len(st.sub_kinds)
+    dvec_push(mut st.sub_kinds, UI_EFF_KEY)
+    dvec_push(mut st.sub_targets, -1)
+    svec_push(mut st.sub_keys, key)
+    svec_push(mut st.sub_events, "change")
+    svec_push(mut st.sub_tags, observer_tag)
+    return idx
+}
+
+fn ui_store_observe(mut st: UiStore, ent_id: i64, observer_tag: str) -> i64 {
+    if not ui_entity_alive(st, ent_id) or str_len(observer_tag) == 0 { return -1 }
+    idx := dvec_len(st.sub_kinds)
+    dvec_push(mut st.sub_kinds, UI_EFF_NOTIFY)
+    dvec_push(mut st.sub_targets, ent_id)
+    svec_push(mut st.sub_keys, "")
+    svec_push(mut st.sub_events, "notify")
+    svec_push(mut st.sub_tags, observer_tag)
+    return idx
+}
+
+fn ui_store_subscribe(mut st: UiStore, ent_id: i64, event_name: str, observer_tag: str) -> i64 {
+    if not ui_entity_alive(st, ent_id) or str_len(event_name) == 0 or str_len(observer_tag) == 0 { return -1 }
+    idx := dvec_len(st.sub_kinds)
+    dvec_push(mut st.sub_kinds, UI_EFF_EMIT)
+    dvec_push(mut st.sub_targets, ent_id)
+    svec_push(mut st.sub_keys, "")
+    svec_push(mut st.sub_events, event_name)
+    svec_push(mut st.sub_tags, observer_tag)
+    return idx
+}
+
+fn ui_store_emit(mut st: UiStore, ent_id: i64, event_name: str, payload: str = "") -> bool {
+    if not ui_entity_alive(st, ent_id) or str_len(event_name) == 0 { return false }
+    return _ui_store_queue_effect(mut st, UI_EFF_EMIT, ent_id, "", event_name, payload)
+}
+
+fn ui_store_batch_begin(mut st: UiStore) {
+    st.batch_depth += 1
+}
+
+fn ui_store_batch_end(mut st: UiStore) -> i64 {
+    if st.batch_depth > 0 { st.batch_depth -= 1 }
+    if st.batch_depth == 0 { return ui_store_flush(mut st) }
+    return 0
+}
+
+fn ui_store_flush(mut st: UiStore) -> i64 {
+    dvec_clear(mut st.del_kinds)
+    dvec_clear(mut st.del_targets)
+    svec_clear(mut st.del_keys)
+    svec_clear(mut st.del_events)
+    svec_clear(mut st.del_payloads)
+    svec_clear(mut st.del_tags)
+
+    sub_n := dvec_len(st.sub_kinds)
+    mut steps := 0
+    while st.q_head < dvec_len(st.q_kinds) and steps < UI_STATE_MAX_FLUSH_STEPS {
+        idx := st.q_head
+        st.q_head += 1
+        ek := dvec_get(st.q_kinds, idx, 0)
+        et := dvec_get(st.q_targets, idx, -1)
+        ekey := svec_get(st.q_keys, idx)
+        eev := svec_get(st.q_events, idx)
+        epay := svec_get(st.q_payloads, idx)
+
+        mut s := 0
+        while s < sub_n {
+            sk := dvec_get(st.sub_kinds, s, 0)
+            stgt := dvec_get(st.sub_targets, s, -1)
+            matched := if sk == UI_EFF_KEY and ek == UI_EFF_KEY {
+                str_eq(svec_get(st.sub_keys, s), ekey)
+            } else if sk == UI_EFF_NOTIFY and ek == UI_EFF_NOTIFY {
+                stgt == et
+            } else if sk == UI_EFF_EMIT and ek == UI_EFF_EMIT {
+                stgt == et and str_eq(svec_get(st.sub_events, s), eev)
+            } else {
+                false
+            }
+            if matched {
+                dvec_push(mut st.del_kinds, ek)
+                dvec_push(mut st.del_targets, et)
+                svec_push(mut st.del_keys, ekey)
+                svec_push(mut st.del_events, eev)
+                svec_push(mut st.del_payloads, epay)
+                svec_push(mut st.del_tags, svec_get(st.sub_tags, s))
+            }
+            s += 1
+        }
+        steps += 1
+    }
+
+    if st.q_head >= dvec_len(st.q_kinds) {
+        dvec_clear(mut st.q_kinds)
+        dvec_clear(mut st.q_targets)
+        svec_clear(mut st.q_keys)
+        svec_clear(mut st.q_events)
+        svec_clear(mut st.q_payloads)
+        st.q_head = 0
+    }
+    st.flush_count += 1
+    return dvec_len(st.del_kinds)
+}
+
+fn ui_store_delivered_count(st: UiStore) -> i64 {
+    return dvec_len(st.del_kinds)
+}
+
+fn ui_store_delivered_get(st: UiStore, idx: i64) -> UiEffect {
+    if idx < 0 or idx >= dvec_len(st.del_kinds) {
+        return UiEffect(kind = 0, target_id = -1, key = "", event = "", payload = "", observer_tag = "")
+    }
+    return UiEffect(
+        kind = dvec_get(st.del_kinds, idx, 0),
+        target_id = dvec_get(st.del_targets, idx, -1),
+        key = svec_get(st.del_keys, idx),
+        event = svec_get(st.del_events, idx),
+        payload = svec_get(st.del_payloads, idx),
+        observer_tag = svec_get(st.del_tags, idx)
+    )
+}
