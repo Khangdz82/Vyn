@@ -684,13 +684,15 @@ fn _mcp_hex_digit(b: i64) -> i64 {
 }
 
 // Lexically scans JSON while skipping escaped string literals and tracking object/array nesting.
-// Returns byte offset of value start for `"key": <value>` at object depth `1..max_depth` (outside arrays), or -1.
+// Returns byte offset of value start for the shallowest `"key": <value>` at object depth `1..max_depth` (outside arrays), or -1.
 fn mcp_json_find_val_pos(line: str, key: str, max_depth: i64) -> i64 {
     n := str_len(line)
     klen := str_len(key)
     mut obj_depth := 0
     mut arr_depth := 0
     mut expect_key := false
+    mut best_pos := -1
+    mut best_depth := max_depth + 1
     mut i := 0
     while i < n {
         b := str_byte(line, i)
@@ -724,7 +726,11 @@ fn mcp_json_find_val_pos(line: str, key: str, max_depth: i64) -> i64 {
                         if q < n and str_byte(line, q) == 58 {
                             q += 1
                             while q < n and (str_byte(line, q) == 32 or str_byte(line, q) == 9 or str_byte(line, q) == 10 or str_byte(line, q) == 13) { q += 1 }
-                            return q
+                            if obj_depth < best_depth {
+                                best_pos = q
+                                best_depth = obj_depth
+                                if obj_depth == 1 { return q }
+                            }
                         }
                     }
                 }
@@ -750,18 +756,18 @@ fn mcp_json_find_val_pos(line: str, key: str, max_depth: i64) -> i64 {
         }
         i += 1
     }
-    return -1
+    return best_pos
 }
 
 fn mcp_json_has_key(line: str, key: str) -> bool {
     return mcp_json_find_val_pos(line, key, 3) >= 0
 }
 
-// Extracts `"key":"value"` string value from a JSON line into `scratch` (with `\uXXXX` UTF-8 decode).
-fn mcp_json_get_str(line: str, key: str, scratch: ByteBuf) -> str {
+// Extracts `"key":"value"` string value at depth `1..max_depth` into `scratch` (with `\uXXXX` UTF-8 decode, rejecting `\u0000` NUL).
+fn mcp_json_get_str_depth(line: str, key: str, max_depth: i64, scratch: ByteBuf) -> str {
     n := str_len(line)
     cap := mcp_buf_cap(scratch)
-    vp := mcp_json_find_val_pos(line, key, 3)
+    vp := mcp_json_find_val_pos(line, key, max_depth)
     if vp < 0 or vp >= n or str_byte(line, vp) != 34 { return "" }
     mut p := vp + 1
     s0 := buf_len(scratch)
@@ -782,7 +788,11 @@ fn mcp_json_get_str(line: str, key: str, scratch: ByteBuf) -> str {
                 h3 := _mcp_hex_digit(str_byte(line, p + 4))
                 if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 {
                     cp := (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
-                    if cp < 0x80 {
+                    if cp == 0 {
+                        // Reject `\u0000` NUL byte injection (CWE-158) -> fail closed
+                        buf_truncate(scratch, s0)
+                        return ""
+                    } else if cp < 0x80 {
                         buf_push(scratch, cp)
                     } else if cp < 0x800 {
                         buf_push(scratch, 0xC0 | (cp >> 6))
@@ -800,13 +810,22 @@ fn mcp_json_get_str(line: str, key: str, scratch: ByteBuf) -> str {
                 buf_push(scratch, esc)
             }
         } else {
-            buf_push(scratch, str_byte(line, p))
+            raw_b := str_byte(line, p)
+            if raw_b == 0 {
+                buf_truncate(scratch, s0)
+                return ""
+            }
+            buf_push(scratch, raw_b)
         }
         p += 1
     }
     s1 := buf_len(scratch)
     if buf_len(scratch) + 1 < cap { buf_push(scratch, 0) }
     return buf_slice_str(scratch, s0, s1)
+}
+
+fn mcp_json_get_str(line: str, key: str, scratch: ByteBuf) -> str {
+    return mcp_json_get_str_depth(line, key, 3, scratch)
 }
 
 // Extracts top-level JSON `"id": <token>` literal strictly validated as JSON int, JSON string (<=128B), or null.
@@ -1100,21 +1119,33 @@ fn mcp_dump_symbols(pool: ByteBuf, sym: IntBuf, out: ByteBuf) {
 fn mcp_is_safe_cmd_line(cmd: str) -> bool {
     n := str_len(cmd)
     if n <= 0 or n > 900 { return false }
+    is_posix := sys_target_os() > 1
     mut i := 0
     mut in_dq := false
+    mut bs_run := 0
     while i < n {
         b := str_byte(cmd, i)
+        if b == 92 {
+            // Reject `\` on POSIX (shell escape inside/outside quotes) and disallow `\"` / trailing `\` on Win32
+            if is_posix { return false }
+            bs_run += 1
+            i += 1
+            continue
+        }
         if b == 34 {
+            if bs_run > 0 { return false }
             in_dq = not in_dq
             i += 1
             continue
         }
+        bs_run = 0
         // Reject shell chaining, redirection, env expansion, subshells, quotes, and controls (CWE-78)
         if b < 32 or b == 33 or b == 36 or b == 37 or b == 38 or b == 39 or b == 40 or b == 41 or b == 59 or b == 60 or b == 62 or b == 94 or b == 96 or b == 124 or b == 127 {
             return false
         }
         i += 1
     }
+    if bs_run > 0 { return false }
     return not in_dq
 }
 
@@ -1196,6 +1227,54 @@ fn mcp_exec_capture_with_rc(cmd_line: str, out_file: str, rc_out: IntBuf) -> str
     buf_free(move fbuf)
     ax_remove_file(out_file)
     return res
+}
+
+// Quiet POSIX subprocess runner for MCP debug tools (replaces Win64-only `ax_os_exec` no-op on Linux/macOS).
+// Allows `;`/`(`/`)` ONLY inside balanced double quotes (for `vyndbg --mcp-run` batch strings) while blocking `$`/`\``/`\`/`'`/controls.
+fn mcp_exec_posix_quiet(cmd_line: str) -> i64 {
+    n := str_len(cmd_line)
+    if n <= 0 or n > 1600 { return -1 }
+    mut i := 0
+    mut in_dq := false
+    while i < n {
+        b := str_byte(cmd_line, i)
+        if b < 32 or b == 36 or b == 39 or b == 92 or b == 96 or b == 127 { return -1 }
+        if b == 34 {
+            in_dq = not in_dq
+        } else if not in_dq {
+            if b == 33 or b == 37 or b == 38 or b == 40 or b == 41 or b == 59 or b == 60 or b == 62 or b == 94 or b == 124 { return -1 }
+        }
+        i += 1
+    }
+    if in_dq { return -1 }
+    cbuf := buf_new(n + 32)
+    buf_push_str(cbuf, cmd_line)
+    buf_push_str(cbuf, " >/dev/null 2>&1")
+    buf_push(cbuf, 0)
+    mut rc := -1
+    unsafe {
+        mut lc := dll_load("libc.so.6")
+        if lc == 0 { lc = dll_load("libSystem.B.dylib") }
+        if lc != 0 {
+            fn_sys := dll_sym(lc, "system")
+            if fn_sys != 0 {
+                cp := mem_alloc_aligned(buf_len(cbuf) + 8)
+                av := mem_alloc_aligned(16)
+                if cp != 0 and av != 0 {
+                    mut ci := 0
+                    while ci < buf_len(cbuf) { ptr_write_u8(cp, ci, buf_get(cbuf, ci)); ci += 1 }
+                    ptr_write_i64(av, 0, cp)
+                    st := c_call_v(fn_sys, 1, av) & 0xFFFFFFFF
+                    rc = if st == 0xFFFFFFFF { -1 } else { (st >> 8) & 255 }
+                }
+                if av != 0 { mem_free_aligned(av) }
+                if cp != 0 { mem_free_aligned(cp) }
+            }
+            _ := dll_close(lc)
+        }
+    }
+    buf_free(move cbuf)
+    return rc
 }
 
 fn str_starts_with_tok(s: str, prefix: str) -> bool {

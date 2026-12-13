@@ -14,6 +14,7 @@ use std::fmt
 use std::ffi
 use std::sys
 use std::fs
+use std::subprocess
 
 // --- 0. Pure-Vyn Math Helper (`log2` accurate to < 1e-8) ---
 
@@ -651,18 +652,101 @@ fn _sec_tmp_name(tag: str, ext: str) -> str {
 fn _sec_is_safe_posix_cmd(cmd: str) -> bool {
     n := str_len(cmd)
     if n == 0 or n > 4096 { return false }
-    mut i := 0
+    // Reject leading `-` (option injection) and `=` in first token (env assignment)
+    mut s0 := 0
+    while s0 < n and (str_byte(cmd, s0) == 32 or str_byte(cmd, s0) == 9) { s0 += 1 }
+    if s0 >= n or str_byte(cmd, s0) == 45 { return false }
+    mut saw_ws := false
+    mut i := s0
     while i < n {
         b := str_byte(cmd, i)
-        // Reject control chars, quotes, backslashes, shell metacharacters, command substitution, pipes, redirections, globs
+        if b == 32 or b == 9 { saw_ws = true }
+        else if not saw_ws and b == 61 { return false }
+        // Reject control chars, quotes, backslashes, shell metacharacters, command substitution, pipes, redirections, globs incl. `[`/`]`
         if b < 32 or b == 127 or b == 34 or b == 39 or b == 92 or b == 59 or b == 124
             or b == 38 or b == 36 or b == 96 or b == 60 or b == 62 or b == 40 or b == 41
-            or b == 123 or b == 125 or b == 33 or b == 35 or b == 42 or b == 63 or b == 126 {
+            or b == 123 or b == 125 or b == 33 or b == 35 or b == 42 or b == 63 or b == 126
+            or b == 91 or b == 93 {
             return false
         }
         i += 1
     }
     return true
+}
+
+// Strict quote-aware argv splitter for POSIX `subproc_run` (zero `/bin/sh`, zero `timeout` binary dependency).
+fn _sec_split_posix_argv(cmd: str) -> StrVec ! i64 {
+    n := str_len(cmd)
+    if n == 0 or n > 4096 { return err(400) }
+    mut argv := svec_new(8, n + 32)
+    mut cur := buf_new(n + 8)
+    mut in_sq := false
+    mut in_dq := false
+    mut has_tok := false
+    mut i := 0
+    while i < n {
+        b := str_byte(cmd, i)
+        if b < 32 and b != 9 {
+            buf_free(move cur); svec_free(move argv)
+            return err(400)
+        }
+        if b == 127 {
+            buf_free(move cur); svec_free(move argv)
+            return err(400)
+        }
+        if in_sq {
+            if b == 39 { in_sq = false } else { buf_push(cur, b) }
+        } else if in_dq {
+            if b == 34 { in_dq = false }
+            else if b == 96 or b == 36 {
+                buf_free(move cur); svec_free(move argv)
+                return err(400)
+            } else {
+                buf_push(cur, b)
+            }
+        } else {
+            if b == 32 or b == 9 {
+                if has_tok {
+                    svec_push(mut argv, "" + buf_slice_str(cur, 0, buf_len(cur)))
+                    buf_truncate(cur, 0)
+                    has_tok = false
+                }
+            } else if b == 39 {
+                in_sq = true
+                has_tok = true
+            } else if b == 34 {
+                in_dq = true
+                has_tok = true
+            } else if b == 59 or b == 124 or b == 38 or b == 36 or b == 96
+                or b == 60 or b == 62 or b == 40 or b == 41 or b == 123 or b == 125
+                or b == 33 or b == 35 or b == 42 or b == 63 or b == 126 or b == 91 or b == 93 {
+                buf_free(move cur); svec_free(move argv)
+                return err(400)
+            } else {
+                buf_push(cur, b)
+                has_tok = true
+            }
+        }
+        i += 1
+    }
+    if in_sq or in_dq {
+        buf_free(move cur); svec_free(move argv)
+        return err(400)
+    }
+    if has_tok {
+        svec_push(mut argv, "" + buf_slice_str(cur, 0, buf_len(cur)))
+    }
+    buf_free(move cur)
+    if svec_len(argv) <= 0 {
+        svec_free(move argv)
+        return err(400)
+    }
+    a0 := svec_get(argv, 0)
+    if str_len(a0) == 0 or str_byte(a0, 0) == 45 or str_find_byte(a0, 61, 0) >= 0 {
+        svec_free(move argv)
+        return err(400)
+    }
+    return ok(argv)
 }
 
 // Command string that runs a locally built executable. Bare names get an explicit `.\` / `./`
@@ -839,23 +923,26 @@ fn sec_exec_timeout(cmd: str, timeout_ms: i64 = 5000) -> ProcOutcome {
         ffi_close(k)
     }
 
-    // Portable non-Windows fallback via POSIX `timeout` when available (enforces timeout_ms + blocks shell metacharacters!)
-    if not _sec_is_safe_path(tmp_out) or not _sec_is_safe_posix_cmd(cmd) {
-        return ProcOutcome(
-            exit_code = -1, timed_out = false, crashed = false, is_sec_trap = false,
-            signal_name = "INVALID_CMD", elapsed_ms = 0, output = ""
-        )
-    }
-    tmo_s := (tmo + 999) / 1000
-    // ax-sec:ignore AX-SAST-006 (cmd & tmp_out metacharacter-validated above)
-    rc := os_exec(f"timeout {tmo_s}s {cmd} > '{tmp_out}' 2>&1")
-    out_txt := fs_read_text(tmp_out) or ""
-    _ := sys_fs_remove(tmp_out)
+    // Portable non-Windows backend via `std::subprocess` (`fork` + `execvp` + `waitpid` + `SIGKILL`):
+    // Zero `/bin/sh`, zero GNU `timeout` dependency (works on both Linux & macOS), handles quoted paths cleanly!
+    argv := _sec_split_posix_argv(cmd) or return ProcOutcome(
+        exit_code = -1, timed_out = false, crashed = false, is_sec_trap = false,
+        signal_name = "INVALID_CMD", elapsed_ms = 0, output = ""
+    )
+    sp_res := subproc_run(argv, "", "", tmo, 4194304)
+    svec_free(move argv)
     el_ms := (clock_ns() - t0) / 1000000
-    is_tmo := rc == 124
-    (crashed, is_trap, sig_name) := _sec_classify_exit(rc, is_tmo)
+    out_txt := if str_len(sp_res.stdout) > 0 and str_len(sp_res.stderr) > 0 {
+        sp_res.stdout + sp_res.stderr
+    } else if str_len(sp_res.stdout) > 0 {
+        sp_res.stdout
+    } else {
+        sp_res.stderr
+    }
+    rc := if sp_res.timed_out { 124 } else { sp_res.exit_code }
+    (crashed, is_trap, sig_name) := _sec_classify_exit(rc, sp_res.timed_out)
     return ProcOutcome(
-        exit_code = rc, timed_out = is_tmo, crashed = crashed,
+        exit_code = rc, timed_out = sp_res.timed_out, crashed = crashed,
         is_sec_trap = is_trap, signal_name = sig_name, elapsed_ms = el_ms, output = out_txt
     )
 }

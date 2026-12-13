@@ -6,15 +6,16 @@ use compiler::debug::dbg_sym
 use compiler::debug::x86_disasm
 
 // Evaluation Context Snapshot (works identically for live Win64/Linux target, Time-Travel replay & tests!)
-// `regs` (20 words):
+// `regs` (24 words):
 //   [0]=rax, [1]=rcx, [2]=rdx, [3]=rbx, [4]=rsp, [5]=rbp, [6]=rsi, [7]=rdi,
-//   [8..15]=r8..r15, [16]=rip, [17]=eflags, [18]=image_base, [19]=cur_fidx
+//   [8..15]=r8..r15, [16]=rip, [17]=eflags, [18]=image_base, [19]=cur_fidx,
+//   [20]=top_rip, [21]=top_rbp, [22]=top_fidx (Frame #0 live anchor for cross-frame @secret guards)
 // `xmm` (16 words): raw IEEE-754 64-bit bits of XMM0..XMM15
 // `mem_meta` (16 words):
 //   [0]=synthetic_base_va, [1]=synthetic_len, [2]=os_kind(0=none,1=win64,2=linux), [3]=hProcess/pid,
 //   [4]=cache_gen, [5]=fn_rpm_or_vmreadv, [6]=fn_ptrace, [7]=scratch_ptr(4352B lazy),
 //   [8]=cache_hits, [9]=cache_misses, [10]=os_read_calls, [11]=next_evict_slot,
-//   [12]=sandbox_mode(0=normal,1=mcp_no_raw_deref), [13]=fn_errno_location
+//   [12]=sandbox_mode(0=normal,1=mcp_no_raw_deref), [13]=fn_errno_location, [14]=os_dll_handle
 // `page_tags` (4 slots x 3 words): [page_va, valid_len, gen]
 // `page_data` (16384B = 4 x 4KB user-space page cache, RADDBG/WinDbg style)
 struct OevalCtx {
@@ -33,7 +34,8 @@ fn oeval_ctx_new() -> OevalCtx {
     ptags := ibuf_new(16)
     pdata := buf_new(16384)
     mut i := 0
-    while i < 20 { ibuf_push(regs, 0); i += 1 }
+    while i < 24 { ibuf_push(regs, 0); i += 1 }
+    ibuf_set(regs, 22, -1)
     i = 0
     while i < 16 { ibuf_push(xmm, 0); i += 1 }
     i = 0
@@ -49,6 +51,8 @@ fn oeval_ctx_new() -> OevalCtx {
 fn oeval_ctx_free(move ctx: OevalCtx) {
     sp := ibuf_get(ctx.mem_meta, 7)
     if sp != 0 { unsafe { mem_free_aligned(sp) } }
+    dll_h := ibuf_get(ctx.mem_meta, 14)
+    if dll_h != 0 { unsafe { _ := dll_close(dll_h) } }
     buf_free(move ctx.regs)
     buf_free(move ctx.xmm)
     buf_free(move ctx.mem_meta)
@@ -87,6 +91,7 @@ fn _oeval_ensure_os_io(ctx: OevalCtx) -> i64 {
             k32 := dll_load("kernel32.dll")
             if k32 != 0 {
                 ibuf_set(ctx.mem_meta, 5, dll_sym(k32, "ReadProcessMemory"))
+                ibuf_set(ctx.mem_meta, 14, k32)
             }
         } else if os_k == 2 {
             libc := dll_load("libc.so.6")
@@ -94,6 +99,7 @@ fn _oeval_ensure_os_io(ctx: OevalCtx) -> i64 {
                 ibuf_set(ctx.mem_meta, 5, dll_sym(libc, "process_vm_readv"))
                 ibuf_set(ctx.mem_meta, 6, dll_sym(libc, "ptrace"))
                 ibuf_set(ctx.mem_meta, 13, dll_sym(libc, "__errno_location"))
+                ibuf_set(ctx.mem_meta, 14, libc)
             }
         }
         sp = mem_alloc_aligned(4352)
@@ -314,11 +320,9 @@ fn _oeval_promo_gpr_to_reg_idx(gpr: i64) -> i64 {
     return -1
 }
 
-// CWE-200 Memory/Register `@secret` Guards: close raw pointer `*(&pub - 8)`, `readMemory`, `x`, `find`, `regs`, `$rbx` bypasses!
-fn oeval_is_secret_reg(ctx: OevalCtx, info: OmniDebugInfo, reg_idx: i64) -> bool {
-    if reg_idx < 0 or reg_idx >= 16 { return false }
-    fidx := ibuf_get(ctx.regs, 19)
-    if fidx < 0 { return false }
+// CWE-200 Memory/Register `@secret` Guards: close raw pointer `*(&pub - 8)`, `readMemory`, `x`, `find`, `regs`, `$rbx` & cross-frame bypasses!
+fn _oeval_is_secret_reg_in_fn(info: OmniDebugInfo, fidx: i64, reg_idx: i64) -> bool {
+    if fidx < 0 or reg_idx < 0 or reg_idx >= 16 { return false }
     use_idx := ibuf_get(info.meta, 5) == 1
     lcnt := odbg_local_count(info)
     mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
@@ -336,10 +340,21 @@ fn oeval_is_secret_reg(ctx: OevalCtx, info: OmniDebugInfo, reg_idx: i64) -> bool
     return false
 }
 
-fn oeval_is_secret_xmm(ctx: OevalCtx, info: OmniDebugInfo, xmm_idx: i64) -> bool {
-    if xmm_idx < 0 or xmm_idx >= 16 { return false }
+fn oeval_is_secret_reg(ctx: OevalCtx, info: OmniDebugInfo, reg_idx: i64) -> bool {
+    if reg_idx < 0 or reg_idx >= 16 { return false }
     fidx := ibuf_get(ctx.regs, 19)
-    if fidx < 0 { return false }
+    if _oeval_is_secret_reg_in_fn(info, fidx, reg_idx) { return true }
+    if ibuf_len(ctx.regs) >= 23 {
+        top_fidx := ibuf_get(ctx.regs, 22)
+        if top_fidx >= 0 and top_fidx != fidx and _oeval_is_secret_reg_in_fn(info, top_fidx, reg_idx) {
+            return true
+        }
+    }
+    return false
+}
+
+fn _oeval_is_secret_xmm_in_fn(info: OmniDebugInfo, fidx: i64, xmm_idx: i64) -> bool {
+    if fidx < 0 or xmm_idx < 0 or xmm_idx >= 16 { return false }
     use_idx := ibuf_get(info.meta, 5) == 1
     lcnt := odbg_local_count(info)
     mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
@@ -357,18 +372,32 @@ fn oeval_is_secret_xmm(ctx: OevalCtx, info: OmniDebugInfo, xmm_idx: i64) -> bool
     return false
 }
 
+fn oeval_is_secret_xmm(ctx: OevalCtx, info: OmniDebugInfo, xmm_idx: i64) -> bool {
+    if xmm_idx < 0 or xmm_idx >= 16 { return false }
+    fidx := ibuf_get(ctx.regs, 19)
+    if _oeval_is_secret_xmm_in_fn(info, fidx, xmm_idx) { return true }
+    if ibuf_len(ctx.regs) >= 23 {
+        top_fidx := ibuf_get(ctx.regs, 22)
+        if top_fidx >= 0 and top_fidx != fidx and _oeval_is_secret_xmm_in_fn(info, top_fidx, xmm_idx) {
+            return true
+        }
+    }
+    return false
+}
+
 fn _oeval_ranges_overlap(q_lo: i64, q_len: i64, s_lo: i64, s_len: i64) -> bool {
     if q_len <= 0 or s_len <= 0 { return false }
     // Overflow-safe half-open interval overlap: [q_lo, q_lo + q_len) vs [s_lo, s_lo + s_len)
-    if q_lo < s_lo { return s_lo - q_lo < q_len }
-    return q_lo - s_lo < s_len
+    if q_lo < s_lo {
+        d := s_lo -% q_lo
+        return d > 0 and d < q_len
+    }
+    d := q_lo -% s_lo
+    return d >= 0 and d < s_len
 }
 
-fn oeval_is_secret_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, nbytes: i64) -> bool {
-    if addr <= 0 or nbytes <= 0 { return false }
-    fidx := ibuf_get(ctx.regs, 19)
-    if fidx < 0 { return false }
-    rbp := ibuf_get(ctx.regs, 5)
+fn _oeval_is_secret_addr_in_frame(ctx: OevalCtx, info: OmniDebugInfo, fidx: i64, rbp: i64, check_live_regs: bool, addr: i64, nbytes: i64) -> bool {
+    if fidx < 0 or addr <= 0 or nbytes <= 0 { return false }
     use_idx := ibuf_get(info.meta, 5) == 1
     lcnt := odbg_local_count(info)
     mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
@@ -383,37 +412,41 @@ fn oeval_is_secret_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, nbytes: i
                 vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 3), ibuf_get(info.locals, b + 4))
                 mut ptr_val := 0
                 if gpr >= 1 and gpr <= 10 {
-                    ri := _oeval_promo_gpr_to_reg_idx(gpr)
-                    if ri >= 0 { ptr_val = ibuf_get(ctx.regs, ri) }
-                } else if xmm == 0 and slot > 0 and rbp > 0 {
-                    sva := rbp -% slot *% 8
-                    if vty == "str" {
-                        // `str` spans 2 stack slots: [sva - 8, sva + 8)
-                        if _oeval_ranges_overlap(addr, nbytes, sva -% 8, 16) { return true }
-                    } else {
-                        mut slen_b := 8
-                        sidx := odbg_find_struct_by_name(info, vty)
-                        if sidx >= 0 {
-                            fstart := ibuf_get(info.structs, sidx * 5 + 3)
-                            fcnt := ibuf_get(info.structs, sidx * 5 + 4)
-                            mut max_fs := 0
-                            mut fi := 0
-                            while fi < fcnt {
-                                fs := ibuf_get(info.sfields, (fstart + fi) * 5 + 2)
-                                if fs > max_fs { max_fs = fs }
-                                fi += 1
-                            }
-                            slen_b = (max_fs + 1) * 8
-                            if _oeval_ranges_overlap(addr, nbytes, sva -% max_fs *% 8, slen_b) { return true }
-                        } else {
-                            if _oeval_ranges_overlap(addr, nbytes, sva, 8) { return true }
-                        }
+                    if check_live_regs {
+                        ri := _oeval_promo_gpr_to_reg_idx(gpr)
+                        if ri >= 0 { ptr_val = ibuf_get(ctx.regs, ri) }
                     }
-                    if (vfl & odbg_vf_indirect()) != 0 or vty == "str" or vty == "ByteBuf" or vty == "IntBuf" {
-                        okb := ibuf_new(2); ibuf_push(okb, 0)
-                        pv := oeval_read_i64(ctx, sva, okb)
-                        if ibuf_get(okb, 0) == 1 and pv > 0 { ptr_val = pv }
-                        buf_free(move okb)
+                } else if xmm == 0 and slot > 0 and slot <= 65536 and rbp > 0 {
+                    sva := rbp -% slot *% 8
+                    if sva > 0 {
+                        if vty == "str" {
+                            // `str` spans 2 stack slots: [sva - 8, sva + 8)
+                            if _oeval_ranges_overlap(addr, nbytes, sva -% 8, 16) { return true }
+                        } else {
+                            mut slen_b := 8
+                            sidx := odbg_find_struct_by_name(info, vty)
+                            if sidx >= 0 {
+                                fstart := ibuf_get(info.structs, sidx * 5 + 3)
+                                fcnt := ibuf_get(info.structs, sidx * 5 + 4)
+                                mut max_fs := 0
+                                mut fi := 0
+                                while fi < fcnt {
+                                    fs := ibuf_get(info.sfields, (fstart + fi) * 5 + 2)
+                                    if fs >= 0 and fs <= 4096 and fs > max_fs { max_fs = fs }
+                                    fi += 1
+                                }
+                                slen_b = (max_fs + 1) * 8
+                                if _oeval_ranges_overlap(addr, nbytes, sva -% max_fs *% 8, slen_b) { return true }
+                            } else {
+                                if _oeval_ranges_overlap(addr, nbytes, sva, 8) { return true }
+                            }
+                        }
+                        if (vfl & odbg_vf_indirect()) != 0 or vty == "str" or vty == "ByteBuf" or vty == "IntBuf" {
+                            okb := ibuf_new(2); ibuf_push(okb, 0)
+                            pv := oeval_read_i64(ctx, sva, okb)
+                            if ibuf_get(okb, 0) == 1 and pv > 0 { ptr_val = pv }
+                            buf_free(move okb)
+                        }
                     }
                 }
                 // Protect heap/indirect backing storage for `@secret` str/ByteBuf/IntBuf/indirect locals too!
@@ -421,7 +454,7 @@ fn oeval_is_secret_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, nbytes: i
                     if (vfl & odbg_vf_indirect()) != 0 and _oeval_ranges_overlap(addr, nbytes, ptr_val, 8) {
                         return true
                     }
-                    if vty == "str" and slot > 0 and rbp > 0 {
+                    if vty == "str" and slot > 0 and slot <= 65536 and rbp > 0 {
                         okb := ibuf_new(2); ibuf_push(okb, 0)
                         slen := oeval_read_i64(ctx, rbp -% (slot + 1) *% 8, okb)
                         buf_free(move okb)
@@ -441,6 +474,47 @@ fn oeval_is_secret_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, nbytes: i
             }
         }
         li = if use_idx { odbg_local_next(info, li) } else { li + 1 }
+    }
+    return false
+}
+
+fn oeval_is_secret_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, nbytes: i64) -> bool {
+    if addr <= 0 or nbytes <= 0 { return false }
+    cur_fidx := ibuf_get(ctx.regs, 19)
+    cur_rbp := ibuf_get(ctx.regs, 5)
+    if _oeval_is_secret_addr_in_frame(ctx, info, cur_fidx, cur_rbp, true, addr, nbytes) { return true }
+    // Cross-frame RBP unwind protection (CWE-200): protects BOTH caller `@secret` frames from a callee
+    // AND Frame #0 callee `@secret` slots after the user switches up with `up`/`frame N`!
+    has_top := ibuf_len(ctx.regs) >= 23 and ibuf_get(ctx.regs, 21) > 0
+    top_rbp := if has_top { ibuf_get(ctx.regs, 21) } else { cur_rbp }
+    top_fidx := if has_top { ibuf_get(ctx.regs, 22) } else { cur_fidx }
+    if has_top and (top_rbp != cur_rbp or top_fidx != cur_fidx) {
+        if _oeval_is_secret_addr_in_frame(ctx, info, top_fidx, top_rbp, true, addr, nbytes) { return true }
+    }
+    img := ibuf_get(ctx.regs, 18)
+    trva := ibuf_get(info.meta, 0)
+    mut walk_rbp := top_rbp
+    if walk_rbp > 0 and (walk_rbp & 7) == 0 {
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        mut depth := 0
+        while depth < 16 and walk_rbp > 0 and (walk_rbp & 7) == 0 {
+            next_rbp := oeval_read_i64(ctx, walk_rbp, okb)
+            if ibuf_get(okb, 0) == 0 { break }
+            next_rip := oeval_read_i64(ctx, walk_rbp +% 8, okb)
+            if ibuf_get(okb, 0) == 0 or next_rip <= 0 { break }
+            if next_rbp <= walk_rbp { break }
+            fni := odbg_find_fn_by_pc(info, next_rip -% (img +% trva))
+            if fni >= 0 {
+                wfidx := ibuf_get(info.fns, fni * 8)
+                if _oeval_is_secret_addr_in_frame(ctx, info, wfidx, next_rbp, false, addr, nbytes) {
+                    buf_free(move okb)
+                    return true
+                }
+            }
+            walk_rbp = next_rbp
+            depth += 1
+        }
+        buf_free(move okb)
     }
     return false
 }
@@ -494,7 +568,7 @@ fn oeval_read_local(ctx: OevalCtx, info: OmniDebugInfo, lidx: i64, meta_out: Int
         return v
     }
     rbp := ibuf_get(ctx.regs, 5)
-    addr := rbp - slot * 8
+    addr := rbp -% slot *% 8
     okb := ibuf_new(2); ibuf_push(okb, 0)
     mut v := oeval_read_i64(ctx, addr, okb)
     mut ok := ibuf_get(okb, 0)
@@ -1273,11 +1347,20 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
     }
     if ty_name == "str" {
         // Vyn `str` is 2 slots: [slot+0]=ptr, [slot+1]=len (stored at `[RBP - (slot+1)*8]` = `addr - 8`)
+        if (addr > 0 and oeval_is_secret_addr(ctx, info, addr -% 8, 16)) or (raw_val > 0 and oeval_is_secret_addr(ctx, info, raw_val, 80)) {
+            _odbg_buf_push_safe(out, "[REDACTED @secret]")
+            return
+        }
         if addr > 0 {
             okb := ibuf_new(2); ibuf_push(okb, 0)
             slen := oeval_read_i64(ctx, addr -% 8, okb)
             if ibuf_get(okb, 0) == 1 and raw_val > 0 and slen >= 0 and slen <= 65536 {
                 show_n := if slen > 80 { 80 } else { slen }
+                if show_n > 0 and oeval_is_secret_addr(ctx, info, raw_val, show_n) {
+                    _odbg_buf_push_safe(out, "[REDACTED @secret]")
+                    buf_free(move okb)
+                    return
+                }
                 sb := buf_new(show_n + 4)
                 if show_n == 0 or oeval_read_bytes(ctx, raw_val, sb, show_n) {
                     if _odbg_buf_room(out, 1) { buf_push(out, 34) }
@@ -1308,6 +1391,10 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
     }
     if ty_name == "ByteBuf" {
         if raw_val <= 0 { _odbg_buf_push_safe(out, "ByteBuf(null/moved)"); return }
+        if oeval_is_secret_addr(ctx, info, raw_val, 64) {
+            _odbg_buf_push_safe(out, "[REDACTED @secret]")
+            return
+        }
         okb := ibuf_new(2); ibuf_push(okb, 0)
         blen := oeval_read_i64(ctx, raw_val, okb)
         ok1 := ibuf_get(okb, 0)
@@ -1323,6 +1410,10 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
         _odbg_buf_push_safe(out, f"ByteBuf(len={blen}, cap={bcap}, {scn}) ")
         show_n := if blen > 48 { 48 } else { blen }
         if show_n > 0 and _odbg_buf_room(out, 16) {
+            if oeval_is_secret_addr(ctx, info, raw_val +% 16, show_n) {
+                _odbg_buf_push_safe(out, "[REDACTED @secret]")
+                return
+            }
             sb := buf_new(show_n + 4)
             if oeval_read_bytes(ctx, raw_val +% 16, sb, show_n) {
                 buf_push(out, 34)
@@ -1341,6 +1432,10 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
     }
     if ty_name == "IntBuf" {
         if raw_val <= 0 { _odbg_buf_push_safe(out, "IntBuf(null/moved)"); return }
+        if oeval_is_secret_addr(ctx, info, raw_val, 16) {
+            _odbg_buf_push_safe(out, "[REDACTED @secret]")
+            return
+        }
         okb := ibuf_new(2); ibuf_push(okb, 0)
         ilen := oeval_read_i64(ctx, raw_val, okb)
         ok1 := ibuf_get(okb, 0)
@@ -1358,15 +1453,20 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
         spark := ibuf_new(24)
         mut k := 0
         while k < show_n and _odbg_buf_room(out, 32) {
-            ev := oeval_read_i64(ctx, raw_val +% 16 +% k * 8, okb)
+            eaddr := raw_val +% 16 +% k *% 8
             if k > 0 { _odbg_buf_push_safe(out, ", ") }
-            _odbg_buf_push_safe(out, f"{ev}")
-            ibuf_push(spark, ev)
+            if oeval_is_secret_addr(ctx, info, eaddr, 8) {
+                _odbg_buf_push_safe(out, "[REDACTED @secret]")
+            } else {
+                ev := oeval_read_i64(ctx, eaddr, okb)
+                _odbg_buf_push_safe(out, f"{ev}")
+                ibuf_push(spark, ev)
+            }
             k += 1
         }
         if ilen > show_n { _odbg_buf_push_safe(out, f", ...+{ilen - show_n}") }
         _odbg_buf_push_safe(out, "]")
-        if show_n >= 3 { oeval_push_sparkline(spark, show_n, out) }
+        if ibuf_len(spark) >= 3 { oeval_push_sparkline(spark, ibuf_len(spark), out) }
         buf_free(move spark)
         buf_free(move okb)
         return
@@ -1387,9 +1487,13 @@ fn oeval_format_value(ctx: OevalCtx, info: OmniDebugInfo, ty_name: str, raw_val:
                 fsl := ibuf_get(info.sfields, fb + 2)
                 ftn := odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb + 3), ibuf_get(info.sfields, fb + 4))
                 faddr := addr -% fsl *% 8
-                fv := oeval_read_i64(ctx, faddr, okb)
                 _odbg_buf_push_safe(out, fnm); _odbg_buf_push_safe(out, ": ")
-                oeval_format_value(ctx, info, ftn, fv, faddr, 0, out, depth + 1)
+                if oeval_is_secret_addr(ctx, info, faddr, 8) {
+                    _odbg_buf_push_safe(out, "[REDACTED @secret]")
+                } else {
+                    fv := oeval_read_i64(ctx, faddr, okb)
+                    oeval_format_value(ctx, info, ftn, fv, faddr, 0, out, depth + 1)
+                }
                 fi += 1
             }
             if fcnt > 8 { _odbg_buf_push_safe(out, f", ...+{fcnt - 8}") }
@@ -1418,12 +1522,13 @@ fn oeval_telescope_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, out: Byte
     }
     img_base := ibuf_get(ctx.regs, 18)
     text_rva := ibuf_get(info.meta, 0)
-    if img_base > 0 and addr >= img_base + text_rva {
-        toff := addr - (img_base + text_rva)
+    base_txt := img_base +% text_rva
+    if img_base > 0 and base_txt > 0 and addr >= base_txt {
+        toff := addr -% base_txt
         fni := odbg_find_fn_by_pc(info, toff)
         if fni >= 0 {
             fnm := odbg_fn_name_at(info, fni)
-            delta := toff - ibuf_get(info.fns, fni * 8 + 5)
+            delta := toff -% ibuf_get(info.fns, fni * 8 + 5)
             _odbg_buf_push_safe(out, " -> [CODE "); odbg_push_term_safe(out, fnm)
             _odbg_buf_push_safe(out, "+"); if _odbg_buf_room(out, 24) { odis_push_hex_min(out, delta); buf_push_str(out, "]") }
             return
@@ -1431,13 +1536,14 @@ fn oeval_telescope_addr(ctx: OevalCtx, info: OmniDebugInfo, addr: i64, out: Byte
     }
     rsp := ibuf_get(ctx.regs, 4)
     rbp := ibuf_get(ctx.regs, 5)
-    if rsp > 0 and rbp >= rsp and addr >= rsp - 256 and addr <= rbp + 4096 {
-        diff := rbp - addr
+    if rsp > 0 and rbp >= rsp and (rsp < 256 or addr >= rsp - 256) and (rbp > 9223372036854771711 or addr <= rbp + 4096) {
+        diff := rbp -% addr
         if diff >= 0 { _odbg_buf_push_safe(out, f" -> [STACK rbp-{diff}]") }
-        else { _odbg_buf_push_safe(out, f" -> [STACK rbp+{0 - diff}]") }
+        else { _odbg_buf_push_safe(out, f" -> [STACK rbp+{0 -% diff}]") }
         return
     }
-    // Probe readable memory for ASCII string preview
+    // Probe readable memory for ASCII string preview (blocked in MCP sandbox!)
+    if ibuf_get(ctx.mem_meta, 12) != 0 { return }
     probe := buf_new(32)
     if oeval_read_bytes(ctx, addr, probe, 24) {
         mut ascii_n := 0
@@ -1562,7 +1668,13 @@ fn oeval_format_logpoint(tmpl: str, ctx: OevalCtx, info: OmniDebugInfo, out: Byt
                 continue
             }
         }
-        if _odbg_buf_room(out, 1) { buf_push(out, ch) }
+        cb := ch & 255
+        if cb == 27 { _odbg_buf_push_safe(out, "^[") }
+        else if cb == 9 or (cb >= 32 and cb <= 126) or (cb >= 128 and cb != 155) {
+            if _odbg_buf_room(out, 1) { buf_push(out, cb) }
+        } else {
+            if _odbg_buf_room(out, 1) { buf_push(out, 46) }
+        }
         i += 1
     }
     buf_free(move rm)

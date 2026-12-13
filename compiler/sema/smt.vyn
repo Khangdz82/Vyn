@@ -139,7 +139,7 @@ fn smt_set_lo(env: SmtEnv, vid: i64, lo: i64) {
     if vid < 0 { return }
     b := vid * 6
     cur_lo := ibuf_get(env.vars, b + 2)
-    if lo > cur_lo {
+    if lo > cur_lo or (cur_lo == smt_neg_inf() and lo < smt_neg_inf()) {
         ibuf_set(env.vars, b + 2, lo)
         if lo > 0 {
             ibuf_set(env.vars, b + 4, ibuf_get(env.vars, b + 4) | 1)
@@ -154,7 +154,7 @@ fn smt_set_hi(env: SmtEnv, vid: i64, hi: i64) {
     if vid < 0 { return }
     b := vid * 6
     cur_hi := ibuf_get(env.vars, b + 3)
-    if hi < cur_hi {
+    if hi < cur_hi or (cur_hi == smt_inf() and hi > smt_inf()) {
         ibuf_set(env.vars, b + 3, hi)
         if hi < 0 {
             ibuf_set(env.vars, b + 4, ibuf_get(env.vars, b + 4) | 1)
@@ -247,6 +247,26 @@ fn smt_node_preserves_buf_param(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym
         cs := ast_get(nodes, nid, 1); cl := ast_get(nodes, nid, 2)
         aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
         is_ro := smt_is_readonly_buf_call(pool, cs, cl)
+        // C1: Fail closed on any non-readonly call that can mutate/truncate an aliased buffer handle!
+        if not is_ro {
+            cf_s := find_fn_idx(pool, sym, cs, cl)
+            if cf_s < 0 {
+                // Unknown/mutating builtin (e.g. `ibuf_truncate(alias, 0)`, `buf_push(alias, ...)`): fail closed!
+                return false
+            }
+            cfo_s := ibuf_get(sym, 7) + cf_s * 10
+            cpb_s := ibuf_get(sym, cfo_s + 3); cpc_s := ibuf_get(sym, cfo_s + 4)
+            mut pi_s := 0
+            while pi_s < cpc_s {
+                pm_s := ibuf_get(sym, cpb_s + pi_s * 6 + 2) & 3
+                ptg_s := ty_tag(ibuf_get(sym, cpb_s + pi_s * 6 + 3))
+                if pm_s == pmode_mut() or pm_s == pmode_move() or ptg_s == 8 or ptg_s == 9 or ptg_s == 10 or ptg_s == 12 or ptg_s == 21 or ptg_s == 25 {
+                    if call_depth >= 2 { return false }
+                    if not smt_call_arg_preserves_len(pool, nodes, extra, sym, nid, pi_s, call_depth + 1) { return false }
+                }
+                pi_s += 1
+            }
+        }
         mut ai := 0
         while ai < acnt {
             ca := ibuf_get(extra, aoff + ai)
@@ -584,7 +604,7 @@ fn smt_try_const_int(nodes: IntBuf, enid: i64, out_val: IntBuf) -> bool {
     if k == nk_unary() and ast_get(nodes, enid, 1) == uop_neg() {
         sub := ast_get(nodes, enid, 2)
         if sub > 0 and ast_kind(nodes, sub) == nk_int() {
-            ibuf_set(out_val, 0, 0 - ast_get(nodes, sub, 1))
+            ibuf_set(out_val, 0, 0 -% ast_get(nodes, sub, 1))
             return true
         }
     }
@@ -1168,6 +1188,9 @@ fn smt_havoc_mutated_in_node(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: I
     } else if k == nk_or_return() or k == nk_index() {
         smt_havoc_mutated_in_node(pool, nodes, extra, sym, env, ast_get(nodes, nid, 1), skip_soff, skip_slen, depth + 1)
         smt_havoc_mutated_in_node(pool, nodes, extra, sym, env, ast_get(nodes, nid, 2), skip_soff, skip_slen, depth + 1)
+        if k == nk_or_return() and ast_get(nodes, nid, 4) > 0 {
+            smt_havoc_mutated_in_node(pool, nodes, extra, sym, env, ast_get(nodes, nid, 4), skip_soff, skip_slen, depth + 1)
+        }
     } else if k == nk_tuple() or k == nk_fstr() {
         off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
         mut i := 0
@@ -1378,6 +1401,12 @@ fn smt_check_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, env:
         if ast_get(nodes, enid, 2) > 0 {
             smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, enid, 2), depth + 1)
         }
+        cblk := ast_get(nodes, enid, 4)
+        if cblk > 0 {
+            c_env := smt_env_clone(env)
+            smt_check_block(pool, nodes, extra, sym, c_env, wtab, cblk, depth + 1)
+            smt_env_free(move c_env)
+        }
     } else if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() or k == nk_comptime_expr() {
         smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, enid, 1), depth + 1)
     } else if k == nk_index() {
@@ -1543,10 +1572,15 @@ fn smt_check_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, env:
                 ibuf_set(env.vars, vid * 6 + 5, loc_pred_nid)
             }
             ilo := ibuf_get(iv, 0); ihi := ibuf_get(iv, 1)
-            // A2-28: Never create an inverted `[lo > hi]` interval when literals exceed `±smt_inf()`!
-            if ilo <= ihi and ilo <= smt_inf() and ihi >= smt_neg_inf() {
-                if ilo > smt_neg_inf() { smt_set_lo(env, vid, ilo) }
-                if ihi < smt_inf() { smt_set_hi(env, vid, ihi) }
+            // A2-28 + V7.1: Preserve exact `i64::MIN`/`i64::MAX` singletons while never creating inverted `[lo > hi]` intervals!
+            if ilo <= ihi {
+                if ilo == ihi and (ilo < smt_neg_inf() or ihi > smt_inf()) {
+                    ibuf_set(env.vars, vid * 6 + 2, ilo)
+                    ibuf_set(env.vars, vid * 6 + 3, ihi)
+                } else if ilo <= smt_inf() and ihi >= smt_neg_inf() {
+                    if ilo > smt_neg_inf() { smt_set_lo(env, vid, ilo) }
+                    if ihi < smt_inf() { smt_set_hi(env, vid, ihi) }
+                }
             }
             if ibuf_get(iv, 2) != 0 { smt_set_nonzero(env, vid) }
             if lvid >= 0 and lvid != vid {
@@ -1603,9 +1637,14 @@ fn smt_check_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, env:
                     smt_eval_interval(pool, nodes, extra, env, rhs, iv, 0)
                     smt_havoc_var(env, vid)
                     ilo := ibuf_get(iv, 0); ihi := ibuf_get(iv, 1)
-                    if ilo <= ihi and ilo <= smt_inf() and ihi >= smt_neg_inf() {
-                        if ilo > smt_neg_inf() { smt_set_lo(env, vid, ilo) }
-                        if ihi < smt_inf() { smt_set_hi(env, vid, ihi) }
+                    if ilo <= ihi {
+                        if ilo == ihi and (ilo < smt_neg_inf() or ihi > smt_inf()) {
+                            ibuf_set(env.vars, vid * 6 + 2, ilo)
+                            ibuf_set(env.vars, vid * 6 + 3, ihi)
+                        } else if ilo <= smt_inf() and ihi >= smt_neg_inf() {
+                            if ilo > smt_neg_inf() { smt_set_lo(env, vid, ilo) }
+                            if ihi < smt_inf() { smt_set_hi(env, vid, ihi) }
+                        }
                     }
                     if ibuf_get(iv, 2) != 0 { smt_set_nonzero(env, vid) }
                     buf_free(move iv)
@@ -1756,6 +1795,27 @@ fn smt_check_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, env:
         smt_check_block(pool, nodes, extra, sym, b_env, wtab, ast_get(nodes, snid, 1), depth + 1)
         smt_env_free(move b_env)
         smt_havoc_mutated_in_node(pool, nodes, extra, sym, env, ast_get(nodes, snid, 1), 0, 0, 0)
+    } else if k == nk_for_each() or k == nk_par_for_each() {
+        smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, snid, 3), depth + 1)
+        smt_havoc_all(env)
+        b_env := smt_env_clone(env)
+        smt_check_block(pool, nodes, extra, sym, b_env, wtab, ast_get(nodes, snid, 4), depth + 1)
+        smt_env_free(move b_env)
+        smt_havoc_all(env)
+    } else if k == nk_par_for_range() {
+        smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, snid, 3), depth + 1)
+        smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, snid, 4), depth + 1)
+        smt_havoc_all(env)
+        b_env := smt_env_clone(env)
+        smt_check_block(pool, nodes, extra, sym, b_env, wtab, ast_get(nodes, snid, 5), depth + 1)
+        smt_env_free(move b_env)
+        smt_havoc_all(env)
+    } else if k == nk_spawn() {
+        b_env := smt_env_clone(env)
+        smt_havoc_all(b_env)
+        smt_check_block(pool, nodes, extra, sym, b_env, wtab, ast_get(nodes, snid, 1), depth + 1)
+        smt_env_free(move b_env)
+        smt_havoc_all(env)
     } else if k == nk_tuple_destruct() {
         smt_check_expr(pool, nodes, extra, sym, env, wtab, ast_get(nodes, snid, 3), depth + 1)
         smt_havoc_all(env)

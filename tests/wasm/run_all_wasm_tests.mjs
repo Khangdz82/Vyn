@@ -57,6 +57,8 @@ const NATIVE_ONLY = new Set([
   "perceus_memory_leak_stress.vyn",
   "stdlib_db_auth_negotiation.vyn",
   "stdlib_subprocess_relpath_spawn.vyn",
+  "sec_apex_secret_sandbox_cap.vyn",
+  "stdlib_fullstack_net_tls_db_grpc.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {

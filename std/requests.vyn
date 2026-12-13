@@ -395,7 +395,7 @@ fn _pool_take_socket(s: RequestsSession, host: str, port: i64) -> Socket ! i64 {
             ts := ffi_read_i64(s.pool_mem, i * 4 + 3)
             // Evict idle sockets older than 60s
             if now - ts > 60000000000 {
-                mut dead := Socket(fd = fd, family = 2, stype = 1, is_open = true, api = sapi)
+                mut dead := Socket(fd = fd, family = 2, stype = 1, is_open = true, api = sapi, owns_lib = false)
                 socket_close(mut dead)
                 if hp != 0 { ffi_free(hp) }
                 ffi_write_i64(s.pool_mem, i * 4, -1)
@@ -450,7 +450,13 @@ fn _pool_put_socket(s: RequestsSession, host: str, port: i64, mut sock: Socket) 
         i += 1
     }
     mutex_unlock(s.pool_mu)
-    if not placed {
+    if placed {
+        if sock.owns_lib and sock.api.lib != 0 {
+            ffi_close(sock.api.lib)
+            sock.owns_lib = false
+        }
+        sock.is_open = false
+    } else {
         ffi_free(hp)
         socket_close(mut sock)
     }
@@ -476,7 +482,7 @@ fn session_close(mut s: RequestsSession) {
             hp := ffi_read_i64(s.pool_mem, i * 4 + 2)
             if fd >= 0 {
                 if has_api {
-                    mut ds := Socket(fd = fd, family = 2, stype = 1, is_open = true, api = sapi)
+                    mut ds := Socket(fd = fd, family = 2, stype = 1, is_open = true, api = sapi, owns_lib = false)
                     socket_close(mut ds)
                 }
                 ffi_write_i64(s.pool_mem, i * 4, -1)
@@ -488,6 +494,7 @@ fn session_close(mut s: RequestsSession) {
             i += 1
         }
         mutex_unlock(s.pool_mu)
+        if has_api { ffi_close(sapi.lib) }
         ffi_free(s.pool_mem)
         s.pool_mem = 0
     }
@@ -572,7 +579,13 @@ fn _req_parse_hex_chunk_size(line: str) -> i64 {
     mut i := 0
     while i < n {
         b := str_byte(line, i)
-        if b == 59 or b == 32 or b == 9 { break }
+        if b == 59 { break }
+        if b == 32 or b == 9 {
+            // RFC 9112 §7.1.1: BWS before `;` chunk-ext or EOL only (no trailing junk)
+            while i < n and (str_byte(line, i) == 32 or str_byte(line, i) == 9) { i += 1 }
+            if i < n and str_byte(line, i) != 59 { return -1 }
+            break
+        }
         mut d := -1
         if b >= 48 and b <= 57 { d = b - 48 }
         else if b >= 65 and b <= 70 { d = b - 55 }
@@ -658,7 +671,7 @@ fn _req_http1_hop(
 ) -> RequestsResponse {
     t0 := clock_ns()
     mut reused := false
-    mut sock := _pool_take_socket(s, u.host, u.port) or Socket(fd = -1, family = 2, stype = 1, is_open = false, api = sock_init() or return _req_err_resp(-200))
+    mut sock := _pool_take_socket(s, u.host, u.port) or Socket(fd = -1, family = 2, stype = 1, is_open = false, api = sock_init() or return _req_err_resp(-200), owns_lib = false)
     if sock.is_open {
         reused = true
     } else {
@@ -785,13 +798,27 @@ fn _req_http1_hop(
         return _req_err_resp(-203)
     }
 
-    // Parse status code from `HTTP/1.x NNN ...`
-    sp1 := str_find_byte(status_line, 32, 0)
+    // RFC 9112 §4: strict `HTTP/1.0 NNN` / `HTTP/1.1 NNN` status-line with 3 ASCII digits (`100..599`)
+    sl_len := str_len(status_line)
+    is_http10 := str_starts_with(status_line, "HTTP/1.0 ")
+    is_http11 := str_starts_with(status_line, "HTTP/1.1 ")
     mut status := 0
-    if sp1 > 0 and sp1 + 4 <= str_len(status_line) {
-        status = parse_i64(str_slice(status_line, sp1 + 1, sp1 + 4)) or 0
+    mut status_ok := (is_http10 or is_http11) and sl_len >= 12 and (sl_len == 12 or str_byte(status_line, 12) == 32)
+    if status_ok {
+        d0 := str_byte(status_line, 9)
+        d1 := str_byte(status_line, 10)
+        d2 := str_byte(status_line, 11)
+        if d0 >= 49 and d0 <= 53 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57 {
+            status = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+        } else {
+            status_ok = false
+        }
     }
-    is_http10 := str_starts_with(status_line, "HTTP/1.0")
+    if not status_ok {
+        sock_reader_free(move rdr)
+        socket_close(mut sock)
+        return _req_err_resp(-203)
+    }
 
     mut resp_hdrs := smap_new(16)
     mut raw_hparts := svec_new(16, 512)
@@ -799,6 +826,8 @@ fn _req_http1_hop(
     mut content_len := -1
     mut cl_conflict := false
     mut is_chunked := false
+    mut te_cnt := 0
+    mut te_bad := false
     mut conn_close := is_http10
     mut hcount := 0
     mut hdr_terminated := false
@@ -831,7 +860,12 @@ fn _req_http1_hop(
                     content_len = pv
                 }
             } else if str_eq(hk, "transfer-encoding") {
-                if str_contains(str_to_lower(hv), "chunked") { is_chunked = true }
+                te_cnt += 1
+                if str_eq(str_to_lower(hv), "chunked") {
+                    is_chunked = true
+                } else {
+                    te_bad = true
+                }
             } else if str_eq(hk, "connection") {
                 lv := str_to_lower(hv)
                 if str_contains(lv, "close") { conn_close = true }
@@ -843,8 +877,8 @@ fn _req_http1_hop(
     }
     headers_raw := svec_join(raw_hparts, "\r\n")
     svec_free(move raw_hparts)
-    // RFC 9112 §6.3 / CWE-444: reject unterminated/errored header blocks and simultaneous TE+CL smuggling
-    if cl_conflict or not hdr_terminated or (is_chunked and content_len >= 0) {
+    // RFC 9112 §6.3 / CWE-444: reject unterminated/errored header blocks, non-chunked/duplicate TE, and TE+CL smuggling
+    if cl_conflict or not hdr_terminated or te_bad or te_cnt > 1 or (te_cnt > 0 and content_len >= 0) {
         buf_free(move rd_err)
         sock_reader_free(move rdr)
         socket_close(mut sock)
@@ -1047,7 +1081,7 @@ fn _req_https_hop(
     f_qavl := ffi_sym(wh, "WinHttpQueryDataAvailable")
     f_read := ffi_sym(wh, "WinHttpReadData")
     f_cls  := ffi_sym(wh, "WinHttpCloseHandle")
-    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_cls == 0 {
+    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_qhdr == 0 or f_qavl == 0 or f_read == 0 or f_cls == 0 {
         ffi_close(wh)
         return _req_err_resp(-210)
     }
