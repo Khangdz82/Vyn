@@ -4,8 +4,10 @@
 use compiler::frontend::ast
 use compiler::sema::pass_registry
 use compiler::middle::pgo_bolt
+use compiler::jit::merkle_cache
 use compiler::linker::pe
 use compiler::linker::unix_bare
+use compiler::linker::obj_emit
 use compiler::codegen::x86_asm
 use compiler::codegen::runtime_core
 use compiler::codegen::mc_cfg
@@ -1977,6 +1979,29 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     bolt_order := ibuf_new(f_cnt + 8)
     bt_pgo_compute_bolt_order(sym, bolt_order)
     pgo_bolt_active := bt_ext_get(sym, btext_pgo_base()) > 0
+
+    // Pillar 4B: Real Per-Function Native Machine-Code Incremental Cache (`--incremental`)
+    incr_active := bt_flag_has(sym, btflag_incremental()) and not emit_dbg
+    incr_pk := bt_ext_get(sym, btext_incr_cache_ptr())
+    incr_path := if incr_active and (incr_pk & 0xFFFFFFFF) > 0 { buf_slice_str(pool, ushr64(incr_pk, 32), ushr64(incr_pk, 32) + (incr_pk & 0xFFFFFFFF)) } else { "" }
+    incr_salt := (target_id << 8) | (ibuf_get(sym, 35) << 4) | (if force_shield { 1 } else { 0 })
+    mc_idx := ibuf_new(if str_len(incr_path) > 0 { f_cnt * 4 + 8 } else { 4 })
+    mc_code := buf_new(if str_len(incr_path) > 0 { 1048576 } else { 16 })
+    mc_fix := ibuf_new(if str_len(incr_path) > 0 { 65536 } else { 4 })
+    mc_hashes := ibuf_new(if str_len(incr_path) > 0 { f_cnt * 5 + 8 } else { 4 })
+    save_idx := ibuf_new(if str_len(incr_path) > 0 { f_cnt * 4 + 8 } else { 4 })
+    save_code := buf_new(if str_len(incr_path) > 0 { 1048576 } else { 16 })
+    save_fix := ibuf_new(if str_len(incr_path) > 0 { 65536 } else { 4 })
+    mc_nh_ht := ibuf_new(if str_len(incr_path) > 0 { f_cnt * 4 + 32 } else { 4 })
+    mut mc_nh_mask := 0
+    mut incr_reused := 0
+    if str_len(incr_path) > 0 {
+        mut si_z := 0
+        while si_z < f_cnt * 4 { ibuf_push(save_idx, 0); si_z += 1 }
+        _ := bt_merkle_load_code_cache(incr_path, pool, nodes, extra, sym, incr_salt, mc_idx, mc_code, mc_fix, mc_hashes)
+        mc_nh_mask = bt_merkle_build_fn_nh_ht(mc_hashes, mc_nh_ht)
+    }
+
     mut fni := 0
     mut ord_i := 0
     while ord_i < f_cnt {
@@ -1995,30 +2020,90 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
                 fb_m := 256 + f_cnt
                 cg_reset_fn_meta_x64(cg, f_cnt, fni, fn_start, emitted_flags)
                 dbg_st_mark := ibuf_len(dbg_stmts)
-                compile_single_fn_ax(cg, fni, fn_vars, fn_drops, fn_breaks, promo_cands, promo_rivs, emit_endbr, mir_arena)
-                has_trap_jmp := cg_patch_fn_epilogue_and_trap(cg, f_cnt, fn_start, fix_mark)
+                mut replayed := false
+                if str_len(incr_path) > 0 and not emit_endbr {
+                    replayed = bt_merkle_try_replay_fn(mc_hashes, mc_nh_ht, mc_nh_mask, fni, mc_idx, mc_code, mc_fix, cg.code, cg.fixups, fn_start, fx_fn())
+                }
                 mut fn_end := buf_len(cg.code)
-                old_fn_end := fn_end
-                if do_relax {
-                    fn_end = mc_relax_fn(cg, fn_start, fn_end, fix_mark, relax_recs, relax_map, relax_tmp, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg_arenas, jt_recs)
-                    if emit_dbg { odbg_relocate_fn_stmts(dbg_stmts, dbg_st_mark, fn_start, old_fn_end, fn_end, relax_map) }
-                    if has_trap_jmp and ibuf_get(cg.state, fb_m + 146) >= 2 {
-                        fn_end = mc_insert_trap_islands_fn(cg, fn_start, fn_end, fix_mark, is_opt_size, relax_recs, relax_map, relax_tmp, ph_insns, isl_spots, ph_stores, jt_recs)
-                    }
-                    if do_outline and (flags & ol_disallowed) == 0 {
-                        fn_end = mc_outline_call_thunks_fn(cg, fn_start, fn_end, fix_mark, ol_ctx, ol_min_seen, relax_recs, relax_map, relax_tmp, ph_insns, cfg_bits, jt_recs)
+                mut folded := false
+                if replayed {
+                    incr_reused += 1
+                    fix_end_rp := ibuf_len(cg.fixups)
+                    if do_icf and lv != 2 and (flags & icf_disallowed) == 0 {
+                        if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_rp) >= 0 {
+                            folded = true
+                        }
                     }
                 } else {
-                    mc_strip_br_fixups(cg.fixups, fix_mark)
-                }
-                fix_end_real := ibuf_len(cg.fixups)
-                mut folded := false
-                if do_icf and lv != 2 and (flags & icf_disallowed) == 0 and ibuf_get(cg.state, fb_m + 152) == 0 {
-                    if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
-                        folded = true
+                    compile_single_fn_ax(cg, fni, fn_vars, fn_drops, fn_breaks, promo_cands, promo_rivs, emit_endbr, mir_arena)
+                    has_trap_jmp := cg_patch_fn_epilogue_and_trap(cg, f_cnt, fn_start, fix_mark)
+                    fn_end = buf_len(cg.code)
+                    old_fn_end := fn_end
+                    if do_relax {
+                        fn_end = mc_relax_fn(cg, fn_start, fn_end, fix_mark, relax_recs, relax_map, relax_tmp, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg_arenas, jt_recs)
+                        if emit_dbg { odbg_relocate_fn_stmts(dbg_stmts, dbg_st_mark, fn_start, old_fn_end, fn_end, relax_map) }
+                        if has_trap_jmp and ibuf_get(cg.state, fb_m + 146) >= 2 {
+                            fn_end = mc_insert_trap_islands_fn(cg, fn_start, fn_end, fix_mark, is_opt_size, relax_recs, relax_map, relax_tmp, ph_insns, isl_spots, ph_stores, jt_recs)
+                        }
+                        if do_outline and (flags & ol_disallowed) == 0 {
+                            fn_end = mc_outline_call_thunks_fn(cg, fn_start, fn_end, fix_mark, ol_ctx, ol_min_seen, relax_recs, relax_map, relax_tmp, ph_insns, cfg_bits, jt_recs)
+                        }
+                    } else {
+                        mc_strip_br_fixups(cg.fixups, fix_mark)
+                    }
+                    fix_end_real := ibuf_len(cg.fixups)
+                    if do_icf and lv != 2 and (flags & icf_disallowed) == 0 and ibuf_get(cg.state, fb_m + 152) == 0 {
+                        if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
+                            folded = true
+                        }
                     }
                 }
                 if not folded {
+                    // Record pure/call-relocatable functions into `.vyncache` v2 for real incremental reuse!
+                    if str_len(incr_path) > 0 and not emit_endbr and fn_end > fn_start and fn_end - fn_start <= 65536 {
+                        mut cacheable := true
+                        mut fcnt_s := 0
+                        fx_end_c := ibuf_len(cg.fixups)
+                        mut fxi := fix_mark
+                        while fxi < fx_end_c {
+                            fxk := ibuf_get(cg.fixups, fxi + 2)
+                            fxt := ibuf_get(cg.fixups, fxi + 3)
+                            if fxk == 0 or fxk < 0 {
+                                fxi += 4
+                                continue
+                            }
+                            if fxk != fx_fn() or fxt < 0 or fxt >= f_cnt {
+                                cacheable = false
+                                break
+                            }
+                            fcnt_s += 1
+                            fxi += 4
+                        }
+                        clen_s := fn_end - fn_start
+                        if cacheable and buf_len(save_code) + clen_s <= 1048576 and ibuf_len(save_fix) + fcnt_s * 3 <= 65536 {
+                            sc_off := buf_len(save_code)
+                            sf_off := ibuf_len(save_fix) / 3
+                            mut bi := 0
+                            while bi < clen_s { buf_push(save_code, buf_get(cg.code, fn_start + bi)); bi += 1 }
+                            fxi = fix_mark
+                            while fxi < fx_end_c {
+                                fxk := ibuf_get(cg.fixups, fxi + 2)
+                                if fxk == fx_fn() {
+                                    cfidx := ibuf_get(cg.fixups, fxi + 3)
+                                    cfo := f_base + cfidx * 10
+                                    cnh := mk_fnv64(pool, ibuf_get(sym, cfo), ibuf_get(sym, cfo + 1))
+                                    ibuf_push(save_fix, ibuf_get(cg.fixups, fxi) - fn_start)
+                                    ibuf_push(save_fix, ibuf_get(cg.fixups, fxi + 1) - fn_start)
+                                    ibuf_push(save_fix, cnh)
+                                }
+                                fxi += 4
+                            }
+                            ibuf_set(save_idx, fni * 4, sc_off)
+                            ibuf_set(save_idx, fni * 4 + 1, clen_s)
+                            ibuf_set(save_idx, fni * 4 + 2, sf_off)
+                            ibuf_set(save_idx, fni * 4 + 3, fcnt_s)
+                        }
+                    }
                     ibuf_push(cg.fn_ranges, fn_start)
                     ibuf_push(cg.fn_ranges, fn_end)
                     ibuf_push(fn_sym_meta, fn_start)
@@ -2030,6 +2115,16 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         }
         ord_i += 1
     }
+    if str_len(incr_path) > 0 {
+        _ := bt_merkle_save_code_cache(incr_path, mc_hashes, save_idx, save_code, save_fix)
+        bt_ext_set(sym, btext_incr_reused_fns(), incr_reused)
+        if incr_reused > 0 {
+            println(f"[VYNC MERKLE-CODEGEN] Reused cached native machine code for {incr_reused}/{emitted_fns} functions (skipped MIR+RegAlloc+Emit)")
+        }
+    }
+    buf_free(move mc_nh_ht)
+    buf_free(move save_fix); buf_free(move save_code); buf_free(move save_idx)
+    buf_free(move mc_hashes); buf_free(move mc_fix); buf_free(move mc_code); buf_free(move mc_idx)
     buf_free(move bolt_order)
 
     // Fixed-point worklist: emit any deferred `@inline` function referenced by a non-inlined `CALL` OR an outlined call thunk!
@@ -2396,17 +2491,54 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
             xi = xi +% 1
         }
 
-        build_pe32_binary_v7(cg.code, shield_verified_len, rdata_full, data_sec, pe_info, cg.fn_ranges, is_dll, out_buf, is_gui)
+        if bt_flag_has(sym, btflag_emit_obj()) {
+            // Pillar 3B: Emit standard Win64 COFF relocatable `.obj` linkable by `rustc`/`clang`/`link.exe`/`lld`
+            obj_syms := ibuf_new(f_cnt * 3 + 16)
+            mut ofi := 0
+            while ofi < f_cnt {
+                if ibuf_get(live, ofi) != 0 and ibuf_get(cg.state, 256 + ofi) > 0 {
+                    ofo := f_base + ofi * 10
+                    if (ibuf_get(sym, ofo + 9) & fnflag_extern()) == 0 {
+                        ibuf_push(obj_syms, ibuf_get(sym, ofo))
+                        ibuf_push(obj_syms, ibuf_get(sym, ofo + 1))
+                        ibuf_push(obj_syms, ibuf_get(cg.state, 256 + ofi))
+                    }
+                }
+                ofi += 1
+            }
+            build_coff_x64_object(pool, cg.code, rdata_full, data_sec, obj_syms, out_buf)
+            buf_free(move obj_syms)
+        } else {
+            build_pe32_binary_v7(cg.code, shield_verified_len, rdata_full, data_sec, pe_info, cg.fn_ranges, is_dll, out_buf, is_gui)
+        }
         buf_free(move pe_info)
         buf_free(move rdata_full)
         buf_free(move ext_imports)
     } else if os_mode == 2 {
-        // Linux x86_64 `ELF64`
+        // Linux x86_64 `ELF64` (executable or `--emit-obj` relocatable `.o`)
         lay := ibuf_new(8)
         elf64_compute_layout_aligned(buf_len(cg.code), buf_len(cg.rdata), 0x1000, lay)
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
         buf_free(move lay)
-        build_elf64_executable(cg.code, cg.rdata, data_sec, 62, out_buf)
+        if bt_flag_has(sym, btflag_emit_obj()) {
+            obj_syms := ibuf_new(f_cnt * 3 + 16)
+            mut ofi := 0
+            while ofi < f_cnt {
+                if ibuf_get(live, ofi) != 0 and ibuf_get(cg.state, 256 + ofi) > 0 {
+                    ofo := f_base + ofi * 10
+                    if (ibuf_get(sym, ofo + 9) & fnflag_extern()) == 0 {
+                        ibuf_push(obj_syms, ibuf_get(sym, ofo))
+                        ibuf_push(obj_syms, ibuf_get(sym, ofo + 1))
+                        ibuf_push(obj_syms, ibuf_get(cg.state, 256 + ofi))
+                    }
+                }
+                ofi += 1
+            }
+            build_elf64_x64_object(pool, cg.code, cg.rdata, data_sec, obj_syms, out_buf)
+            buf_free(move obj_syms)
+        } else {
+            build_elf64_executable(cg.code, cg.rdata, data_sec, 62, out_buf)
+        }
     } else if os_mode == 3 {
         // macOS x86_64 `Mach-O 64`
         lay := ibuf_new(8)

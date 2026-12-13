@@ -1,0 +1,774 @@
+// Vyn–Rust Core Fusion (Pillar 1B): Zero-Alloc Stack Environment-Capturing Closures
+// (`compiler/frontend/closure_lower.vyn`) - 100% Pure Vyn, Zero Heap Churn.
+//
+// Lowers `nk_lambda()` expressions that capture variables from enclosing scopes into:
+//   1. Stack-allocated environment struct `__vyn_clos_N { cap0: T0, cap1: T1, ... }` (SRoA-eligible!)
+//   2. Monomorphic method `fn __vyn_clos_N__call([mut] self: __vyn_clos_N, params...) -> R`
+//   3. Direct closure construction `__vyn_clos_N(cap0, cap1, ...)`
+//   4. Transparent call rewriting `f(args...)` -> `f.call(args...)` for closure-bound locals!
+// Non-capturing lambdas stay zero-overhead `fn_addr(__ax_lam_N)` for 100% C/stream compatibility.
+
+use compiler::frontend::ast
+
+// Scope table layout (`scope`: 4 words per entry):
+//   [0] v_soff, [1] v_slen, [2] ty_nid (AST type node or 0), [3] flags (bit0=is_mut, bit1=is_closure_var, [3]>>8=clos_struct_soff_idx)
+// Closure var table (`cvars`: 5 words per entry):
+//   [0] v_soff, [1] v_slen, [2] clos_soff, [3] clos_slen, [4] is_mut_call (0|1)
+
+fn cl_scope_find(pool: ByteBuf, scope: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(scope) / 4
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 4
+        if ibuf_get(scope, b + 1) == slen and pool_str_eq2(pool, ibuf_get(scope, b), slen, soff) {
+            return b
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn cl_name_in_list2(pool: ByteBuf, lst: IntBuf, soff: i64, slen: i64) -> bool {
+    cnt := ibuf_len(lst) / 2
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(lst, i * 2 + 1) == slen and pool_str_eq2(pool, ibuf_get(lst, i * 2), slen, soff) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn cl_caps_find(pool: ByteBuf, caps: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(caps) / 4
+    mut i := 0
+    while i < cnt {
+        b := i * 4
+        if ibuf_get(caps, b + 1) == slen and pool_str_eq2(pool, ibuf_get(caps, b), slen, soff) {
+            return b
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cl_cvar_find(pool: ByteBuf, cvars: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(cvars) / 5
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 5
+        if ibuf_get(cvars, b + 1) == slen and pool_str_eq2(pool, ibuf_get(cvars, b), slen, soff) {
+            return b
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn cl_make_ty_named(pool: ByteBuf, nodes: IntBuf, name: str, sp: i64) -> i64 {
+    soff := pool_intern_str(pool, name)
+    tn := ast_alloc(nodes, nk_ty_named(), sp)
+    ast_set(nodes, tn, 1, soff)
+    ast_set(nodes, tn, 2, str_len(name))
+    return tn
+}
+
+// Best-effort lightweight AST type inference for untyped captured locals (`x := 1.5`, `s := "hi"`, `b := true`, etc.)
+fn cl_infer_init_ty(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, scope: IntBuf, init_e: i64, sp: i64) -> i64 {
+    if init_e <= 0 { return cl_make_ty_named(pool, nodes, "i64", sp) }
+    k := ast_kind(nodes, init_e)
+    if k == nk_float() { return cl_make_ty_named(pool, nodes, "f64", sp) }
+    if k == nk_bool() { return cl_make_ty_named(pool, nodes, "bool", sp) }
+    if k == nk_str() or k == nk_fstr() { return cl_make_ty_named(pool, nodes, "str", sp) }
+    if k == nk_ident() {
+        sb := cl_scope_find(pool, scope, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2))
+        if sb >= 0 and ibuf_get(scope, sb + 2) > 0 {
+            return ibuf_get(scope, sb + 2)
+        }
+    }
+    if k == nk_call() {
+        cs := ast_get(nodes, init_e, 1)
+        cl := ast_get(nodes, init_e, 2)
+        if pool_str_eq_lit(pool, cs, cl, "buf_new") { return cl_make_ty_named(pool, nodes, "ByteBuf", sp) }
+        if pool_str_eq_lit(pool, cs, cl, "ibuf_new") { return cl_make_ty_named(pool, nodes, "IntBuf", sp) }
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, init_e, 1)
+        if op >= op_eq() and op <= op_or() {
+            return cl_make_ty_named(pool, nodes, "bool", sp)
+        }
+        lt := cl_infer_init_ty(pool, nodes, extra, scope, ast_get(nodes, init_e, 2), sp)
+        if lt > 0 and ast_kind(nodes, lt) == nk_ty_named() and pool_str_eq_lit(pool, ast_get(nodes, lt, 1), ast_get(nodes, lt, 2), "f64") {
+            return lt
+        }
+    }
+    return cl_make_ty_named(pool, nodes, "i64", sp)
+}
+
+// Collect free variables in lambda body that exist in `outer_scope` and are not bound in `inner_bound`
+fn cl_scan_free_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, outer_scope: IntBuf, inner_bound: IntBuf, caps: IntBuf, nid: i64, is_lhs_mut: bool, depth: i64) {
+    if nid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        so := ast_get(nodes, nid, 1)
+        sl := ast_get(nodes, nid, 2)
+        if cl_name_in_list2(pool, inner_bound, so, sl) { return }
+        sb := cl_scope_find(pool, outer_scope, so, sl)
+        if sb >= 0 {
+            cb := cl_caps_find(pool, caps, so, sl)
+            if cb < 0 {
+                if ibuf_len(caps) + 4 <= 64 {
+                    ibuf_push(caps, so)
+                    ibuf_push(caps, sl)
+                    ibuf_push(caps, ibuf_get(outer_scope, sb + 2))
+                    ibuf_push(caps, if is_lhs_mut { 1 } else { 0 })
+                }
+            } else if is_lhs_mut {
+                ibuf_set(caps, cb + 3, 1)
+            }
+        }
+        return
+    }
+    if k == nk_block() {
+        old_ib := ibuf_len(inner_bound)
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            cl_scan_free_stmt(pool, nodes, extra, outer_scope, inner_bound, caps, ibuf_get(extra, off + i), depth + 1)
+            i += 1
+        }
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 3), false, depth + 1)
+        ibuf_truncate(inner_bound, old_ib)
+        return
+    }
+    if k == nk_unary() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 2), false, depth + 1)
+        return
+    }
+    if k == nk_binary() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 2), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 3), false, depth + 1)
+        return
+    }
+    if k == nk_if_expr() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 1), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 2), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 3), false, depth + 1)
+        return
+    }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_cast() or k == nk_unsafe_block() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 1), is_lhs_mut, depth + 1)
+        return
+    }
+    if k == nk_index() or k == nk_or_return() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 1), is_lhs_mut, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 2), false, depth + 1)
+        return
+    }
+    if k == nk_call() {
+        // Also check if callee itself is a captured closure variable!
+        cs := ast_get(nodes, nid, 1)
+        cl := ast_get(nodes, nid, 2)
+        if not cl_name_in_list2(pool, inner_bound, cs, cl) {
+            sb := cl_scope_find(pool, outer_scope, cs, cl)
+            if sb >= 0 and cl_caps_find(pool, caps, cs, cl) < 0 and ibuf_len(caps) + 4 <= 64 {
+                ibuf_push(caps, cs); ibuf_push(caps, cl); ibuf_push(caps, ibuf_get(outer_scope, sb + 2)); ibuf_push(caps, 0)
+            }
+        }
+        aoff := ast_get(nodes, nid, 3)
+        acnt := ast_get(nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            am := ast_get(nodes, ca, 1)
+            cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, ca, 4), am == pmode_mut(), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_method_call() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 1), false, depth + 1)
+        aoff := ast_get(nodes, nid, 4)
+        acnt := ast_get(nodes, nid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, ca, 4), false, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_tuple() or k == nk_fstr() or k == nk_list_lit() {
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ibuf_get(extra, off + i), false, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_lambda() {
+        old_ib := ibuf_len(inner_bound)
+        poff := ast_get(nodes, nid, 1)
+        pcnt := ast_get(nodes, nid, 2)
+        mut pi := 0
+        while pi < pcnt {
+            pn := ibuf_get(extra, poff + pi)
+            if ibuf_len(inner_bound) + 2 <= 256 {
+                ibuf_push(inner_bound, ast_get(nodes, pn, 1))
+                ibuf_push(inner_bound, ast_get(nodes, pn, 2))
+            }
+            pi += 1
+        }
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, nid, 4), false, depth + 1)
+        ibuf_truncate(inner_bound, old_ib)
+        return
+    }
+}
+
+fn cl_scan_free_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, outer_scope: IntBuf, inner_bound: IntBuf, caps: IntBuf, snid: i64, depth: i64) {
+    if snid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, snid)
+    if k == nk_var_decl() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 5), false, depth + 1)
+        if ibuf_len(inner_bound) + 2 <= 256 {
+            ibuf_push(inner_bound, ast_get(nodes, snid, 1))
+            ibuf_push(inner_bound, ast_get(nodes, snid, 2))
+        }
+        return
+    }
+    if k == nk_assign() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 2), true, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 3), false, depth + 1)
+        return
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_defer() or k == nk_unsafe_block() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 1), false, depth + 1)
+        return
+    }
+    if k == nk_if() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 1), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 2), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 3), false, depth + 1)
+        return
+    }
+    if k == nk_while() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 1), false, depth + 1)
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, ast_get(nodes, snid, 2), false, depth + 1)
+        return
+    }
+    if k == nk_block() {
+        cl_scan_free_expr(pool, nodes, extra, outer_scope, inner_bound, caps, snid, false, depth + 1)
+        return
+    }
+}
+
+// Rewrite captured variable identifiers `c` -> `self.c` inside lowered closure body
+fn cl_rewrite_caps_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, caps: IntBuf, inner_bound: IntBuf, self_soff: i64, nid: i64, depth: i64) -> i64 {
+    if nid <= 0 or depth > 64 { return nid }
+    k := ast_kind(nodes, nid)
+    sp := ast_span(nodes, nid)
+    if k == nk_ident() {
+        so := ast_get(nodes, nid, 1)
+        sl := ast_get(nodes, nid, 2)
+        if not cl_name_in_list2(pool, inner_bound, so, sl) and cl_caps_find(pool, caps, so, sl) >= 0 {
+            sid := ast_alloc(nodes, nk_ident(), sp)
+            ast_set(nodes, sid, 1, self_soff)
+            ast_set(nodes, sid, 2, 4)
+            fld := ast_alloc(nodes, nk_field(), sp)
+            ast_set(nodes, fld, 1, sid)
+            ast_set(nodes, fld, 2, so)
+            ast_set(nodes, fld, 3, sl)
+            return fld
+        }
+        return nid
+    }
+    if k == nk_block() {
+        old_ib := ibuf_len(inner_bound)
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            st := ibuf_get(extra, off + i)
+            cl_rewrite_caps_stmt(pool, nodes, extra, caps, inner_bound, self_soff, st, depth + 1)
+            i += 1
+        }
+        tl := ast_get(nodes, nid, 3)
+        if tl > 0 {
+            ast_set(nodes, nid, 3, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, tl, depth + 1))
+        }
+        ibuf_truncate(inner_bound, old_ib)
+        return nid
+    }
+    if k == nk_unary() {
+        ast_set(nodes, nid, 2, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 2), depth + 1))
+        return nid
+    }
+    if k == nk_binary() {
+        ast_set(nodes, nid, 2, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 2), depth + 1))
+        ast_set(nodes, nid, 3, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 3), depth + 1))
+        return nid
+    }
+    if k == nk_if_expr() {
+        ast_set(nodes, nid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 1), depth + 1))
+        ast_set(nodes, nid, 2, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 2), depth + 1))
+        ast_set(nodes, nid, 3, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 3), depth + 1))
+        return nid
+    }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_cast() or k == nk_unsafe_block() {
+        ast_set(nodes, nid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 1), depth + 1))
+        return nid
+    }
+    if k == nk_index() or k == nk_or_return() {
+        ast_set(nodes, nid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 1), depth + 1))
+        ast_set(nodes, nid, 2, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 2), depth + 1))
+        return nid
+    }
+    if k == nk_call() {
+        aoff := ast_get(nodes, nid, 3)
+        acnt := ast_get(nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, ca, 4), depth + 1))
+            i += 1
+        }
+        return nid
+    }
+    if k == nk_method_call() {
+        ast_set(nodes, nid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, nid, 1), depth + 1))
+        aoff := ast_get(nodes, nid, 4)
+        acnt := ast_get(nodes, nid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, ca, 4), depth + 1))
+            i += 1
+        }
+        return nid
+    }
+    if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            ibuf_set(extra, off + i, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ibuf_get(extra, off + i), depth + 1))
+            i += 1
+        }
+        return nid
+    }
+    return nid
+}
+
+fn cl_rewrite_caps_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, caps: IntBuf, inner_bound: IntBuf, self_soff: i64, snid: i64, depth: i64) {
+    if snid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, snid)
+    if k == nk_var_decl() {
+        ast_set(nodes, snid, 5, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 5), depth + 1))
+        if ibuf_len(inner_bound) + 2 <= 256 {
+            ibuf_push(inner_bound, ast_get(nodes, snid, 1))
+            ibuf_push(inner_bound, ast_get(nodes, snid, 2))
+        }
+        return
+    }
+    if k == nk_assign() {
+        ast_set(nodes, snid, 2, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 2), depth + 1))
+        ast_set(nodes, snid, 3, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 3), depth + 1))
+        return
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_defer() or k == nk_unsafe_block() {
+        ast_set(nodes, snid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 1), depth + 1))
+        return
+    }
+    if k == nk_if() {
+        ast_set(nodes, snid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 1), depth + 1))
+        _ := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 2), depth + 1)
+        _ := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 3), depth + 1)
+        return
+    }
+    if k == nk_while() {
+        ast_set(nodes, snid, 1, cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 1), depth + 1))
+        _ := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, ast_get(nodes, snid, 2), depth + 1)
+        return
+    }
+    if k == nk_block() {
+        _ := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, snid, depth + 1)
+        return
+    }
+}
+
+// Lower a capturing `nk_lambda` into `__vyn_clos_N` struct + `__vyn_clos_N__call` method.
+// Returns `0` if the lambda has 0 captured variables (caller keeps zero-overhead `fn_addr` lowering).
+fn cl_try_lower_capturing_lambda(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs: IntBuf, all_funcs: IntBuf, scope: IntBuf, cvars: IntBuf, uid_box: IntBuf, enid: i64, out_meta: IntBuf) -> i64 {
+    sp := ast_span(nodes, enid)
+    poff := ast_get(nodes, enid, 1)
+    pcnt := ast_get(nodes, enid, 2)
+    rty := ast_get(nodes, enid, 3)
+    body_in := ast_get(nodes, enid, 4)
+    is_blk := ast_get(nodes, enid, 5)
+
+    inner_bound := ibuf_new(256)
+    mut pi := 0
+    while pi < pcnt {
+        pn := ibuf_get(extra, poff + pi)
+        ibuf_push(inner_bound, ast_get(nodes, pn, 1))
+        ibuf_push(inner_bound, ast_get(nodes, pn, 2))
+        pi += 1
+    }
+    caps := ibuf_new(64)
+    cl_scan_free_expr(pool, nodes, extra, scope, inner_bound, caps, body_in, false, 0)
+    ccnt := ibuf_len(caps) / 4
+    if ccnt == 0 {
+        buf_free(move caps)
+        buf_free(move inner_bound)
+        return 0
+    }
+
+    uid := ibuf_get(uid_box, 0) + 1
+    ibuf_set(uid_box, 0, uid)
+    cname := f"__vyn_clos_{uid}"
+    csoff := pool_intern_str(pool, cname)
+    cslen := str_len(cname)
+    mname := f"{cname}__call"
+    msoff := pool_intern_str(pool, mname)
+    mslen := str_len(mname)
+    self_soff := pool_intern_str(pool, "self")
+
+    // 1. Emit environment struct `struct __vyn_clos_N { c0: T0, ... }`
+    f_off := ibuf_len(extra)
+    mut has_mut_cap := 0
+    mut ci := 0
+    while ci < ccnt {
+        cb := ci * 4
+        fd := ast_alloc(nodes, nk_field_decl(), sp)
+        ast_set(nodes, fd, 1, ibuf_get(caps, cb))
+        ast_set(nodes, fd, 2, ibuf_get(caps, cb + 1))
+        mut ft := ibuf_get(caps, cb + 2)
+        if ft <= 0 { ft = cl_make_ty_named(pool, nodes, "i64", sp) }
+        ast_set(nodes, fd, 3, ft)
+        if ibuf_get(caps, cb + 3) != 0 { has_mut_cap = 1 }
+        ibuf_push(extra, fd)
+        ci += 1
+    }
+    st_nid := ast_alloc(nodes, nk_struct(), sp)
+    ast_set(nodes, st_nid, 1, csoff)
+    ast_set(nodes, st_nid, 2, cslen)
+    ast_set(nodes, st_nid, 3, f_off)
+    ast_set(nodes, st_nid, 4, ccnt)
+    ast_set(nodes, st_nid, 5, 0)
+    ast_set(nodes, st_nid, 6, 0)
+    ibuf_push(all_structs, st_nid)
+
+    // 2. Rewrite captured idents `c` -> `self.c` inside body
+    mut lbody := 0
+    if is_blk != 0 and ast_kind(nodes, body_in) == nk_block() {
+        _ := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, body_in, 0)
+        raw_t := ast_get(nodes, body_in, 3)
+        if raw_t > 0 {
+            bo := ast_get(nodes, body_in, 1)
+            bc := ast_get(nodes, body_in, 2)
+            nbo := ibuf_len(extra)
+            mut bi := 0
+            while bi < bc { ibuf_push(extra, ibuf_get(extra, bo + bi)); bi += 1 }
+            rn := ast_alloc(nodes, nk_return(), sp)
+            ast_set(nodes, rn, 1, raw_t)
+            ibuf_push(extra, rn)
+            lbody = ast_alloc(nodes, nk_block(), sp)
+            ast_set(nodes, lbody, 1, nbo)
+            ast_set(nodes, lbody, 2, bc + 1)
+        } else {
+            lbody = body_in
+        }
+    } else {
+        le := cl_rewrite_caps_expr(pool, nodes, extra, caps, inner_bound, self_soff, body_in, 0)
+        rn := ast_alloc(nodes, nk_return(), sp)
+        ast_set(nodes, rn, 1, le)
+        nbo := ibuf_len(extra)
+        ibuf_push(extra, rn)
+        lbody = ast_alloc(nodes, nk_block(), sp)
+        ast_set(nodes, lbody, 1, nbo)
+        ast_set(nodes, lbody, 2, 1)
+    }
+
+    // 3. Synthesize method `fn __vyn_clos_N__call([mut] self: __vyn_clos_N, p0, ...) -> R`
+    m_poff := ibuf_len(extra)
+    self_ty := ast_alloc(nodes, nk_ty_named(), sp)
+    ast_set(nodes, self_ty, 1, csoff)
+    ast_set(nodes, self_ty, 2, cslen)
+    self_p := ast_alloc(nodes, nk_param(), sp)
+    ast_set(nodes, self_p, 1, self_soff)
+    ast_set(nodes, self_p, 2, 4)
+    ast_set(nodes, self_p, 3, if has_mut_cap != 0 { pmode_mut() } else { pmode_val() })
+    ast_set(nodes, self_p, 4, self_ty)
+    ast_set(nodes, self_p, 5, 0)
+    ibuf_push(extra, self_p)
+    pi = 0
+    while pi < pcnt {
+        ibuf_push(extra, ibuf_get(extra, poff + pi))
+        pi += 1
+    }
+
+    eff_rty := if rty > 0 { rty } else { cl_make_ty_named(pool, nodes, "i64", sp) }
+    mfn := ast_alloc(nodes, nk_fn(), sp)
+    ast_set(nodes, mfn, 1, msoff)
+    ast_set(nodes, mfn, 2, mslen)
+    ast_set(nodes, mfn, 3, m_poff)
+    ast_set(nodes, mfn, 4, (pcnt + 1) & 0xFFFF)
+    ast_set(nodes, mfn, 5, eff_rty)
+    ast_set(nodes, mfn, 6, lbody | (fnflag_inline() << 32))
+    ibuf_push(all_funcs, mfn)
+
+    // 4. Construct environment struct call `__vyn_clos_N(c0, c1, ...)`
+    ca_off := ibuf_len(extra)
+    ci = 0
+    while ci < ccnt {
+        cb := ci * 4
+        cid := ast_alloc(nodes, nk_ident(), sp)
+        ast_set(nodes, cid, 1, ibuf_get(caps, cb))
+        ast_set(nodes, cid, 2, ibuf_get(caps, cb + 1))
+        ca := ast_alloc(nodes, nk_call_arg(), sp)
+        ast_set(nodes, ca, 1, pmode_val())
+        ast_set(nodes, ca, 2, -1)
+        ast_set(nodes, ca, 3, 0)
+        ast_set(nodes, ca, 4, cid)
+        ibuf_push(extra, ca)
+        ci += 1
+    }
+    ctor := ast_alloc(nodes, nk_call(), sp)
+    ast_set(nodes, ctor, 1, csoff)
+    ast_set(nodes, ctor, 2, cslen)
+    ast_set(nodes, ctor, 3, ca_off)
+    ast_set(nodes, ctor, 4, ccnt)
+
+    if ibuf_len(out_meta) >= 3 {
+        ibuf_set(out_meta, 0, csoff)
+        ibuf_set(out_meta, 1, cslen)
+        ibuf_set(out_meta, 2, has_mut_cap)
+    }
+    buf_free(move caps)
+    buf_free(move inner_bound)
+    return ctor
+}
+
+// Lower all capturing closures + transparent `f(args)` -> `f.call(args)` calls across a function
+fn cl_lower_expr_tree(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs: IntBuf, all_funcs: IntBuf, scope: IntBuf, cvars: IntBuf, uid_box: IntBuf, enid: i64, out_meta: IntBuf, depth: i64) -> i64 {
+    if enid <= 0 or depth > 64 { return enid }
+    k := ast_kind(nodes, enid)
+    sp := ast_span(nodes, enid)
+    if k == nk_lambda() {
+        c := cl_try_lower_capturing_lambda(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, enid, out_meta)
+        if c > 0 { return c }
+        return enid
+    }
+    if k == nk_call() {
+        // First lower arguments
+        aoff := ast_get(nodes, enid, 3)
+        acnt := ast_get(nodes, enid, 4)
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, ca, 4), dummy, depth + 1))
+            i += 1
+        }
+        buf_free(move dummy)
+        // Check if callee is a closure-bound variable `f(args)` -> rewrite to `f.call(args)`!
+        cs := ast_get(nodes, enid, 1)
+        cl := ast_get(nodes, enid, 2)
+        cb := cl_cvar_find(pool, cvars, cs, cl)
+        if cb >= 0 {
+            recv := ast_alloc(nodes, nk_ident(), sp)
+            ast_set(nodes, recv, 1, cs)
+            ast_set(nodes, recv, 2, cl)
+            call_so := pool_intern_str(pool, "call")
+            mc := ast_alloc(nodes, nk_method_call(), sp)
+            ast_set(nodes, mc, 1, recv)
+            ast_set(nodes, mc, 2, call_so)
+            ast_set(nodes, mc, 3, 4)
+            ast_set(nodes, mc, 4, aoff)
+            ast_set(nodes, mc, 5, acnt)
+            return mc
+        }
+        return enid
+    }
+    if k == nk_binary() {
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        ast_set(nodes, enid, 2, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 2), dummy, depth + 1))
+        ast_set(nodes, enid, 3, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 3), dummy, depth + 1))
+        buf_free(move dummy)
+        return enid
+    }
+    if k == nk_unary() {
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        ast_set(nodes, enid, 2, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 2), dummy, depth + 1))
+        buf_free(move dummy)
+        return enid
+    }
+    if k == nk_if_expr() {
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        ast_set(nodes, enid, 1, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 1), dummy, depth + 1))
+        cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 2), depth + 1)
+        cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 3), depth + 1)
+        buf_free(move dummy)
+        return enid
+    }
+    if k == nk_method_call() {
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        ast_set(nodes, enid, 1, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, enid, 1), dummy, depth + 1))
+        aoff := ast_get(nodes, enid, 4)
+        acnt := ast_get(nodes, enid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, ca, 4), dummy, depth + 1))
+            i += 1
+        }
+        buf_free(move dummy)
+        return enid
+    }
+    if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(nodes, enid, 1)
+        cnt := ast_get(nodes, enid, 2)
+        dummy := ibuf_new(3); ibuf_push(dummy, 0); ibuf_push(dummy, 0); ibuf_push(dummy, 0)
+        mut i := 0
+        while i < cnt {
+            ibuf_set(extra, off + i, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ibuf_get(extra, off + i), dummy, depth + 1))
+            i += 1
+        }
+        buf_free(move dummy)
+        return enid
+    }
+    return enid
+}
+
+fn cl_lower_block_tree(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs: IntBuf, all_funcs: IntBuf, scope: IntBuf, cvars: IntBuf, uid_box: IntBuf, bnid: i64, depth: i64) {
+    if bnid <= 0 or depth > 64 or ast_kind(nodes, bnid) != nk_block() { return }
+    old_sc := ibuf_len(scope)
+    old_cv := ibuf_len(cvars)
+    off := ast_get(nodes, bnid, 1)
+    cnt := ast_get(nodes, bnid, 2)
+    meta := ibuf_new(3); ibuf_push(meta, 0); ibuf_push(meta, 0); ibuf_push(meta, 0)
+    mut i := 0
+    while i < cnt {
+        st := ibuf_get(extra, off + i)
+        sk := ast_kind(nodes, st)
+        if sk == nk_var_decl() {
+            ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+            init_e := cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 5), meta, depth + 1)
+            ast_set(nodes, st, 5, init_e)
+            vso := ast_get(nodes, st, 1)
+            vsl := ast_get(nodes, st, 2)
+            mut vty := ast_get(nodes, st, 4)
+            if ibuf_get(meta, 1) > 0 {
+                // Closure variable: register in `cvars` & set struct type in `scope`
+                cso := ibuf_get(meta, 0)
+                csl := ibuf_get(meta, 1)
+                cmut := ibuf_get(meta, 2)
+                if cmut != 0 {
+                    // Auto-promote binding to mutable if closure mutates captured env
+                    ast_set(nodes, st, 3, 1)
+                }
+                if ibuf_len(cvars) + 5 <= 256 {
+                    ibuf_push(cvars, vso); ibuf_push(cvars, vsl); ibuf_push(cvars, cso); ibuf_push(cvars, csl); ibuf_push(cvars, cmut)
+                }
+                vty = ast_alloc(nodes, nk_ty_named(), ast_span(nodes, st))
+                ast_set(nodes, vty, 1, cso)
+                ast_set(nodes, vty, 2, csl)
+            } else if vty <= 0 {
+                vty = cl_infer_init_ty(pool, nodes, extra, scope, init_e, ast_span(nodes, st))
+            }
+            if ibuf_len(scope) + 4 <= 512 {
+                ibuf_push(scope, vso); ibuf_push(scope, vsl); ibuf_push(scope, vty); ibuf_push(scope, ast_get(nodes, st, 3))
+            }
+        } else if sk == nk_assign() {
+            ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+            ast_set(nodes, st, 3, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 3), meta, depth + 1))
+        } else if sk == nk_return() or sk == nk_expr_stmt() or sk == nk_defer() or sk == nk_unsafe_block() {
+            ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+            ast_set(nodes, st, 1, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 1), meta, depth + 1))
+        } else if sk == nk_if() {
+            ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+            ast_set(nodes, st, 1, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 1), meta, depth + 1))
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 2), depth + 1)
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 3), depth + 1)
+        } else if sk == nk_while() {
+            ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+            ast_set(nodes, st, 1, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 1), meta, depth + 1))
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 2), depth + 1)
+        } else if sk == nk_for_range() {
+            old_sc2 := ibuf_len(scope)
+            ity := cl_make_ty_named(pool, nodes, "i64", ast_span(nodes, st))
+            if ibuf_len(scope) + 4 <= 512 {
+                ibuf_push(scope, ast_get(nodes, st, 1)); ibuf_push(scope, ast_get(nodes, st, 2)); ibuf_push(scope, ity); ibuf_push(scope, 0)
+            }
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, ast_get(nodes, st, 5), depth + 1)
+            ibuf_truncate(scope, old_sc2)
+        } else if sk == nk_block() {
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, st, depth + 1)
+        }
+        i += 1
+    }
+    tl := ast_get(nodes, bnid, 3)
+    if tl > 0 {
+        ibuf_set(meta, 0, 0); ibuf_set(meta, 1, 0); ibuf_set(meta, 2, 0)
+        ast_set(nodes, bnid, 3, cl_lower_expr_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, tl, meta, depth + 1))
+    }
+    buf_free(move meta)
+    ibuf_truncate(cvars, old_cv)
+    ibuf_truncate(scope, old_sc)
+}
+
+// Top-level entry point called right before `polyglot_lower_program` non-capturing lambda hoisting!
+fn fusion_lower_capturing_closures(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs: IntBuf, all_funcs: IntBuf) {
+    // Fast stride-8 scan: zero overhead when no `nk_lambda` exists
+    np := (nodes as i64) + 16
+    nlim := ibuf_len(nodes)
+    k_lm := nk_lambda()
+    mut has_lam := false
+    mut noff := 16
+    while noff < nlim {
+        if unsafe { ptr_read_i64(np, noff) } == k_lm {
+            has_lam = true
+            break
+        }
+        noff = noff +% 8
+    }
+    if not has_lam { return }
+
+    uid_box := ibuf_new(4)
+    ibuf_push(uid_box, 0)
+    scope := ibuf_new(512)
+    cvars := ibuf_new(256)
+
+    mut fi := 0
+    while fi < ibuf_len(all_funcs) {
+        fnid := ibuf_get(all_funcs, fi)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 and ast_kind(nodes, body) == nk_block() {
+            ibuf_truncate(scope, 0)
+            ibuf_truncate(cvars, 0)
+            poff := ast_get(nodes, fnid, 3)
+            pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+            mut pi := 0
+            while pi < pcnt {
+                pn := ibuf_get(extra, poff + pi)
+                if ibuf_len(scope) + 4 <= 512 {
+                    ibuf_push(scope, ast_get(nodes, pn, 1))
+                    ibuf_push(scope, ast_get(nodes, pn, 2))
+                    ibuf_push(scope, ast_get(nodes, pn, 4))
+                    ibuf_push(scope, if ast_get(nodes, pn, 3) == pmode_mut() { 1 } else { 0 })
+                }
+                pi += 1
+            }
+            cl_lower_block_tree(pool, nodes, extra, all_structs, all_funcs, scope, cvars, uid_box, body, 0)
+        }
+        fi += 1
+    }
+
+    buf_free(move cvars)
+    buf_free(move scope)
+    buf_free(move uid_box)
+}
