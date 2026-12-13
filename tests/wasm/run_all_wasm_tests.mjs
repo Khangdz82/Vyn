@@ -54,6 +54,8 @@ const NATIVE_ONLY = new Set([
   "app_kv_storage_wal_crash_stress.vyn",
   "app_numeric_ml_data_pipeline_stress.vyn",
   "perceus_memory_leak_stress.vyn",
+  "stdlib_db_auth_negotiation.vyn",
+  "stdlib_subprocess_relpath_spawn.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
