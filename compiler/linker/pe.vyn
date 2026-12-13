@@ -918,13 +918,101 @@ fn append_pe_pdata_and_reloc(rdata_full: ByteBuf, rdata_rva: i64, fn_ranges: Int
     buf_free(move ops)
     buf_free(move u_pool)
 
+    // Win64 Control Flow Guard (CFG): 8B-aligned read-only check/dispatch pointer slots + sorted/deduped GFIDS table + IMAGE_LOAD_CONFIG_DIRECTORY64 (0x140 bytes)
+    while (buf_len(rdata_full) & 7) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    cfg_chk_slot_off := buf_len(rdata_full)
+    buf_push_u64(rdata_full, 0) // patched in `build_pe32_binary_v7` + relocated via DIR64
+    cfg_dsp_slot_off := buf_len(rdata_full)
+    buf_push_u64(rdata_full, 0) // patched in `build_pe32_binary_v7` + relocated via DIR64
+
+    // Collect, sort ascending, and deduplicate valid `.text` function entry RVAs for GFIDS (`GuardCFFunctionTable`)
+    gfids_tmp := ibuf_new(rcnt + 8)
+    mut gi := 0
+    while gi < rcnt {
+        gs := ibuf_get(fn_ranges, gi * 2)
+        ge := ibuf_get(fn_ranges, gi * 2 + 1)
+        if gs >= 0 and ge > gs and ge <= text_len {
+            grva := pe_text_rva() + gs
+            ibuf_push(gfids_tmp, grva)
+        }
+        gi += 1
+    }
+    if ibuf_len(gfids_tmp) == 0 {
+        ibuf_push(gfids_tmp, pe_text_rva())
+    }
+    // Insertion sort (O(N) on monotonically emitted `fn_ranges`)
+    gn := ibuf_len(gfids_tmp)
+    mut si_g := 1
+    while si_g < gn {
+        kv := ibuf_get(gfids_tmp, si_g)
+        mut sj := si_g - 1
+        while sj >= 0 and ibuf_get(gfids_tmp, sj) > kv {
+            ibuf_set(gfids_tmp, sj + 1, ibuf_get(gfids_tmp, sj))
+            sj -= 1
+        }
+        ibuf_set(gfids_tmp, sj + 1, kv)
+        si_g += 1
+    }
+    gfids_off := buf_len(rdata_full)
+    mut gfids_cnt := 0
+    mut prev_grva := -1
+    gi = 0
+    while gi < gn {
+        grva := ibuf_get(gfids_tmp, gi)
+        if grva != prev_grva {
+            buf_push_u32(rdata_full, grva)
+            prev_grva = grva
+            gfids_cnt += 1
+        }
+        gi += 1
+    }
+    buf_free(move gfids_tmp)
+
+    while (buf_len(rdata_full) & 7) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    lc_off := buf_len(rdata_full)
+    emit_zeros(rdata_full, 0x140) // IMAGE_LOAD_CONFIG_DIRECTORY64 (320 bytes; patched in `build_pe32_binary_v7`)
+
+    // Real `IMAGE_BASE_RELOCATION` (`IMAGE_REL_BASED_DIR64 = 0xA`) for all 6 VA fields in `.rdata` (required under `DYNAMIC_BASE | HIGH_ENTROPY_VA | GUARD_CF`)
     while (buf_len(rdata_full) & 3) != 0 {
         buf_push(rdata_full, 0)
     }
-    reloc_rva := rdata_rva + buf_len(rdata_full)
-    buf_push_u32(rdata_full, pe_text_rva())
-    buf_push_u32(rdata_full, 12)
-    buf_push_u32(rdata_full, 0)
+    reloc_start := buf_len(rdata_full)
+    reloc_rva := rdata_rva + reloc_start
+    rel_rvas := ibuf_new(8)
+    ibuf_push(rel_rvas, rdata_rva + cfg_chk_slot_off)
+    ibuf_push(rel_rvas, rdata_rva + cfg_dsp_slot_off)
+    ibuf_push(rel_rvas, rdata_rva + lc_off + 0x58) // SecurityCookie
+    ibuf_push(rel_rvas, rdata_rva + lc_off + 0x70) // GuardCFCheckFunctionPointer
+    ibuf_push(rel_rvas, rdata_rva + lc_off + 0x78) // GuardCFDispatchFunctionPointer
+    ibuf_push(rel_rvas, rdata_rva + lc_off + 0x80) // GuardCFFunctionTable
+    mut ri_r := 0
+    while ri_r < 6 {
+        pg_rva := ibuf_get(rel_rvas, ri_r) & -4096
+        mut rj := ri_r
+        while rj < 6 and (ibuf_get(rel_rvas, rj) & -4096) == pg_rva {
+            rj += 1
+        }
+        cnt_pg := rj - ri_r
+        pad_pg := cnt_pg & 1
+        blk_sz := 8 + (cnt_pg + pad_pg) * 2
+        buf_push_u32(rdata_full, pg_rva)
+        buf_push_u32(rdata_full, blk_sz)
+        mut rk := ri_r
+        while rk < rj {
+            buf_push_u16(rdata_full, 0xA000 | (ibuf_get(rel_rvas, rk) & 0xFFF))
+            rk += 1
+        }
+        if pad_pg != 0 {
+            buf_push_u16(rdata_full, 0) // IMAGE_REL_BASED_ABSOLUTE 4-byte alignment pad
+        }
+        ri_r = rj
+    }
+    buf_free(move rel_rvas)
+    reloc_vsize := buf_len(rdata_full) - reloc_start
 
     // Reserve 32-byte Intel CET Extended DLL Characteristics Debug Directory (`Type=20`, `EX_CET_COMPAT=1`) inside `.rdata`!
     cet_dbg_off := buf_len(rdata_full)
@@ -943,7 +1031,13 @@ fn append_pe_pdata_and_reloc(rdata_full: ByteBuf, rdata_rva: i64, fn_ranges: Int
     ibuf_set(info, 13, pdata_rva)
     ibuf_set(info, 14, pdata_vsize)
     ibuf_set(info, 15, reloc_rva)
-    // Append CET debug directory offsets at tail of `info` so IAT slot table at `info[16..]` stays 100% untouched!
+    // Append CFG + reloc + CET directory metadata at tail of `info` so IAT slot table at `info[16..]` stays 100% untouched!
+    ibuf_push(info, cfg_chk_slot_off)
+    ibuf_push(info, cfg_dsp_slot_off)
+    ibuf_push(info, gfids_off)
+    ibuf_push(info, gfids_cnt)
+    ibuf_push(info, lc_off)
+    ibuf_push(info, reloc_vsize)
     ibuf_push(info, cet_dbg_off)
     ibuf_push(info, cet_val_off)
 }
@@ -977,8 +1071,8 @@ fn compute_pe_checksum(pe_out: ByteBuf, checksum_off: i64) -> i64 {
     return (acc +% n) & 0xFFFFFFFF
 }
 
-// Emits compact 3-section Win64 PE32+ `.exe` (`is_dll == false`) or `.dll`/`.pyd` (`is_dll == true`)!
-fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf, data_sec: ByteBuf, info: IntBuf, _fn_ranges: IntBuf, is_dll: bool, pe_out: ByteBuf, is_gui: bool = false) {
+// Emits compact 3-section Win64 PE32+ `.exe` (`is_dll == false`) or `.dll`/`.pyd` (`is_dll == true`) with W^X, ASLR, CET, and Win64 CFG (`GUARD_CF` + `IMAGE_LOAD_CONFIG_DIRECTORY64` + `GFIDS`)!
+fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf, data_sec: ByteBuf, info: IntBuf, _fn_ranges: IntBuf, is_dll: bool, pe_out: ByteBuf, is_gui: bool = false, cfg_chk_off: i64 = 0, cfg_dsp_off: i64 = 0) {
     poly_seed := ibuf_get(info, 12)
     mac := compute_poly_shield_mac(text_code, shield_len, poly_seed)
     mask := (poly_seed *% 0xBF58476D1CE4E5B9) ^ 0x55AA55AA33CC33CC
@@ -989,7 +1083,6 @@ fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf
     pdata_rva := ibuf_get(info, 13)
     pdata_vsize := ibuf_get(info, 14)
     reloc_rva := ibuf_get(info, 15)
-    reloc_vsize := 12
 
     file_align := 0x200
     sect_align := 0x1000
@@ -1005,9 +1098,37 @@ fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf
     rdata_vsize := buf_len(rdata_full)
     rdata_raw_size := align_up(rdata_vsize, file_align)
     rdata_raw_ptr := text_raw_ptr + text_raw_size
+    data_rva := ibuf_get(info, 5)
+    img_base := if is_dll { 0x180000000 } else { 0x140000000 }
+
     info_n := ibuf_len(info)
-    cet_dbg_off := if info_n >= 18 { ibuf_get(info, info_n - 2) } else { 0 }
-    cet_val_off := if info_n >= 18 { ibuf_get(info, info_n - 1) } else { 0 }
+    cfg_chk_slot_off := if info_n >= 24 { ibuf_get(info, info_n - 8) } else { 0 }
+    cfg_dsp_slot_off := if info_n >= 24 { ibuf_get(info, info_n - 7) } else { 0 }
+    gfids_off := if info_n >= 24 { ibuf_get(info, info_n - 6) } else { 0 }
+    gfids_cnt := if info_n >= 24 { ibuf_get(info, info_n - 5) } else { 0 }
+    lc_off := if info_n >= 24 { ibuf_get(info, info_n - 4) } else { 0 }
+    reloc_vsize := if info_n >= 24 { ibuf_get(info, info_n - 3) } else { 12 }
+    cet_dbg_off := if info_n >= 24 { ibuf_get(info, info_n - 2) } else { 0 }
+    cet_val_off := if info_n >= 24 { ibuf_get(info, info_n - 1) } else { 0 }
+
+    mut lc_dir_rva := 0
+    mut lc_dir_size := 0
+    mut dll_chars := 0x8560 // High-Entropy ASLR + DYNAMIC_BASE + NX_COMPAT + NO_SEH + TS_AWARE
+    if lc_off > 0 and lc_off + 0x140 <= rdata_vsize and cfg_dsp_off > cfg_chk_off and gfids_cnt > 0 {
+        buf_put_u64(rdata_full, cfg_chk_slot_off, img_base + pe_text_rva() + cfg_chk_off)
+        buf_put_u64(rdata_full, cfg_dsp_slot_off, img_base + pe_text_rva() + cfg_dsp_off)
+        buf_put_u32(rdata_full, lc_off, 0x140)
+        buf_put_u64(rdata_full, lc_off + 0x58, img_base + data_rva + 0x38)
+        buf_put_u64(rdata_full, lc_off + 0x70, img_base + rdata_rva + cfg_chk_slot_off)
+        buf_put_u64(rdata_full, lc_off + 0x78, img_base + rdata_rva + cfg_dsp_slot_off)
+        buf_put_u64(rdata_full, lc_off + 0x80, img_base + rdata_rva + gfids_off)
+        buf_put_u64(rdata_full, lc_off + 0x88, gfids_cnt)
+        buf_put_u32(rdata_full, lc_off + 0x90, 0x00000500) // IMAGE_GUARD_CF_INSTRUMENTED | IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT
+        lc_dir_rva = rdata_rva + lc_off
+        lc_dir_size = 0x140
+        dll_chars = 0xC560 // + IMAGE_DLLCHARACTERISTICS_GUARD_CF (0x4000)
+    }
+
     mut dbg_dir_rva := 0
     mut dbg_dir_size := 0
     if cet_dbg_off > 0 and cet_val_off + 4 <= rdata_vsize {
@@ -1016,7 +1137,6 @@ fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf
         dbg_dir_size = 28
     }
 
-    data_rva := ibuf_get(info, 5)
     mut data_vsize := 0x1000
     if buf_len(data_sec) > data_vsize {
         data_vsize = buf_len(data_sec)
@@ -1090,7 +1210,7 @@ fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf
     } else {
         buf_push_u16(pe_out, 3) // IMAGE_SUBSYSTEM_WINDOWS_CUI
     }
-    buf_push_u16(pe_out, 0x8560) // High-Entropy ASLR + DYNAMIC_BASE + NX_COMPAT + NO_SEH + TS_AWARE
+    buf_push_u16(pe_out, dll_chars) // High-Entropy ASLR + DYNAMIC_BASE + NX_COMPAT + NO_SEH + GUARD_CF + TS_AWARE
     buf_push_u64(pe_out, 0x00400000)
     buf_push_u64(pe_out, 0x00002000)
     buf_push_u64(pe_out, 0x00100000)
@@ -1118,8 +1238,13 @@ fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf
     // [6] Debug Directory (`IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS` -> Intel CET Shadow Stack!)
     buf_push_u32(pe_out, dbg_dir_rva)
     buf_push_u32(pe_out, dbg_dir_size)
-    // [7..11]
-    emit_zeros(pe_out, 5 * 8)
+    // [7..9] Architecture, GlobalPtr, TLS
+    emit_zeros(pe_out, 3 * 8)
+    // [10] Load Config Directory (`IMAGE_LOAD_CONFIG_DIRECTORY64` -> Win64 CFG + GFIDS!)
+    buf_push_u32(pe_out, lc_dir_rva)
+    buf_push_u32(pe_out, lc_dir_size)
+    // [11] Bound Import
+    buf_push_u64(pe_out, 0)
     // [12] IAT
     buf_push_u32(pe_out, ibuf_get(info, 8))
     buf_push_u32(pe_out, ibuf_get(info, 9))
@@ -1168,9 +1293,9 @@ fn coff_read_u32(b: ByteBuf, off: i64) -> i64 {
     return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
 }
 
-// Merges a single Win64 COFF `.obj` slice `[obj_off .. obj_end]` into `code`, `rdata`, `fixups`, and `coff_syms`!
-// `coff_syms`: 4 words per symbol `[name_soff, name_slen, sec_kind (1=code, 2=rdata), merged_off]`.
-fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64, code: ByteBuf, rdata: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> bool {
+// Merges a single Win64 COFF `.obj` slice `[obj_off .. obj_end]` into `code`, `rdata`, `data_sec`, `fixups`, and `coff_syms`!
+// `coff_syms`: 4 words per symbol `[name_soff, name_slen, sec_kind (1=code, 2=rdata, 3=data), merged_off]`.
+fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64, code: ByteBuf, rdata: ByteBuf, data_sec: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> bool {
     if obj_off + 20 > obj_end {
         return false
     }
@@ -1227,26 +1352,39 @@ fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64
                     copied_sz = raw_sz
                 }
             } else if (chars & 0x000000C0) != 0 {
-                if raw_ptr > 0 and raw_sz <= obj_end - obj_off and raw_ptr <= (obj_end - obj_off) - raw_sz and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
-                    while (buf_len(rdata) & 15) != 0 {
-                        buf_push(rdata, 0)
+                // Route writable COFF `.data`/`.bss` (`IMAGE_SCN_MEM_WRITE = 0x80000000`) to RW `data_sec`, read-only to `rdata`!
+                is_wr_sec := (chars & 0x80000000) != 0
+                if is_wr_sec {
+                    data_cap := unsafe { ptr_read_i64(data_sec as i64, 1) }
+                    if raw_ptr > 0 and raw_sz <= obj_end - obj_off and raw_ptr <= (obj_end - obj_off) - raw_sz and buf_len(data_sec) + raw_sz + 16 <= data_cap {
+                        while (buf_len(data_sec) & 15) != 0 { buf_push(data_sec, 0) }
+                        skind = 3
+                        base_o = buf_len(data_sec)
+                        mut bi := 0
+                        while bi < raw_sz { buf_push(data_sec, buf_get(raw, obj_off + raw_ptr + bi)); bi += 1 }
+                        copied_sz = raw_sz
+                    } else if raw_ptr == 0 and raw_sz > 0 and raw_sz <= 67108864 and buf_len(data_sec) + raw_sz + 16 <= data_cap {
+                        while (buf_len(data_sec) & 15) != 0 { buf_push(data_sec, 0) }
+                        skind = 3
+                        base_o = buf_len(data_sec)
+                        emit_zeros(data_sec, raw_sz)
+                        copied_sz = raw_sz
                     }
-                    skind = 2
-                    base_o = buf_len(rdata)
-                    mut bi := 0
-                    while bi < raw_sz {
-                        buf_push(rdata, buf_get(raw, obj_off + raw_ptr + bi))
-                        bi += 1
+                } else {
+                    if raw_ptr > 0 and raw_sz <= obj_end - obj_off and raw_ptr <= (obj_end - obj_off) - raw_sz and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
+                        while (buf_len(rdata) & 15) != 0 { buf_push(rdata, 0) }
+                        skind = 2
+                        base_o = buf_len(rdata)
+                        mut bi := 0
+                        while bi < raw_sz { buf_push(rdata, buf_get(raw, obj_off + raw_ptr + bi)); bi += 1 }
+                        copied_sz = raw_sz
+                    } else if raw_ptr == 0 and raw_sz > 0 and raw_sz <= 67108864 and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
+                        while (buf_len(rdata) & 15) != 0 { buf_push(rdata, 0) }
+                        skind = 2
+                        base_o = buf_len(rdata)
+                        emit_zeros(rdata, raw_sz)
+                        copied_sz = raw_sz
                     }
-                    copied_sz = raw_sz
-                } else if raw_ptr == 0 and raw_sz > 0 and raw_sz <= 67108864 and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
-                    while (buf_len(rdata) & 15) != 0 {
-                        buf_push(rdata, 0)
-                    }
-                    skind = 2
-                    base_o = buf_len(rdata)
-                    emit_zeros(rdata, raw_sz)
-                    copied_sz = raw_sz
                 }
             }
         }
@@ -1377,11 +1515,11 @@ fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64
                                 if rel_d >= -2147483648 and rel_d <= 2147483647 {
                                     buf_put_u32(code, disp_pos, rel_d)
                                 }
-                            } else if t_sk == 2 and disp_pos >= 0 and disp_pos + 4 <= buf_len(code) and ibuf_len(fixups) + 4 <= fx_cap {
-                                // Record `fx_rdata()` (`2`) fixup!
+                            } else if (t_sk == 2 or t_sk == 3) and disp_pos >= 0 and disp_pos + 4 <= buf_len(code) and ibuf_len(fixups) + 4 <= fx_cap {
+                                // Record `fx_rdata()` (`2`) or `fx_data()` (`5`) fixup!
                                 ibuf_push(fixups, disp_pos)
                                 ibuf_push(fixups, next_rip)
-                                ibuf_push(fixups, 2)
+                                ibuf_push(fixups, if t_sk == 3 { 5 } else { 2 })
                                 ibuf_push(fixups, t_off + addend)
                             }
                         }
@@ -1399,7 +1537,7 @@ fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64
 }
 
 // Links either a standalone Win64 `.obj` OR an `!<arch>\n` `.lib` static library!
-fn coff_link_archive_or_obj(pool: ByteBuf, raw: ByteBuf, code: ByteBuf, rdata: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> i64 {
+fn coff_link_archive_or_obj(pool: ByteBuf, raw: ByteBuf, code: ByteBuf, rdata: ByteBuf, data_sec: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> i64 {
     n := buf_len(raw)
     if n < 20 {
         return 0
@@ -1431,7 +1569,7 @@ fn coff_link_archive_or_obj(pool: ByteBuf, raw: ByteBuf, code: ByteBuf, rdata: B
                 break
             }
             if msize >= 20 and coff_read_u16(raw, body_off) == 0x8664 and coff_read_u16(raw, body_off + 2) != 0xFFFF {
-                if coff_merge_single_obj(pool, raw, body_off, body_end, code, rdata, fixups, coff_syms) {
+                if coff_merge_single_obj(pool, raw, body_off, body_end, code, rdata, data_sec, fixups, coff_syms) {
                     merged += 1
                 }
             }
@@ -1439,7 +1577,7 @@ fn coff_link_archive_or_obj(pool: ByteBuf, raw: ByteBuf, code: ByteBuf, rdata: B
         }
         return merged
     }
-    if coff_merge_single_obj(pool, raw, 0, n, code, rdata, fixups, coff_syms) {
+    if coff_merge_single_obj(pool, raw, 0, n, code, rdata, data_sec, fixups, coff_syms) {
         return 1
     }
     return 0

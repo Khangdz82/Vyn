@@ -75,9 +75,9 @@ For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.
    - Named struct fields & args use `=` (not `:`): `Point(x = 1, y = 2)`.
    - Pass mutable params with `mut arg`; pass owned `ByteBuf`/`IntBuf` to `buf_free(move b)` or `buf_to_owned_str(move b)`.
    - Never move an outer variable inside a `while`/`for` loop (`E0203`), and never store/return `&T` (`E0101`/`E0102`).
-4. **Enforced `unsafe` Boundary (`E0503`):**
-   - High-level `std::*` APIs (`std::net`, `std::tls`, `std::sqlite`, `std::postgres`, `std::mysql`, `std::grpc`, `std::gui`, `std::ffi`, `std::sys`) are **100% safe to call** — no `unsafe` block needed in application code!
-   - Direct calls to raw intrinsics (`ptr_read_*`, `ptr_write_*`, `mem_alloc_aligned`, `mem_free_aligned`, `dll_load`, `dll_sym`, `c_call_v`, Ring-0/MMIO) or `unsafe fn` MUST be inside `unsafe { ... }` or an `unsafe fn` (otherwise rejected with `E0503`).
+4. **Enforced `unsafe` Boundary (`E0503` / `@forbid_unsafe` `E0833`):**
+   - High-level safe `std::*` APIs (`std::net`, `std::tls`, `std::sqlite`, `std::postgres`, `std::mysql`, `std::grpc`, `std::gui`, `std::sys`, `std::secret_mem` handles) are **100% safe to call** — no `unsafe` block needed in application code!
+   - Direct calls to raw intrinsics (`ptr_read_*`, `ptr_write_*`, `mem_alloc_aligned`, `mem_free_aligned`, `dll_load`, `dll_sym`, `c_call_v`, Ring-0/MMIO), raw arbitrary-pointer/FFI/process-memory stdlib helpers (`ffi_read_*`, `ffi_write_*`, `ffi_free`, `ffi_call*`, `ffi_open*`, `ffi_sym*`, `ffi_close`, `mem_open_*`, `mem_read_*`, `mem_write_*`, `mem_virtual_*`, `secret_mem_wipe_raw`, `shield_region_mac`), or `unsafe fn` MUST be inside `unsafe { ... }` or an `unsafe fn` (otherwise rejected with `E0503`, or `E0833` inside `@forbid_unsafe`).
 5. **Fixed-Capacity vs Owned Buffers:**
    - `buf_new(cap)` / `ibuf_new(cap)` allocate fixed capacity `cap` (with bounds-trapped `buf_get`/`ibuf_get` and runtime stack backtrace on OOB!). Always size `cap` generously for expected elements, or wrap with `std::collections`.
 6. **Zero-Cost Generics:**

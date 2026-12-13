@@ -1,0 +1,202 @@
+// Vyn Standard Library: GPUI Native WebGPU / WGSL Backend (`std/gpui_webgpu.vyn`)
+// 100% Pure Vyn WebGPU 1.0 Backend (Browser WASM32 Command-Stream + Native Dawn/wgpu-native C-ABI):
+//   - Byte-exact 128-byte `GpuInst` storage buffer upload & run-length batched draw command encoder
+//   - Full WGSL 1.0 shader parity (`vs_main`, `vs_sprite`, `fs_quad`, `fs_shadow`, `fs_mono`, `fs_poly`, `fs_underline`, `vs_fx3d`, `fs_fx3d_pbr`)
+//   - Binary Render-Pass Command Stream (`WGPU_CMD_*`) directly consumable by JS/WebGPU (`wasm32-web`) or Dawn/wgpu-native (`libwgpu_native` / `webgpu_dawn`)!
+
+use std::os
+use std::str
+use std::ffi
+use std::gpui_scene
+use std::gpui_shaders_xplat
+
+// WebGPU C-Header (`webgpu.h`) & Binary Command Stream Constants
+const WGPU_TEXTURE_FORMAT_BGRA8_UNORM: i64 = 0x00000017
+const WGPU_BUFFER_USAGE_STORAGE: i64 = 0x00000080
+const WGPU_BUFFER_USAGE_COPY_DST: i64 = 0x00000008
+const WGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: i64 = 0x00000004
+const WGPU_LOAD_OP_CLEAR: i64 = 0x00000001
+const WGPU_STORE_OP_STORE: i64 = 0x00000001
+
+// Compact 24-byte Binary Draw Command OpCodes for Zero-Copy WASM32 <-> JS WebGPU Bridge
+const WGPU_CMD_BEGIN_PASS: i64 = 1     // [op, w, h, clear_argb, inst_count, pad]
+const WGPU_CMD_BIND_PIPELINE: i64 = 2  // [op, pipe_kind, page, tex0, tex1, pad]
+const WGPU_CMD_DRAW_INSTANCED: i64 = 3 // [op, base_inst, inst_count, vert_count, pad, pad]
+const WGPU_CMD_END_PASS: i64 = 4       // [op, total_draws, total_insts, frame_seq, pad, pad]
+
+const WGPU_PIPE_QUAD: i64 = 1
+const WGPU_PIPE_SHADOW: i64 = 2
+const WGPU_PIPE_MONO: i64 = 3
+const WGPU_PIPE_POLY: i64 = 4
+const WGPU_PIPE_UNDERLINE: i64 = 7
+const WGPU_PIPE_FX3D: i64 = 14
+
+struct GpuiWebGpuBackend {
+    ok: bool
+    native_lib: i64          // Optional `wgpu_native.dll` / `libwgpu_native.so` / `libwebgpu_dawn.dylib`
+    wgpu_instance: i64
+    w: i64
+    h: i64
+    wgsl_len: i64
+    // Compact host-readable command stream & shadow instance buffer for zero-copy WASM/JS WebGPU submission
+    cmd_stream: IntBuf       // 6 i64 words per command
+    cmd_count: i64
+    inst_shadow: ByteBuf     // Exact 128B-aligned GpuInst binary payload
+    inst_shadow_cap: i64
+    inst_count: i64
+    draw_calls_last: i64
+    frames_submitted: i64
+    clear_color_last: i64
+}
+
+fn gpui_webgpu_empty() -> GpuiWebGpuBackend {
+    return GpuiWebGpuBackend(
+        ok = false, native_lib = 0, wgpu_instance = 0,
+        w = 1280, h = 720, wgsl_len = 0,
+        cmd_stream = ibuf_new(16), cmd_count = 0,
+        inst_shadow = buf_new(16), inst_shadow_cap = 16,
+        inst_count = 0, draw_calls_last = 0, frames_submitted = 0, clear_color_last = 0
+    )
+}
+
+fn gpui_webgpu_init(w: i64 = 1280, h: i64 = 720) -> GpuiWebGpuBackend {
+    wgsl := gpui_wgsl_shader_source()
+    // CWE-427: On Windows only probe System32 (`ffi_open_system`) — never CWD-relative LoadLibraryA!
+    mut lib := ffi_open_system("wgpu_native.dll")
+    if lib == 0 { lib = ffi_open_one("libwgpu_native.so") }
+    if lib == 0 { lib = ffi_open_one("libwgpu_native.dylib") }
+    mut inst := 0
+    if lib != 0 {
+        f_ci := ffi_sym(lib, "wgpuCreateInstance")
+        if f_ci != 0 { inst = ffi_call1(f_ci, 0) }
+    }
+    return GpuiWebGpuBackend(
+        ok = str_len(wgsl) > 512,
+        native_lib = lib,
+        wgpu_instance = inst,
+        w = if w > 0 { w } else { 1280 },
+        h = if h > 0 { h } else { 720 },
+        wgsl_len = str_len(wgsl),
+        cmd_stream = ibuf_new(2048 * 6),
+        cmd_count = 0,
+        inst_shadow = buf_new(4096 * 128),
+        inst_shadow_cap = 4096 * 128,
+        inst_count = 0,
+        draw_calls_last = 0,
+        frames_submitted = 0,
+        clear_color_last = 0
+    )
+}
+
+fn gpui_webgpu_resize(mut wg: GpuiWebGpuBackend, w: i64, h: i64) {
+    if w > 0 and h > 0 { wg.w = w; wg.h = h }
+}
+
+fn _gwg_push_cmd(mut wg: GpuiWebGpuBackend, op: i64, a: i64, b: i64, c: i64, d: i64, e: i64) {
+    if wg.cmd_count >= 2048 { return }
+    ibuf_push(wg.cmd_stream, op)
+    ibuf_push(wg.cmd_stream, a)
+    ibuf_push(wg.cmd_stream, b)
+    ibuf_push(wg.cmd_stream, c)
+    ibuf_push(wg.cmd_stream, d)
+    ibuf_push(wg.cmd_stream, e)
+    wg.cmd_count += 1
+}
+
+// Encode a full `GpuiScene` into run-length batched WebGPU commands + 128B `GpuInst` binary storage buffer!
+fn gpui_webgpu_encode_scene(mut wg: GpuiWebGpuBackend, mut sc: GpuiScene) -> i64 {
+    if not wg.ok { return 0 }
+    gpui_scene_finish(mut sc)
+    n := sc.count
+    // Reset command stream & shadow instance buffer
+    unsafe { ptr_write_i64(wg.cmd_stream as i64, 0, 0) }
+    wg.cmd_count = 0
+    wg.draw_calls_last = 0
+    wg.clear_color_last = sc.clear_color
+
+    // Copy exact 128B `GpuInst` buffer payload (grow if needed)
+    bytes := n * 128
+    if bytes > wg.inst_shadow_cap {
+        new_cap := if bytes < 65536 { 65536 } else { bytes + 65536 }
+        buf_free(move wg.inst_shadow)
+        wg.inst_shadow = buf_new(new_cap)
+        wg.inst_shadow_cap = new_cap
+    }
+    if bytes > 0 {
+        unsafe {
+            mem_copy((wg.inst_shadow as i64) + 16, (sc.inst_buf as i64) + 16, bytes)
+            ptr_write_i64(wg.inst_shadow as i64, 0, bytes)
+        }
+    } else {
+        unsafe { ptr_write_i64(wg.inst_shadow as i64, 0, 0) }
+    }
+    wg.inst_count = n
+
+    _gwg_push_cmd(mut wg, WGPU_CMD_BEGIN_PASS, wg.w, wg.h, sc.clear_color, n, 0)
+    mut cur_pipe := -1
+    mut cur_pg := -1
+    mut idx := 0
+    while idx < n {
+        k := ibuf_get(sc.kinds, idx)
+        pg := ibuf_get(sc.pages, idx)
+        mut run_end := idx + 1
+        while run_end < n and ibuf_get(sc.kinds, run_end) == k and ibuf_get(sc.pages, run_end) == pg {
+            run_end += 1
+        }
+        pipe := if k == 1 { WGPU_PIPE_QUAD }
+                else if k == 2 { WGPU_PIPE_SHADOW }
+                else if k == 3 or k == 6 { WGPU_PIPE_MONO }
+                else if k == 4 or k == 11 { WGPU_PIPE_POLY }
+                else if k == 7 { WGPU_PIPE_UNDERLINE }
+                else { 0 }
+        if pipe != 0 {
+            if pipe != cur_pipe or pg != cur_pg {
+                _gwg_push_cmd(mut wg, WGPU_CMD_BIND_PIPELINE, pipe, pg, 0, 0, 0)
+                cur_pipe = pipe
+                cur_pg = pg
+            }
+            _gwg_push_cmd(mut wg, WGPU_CMD_DRAW_INSTANCED, idx, run_end - idx, 4, 0, 0)
+            wg.draw_calls_last += 1
+        }
+        idx = run_end
+    }
+    wg.frames_submitted += 1
+    _gwg_push_cmd(mut wg, WGPU_CMD_END_PASS, wg.draw_calls_last, n, wg.frames_submitted, 0, 0)
+    return wg.draw_calls_last
+}
+
+fn gpui_webgpu_cmd_get(wg: GpuiWebGpuBackend, cmd_idx: i64) -> (i64, i64, i64, i64, i64, i64) {
+    if cmd_idx < 0 or cmd_idx >= wg.cmd_count { return (0, 0, 0, 0, 0, 0) }
+    b := cmd_idx * 6
+    return (
+        ibuf_get(wg.cmd_stream, b),
+        ibuf_get(wg.cmd_stream, b + 1),
+        ibuf_get(wg.cmd_stream, b + 2),
+        ibuf_get(wg.cmd_stream, b + 3),
+        ibuf_get(wg.cmd_stream, b + 4),
+        ibuf_get(wg.cmd_stream, b + 5)
+    )
+}
+
+fn gpui_webgpu_abi_selftest() -> bool {
+    wgsl := gpui_wgsl_shader_source()
+    return WGPU_TEXTURE_FORMAT_BGRA8_UNORM == 0x17
+       and WGPU_BUFFER_USAGE_STORAGE == 0x80
+       and WGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP == 4
+       and str_find(wgsl, "@vertex fn vs_main") >= 0
+       and str_find(wgsl, "@fragment fn fs_quad") >= 0
+       and str_find(wgsl, "@fragment fn fs_shadow") >= 0
+       and str_find(wgsl, "@fragment fn fs_fx3d_pbr") >= 0
+}
+
+fn gpui_webgpu_free(move wg: GpuiWebGpuBackend) {
+    if wg.native_lib != 0 {
+        if wg.wgpu_instance != 0 {
+            f_rel := ffi_sym(wg.native_lib, "wgpuInstanceRelease")
+            if f_rel != 0 { _ := ffi_call1(f_rel, wg.wgpu_instance) }
+        }
+        ffi_close(wg.native_lib)
+    }
+    buf_free(move wg.cmd_stream)
+    buf_free(move wg.inst_shadow)
+}

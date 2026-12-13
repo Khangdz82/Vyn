@@ -1,16 +1,21 @@
-// Vyn Standard Library: GPUI Windows UI Automation Accessibility Bridge (`std/gpui_a11y.vyn`)
-// 100% Pure Vyn AccessKit-Style Semantic Tree + Win32 UIA (`uiautomationcore.dll` + `IRawElementProviderSimple`):
+// Vyn Standard Library: GPUI Full Windows UI Automation Accessibility Tree (`std/gpui_a11y.vyn`)
+// 100% Pure Vyn AccessKit / Zed-Grade Semantic Tree + Full Win32 UIA COM Provider:
 //   - Semantic Accessibility Tree (`Window`, `Button`, `Text`, `Edit`, `Checkbox`, `List`, `ListItem`, `Dialog`, `Tab`)
-//   - `@extern_callback` COM `IRawElementProviderSimple` vtable (QueryInterface, AddRef, Release,
-//     get_ProviderOptions, GetPatternProvider, GetPropertyValue, get_HostRawElementProvider)
-//   - Attaches cleanly to `GpuiWindow` (`WM_GETOBJECT` / `UiaRootObjectId = -25` -> `UiaReturnRawElementProvider`)
-//     for full NVDA, JAWS, and Windows Narrator screen-reader integration!
+//   - Multiple-Interface `@extern_callback` COM Vtables:
+//       * `IRawElementProviderSimple`       (`Name` BSTR via `SysAllocString`, `Value` BSTR, `ControlType`, `HasKeyboardFocus`, `IsKeyboardFocusable`, `IsEnabled`)
+//       * `IRawElementProviderFragment`     (`Navigate` Parent/Next/Prev/FirstChild/LastChild, `GetRuntimeId`, `get_BoundingRectangle` via `ClientToScreen`, `SetFocus`, `get_FragmentRoot`)
+//       * `IRawElementProviderFragmentRoot` (`ElementProviderFromPoint` live hit-test, `GetFocus` child provider!)
+//       * `IInvokeProvider`                 (`Invoke()` -> queued action polled by app via `gpui_a11y_poll_invoked`)
+//       * `IValueProvider`                  (`SetValue`, `get_Value` BSTR, `get_IsReadOnly`)
+//   - Automatic `GpuiElementTree` -> `GpuiA11yTree` sync (`gpui_a11y_sync_element_tree`)
+//   - Clean `UiaDisconnectProvider` teardown for root + all active fragment objects (0 COM UAF, 0 leak!)
 
 use std::os
 use std::str
 use std::ds
 use std::ffi
 use std::gpui_window
+use std::gpui_element
 
 // Semantic Accessibility Roles (AccessKit / ARIA / Windows UIA ControlType IDs!)
 const GA11Y_WINDOW: i64 = 50032     // UIA_WindowControlTypeId
@@ -23,14 +28,29 @@ const GA11Y_LIST_ITEM: i64 = 50007  // UIA_ListItemControlTypeId
 const GA11Y_DIALOG: i64 = 50032     // Window / Dialog
 const GA11Y_TAB: i64 = 50019        // UIA_TabItemControlTypeId
 
+// UIA NavigateDirection constants
+const GA11Y_NAV_PARENT: i64 = 0
+const GA11Y_NAV_NEXT_SIBLING: i64 = 1
+const GA11Y_NAV_PREV_SIBLING: i64 = 2
+const GA11Y_NAV_FIRST_CHILD: i64 = 3
+const GA11Y_NAV_LAST_CHILD: i64 = 4
+
+// UIA Pattern IDs
+const UIA_INVOKE_PATTERN_ID: i64 = 10000
+const UIA_VALUE_PATTERN_ID: i64 = 10002
+
 const GA11Y_MAX_NODES: i64 = 1024
 const GA11Y_STRIDE: i64 = 10 // [parent, el_id, role, name_idx, val_idx, x, y, w, h, flags]
 
-// Flags: bit0=focusable, bit1=focused, bit2=checked, bit3=expanded, bit4=disabled
+// Flags: bit0=focusable, bit1=focused, bit2=checked, bit3=expanded, bit4=disabled, bit5=readonly
 
-// ============================================================================
-// Pure Vyn `@extern_callback` COM `IRawElementProviderSimple` Vtable
-// ============================================================================
+// Shared State Block Layout (`state_mem`, 16 qwords = 128B):
+//  q0=hwnd, q1=f_uia_host, q2=f_sys_alloc, q3=f_client_to_screen, q4=f_sa_create, q5=f_sa_put,
+//  q6=count, q7=focused_id, q8=invoked_id, q9=focus_req_id, q10=nodes_data_ptr,
+//  q11=root_obj, q12=node_objs_base, q13=name_wstrs, q14=val_wstrs, q15=val_changed_id
+//
+// Each COM Provider Object (64B = 8 qwords):
+//  q0=vt_simple, q1=vt_frag, q2=vt_root, q3=vt_invoke, q4=vt_value, q5=state_mem, q6=node_id (-1=root), q7=role
 
 fn _a11y_guid_eq(riid: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64, b6: i64, b7: i64) -> bool {
     if riid == 0 { return false }
@@ -41,59 +61,210 @@ fn _a11y_guid_eq(riid: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64
        and ffi_read_u8(riid, 14) == b6 and ffi_read_u8(riid, 15) == b7
 }
 
-@extern_callback
-fn _a11y_qi(this: i64, riid: i64, ppv: i64) -> i64 {
+fn _a11y_qi_base(base_obj: i64, riid: i64, ppv: i64) -> i64 {
     if ppv == 0 { return 0x80004003 }
-    // Exact 128-bit GUID verification (IUnknown & IRawElementProviderSimple)
-    is_unk := _a11y_guid_eq(riid, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
-    is_simple := _a11y_guid_eq(riid, 0xD6DD68D1, 0x86FD, 0x4332, 0x86, 0x66, 0x9A, 0xBE, 0xDE, 0xA2, 0xD2, 0x4C)
-    if is_unk or is_simple {
-        ffi_write_i64(ppv, 0, this)
+    nid := ffi_read_i64(base_obj, 6)
+    // IUnknown / IRawElementProviderSimple -> base_obj (+0)
+    if _a11y_guid_eq(riid, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+       or _a11y_guid_eq(riid, 0xD6DD68D1, 0x86FD, 0x4332, 0x86, 0x66, 0x9A, 0xBE, 0xDE, 0xA2, 0xD2, 0x4C) {
+        ffi_write_i64(ppv, 0, base_obj)
+        return 0
+    }
+    // IRawElementProviderFragment -> base_obj + 8
+    if _a11y_guid_eq(riid, 0xF7063DA8, 0x8359, 0x439C, 0x92, 0x97, 0xBB, 0xC5, 0x29, 0x9A, 0x7D, 0x87) {
+        ffi_write_i64(ppv, 0, base_obj + 8)
+        return 0
+    }
+    // IRawElementProviderFragmentRoot -> base_obj + 16 (root only!)
+    if nid < 0 and _a11y_guid_eq(riid, 0x620CE2A5, 0xAB8F, 0x40A9, 0x86, 0xCB, 0xDE, 0x3C, 0x75, 0x59, 0x9B, 0x58) {
+        ffi_write_i64(ppv, 0, base_obj + 16)
+        return 0
+    }
+    // IInvokeProvider -> base_obj + 24
+    if _a11y_guid_eq(riid, 0xFB377FBE, 0x8EA6, 0x46D5, 0x9C, 0x73, 0x64, 0x99, 0x64, 0x2D, 0x30, 0x59) {
+        ffi_write_i64(ppv, 0, base_obj + 24)
+        return 0
+    }
+    // IValueProvider -> base_obj + 32
+    if _a11y_guid_eq(riid, 0xC7935180, 0x6FB3, 0x4201, 0xB1, 0x74, 0x7D, 0xF7, 0x3A, 0xDB, 0xF6, 0x4A) {
+        ffi_write_i64(ppv, 0, base_obj + 32)
         return 0
     }
     ffi_write_i64(ppv, 0, 0)
     return 0x80004002 // E_NOINTERFACE
 }
 
+fn _a11y_nav_id_raw(state: i64, nid: i64, dir: i64) -> i64 {
+    if state == 0 { return -2 }
+    cnt := ffi_read_i64(state, 6)
+    nd := ffi_read_i64(state, 10)
+    if nd == 0 or cnt <= 0 { return -2 }
+    if dir == GA11Y_NAV_PARENT {
+        if nid < 0 { return -2 }
+        p := ffi_read_i64(nd, nid * GA11Y_STRIDE + 0)
+        return if p >= 0 and p < cnt { p } else { -1 } // -1 = root window
+    }
+    if dir == GA11Y_NAV_FIRST_CHILD {
+        mut i := 0
+        while i < cnt {
+            if ffi_read_i64(nd, i * GA11Y_STRIDE + 0) == nid { return i }
+            i += 1
+        }
+        return -2
+    }
+    if dir == GA11Y_NAV_LAST_CHILD {
+        mut i := cnt - 1
+        while i >= 0 {
+            if ffi_read_i64(nd, i * GA11Y_STRIDE + 0) == nid { return i }
+            i -= 1
+        }
+        return -2
+    }
+    if nid < 0 or nid >= cnt { return -2 }
+    par := ffi_read_i64(nd, nid * GA11Y_STRIDE + 0)
+    if dir == GA11Y_NAV_NEXT_SIBLING {
+        mut i := nid + 1
+        while i < cnt {
+            if ffi_read_i64(nd, i * GA11Y_STRIDE + 0) == par { return i }
+            i += 1
+        }
+        return -2
+    }
+    if dir == GA11Y_NAV_PREV_SIBLING {
+        mut i := nid - 1
+        while i >= 0 {
+            if ffi_read_i64(nd, i * GA11Y_STRIDE + 0) == par { return i }
+            i -= 1
+        }
+        return -2
+    }
+    return -2
+}
+
+fn _a11y_hit_id_raw(state: i64, cx: i64, cy: i64) -> i64 {
+    if state == 0 { return -1 }
+    cnt := ffi_read_i64(state, 6)
+    nd := ffi_read_i64(state, 10)
+    if nd == 0 or cnt <= 0 { return -1 }
+    // Reverse order so deepest/topmost child wins hit-test!
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * GA11Y_STRIDE
+        nx := ffi_read_i64(nd, b + 5)
+        ny := ffi_read_i64(nd, b + 6)
+        nw := ffi_read_i64(nd, b + 7)
+        nh := ffi_read_i64(nd, b + 8)
+        if nw > 0 and nh > 0 and cx >= nx and cx < nx + nw and cy >= ny and cy < ny + nh {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// ---------------- IUnknown / IRawElementProviderSimple ----------------
+@extern_callback
+fn _a11y_qi(this: i64, riid: i64, ppv: i64) -> i64 { return _a11y_qi_base(this, riid, ppv) }
+@extern_callback
+fn _a11y_qi_frag(this: i64, riid: i64, ppv: i64) -> i64 { return _a11y_qi_base(this - 8, riid, ppv) }
+@extern_callback
+fn _a11y_qi_root(this: i64, riid: i64, ppv: i64) -> i64 { return _a11y_qi_base(this - 16, riid, ppv) }
+@extern_callback
+fn _a11y_qi_inv(this: i64, riid: i64, ppv: i64) -> i64 { return _a11y_qi_base(this - 24, riid, ppv) }
+@extern_callback
+fn _a11y_qi_val(this: i64, riid: i64, ppv: i64) -> i64 { return _a11y_qi_base(this - 32, riid, ppv) }
 @extern_callback
 fn _a11y_addref(this: i64) -> i64 { return 2 }
-
 @extern_callback
 fn _a11y_release(this: i64) -> i64 { return 1 }
 
 @extern_callback
 fn _a11y_provider_options(this: i64, out_opts: i64) -> i64 {
-    if out_opts != 0 {
-        // ProviderOptions_ServerSideProvider (0x2) | ProviderOptions_UseComThreading (0x20)
-        ffi_write_u32_le(out_opts, 0, 0x22)
+    if out_opts != 0 { ffi_write_u32_le(out_opts, 0, 0x22) } // ServerSideProvider | UseComThreading
+    return 0
+}
+
+@extern_callback
+fn _a11y_get_pattern(this: i64, pattern_id_raw: i64, out_obj: i64) -> i64 {
+    if out_obj == 0 { return 0x80004003 }
+    ffi_write_i64(out_obj, 0, 0)
+    pid := pattern_id_raw & 0xFFFFFFFF
+    nid := ffi_read_i64(this, 6)
+    role := ffi_read_i64(this, 7)
+    if nid >= 0 {
+        if pid == UIA_INVOKE_PATTERN_ID and (role == GA11Y_BUTTON or role == GA11Y_TAB or role == GA11Y_LIST_ITEM or role == GA11Y_CHECKBOX) {
+            ffi_write_i64(out_obj, 0, this + 24) // IInvokeProvider
+        } else if pid == UIA_VALUE_PATTERN_ID and role == GA11Y_EDIT {
+            ffi_write_i64(out_obj, 0, this + 32) // IValueProvider
+        }
     }
     return 0
 }
 
 @extern_callback
-fn _a11y_get_pattern(this: i64, pattern_id: i64, out_obj: i64) -> i64 {
-    if out_obj != 0 { ffi_write_i64(out_obj, 0, 0) }
-    return 0
-}
-
-@extern_callback
 fn _a11y_get_property(this: i64, prop_id_raw: i64, out_var: i64) -> i64 {
-    if out_var != 0 {
-        unsafe { mem_set(out_var, 0, 24) }
-        prop_id := prop_id_raw & 0xFFFFFFFF
-        // UIA_ControlTypePropertyId (30003) -> VT_I4 (3): live focused node role or Window (50032)!
-        if prop_id == 30003 {
-            role_v := ffi_read_i64(this, 3)
-            ffi_write_u16_le(out_var, 0, 3)
-            ffi_write_u32_le(out_var, 8, if role_v >= 50000 { role_v } else { GA11Y_WINDOW })
-        } else if prop_id == 30016 or prop_id == 30017 or prop_id == 30010 {
-            ffi_write_u16_le(out_var, 0, 11)
-            ffi_write_u16_le(out_var, 8, 0xFFFF)
-        } else if prop_id == 30008 {
-            has_f := ffi_read_i64(this, 4) >= 0
-            ffi_write_u16_le(out_var, 0, 11)
-            ffi_write_u16_le(out_var, 8, if has_f { 0xFFFF } else { 0 })
+    if out_var == 0 { return 0x80004003 }
+    unsafe { mem_set(out_var, 0, 24) }
+    prop_id := prop_id_raw & 0xFFFFFFFF
+    state := ffi_read_i64(this, 5)
+    nid := ffi_read_i64(this, 6)
+    role := ffi_read_i64(this, 7)
+    if prop_id == 30003 { // UIA_ControlTypePropertyId -> VT_I4
+        ffi_write_u16_le(out_var, 0, 3)
+        ffi_write_u32_le(out_var, 8, if role >= 50000 { role } else { GA11Y_WINDOW })
+    } else if prop_id == 30005 and state != 0 and nid >= 0 { // UIA_NamePropertyId -> VT_BSTR (8)
+        f_sa := ffi_read_i64(state, 2)
+        nw_base := ffi_read_i64(state, 13)
+        if f_sa != 0 and nw_base != 0 {
+            wp := ffi_read_i64(nw_base, nid)
+            if wp != 0 {
+                bstr := ffi_call1(f_sa, wp)
+                if bstr != 0 {
+                    ffi_write_u16_le(out_var, 0, 8)
+                    ffi_write_i64(out_var, 1, bstr)
+                }
+            }
         }
+    } else if prop_id == 30045 and state != 0 and nid >= 0 { // UIA_ValueValuePropertyId -> VT_BSTR (8)
+        f_sa := ffi_read_i64(state, 2)
+        vw_base := ffi_read_i64(state, 14)
+        if f_sa != 0 and vw_base != 0 {
+            wp := ffi_read_i64(vw_base, nid)
+            if wp != 0 {
+                bstr := ffi_call1(f_sa, wp)
+                if bstr != 0 {
+                    ffi_write_u16_le(out_var, 0, 8)
+                    ffi_write_i64(out_var, 1, bstr)
+                }
+            }
+        }
+    } else if prop_id == 30016 or prop_id == 30017 { // IsControlElement / IsContentElement
+        ffi_write_u16_le(out_var, 0, 11)
+        ffi_write_u16_le(out_var, 8, 0xFFFF)
+    } else if prop_id == 30010 { // IsEnabled
+        mut en := true
+        if state != 0 and nid >= 0 {
+            nd := ffi_read_i64(state, 10)
+            if nd != 0 { en = (ffi_read_i64(nd, nid * GA11Y_STRIDE + 9) & 16) == 0 }
+        }
+        ffi_write_u16_le(out_var, 0, 11)
+        ffi_write_u16_le(out_var, 8, if en { 0xFFFF } else { 0 })
+    } else if prop_id == 30009 { // IsKeyboardFocusable
+        mut kf := nid < 0
+        if state != 0 and nid >= 0 {
+            nd := ffi_read_i64(state, 10)
+            if nd != 0 { kf = (ffi_read_i64(nd, nid * GA11Y_STRIDE + 9) & 1) != 0 }
+        }
+        ffi_write_u16_le(out_var, 0, 11)
+        ffi_write_u16_le(out_var, 8, if kf { 0xFFFF } else { 0 })
+    } else if prop_id == 30008 { // HasKeyboardFocus
+        mut hf := false
+        if state != 0 {
+            fid := ffi_read_i64(state, 7)
+            hf = if nid < 0 { fid >= 0 } else { fid == nid }
+        }
+        ffi_write_u16_le(out_var, 0, 11)
+        ffi_write_u16_le(out_var, 8, if hf { 0xFFFF } else { 0 })
     }
     return 0
 }
@@ -102,27 +273,278 @@ fn _a11y_get_property(this: i64, prop_id_raw: i64, out_var: i64) -> i64 {
 fn _a11y_get_host(this: i64, out_host: i64) -> i64 {
     if out_host == 0 { return 0x80004003 }
     ffi_write_i64(out_host, 0, 0)
-    hwnd := ffi_read_i64(this, 1)
-    f_host := ffi_read_i64(this, 2)
-    if hwnd != 0 and f_host != 0 {
-        return ffi_call2(f_host, hwnd, out_host)
+    nid := ffi_read_i64(this, 6)
+    if nid >= 0 { return 0 } // Only root fragment returns HWND host provider
+    state := ffi_read_i64(this, 5)
+    if state != 0 {
+        hwnd := ffi_read_i64(state, 0)
+        f_host := ffi_read_i64(state, 1)
+        if hwnd != 0 and f_host != 0 { return ffi_call2(f_host, hwnd, out_host) }
     }
     return 0
 }
 
+// ---------------- IRawElementProviderFragment (this = base_obj + 8) ----------------
+@extern_callback
+fn _a11y_frag_navigate(this: i64, dir_raw: i64, out_ret: i64) -> i64 {
+    if out_ret == 0 { return 0x80004003 }
+    ffi_write_i64(out_ret, 0, 0)
+    base_obj := this - 8
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    tgt := _a11y_nav_id_raw(state, nid, dir_raw & 0xFFFFFFFF)
+    if tgt == -1 and state != 0 {
+        ro := ffi_read_i64(state, 11)
+        if ro != 0 { ffi_write_i64(out_ret, 0, ro + 8) }
+    } else if tgt >= 0 and state != 0 {
+        nb := ffi_read_i64(state, 12)
+        if nb != 0 { ffi_write_i64(out_ret, 0, nb + tgt * 64 + 8) }
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_frag_runtime_id(this: i64, out_sa: i64) -> i64 {
+    if out_sa == 0 { return 0x80004003 }
+    ffi_write_i64(out_sa, 0, 0)
+    base_obj := this - 8
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 {
+        f_cre := ffi_read_i64(state, 4)
+        f_put := ffi_read_i64(state, 5)
+        if f_cre != 0 and f_put != 0 {
+            sa := ffi_call3(f_cre, 3, 0, 2) // VT_I4, lLbound=0, cElements=2
+            if sa != 0 {
+                tmp := ffi_alloc(16)
+                if tmp != 0 {
+                    ffi_write_u32_le(tmp, 0, 0); ffi_write_u32_le(tmp, 4, 3)         // UiaAppendRuntimeId = 3
+                    _ := ffi_call3(f_put, sa, tmp, tmp + 4)
+                    ffi_write_u32_le(tmp, 0, 1); ffi_write_u32_le(tmp, 4, nid + 1)
+                    _ := ffi_call3(f_put, sa, tmp, tmp + 4)
+                    ffi_free(tmp)
+                }
+                ffi_write_i64(out_sa, 0, sa)
+            }
+        }
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_frag_bounds(this: i64, out_rect: i64) -> i64 {
+    if out_rect == 0 { return 0x80004003 }
+    unsafe { mem_set(out_rect, 0, 32) } // UiaRect { double left, top, width, height }
+    base_obj := this - 8
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 {
+        nd := ffi_read_i64(state, 10)
+        if nd != 0 {
+            b := nid * GA11Y_STRIDE
+            mut x := ffi_read_i64(nd, b + 5)
+            mut y := ffi_read_i64(nd, b + 6)
+            w := ffi_read_i64(nd, b + 7)
+            h := ffi_read_i64(nd, b + 8)
+            hwnd := ffi_read_i64(state, 0)
+            f_c2s := ffi_read_i64(state, 3)
+            if hwnd != 0 and f_c2s != 0 {
+                pt := ffi_alloc(16)
+                if pt != 0 {
+                    ffi_write_u32_le(pt, 0, x); ffi_write_u32_le(pt, 4, y)
+                    if ffi_call2(f_c2s, hwnd, pt) != 0 {
+                        x = ffi_sext32(ffi_read_u32_le(pt, 0))
+                        y = ffi_sext32(ffi_read_u32_le(pt, 4))
+                    }
+                    ffi_free(pt)
+                }
+            }
+            unsafe {
+                ptr_write_f64(out_rect, 0, x as f64)
+                ptr_write_f64(out_rect, 1, y as f64)
+                ptr_write_f64(out_rect, 2, w as f64)
+                ptr_write_f64(out_rect, 3, h as f64)
+            }
+        }
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_frag_embedded(this: i64, out_sa: i64) -> i64 {
+    if out_sa != 0 { ffi_write_i64(out_sa, 0, 0) }
+    return 0
+}
+
+@extern_callback
+fn _a11y_frag_set_focus(this: i64) -> i64 {
+    base_obj := this - 8
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 {
+        ffi_write_i64(state, 7, nid)
+        ffi_write_i64(state, 9, nid)
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_frag_root(this: i64, out_root: i64) -> i64 {
+    if out_root == 0 { return 0x80004003 }
+    ffi_write_i64(out_root, 0, 0)
+    base_obj := this - 8
+    state := ffi_read_i64(base_obj, 5)
+    if state != 0 {
+        ro := ffi_read_i64(state, 11)
+        if ro != 0 { ffi_write_i64(out_root, 0, ro + 16) } // IRawElementProviderFragmentRoot
+    }
+    return 0
+}
+
+// ---------------- IRawElementProviderFragmentRoot (this = base_obj + 16) ----------------
+@extern_callback
+fn _a11y_root_from_point(this: i64, sx: f64, sy: f64, out_ret: i64) -> i64 {
+    if out_ret == 0 { return 0x80004003 }
+    ffi_write_i64(out_ret, 0, 0)
+    base_obj := this - 16
+    state := ffi_read_i64(base_obj, 5)
+    if state != 0 {
+        mut cx := sx as i64
+        mut cy := sy as i64
+        // Convert screen coordinates to client space using ClientToScreen(0,0) delta
+        hwnd := ffi_read_i64(state, 0)
+        f_c2s := ffi_read_i64(state, 3)
+        if hwnd != 0 and f_c2s != 0 {
+            pt := ffi_alloc(16)
+            if pt != 0 {
+                ffi_write_u32_le(pt, 0, 0); ffi_write_u32_le(pt, 4, 0)
+                if ffi_call2(f_c2s, hwnd, pt) != 0 {
+                    cx -= ffi_sext32(ffi_read_u32_le(pt, 0))
+                    cy -= ffi_sext32(ffi_read_u32_le(pt, 4))
+                }
+                ffi_free(pt)
+            }
+        }
+        hit := _a11y_hit_id_raw(state, cx, cy)
+        if hit >= 0 {
+            nb := ffi_read_i64(state, 12)
+            if nb != 0 { ffi_write_i64(out_ret, 0, nb + hit * 64 + 8) }
+        } else {
+            ffi_write_i64(out_ret, 0, base_obj + 8)
+        }
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_root_get_focus(this: i64, out_ret: i64) -> i64 {
+    if out_ret == 0 { return 0x80004003 }
+    ffi_write_i64(out_ret, 0, 0)
+    base_obj := this - 16
+    state := ffi_read_i64(base_obj, 5)
+    if state != 0 {
+        fid := ffi_read_i64(state, 7)
+        cnt := ffi_read_i64(state, 6)
+        if fid >= 0 and fid < cnt {
+            nb := ffi_read_i64(state, 12)
+            if nb != 0 { ffi_write_i64(out_ret, 0, nb + fid * 64 + 8) }
+        }
+    }
+    return 0
+}
+
+// ---------------- IInvokeProvider (this = base_obj + 24) ----------------
+@extern_callback
+fn _a11y_invoke_do(this: i64) -> i64 {
+    base_obj := this - 24
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 { ffi_write_i64(state, 8, nid) }
+    return 0
+}
+
+// ---------------- IValueProvider (this = base_obj + 32) ----------------
+@extern_callback
+fn _a11y_value_set(this: i64, wstr_val: i64) -> i64 {
+    base_obj := this - 32
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 { ffi_write_i64(state, 15, nid) }
+    return 0
+}
+
+@extern_callback
+fn _a11y_value_get(this: i64, out_bstr: i64) -> i64 {
+    if out_bstr == 0 { return 0x80004003 }
+    ffi_write_i64(out_bstr, 0, 0)
+    base_obj := this - 32
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    if state != 0 and nid >= 0 {
+        f_sa := ffi_read_i64(state, 2)
+        vw_base := ffi_read_i64(state, 14)
+        if f_sa != 0 and vw_base != 0 {
+            wp := ffi_read_i64(vw_base, nid)
+            if wp != 0 { ffi_write_i64(out_bstr, 0, ffi_call1(f_sa, wp)) }
+        }
+    }
+    return 0
+}
+
+@extern_callback
+fn _a11y_value_readonly(this: i64, out_ro: i64) -> i64 {
+    if out_ro == 0 { return 0x80004003 }
+    base_obj := this - 32
+    state := ffi_read_i64(base_obj, 5)
+    nid := ffi_read_i64(base_obj, 6)
+    mut ro := 0
+    if state != 0 and nid >= 0 {
+        nd := ffi_read_i64(state, 10)
+        if nd != 0 and (ffi_read_i64(nd, nid * GA11Y_STRIDE + 9) & 32) != 0 { ro = 1 }
+    }
+    ffi_write_u32_le(out_ro, 0, ro)
+    return 0
+}
+
+// ============================================================================
+// Public `GpuiA11yTree` API
+// ============================================================================
+
 struct GpuiA11yTree {
     nodes: IntBuf
     count: i64
+    peak_count: i64
     strs: StrVec
     focused_a11y_id: i64
-    // Windows UIA COM Root Provider
+    // Windows UIA COM Providers & Libraries
     uia_lib: i64
+    oleaut_lib: i64
+    u32_lib: i64
     f_uia_return: i64
     f_uia_host: i64
     f_uia_disconnect: i64
     f_uia_raise_ev: i64
-    prov_vt: i64
-    prov_obj: i64
+    prov_vt: i64       // 5 COM vtables packed (Simple, Fragment, FragmentRoot, Invoke, Value)
+    state_mem: i64     // 128B shared state block
+    prov_obj: i64      // Root COM object (64B)
+    node_objs: i64     // Per-node COM objects (GA11Y_MAX_NODES * 64B)
+    name_wstrs: i64    // GA11Y_MAX_NODES UTF-16 pointers
+    val_wstrs: i64     // GA11Y_MAX_NODES UTF-16 pointers
+}
+
+fn _a11y_free_wstrs(at: GpuiA11yTree) {
+    mut i := 0
+    while i < at.count and i < GA11Y_MAX_NODES {
+        if at.name_wstrs != 0 {
+            p := ffi_read_i64(at.name_wstrs, i)
+            if p != 0 { ffi_free(p); ffi_write_i64(at.name_wstrs, i, 0) }
+        }
+        if at.val_wstrs != 0 {
+            p := ffi_read_i64(at.val_wstrs, i)
+            if p != 0 { ffi_free(p); ffi_write_i64(at.val_wstrs, i, 0) }
+        }
+        i += 1
+    }
 }
 
 fn gpui_a11y_new() -> GpuiA11yTree {
@@ -130,59 +552,147 @@ fn gpui_a11y_new() -> GpuiA11yTree {
     mut i := 0
     while i < GA11Y_MAX_NODES * GA11Y_STRIDE { ibuf_push(nd, 0); i += 1 }
     uia := ffi_open_system("uiautomationcore.dll")
-    f_ret := if uia != 0 { ffi_sym(uia, "UiaReturnRawElementProvider") } else { 0 }
+    ole := ffi_open_system("oleaut32.dll")
+    u32 := ffi_open_system("user32.dll")
+    f_ret  := if uia != 0 { ffi_sym(uia, "UiaReturnRawElementProvider") } else { 0 }
     f_host := if uia != 0 { ffi_sym(uia, "UiaHostProviderFromHwnd") } else { 0 }
     f_disc := if uia != 0 { ffi_sym(uia, "UiaDisconnectProvider") } else { 0 }
-    f_rev := if uia != 0 { ffi_sym(uia, "UiaRaiseAutomationEvent") } else { 0 }
-    vt := ffi_alloc(8 * 8)
-    obj := ffi_alloc(64)
-    if vt != 0 and obj != 0 {
-        unsafe { mem_set(obj, 0, 64) }
-        ffi_write_i64(vt, 0, unsafe { callback_ptr(_a11y_qi) })
-        ffi_write_i64(vt, 1, unsafe { callback_ptr(_a11y_addref) })
-        ffi_write_i64(vt, 2, unsafe { callback_ptr(_a11y_release) })
-        ffi_write_i64(vt, 3, unsafe { callback_ptr(_a11y_provider_options) })
-        ffi_write_i64(vt, 4, unsafe { callback_ptr(_a11y_get_pattern) })
-        ffi_write_i64(vt, 5, unsafe { callback_ptr(_a11y_get_property) })
-        ffi_write_i64(vt, 6, unsafe { callback_ptr(_a11y_get_host) })
-        ffi_write_i64(obj, 0, vt)
-        ffi_write_i64(obj, 1, 0)
-        ffi_write_i64(obj, 2, f_host)
-        ffi_write_i64(obj, 3, GA11Y_WINDOW)
-        ffi_write_i64(obj, 4, -1)
+    f_rev  := if uia != 0 { ffi_sym(uia, "UiaRaiseAutomationEvent") } else { 0 }
+    f_sall := if ole != 0 { ffi_sym(ole, "SysAllocString") } else { 0 }
+    f_sacr := if ole != 0 { ffi_sym(ole, "SafeArrayCreateVector") } else { 0 }
+    f_sapu := if ole != 0 { ffi_sym(ole, "SafeArrayPutElement") } else { 0 }
+    f_c2s  := if u32 != 0 { ffi_sym(u32, "ClientToScreen") } else { 0 }
+
+    // Allocate 5 vtables in 1 block (320B): Simple(+0, 7), Fragment(+64, 9), FragRoot(+144, 5), Invoke(+192, 4), Value(+232, 6)
+    vtb := ffi_alloc(320)
+    st  := ffi_alloc(128)
+    robj := ffi_alloc(64)
+    nobjs := ffi_alloc(GA11Y_MAX_NODES * 64)
+    nw := ffi_alloc(GA11Y_MAX_NODES * 8)
+    vw := ffi_alloc(GA11Y_MAX_NODES * 8)
+
+    if vtb != 0 and st != 0 and robj != 0 and nobjs != 0 and nw != 0 and vw != 0 {
+        unsafe {
+            mem_set(vtb, 0, 320); mem_set(st, 0, 128); mem_set(robj, 0, 64)
+            mem_set(nobjs, 0, GA11Y_MAX_NODES * 64)
+            mem_set(nw, 0, GA11Y_MAX_NODES * 8); mem_set(vw, 0, GA11Y_MAX_NODES * 8)
+        }
+        vt_simple := vtb + 0
+        ffi_write_i64(vt_simple, 0, unsafe { callback_ptr(_a11y_qi) })
+        ffi_write_i64(vt_simple, 1, unsafe { callback_ptr(_a11y_addref) })
+        ffi_write_i64(vt_simple, 2, unsafe { callback_ptr(_a11y_release) })
+        ffi_write_i64(vt_simple, 3, unsafe { callback_ptr(_a11y_provider_options) })
+        ffi_write_i64(vt_simple, 4, unsafe { callback_ptr(_a11y_get_pattern) })
+        ffi_write_i64(vt_simple, 5, unsafe { callback_ptr(_a11y_get_property) })
+        ffi_write_i64(vt_simple, 6, unsafe { callback_ptr(_a11y_get_host) })
+
+        vt_frag := vtb + 64
+        ffi_write_i64(vt_frag, 0, unsafe { callback_ptr(_a11y_qi_frag) })
+        ffi_write_i64(vt_frag, 1, unsafe { callback_ptr(_a11y_addref) })
+        ffi_write_i64(vt_frag, 2, unsafe { callback_ptr(_a11y_release) })
+        ffi_write_i64(vt_frag, 3, unsafe { callback_ptr(_a11y_frag_navigate) })
+        ffi_write_i64(vt_frag, 4, unsafe { callback_ptr(_a11y_frag_runtime_id) })
+        ffi_write_i64(vt_frag, 5, unsafe { callback_ptr(_a11y_frag_bounds) })
+        ffi_write_i64(vt_frag, 6, unsafe { callback_ptr(_a11y_frag_embedded) })
+        ffi_write_i64(vt_frag, 7, unsafe { callback_ptr(_a11y_frag_set_focus) })
+        ffi_write_i64(vt_frag, 8, unsafe { callback_ptr(_a11y_frag_root) })
+
+        vt_root := vtb + 144
+        ffi_write_i64(vt_root, 0, unsafe { callback_ptr(_a11y_qi_root) })
+        ffi_write_i64(vt_root, 1, unsafe { callback_ptr(_a11y_addref) })
+        ffi_write_i64(vt_root, 2, unsafe { callback_ptr(_a11y_release) })
+        ffi_write_i64(vt_root, 3, unsafe { callback_ptr(_a11y_root_from_point) })
+        ffi_write_i64(vt_root, 4, unsafe { callback_ptr(_a11y_root_get_focus) })
+
+        vt_inv := vtb + 192
+        ffi_write_i64(vt_inv, 0, unsafe { callback_ptr(_a11y_qi_inv) })
+        ffi_write_i64(vt_inv, 1, unsafe { callback_ptr(_a11y_addref) })
+        ffi_write_i64(vt_inv, 2, unsafe { callback_ptr(_a11y_release) })
+        ffi_write_i64(vt_inv, 3, unsafe { callback_ptr(_a11y_invoke_do) })
+
+        vt_val := vtb + 232
+        ffi_write_i64(vt_val, 0, unsafe { callback_ptr(_a11y_qi_val) })
+        ffi_write_i64(vt_val, 1, unsafe { callback_ptr(_a11y_addref) })
+        ffi_write_i64(vt_val, 2, unsafe { callback_ptr(_a11y_release) })
+        ffi_write_i64(vt_val, 3, unsafe { callback_ptr(_a11y_value_set) })
+        ffi_write_i64(vt_val, 4, unsafe { callback_ptr(_a11y_value_get) })
+        ffi_write_i64(vt_val, 5, unsafe { callback_ptr(_a11y_value_readonly) })
+
+        // Initialize shared state block
+        ffi_write_i64(st, 0, 0)
+        ffi_write_i64(st, 1, f_host)
+        ffi_write_i64(st, 2, f_sall)
+        ffi_write_i64(st, 3, f_c2s)
+        ffi_write_i64(st, 4, f_sacr)
+        ffi_write_i64(st, 5, f_sapu)
+        ffi_write_i64(st, 6, 0)
+        ffi_write_i64(st, 7, -1)
+        ffi_write_i64(st, 8, -1)
+        ffi_write_i64(st, 9, -1)
+        ffi_write_i64(st, 10, unsafe { (nd as i64) + 16 })
+        ffi_write_i64(st, 11, robj)
+        ffi_write_i64(st, 12, nobjs)
+        ffi_write_i64(st, 13, nw)
+        ffi_write_i64(st, 14, vw)
+        ffi_write_i64(st, 15, -1)
+
+        // Root COM provider object
+        ffi_write_i64(robj, 0, vt_simple); ffi_write_i64(robj, 1, vt_frag); ffi_write_i64(robj, 2, vt_root)
+        ffi_write_i64(robj, 3, vt_inv);    ffi_write_i64(robj, 4, vt_val)
+        ffi_write_i64(robj, 5, st);        ffi_write_i64(robj, 6, -1);      ffi_write_i64(robj, 7, GA11Y_WINDOW)
     }
     return GpuiA11yTree(
-        nodes = nd, count = 0, strs = svec_new(), focused_a11y_id = -1,
-        uia_lib = uia, f_uia_return = f_ret, f_uia_host = f_host,
-        f_uia_disconnect = f_disc, f_uia_raise_ev = f_rev,
-        prov_vt = vt, prov_obj = obj
+        nodes = nd, count = 0, peak_count = 0, strs = svec_new(), focused_a11y_id = -1,
+        uia_lib = uia, oleaut_lib = ole, u32_lib = u32,
+        f_uia_return = f_ret, f_uia_host = f_host, f_uia_disconnect = f_disc, f_uia_raise_ev = f_rev,
+        prov_vt = vtb, state_mem = st, prov_obj = robj, node_objs = nobjs,
+        name_wstrs = nw, val_wstrs = vw
     )
 }
 
 fn gpui_a11y_free(move at: GpuiA11yTree) {
-    // Disconnect COM provider from Windows UIA BEFORE freeing vtable/object memory (prevents COM UAF!)
-    if at.prov_obj != 0 and at.f_uia_disconnect != 0 {
-        _ := ffi_call1(at.f_uia_disconnect, at.prov_obj)
+    // Disconnect ALL COM providers ever exposed (`0..peak_count`) from Windows UIA BEFORE freeing memory (0 COM UAF!)
+    if at.f_uia_disconnect != 0 {
+        mut i := 0
+        lim := if at.peak_count > at.count { at.peak_count } else { at.count }
+        while i < lim and i < GA11Y_MAX_NODES and at.node_objs != 0 {
+            _ := ffi_call1(at.f_uia_disconnect, at.node_objs + i * 64)
+            i += 1
+        }
+        if at.prov_obj != 0 { _ := ffi_call1(at.f_uia_disconnect, at.prov_obj) }
     }
+    _a11y_free_wstrs(at)
     buf_free(move at.nodes)
     svec_free(move at.strs)
-    ffi_free(at.prov_obj)
-    ffi_free(at.prov_vt)
+    if at.name_wstrs != 0 { ffi_free(at.name_wstrs) }
+    if at.val_wstrs != 0 { ffi_free(at.val_wstrs) }
+    if at.node_objs != 0 { ffi_free(at.node_objs) }
+    if at.prov_obj != 0 { ffi_free(at.prov_obj) }
+    if at.state_mem != 0 { ffi_free(at.state_mem) }
+    if at.prov_vt != 0 { ffi_free(at.prov_vt) }
+    if at.u32_lib != 0 { ffi_close(at.u32_lib) }
+    if at.oleaut_lib != 0 { ffi_close(at.oleaut_lib) }
     if at.uia_lib != 0 { ffi_close(at.uia_lib) }
 }
 
 fn gpui_a11y_attach_window(at: GpuiA11yTree, win: GpuiWindow) -> bool {
-    if not win.ok or at.prov_obj == 0 or at.f_uia_return == 0 { return false }
-    ffi_write_i64(at.prov_obj, 1, win.hwnd)
+    if not win.ok or at.prov_obj == 0 or at.state_mem == 0 or at.f_uia_return == 0 { return false }
+    ffi_write_i64(at.state_mem, 0, win.hwnd)
     gpui_window_attach_uia(win, at.prov_obj, at.f_uia_return)
     return true
 }
 
 fn gpui_a11y_clear(mut at: GpuiA11yTree) {
+    _a11y_free_wstrs(at)
     at.count = 0
     svec_free(move at.strs)
     at.strs = svec_new()
     at.focused_a11y_id = -1
+    if at.state_mem != 0 {
+        ffi_write_i64(at.state_mem, 6, 0)
+        ffi_write_i64(at.state_mem, 7, -1)
+    }
+    if at.prov_obj != 0 { ffi_write_i64(at.prov_obj, 7, GA11Y_WINDOW) }
 }
 
 fn gpui_a11y_push_node(
@@ -192,6 +702,7 @@ fn gpui_a11y_push_node(
     if at.count >= GA11Y_MAX_NODES { return -1 }
     id := at.count
     at.count += 1
+    if at.count > at.peak_count { at.peak_count = at.count }
     ni := svec_len(at.strs); svec_push(mut at.strs, name)
     vi := svec_len(at.strs); svec_push(mut at.strs, value)
     b := id * GA11Y_STRIDE
@@ -205,19 +716,125 @@ fn gpui_a11y_push_node(
     ibuf_set(at.nodes, b + 7, w)
     ibuf_set(at.nodes, b + 8, h)
     ibuf_set(at.nodes, b + 9, flags)
+
+    // Populate UTF-16 strings & per-node COM fragment object
+    if at.name_wstrs != 0 and str_len(name) > 0 { ffi_write_i64(at.name_wstrs, id, ffi_wstr(name)) }
+    if at.val_wstrs != 0 and str_len(value) > 0 { ffi_write_i64(at.val_wstrs, id, ffi_wstr(value)) }
+    if at.node_objs != 0 and at.prov_vt != 0 and at.state_mem != 0 {
+        nobj := at.node_objs + id * 64
+        ffi_write_i64(nobj, 0, at.prov_vt + 0)
+        ffi_write_i64(nobj, 1, at.prov_vt + 64)
+        ffi_write_i64(nobj, 2, at.prov_vt + 144)
+        ffi_write_i64(nobj, 3, at.prov_vt + 192)
+        ffi_write_i64(nobj, 4, at.prov_vt + 232)
+        ffi_write_i64(nobj, 5, at.state_mem)
+        ffi_write_i64(nobj, 6, id)
+        ffi_write_i64(nobj, 7, role)
+    }
+    if at.state_mem != 0 { ffi_write_i64(at.state_mem, 6, at.count) }
     if (flags & 2) != 0 {
         at.focused_a11y_id = id
-        if at.prov_obj != 0 {
-            ffi_write_i64(at.prov_obj, 3, role)
-            ffi_write_i64(at.prov_obj, 4, id)
-        }
+        if at.state_mem != 0 { ffi_write_i64(at.state_mem, 7, id) }
+        if at.prov_obj != 0 { ffi_write_i64(at.prov_obj, 7, role) }
     }
     return id
 }
 
+fn gpui_a11y_node_provider(at: GpuiA11yTree, id: i64) -> i64 {
+    if id < 0 { return at.prov_obj }
+    if id >= at.count or at.node_objs == 0 { return 0 }
+    return at.node_objs + id * 64
+}
+
+fn gpui_a11y_navigate(at: GpuiA11yTree, id: i64, dir: i64) -> i64 {
+    return _a11y_nav_id_raw(at.state_mem, id, dir)
+}
+
+fn gpui_a11y_hit_test(at: GpuiA11yTree, cx: i64, cy: i64) -> i64 {
+    return _a11y_hit_id_raw(at.state_mem, cx, cy)
+}
+
+// Poll node invoked by screen reader (`IInvokeProvider::Invoke`) -> returns node id or -1!
+fn gpui_a11y_poll_invoked(at: GpuiA11yTree) -> i64 {
+    if at.state_mem == 0 { return -1 }
+    id := ffi_read_i64(at.state_mem, 8)
+    if id >= 0 { ffi_write_i64(at.state_mem, 8, -1) }
+    return id
+}
+
+// Poll node focus request from screen reader (`IRawElementProviderFragment::SetFocus`) -> returns node id or -1!
+fn gpui_a11y_poll_focus_request(at: GpuiA11yTree) -> i64 {
+    if at.state_mem == 0 { return -1 }
+    id := ffi_read_i64(at.state_mem, 9)
+    if id >= 0 { ffi_write_i64(at.state_mem, 9, -1) }
+    return id
+}
+
 fn gpui_a11y_raise_focus_event(at: GpuiA11yTree) -> bool {
-    if at.prov_obj == 0 or at.f_uia_raise_ev == 0 { return false }
-    return ffi_sext32(ffi_call2(at.f_uia_raise_ev, at.prov_obj, 20005)) >= 0
+    if at.f_uia_raise_ev == 0 { return false }
+    target := if at.focused_a11y_id >= 0 and at.focused_a11y_id < at.count and at.node_objs != 0 {
+        at.node_objs + at.focused_a11y_id * 64
+    } else {
+        at.prov_obj
+    }
+    if target == 0 { return false }
+    return ffi_sext32(ffi_call2(at.f_uia_raise_ev, target, 20005)) >= 0
+}
+
+// Automatically project a laid-out `GpuiElementTree` into a live semantic `GpuiA11yTree`!
+// Follows AccessKit / ARIA Accessible Name computation: interactive containers (`kit_button`) inherit child text labels!
+fn gpui_a11y_sync_element_tree(mut at: GpuiA11yTree, et: GpuiElementTree, win_title: str, focused_el: i64 = -1) -> i64 {
+    gpui_a11y_clear(mut at)
+    root_id := gpui_a11y_push_node(mut at, -1, 0, GA11Y_WINDOW, win_title, "", 0, 0, 0, 0, 1)
+    mut i := 0
+    while i < et.lay.count and at.count < GA11Y_MAX_NODES {
+        kind := ibuf_get(et.vis, i * GEL_VIS_STRIDE + 0)
+        txt_idx := ibuf_get(et.vis, i * GEL_VIS_STRIDE + 26)
+        tag_idx := ibuf_get(et.vis, i * GEL_VIS_STRIDE + 28)
+        cmd_idx := ibuf_get(et.vis, i * GEL_VIS_STRIDE + 29)
+        txt := if txt_idx >= 0 and txt_idx < svec_len(et.strs) { svec_get(et.strs, txt_idx) } else { "" }
+        tag := if tag_idx >= 0 and tag_idx < svec_len(et.strs) { svec_get(et.strs, tag_idx) } else { "" }
+        cmd := if cmd_idx >= 0 and cmd_idx < svec_len(et.strs) { svec_get(et.strs, cmd_idx) } else { "" }
+        has_cmd := str_len(cmd) > 0
+        // Skip leaf text nodes whose direct parent is an interactive button (already exposed as button's accessible Name!)
+        mut skip_text := false
+        if kind == GEL_TEXT and not has_cmd {
+            par := ibuf_get(et.lay.i_buf, i * GL_INT_STRIDE + 0)
+            if par >= 0 and par < et.lay.count {
+                pcmd_idx := ibuf_get(et.vis, par * GEL_VIS_STRIDE + 29)
+                if pcmd_idx >= 0 and pcmd_idx < svec_len(et.strs) and str_len(svec_get(et.strs, pcmd_idx)) > 0 {
+                    skip_text = true
+                }
+            }
+        }
+        if not skip_text and (has_cmd or kind == GEL_TEXT or kind == GEL_EDITOR) {
+            (ex, ey, ew, eh) := gpui_el_screen_bounds(et, i)
+            role := if kind == GEL_EDITOR { GA11Y_EDIT } else if has_cmd { GA11Y_BUTTON } else { GA11Y_TEXT }
+            mut label := txt
+            if str_len(label) == 0 and has_cmd {
+                // Compute accessible name from direct child GEL_TEXT nodes
+                mut ch := ibuf_get(et.lay.i_buf, i * GL_INT_STRIDE + 1)
+                mut guard := 0
+                while ch >= 0 and ch < et.lay.count and guard < 16 {
+                    if ibuf_get(et.vis, ch * GEL_VIS_STRIDE + 0) == GEL_TEXT {
+                        cti := ibuf_get(et.vis, ch * GEL_VIS_STRIDE + 26)
+                        if cti >= 0 and cti < svec_len(et.strs) {
+                            ct := svec_get(et.strs, cti)
+                            if str_len(ct) > 0 { label = ct; break }
+                        }
+                    }
+                    ch = ibuf_get(et.lay.i_buf, ch * GL_INT_STRIDE + 3)
+                    guard += 1
+                }
+            }
+            if str_len(label) == 0 { label = if str_len(tag) > 0 { tag } else { cmd } }
+            mut fl := if has_cmd or kind == GEL_EDITOR { 1 } else { 0 }
+            if i == focused_el { fl = fl | 2 }
+            _ := gpui_a11y_push_node(mut at, root_id, i, role, label, if kind == GEL_EDITOR { txt } else { "" }, ex as i64, ey as i64, ew as i64, eh as i64, fl)
+        }
+        i += 1
+    }
+    return at.count
 }
 
 fn gpui_a11y_node_name(at: GpuiA11yTree, id: i64) -> str {

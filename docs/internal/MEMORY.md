@@ -15,16 +15,17 @@
    .\_s1.exe build compiler/main.vyn -Os --verify-ir -o _s2.exe
    .\_s2.exe build compiler/main.vyn -Os --verify-ir -o _s3.exe
    ```
-   - Verified `-Os`: `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 9FB232DCCC0E1CB0E965469BD4C175B7ECD7A79F475C022F6A4E4ACF7A79DF5C` (`2,841,600` B `win-x64`; `0 IR errors`; `0 S1` across `2,502` Win64 SEH `RUNTIME_FUNCTION`s, `165` unique UNWIND_INFOs).
-   - Verified `-O2`: `SHA256(O2_S2) == SHA256(O2_S3) = 53B2659FE812FDEDFFC2962FA4EFAEDEF2DAE095FC36BEF298720EE66F3B87A8` (`3,810,816` B, `0 IR errors`).
+   - Verified `-Os --shield`: `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 5425FBDE7310A8AF2D8D8B4C67138382E592762C9575A9A1DC9A8CF3A57B56A5` (`2,872,832` B `win-x64`, `DllCharacteristics=0xC560` real Win64 Control Flow Guard + CETCOMPAT + W^X + High-Entropy ASLR; `0 S1` across `2,509` Win64 SEH `RUNTIME_FUNCTION`s, `166` unique UNWIND_INFOs).
+   - Verified `-O2 --shield`: `SHA256(O2_S2) == SHA256(O2_S3) = 2ECDA0A39D8ABEE241B3327AD78CE3749367C8B0D7AD7B167E497E3822D4E779` (`3,847,168` B).
    - Cross-compiled & JIT artifacts:
-     - `bin/vync-linux-x64`: `2,840,792` B (`SHA256=C187A8EEB94E73A725EB8F1B12EAFEE5F1078E0BB46583C5A06334F65E653D29`)
-     - `bin/vync-macos-arm64`: `3,401,696` B (`SHA256=D01757614EC9C49F049BC710D3A5CF1B0A617736CF855D9C47D92A8D3C4E72CB`)
-     - `bin/vync_jit.dll`: `1,845,248` B (`SHA256=5610A7F442B94D3D89026D9D6835921B8923F6F567E0E7E18837809F25112B59`; `0 S1` across `1,716` SEH `RUNTIME_FUNCTION`s, `137` unique UNWIND_INFOs)
+     - `bin/vync-linux-x64`: `2,861,240` B (`SHA256=4CF947F4D3B0F13659E57F0D19D62E4FE2F7346C86956E18EA5643DFA6AC6803`)
+     - `bin/vync-macos-arm64`: `3,533,792` B (`SHA256=7047D1762B93B211339CC90C4F4F1F3514B90F206653C0688AFBC8E90FF0920E`)
+     - `bin/vync_jit.dll`: `1,934,848` B (`SHA256=895C028F39CA5151317E1C6BA99BAA0A26F796C6E2BCD1594060C1F89BC2E576`; `0 S1` across `1,723` SEH `RUNTIME_FUNCTION`s, `140` unique UNWIND_INFOs)
 3. **Full Regression & Verification Gate:**
-   - [`tests/pass/*.vyn`](../../tests/pass/): **`242 / 242`** pass (verified via `verify_gate.vyn`).
-   - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`293 / 293`** rejected (`0` unexpected pass).
-   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`208 / 208`** WebAssembly 3.0 suites (`vync.wasm` `1,030,353` B, `vync_wasm_version = 10206`, WIT `@1.2.6` + Relaxed SIMD + Tail Calls + SharedArrayBuffer threads + 202 portable stdlib/test suites; enforced in CI).
+   - [`tests/pass/*.vyn`](../../tests/pass/): **`245 / 245`** pass (verified via `verify_gate.vyn`).
+   - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`293 / 293`** rejected with exact `E0xxx` enforcement & zero compiler crashes (`rc!=101`).
+   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`212 / 212`** WebAssembly 3.0 suites (`vync.wasm` `1,036,145` B, `SHA256=74FA5C84A53D584B00952BB8E3921D77714551E679D9E9FD52FC3C873AA529E9`, `vync_wasm_version = 10206`, WIT `@1.2.6` + Relaxed SIMD + Tail Calls + SharedArrayBuffer threads + 206 portable stdlib/test suites; enforced in CI).
+   - **International Security & Compliance Automated Test Suites (`tests/audit/cert_*.vyn`, `156 / 156 PASS`):** Pillar 1 NIST FIPS/RFC/PQC KATs (`77/77`), Pillar 2 OWASP ASVS/CWE/Protocol/LLM/Fuzz (`41/41`), Pillar 3 `--shield` FIPS 140-3 Dudect / PCI-DSS / Win64 CFG+CET+W^X / Compiler Gates / Self-SAST `std=0 HIGH, compiler=0 HIGH` (`38/38`).
    - Formal & differential gates: `--verify-ir` (`0` errors on all 3 OS CIs), `tests/audit/deep_security_diff_trap_runner.vyn` (`0/0/0/0`), `tools/alive_check.vyn` (6-config bit-exact `hash=8119821331704840619` incl. signed/non-neg `div`/`mod` & non-monotonic loop regressions), `tools/vynsmith_fuzz.vyn` (`20/20 × 6` configs), `--strict-seh`, `--shield`, `--simd=scalar`, `-O0`/`-O2`/`-O3`/`-Os`, `python tools/check_repo_hygiene.py`, `python tools/migrate_to_vyn.py --verify`.
 
 ---
@@ -39,7 +40,7 @@
 | **`middle/`** | 13 | `vynir_opt.vyn` (`DCE-0`, freq-weighted bottom-up inliner, `SRoA`, shield-safe `ConstProp`/`GVN`/`CSE`, dead-branch folding, trap-free `LICM`), `mir.vyn` (Flat-Arena CFG + Block-Arg SSA `VynMIR` + `--verify-ir`), `mir_opt.vyn`, `mir_egraph.vyn` (`4096`-slot E-Graph), `mir_regalloc.vyn` (Linear-Scan RegAlloc v2), `autodiff_{fwd,rev,gpu}.vyn`, `async_sm.vyn`, `multiversion.vyn`, `pgo_bolt.vyn` |
 | **`codegen/`** | 21 | `x86_asm.vyn` (`data_off_slab_lock=0x200`, `data_off_mt_active=0x204`), `runtime_core.vyn` (15-class O(1) slab up to 2 MB + `--shield` Zero-on-Free + Safe-Linking + PIE stack backtrace), `runtime_ai_simd.vyn` (Dekker physical-core AI pool + 2D-sharded `KC=48` 2x-unrolled FMA3 GEMM + fast `h_buf_fill_u32`), `intrinsics_{core,domain}.vyn`, `calls.vyn`, `x86_64/{driver,expr,stmt,reg_scan,loops_opt,loops_simd}.vyn`, `mc_{cfg,peephole,relax}.vyn`, `mir_{x86_64,arm64}.vyn`, `arm64*.vyn`, `rv64.vyn` |
 | **`backend/`** | 10 | `wasm.vyn` / `wasm_runtime.vyn` / `wasm_opt.vyn` / `wasm_selfhost.vyn` (WASM 3.0 `Relaxed SIMD`, `Tail Calls`, `0xFE` Atomics, `--emit-js`, `--emit-wit`, `vync.wasm`), `gpu_abi_gate.vyn` (`@repr(std430)`), `gpu_spirv*.vyn` (Vulkan 1.3), `gpu_ptx.vyn`, `gpu_metal_wgsl.vyn`, `gpu_tile.vyn` |
-| **`linker/`** | 4 | `pe.vyn` (Win64 `PE32+` `.exe`/`.dll`/`.pyd`, `.idata`, `.edata`, `.pdata` SEH, strict `W^X`, `CETCOMPAT`), `unix_bare.vyn` (Linux Static-PIE `ELF64`, macOS `Mach-O 64` 16 KB aligned + native `LC_CODE_SIGNATURE` with `cd_id_len=5` `"vync\0"`, Multiboot2), `debug_info.vyn` (`DWARF5`/`PDB`) |
+| **`linker/`** | 4 | `pe.vyn` (Win64 `PE32+` `.exe`/`.dll`/`.pyd`, `.idata`, `.edata`, `.pdata` SEH, strict `W^X`, real Control Flow Guard `0xC560` + `IMAGE_LOAD_CONFIG_DIRECTORY64` + `GFIDS` + `.reloc`, `CETCOMPAT`), `unix_bare.vyn` (Linux Static-PIE `ELF64`, macOS `Mach-O 64` 16 KB aligned + native `LC_CODE_SIGNATURE` with `cd_id_len=5` `"vync\0"`, Multiboot2), `debug_info.vyn` (`DWARF5`/`PDB`) |
 | **`jit/`** | 4 | `core.vyn` (15-class slab drain in `jit_wx_free_slab`, `W^X` JIT), `dll_api.vyn` (`bin/vync_jit.dll`), `hot_swap.vyn`, `merkle_cache.vyn` |
 | **`security/`** | 3 | `sha256.vyn` (FIPS 180-4), `supply_chain.vyn` (Lockfile v2, CycloneDX v1.5 SBOM), `attest.vyn` (Ed25519 SLSA-4 attestation `E0726`–`E0727`) |
 | **`tooling/`** | 4 | `vynpm.vyn` (`vyn.toml`/`vyn.lock`), `pkg_mcp.vyn` (22-tool JSON-RPC MCP server + `vync fmt`/`doc`/`advise`), `lsp_doc.vyn` (semantic LSP), `span_patch.vyn` (`vync hot-compile`) |

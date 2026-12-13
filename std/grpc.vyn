@@ -141,6 +141,7 @@ fn pb_decode(src: ByteBuf) -> PbParsed {
     sl_p := (slens as i64) + 16
     mut cnt := 0
     mut pos := 0
+    mut pb_err := false
     while pos < n and cnt < max_fields {
         mut tag := ptr_read_u8(rp, pos)
         pos += 1
@@ -155,13 +156,13 @@ fn pb_decode(src: ByteBuf) -> PbParsed {
                 if by < 128 { ok_v = true; break }
                 sh += 7
             }
-            if not ok_v { break }
+            if not ok_v { pb_err = true; break }
         }
         fn_id := ushr64(tag, 3)
         wt := tag & 7
-        if fn_id <= 0 { break }
+        if fn_id <= 0 { pb_err = true; break }
         if wt == 0 {
-            if pos >= n { break }
+            if pos >= n { pb_err = true; break }
             mut v := 0
             b0 := ptr_read_u8(rp, pos); pos += 1
             if b0 < 128 {
@@ -177,20 +178,20 @@ fn pb_decode(src: ByteBuf) -> PbParsed {
                     if by < 128 { ok_v = true; break }
                     sh += 7
                 }
-                if not ok_v { break }
+                if not ok_v { pb_err = true; break }
             }
             ptr_write_i64(fn_p, cnt, fn_id); ptr_write_i64(wt_p, cnt, 0)
             ptr_write_i64(iv_p, cnt, v); ptr_write_i64(so_p, cnt, 0); ptr_write_i64(sl_p, cnt, 0)
             cnt += 1
         } else if wt == 1 {
-            if pos + 8 > n { break }
+            if pos + 8 > n { pb_err = true; break }
             v := ptr_read_i64(rp + pos, 0)
             pos += 8
             ptr_write_i64(fn_p, cnt, fn_id); ptr_write_i64(wt_p, cnt, 1)
             ptr_write_i64(iv_p, cnt, v); ptr_write_i64(so_p, cnt, 0); ptr_write_i64(sl_p, cnt, 0)
             cnt += 1
         } else if wt == 2 {
-            if pos >= n { break }
+            if pos >= n { pb_err = true; break }
             mut ln := 0
             b0 := ptr_read_u8(rp, pos); pos += 1
             if b0 < 128 {
@@ -206,24 +207,27 @@ fn pb_decode(src: ByteBuf) -> PbParsed {
                     if by < 128 { ok_v = true; break }
                     sh += 7
                 }
-                if not ok_v { break }
+                if not ok_v { pb_err = true; break }
             }
-            if ln < 0 or ln > n - pos { break }
+            if ln < 0 or ln > n - pos { pb_err = true; break }
             ptr_write_i64(fn_p, cnt, fn_id); ptr_write_i64(wt_p, cnt, 2)
             ptr_write_i64(iv_p, cnt, 0); ptr_write_i64(so_p, cnt, pos); ptr_write_i64(sl_p, cnt, ln)
             pos += ln
             cnt += 1
         } else if wt == 5 {
-            if pos + 4 > n { break }
+            if pos + 4 > n { pb_err = true; break }
             v := ptr_read_u8(rp, pos) | (ptr_read_u8(rp, pos + 1) << 8) | (ptr_read_u8(rp, pos + 2) << 16) | (ptr_read_u8(rp, pos + 3) << 24)
             pos += 4
             ptr_write_i64(fn_p, cnt, fn_id); ptr_write_i64(wt_p, cnt, 5)
             ptr_write_i64(iv_p, cnt, v); ptr_write_i64(so_p, cnt, 0); ptr_write_i64(sl_p, cnt, 0)
             cnt += 1
         } else {
+            pb_err = true
             break
         }
     }
+    // Atomic all-or-nothing decode (CWE-436): discard partial prefix on ANY wire error or >1024-field truncation!
+    if pb_err or pos < n { cnt = 0 }
     ptr_write_i64(fnums as i64, 0, cnt)
     ptr_write_i64(wtypes as i64, 0, cnt)
     ptr_write_i64(ivals as i64, 0, cnt)
@@ -651,6 +655,8 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
     // Cap protobuf payload at 4 MB - 5B gRPC header so framed DATA frame fits within 4 MB receiver limit
     if buf_len(req_pb) > 4194299 { return err(-514) }
     if not grpc_is_safe_method_path(service_method) { return err(-515) }
+    // RFC 9113 §5.1.1: stream identifiers are 31-bit unsigned integers (never wrap past 2^31 - 1)
+    if ch.next_stream_id <= 0 or ch.next_stream_id > 0x7FFFFFFD { return err(-517) }
     sid := ch.next_stream_id
     ch.next_stream_id += 2
 
@@ -671,7 +677,8 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
     max_grpc_msg := 4194304 // 4 MB gRPC message cap (prevents 1KB trap DoS & remote OOM)
     mut resp_cap := 4096
     mut resp_raw := buf_new(resp_cap)
-    mut st_code := 0
+    mut st_code := 2 // Fail-closed GRPC_UNKNOWN (2) until valid `grpc-status` header is verified (CWE-755)
+    mut saw_status := false
     mut st_msg := ""
     mut recv_err := 0
     mut got_eos := false
@@ -703,7 +710,26 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
                 break
             }
             gst := hpack_find_header(hblk, "grpc-status")
-            if str_len(gst) > 0 { st_code = parse_i64(gst) or 2 } // Malformed status -> GRPC_UNKNOWN (2), not OK (0)
+            if str_len(gst) > 0 {
+                // Strict non-negative canonical gRPC status code (`0..16`); anything else -> GRPC_UNKNOWN (2)
+                gl := str_len(gst)
+                mut g_ok := gl >= 1 and gl <= 2
+                mut gi := 0
+                mut gv := 0
+                while g_ok and gi < gl {
+                    gb := str_byte(gst, gi)
+                    if gb < 48 or gb > 57 { g_ok = false; break }
+                    gv = gv * 10 + (gb - 48)
+                    gi += 1
+                }
+                if g_ok and gv >= 0 and gv <= 16 {
+                    st_code = gv
+                    saw_status = true
+                } else {
+                    st_code = 2
+                    saw_status = true
+                }
+            }
             gmsg_h := hpack_find_header(hblk, "grpc-message")
             if str_len(gmsg_h) > 0 { st_msg = "" + gmsg_h }
             buf_free(move hblk)
@@ -757,6 +783,7 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
         buf_free(move resp_raw)
         return err(-516)
     }
+    if not saw_status { st_code = 2 }
     // Validate non-empty gRPC frame before decoding; free pb_out on every error path (CWE-20 / CWE-401)
     mut pb_out := buf_new(0)
     if buf_len(resp_raw) > 0 {
