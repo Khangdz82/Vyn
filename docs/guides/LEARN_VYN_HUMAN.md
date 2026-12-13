@@ -259,8 +259,8 @@ fn main() -> i32 {
     assert(not url_str_is_public_http("http://169.254.169.254/latest/meta-data/")) // blocked!
     assert(url_str_is_public_http("https://api.github.com/repos"))                 // allowed!
 
-    tok := jwt_sign_hs256("{\"sub\":\"1\",\"exp\":2000000000}", "my-32-byte-hmac-secret-key-2026") or return 1
-    claims := jwt_verify_hs256(tok, "my-32-byte-hmac-secret-key-2026", 1900000000) or return 1
+    tok := jwt_sign_hs256("{\"sub\":\"1\",\"exp\":2000000000}", "my-32-byte-hmac-secret-key-2026!") or return 1
+    claims := jwt_verify_hs256(tok, "my-32-byte-hmac-secret-key-2026!") or return 1
     resp := web_json(200, claims)
     println(resp)
     return 0
