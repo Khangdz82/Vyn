@@ -45,7 +45,10 @@ const DW_SHAPED_META_STRIDE: i64 = 10 // [tag, runs_off, runs_cnt, glyphs_off, g
 const DW_SHAPED_MAX_RUNS: i64 = 1024
 const DW_SHAPED_MAX_GLYPHS: i64 = 8192
 const DW_SHAPED_MAX_DECS: i64 = 512
-const DW_SCRATCH_IMG_BYTES: i64 = 131072 // 128KB (handles up to 180x180 glyphs & 160x160 COLR emojis cleanly!)
+const DW_SCRATCH_IMG_BYTES: i64 = 262144 // 256KB (handles up to 256x256 RGBA & 295x295 3x1 RGB safely!)
+const DW_EFFECT_MAGIC: i64 = 0x56594E435350414E // "VYNCSPAN" tagged COM drawing effect
+const DW_EFFECT_SLOTS: i64 = 64
+const DW_FACE_REG_CAP: i64 = 256
 
 // Capture context layout in native memory (`ctx_mem`, 128 bytes header):
 //   +0  : scale_f32 (u32) | flags (u32)
@@ -76,13 +79,17 @@ struct GpuiDWrite {
     cap_runs: i64       // DW_MAX_CAP_RUNS * 64
     cap_glyphs: i64     // DW_MAX_CAP_GLYPHS * 32
     cap_decs: i64       // DW_MAX_CAP_DECS * 48
-    face_reg: i64       // 64 * 8 retained IDWriteFontFace*
+    face_reg: i64       // DW_FACE_REG_CAP * 8 retained IDWriteFontFace*
     face_reg_cnt: i64   // 8-byte counter ptr
+    effect_vt: i64      // 3-slot COM IUnknown vtable for per-span drawing effects
+    effect_pool: i64    // 16B header [cursor] + DW_EFFECT_SLOTS * 48B [vt, magic, color, bg_color, ul_style, ul_color]
     scratch: i64        // 4096B scratch for COM structs, DispCallFunc VARIANTs, etc.
-    rgb_buf: i64        // 512KB scratch for CreateAlphaTexture 3x1 + RGBA expansion
-    rgba_buf: i64       // 512KB scratch for R8G8B8A8 / BGRA upload
+    rgb_buf: i64        // DW_SCRATCH_IMG_BYTES scratch for CreateAlphaTexture 3x1 + RGBA expansion
+    rgba_buf: i64       // DW_SCRATCH_IMG_BYTES scratch for R8G8B8A8 / BGRA upload
     glyph_cache: IntBuf // DW_GLYPH_CACHE_CAP * 10
     glyph_cache_cnt: i64
+    glyph_cache_epoch: i64 // tracks sub_atlas.evictions + poly_atlas.evictions to prevent stale UV corruption!
+    colr_miss: IntBuf   // 256 * 64-bit bloom/tag cache for non-COLR glyphs (keeps 4096 glyph_cache unpolluted!)
     line_cache: IntBuf  // DW_LINE_CACHE_CAP * 8 (retained IDWriteTextLayout* LRU cache!)
     line_cache_cnt: i64
     line_cache_tick: i64
@@ -90,6 +97,7 @@ struct GpuiDWrite {
     line_cache_misses: i64
     mem_font_loader: i64 // IDWriteInMemoryFontFileLoader* (Windows 10+ Factory5)
     custom_font_col: i64 // IDWriteFontCollection1* from embedded memory fonts
+    custom_font_set_builder: i64 // Retained IDWriteFontSetBuilder1* for multi-font loading
     trim_sign_cache: i64 // reusable ellipsis sign per layout
     // Flat Zero-COM Shaped-Run + Pre-Resolved GPU Sprite Cache (indexed by LineLayoutCache slot 0..511!)
     sh_meta: IntBuf
@@ -348,7 +356,7 @@ fn _dw_cb_get_ppd(this: i64, ctx: i64, out_ppd: i64) -> i64 {
     return 0
 }
 
-// Retain unique IDWriteFontFace* in `ctx->face_reg` (max 64) so it stays alive across frames for glyph cache!
+// Retain unique IDWriteFontFace* in `ctx->face_reg` (max 256) so it stays alive across frames for glyph cache!
 fn _dw_retain_face(ctx: i64, face: i64) {
     if ctx == 0 or face == 0 { return }
     reg := ffi_read_i64(ctx, 7)     // +56: face_reg
@@ -360,11 +368,33 @@ fn _dw_retain_face(ctx: i64, face: i64) {
         if ffi_read_i64(reg, i) == face { return }
         i += 1
     }
-    if cnt < 64 {
+    if cnt < DW_FACE_REG_CAP {
         _dw_addref(face)
         ffi_write_i64(reg, cnt, face)
         ffi_write_i64(cnt_p, 0, cnt + 1)
     }
+}
+
+@no_alloc
+fn _dw_decode_effect_color(effect: i64) -> i64 {
+    if effect == 0 { return 0 }
+    if ffi_read_i64(effect, 1) == DW_EFFECT_MAGIC {
+        return ffi_read_i64(effect, 2)
+    }
+    return 0
+}
+
+@no_alloc
+fn _dw_decode_effect_dec(effect: i64) -> i64 {
+    if effect == 0 { return 0 }
+    if ffi_read_i64(effect, 1) == DW_EFFECT_MAGIC {
+        ust := ffi_read_i64(effect, 4)
+        ucol := ffi_read_i64(effect, 5)
+        col := ffi_read_i64(effect, 2)
+        eff_ucol := if ucol != 0 { ucol } else { col }
+        return (ust & 15) | ((eff_ucol & 0xFFFFFFFF) << 8)
+    }
+    return 0
 }
 
 @extern_callback
@@ -398,8 +428,8 @@ fn _dw_cb_draw_glyph_run(
     _dw_write_f32_le(rb, 24, by as f64)
     ffi_write_i64(rb, 4, gcnt_tot)
     ffi_write_i64(rb, 5, n_glyphs)
-    // Optional color override encoded in `effect` (if non-null and tagged)
-    ffi_write_i64(rb, 6, effect)
+    // Decode tagged Vyn COM drawing effect immediately into plain ARGB i64 (zero dangling COM pointer!)
+    ffi_write_i64(rb, 6, _dw_decode_effect_color(effect))
     ffi_write_i64(rb, 7, meas_mode)
 
     mut gi := 0
@@ -436,7 +466,7 @@ fn _dw_cb_draw_underline(this: i64, ctx: i64, bx: f32, by: f32, ul_ptr: i64, eff
     _dw_write_f32_le(db, 16, (by as f64) + off_f)
     _dw_write_f32_le(db, 24, w_f)
     _dw_write_f32_le(db, 32, th_f)
-    ffi_write_i64(db, 5, effect)
+    ffi_write_i64(db, 5, _dw_decode_effect_dec(effect))
     ffi_write_i64(ctx, 3, dcnt + 1)
     return 0
 }
@@ -456,7 +486,7 @@ fn _dw_cb_draw_strike(this: i64, ctx: i64, bx: f32, by: f32, st_ptr: i64, effect
     _dw_write_f32_le(db, 16, (by as f64) - off_f)
     _dw_write_f32_le(db, 24, w_f)
     _dw_write_f32_le(db, 32, th_f)
-    ffi_write_i64(db, 5, effect)
+    ffi_write_i64(db, 5, _dw_decode_effect_dec(effect))
     ffi_write_i64(ctx, 3, dcnt + 1)
     return 0
 }
@@ -483,6 +513,9 @@ fn gpui_dwrite_new() -> GpuiDWrite {
     i = 0
     shtot := DW_LINE_CACHE_CAP * DW_SHAPED_META_STRIDE
     while i < shtot { ibuf_push(shm, 0); i += 1 }
+    mut cm := ibuf_new(512)
+    i = 0
+    while i < 512 { ibuf_push(cm, 0); i += 1 }
     return GpuiDWrite(
         ok = false, has_color_emoji = false,
         dll_dw = 0, dll_ole = 0, f_disp_call = 0,
@@ -491,11 +524,13 @@ fn gpui_dwrite_new() -> GpuiDWrite {
         renderer_obj = 0, renderer_vt = 0,
         ctx_mem = 0, cap_runs = 0, cap_glyphs = 0, cap_decs = 0,
         face_reg = 0, face_reg_cnt = 0,
+        effect_vt = 0, effect_pool = 0,
         scratch = 0, rgb_buf = 0, rgba_buf = 0,
-        glyph_cache = gc, glyph_cache_cnt = 0,
+        glyph_cache = gc, glyph_cache_cnt = 0, glyph_cache_epoch = 0,
+        colr_miss = cm,
         line_cache = lc, line_cache_cnt = 0, line_cache_tick = 1,
         line_cache_hits = 0, line_cache_misses = 0,
-        mem_font_loader = 0, custom_font_col = 0,
+        mem_font_loader = 0, custom_font_col = 0, custom_font_set_builder = 0,
         trim_sign_cache = 0,
         sh_meta = shm, sh_runs = 0, sh_glyphs = 0, sh_decs = 0, sh_res = 0,
         sh_runs_used = 0, sh_glyphs_used = 0, sh_decs_used = 0, sh_res_used = 0,
@@ -523,13 +558,16 @@ fn gpui_dwrite_init(mut dw: GpuiDWrite) -> bool {
     dw.sh_glyphs = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 32)
     dw.sh_decs = ffi_alloc(DW_SHAPED_MAX_DECS * 48)
     dw.sh_res = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 40)
-    dw.face_reg = ffi_alloc(64 * 8)
+    dw.face_reg = ffi_alloc(DW_FACE_REG_CAP * 8)
     dw.face_reg_cnt = ffi_alloc(16)
+    dw.effect_vt = ffi_alloc(4 * 8)
+    dw.effect_pool = ffi_alloc(16 + DW_EFFECT_SLOTS * 48)
     dw.renderer_vt = ffi_alloc(12 * 8)
     dw.renderer_obj = ffi_alloc(16)
     if dw.scratch == 0 or dw.rgb_buf == 0 or dw.rgba_buf == 0 or dw.ctx_mem == 0
        or dw.cap_runs == 0 or dw.cap_glyphs == 0 or dw.sh_runs == 0 or dw.sh_glyphs == 0
-       or dw.sh_decs == 0 or dw.sh_res == 0 or dw.renderer_vt == 0 or dw.renderer_obj == 0 {
+       or dw.sh_decs == 0 or dw.sh_res == 0 or dw.renderer_vt == 0 or dw.renderer_obj == 0
+       or dw.effect_vt == 0 or dw.effect_pool == 0 {
         return false
     }
 
@@ -558,7 +596,7 @@ fn gpui_dwrite_init(mut dw: GpuiDWrite) -> bool {
         dw.render_params = ffi_read_i64(out_fac, 0)
     }
 
-    // Wire COM `IDWriteTextRenderer` vtable using Pure-Vyn `@extern_callback` trampolines!
+    // Wire COM `IDWriteTextRenderer` vtable + `IUnknown` Span DrawingEffect vtable!
     unsafe {
         ffi_write_i64(dw.renderer_vt, 0, callback_ptr(_dw_cb_qi))
         ffi_write_i64(dw.renderer_vt, 1, callback_ptr(_dw_cb_addref))
@@ -570,8 +608,12 @@ fn gpui_dwrite_init(mut dw: GpuiDWrite) -> bool {
         ffi_write_i64(dw.renderer_vt, 7, callback_ptr(_dw_cb_draw_underline))
         ffi_write_i64(dw.renderer_vt, 8, callback_ptr(_dw_cb_draw_strike))
         ffi_write_i64(dw.renderer_vt, 9, callback_ptr(_dw_cb_draw_inline))
+        ffi_write_i64(dw.effect_vt, 0, callback_ptr(_dw_cb_qi))
+        ffi_write_i64(dw.effect_vt, 1, callback_ptr(_dw_cb_addref))
+        ffi_write_i64(dw.effect_vt, 2, callback_ptr(_dw_cb_release))
     }
     ffi_write_i64(dw.renderer_obj, 0, dw.renderer_vt)
+    ffi_write_i64(dw.effect_pool, 0, 0)
 
     // Bind capture buffers into `ctx_mem`
     ffi_write_i64(dw.ctx_mem, 4, dw.cap_runs)
@@ -593,6 +635,7 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
         li += 1
     }
     if dw.custom_font_col != 0 { _dw_release(dw.custom_font_col) }
+    if dw.custom_font_set_builder != 0 { _dw_release(dw.custom_font_set_builder) }
     if dw.mem_font_loader != 0 {
         if dw.factory != 0 { _ := ffi_call2(_dw_vt(dw.factory, 14), dw.factory, dw.mem_font_loader) } // UnregisterFontFileLoader
         _dw_release(dw.mem_font_loader)
@@ -600,7 +643,7 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
     if dw.face_reg != 0 and dw.face_reg_cnt != 0 {
         cnt := ffi_read_i64(dw.face_reg_cnt, 0)
         mut i := 0
-        while i < cnt and i < 64 {
+        while i < cnt and i < DW_FACE_REG_CAP {
             _dw_release(ffi_read_i64(dw.face_reg, i))
             i += 1
         }
@@ -609,6 +652,8 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
     _dw_release(dw.factory)
     ffi_free(dw.renderer_obj)
     ffi_free(dw.renderer_vt)
+    ffi_free(dw.effect_pool)
+    ffi_free(dw.effect_vt)
     ffi_free(dw.ctx_mem)
     ffi_free(dw.cap_runs)
     ffi_free(dw.cap_glyphs)
@@ -625,19 +670,30 @@ fn gpui_dwrite_free(move dw: GpuiDWrite) {
     if dw.dll_dw != 0 { ffi_close(dw.dll_dw) }
     if dw.dll_ole != 0 { ffi_close(dw.dll_ole) }
     buf_free(move dw.glyph_cache)
+    buf_free(move dw.colr_miss)
     buf_free(move dw.line_cache)
     buf_free(move dw.sh_meta)
 }
-
-// ============================================================================
-// Per-Glyph Cache + DirectWrite ClearType 3x1 & Color Emoji Rasterizer
-// ============================================================================
 
 fn _dw_glyph_cache_clear(mut dw: GpuiDWrite) {
     mut i := 0
     tot := DW_GLYPH_CACHE_CAP * DW_GLYPH_ENTRY_STRIDE
     while i < tot { ibuf_set(dw.glyph_cache, i, 0); i += 1 }
     dw.glyph_cache_cnt = 0
+    // Also clear pre-resolved glyph sprites in sh_meta so no stale UVs survive!
+    mut s := 0
+    while s < DW_LINE_CACHE_CAP {
+        ibuf_set(dw.sh_meta, s * DW_SHAPED_META_STRIDE + 9, 0)
+        s += 1
+    }
+    dw.sh_res_used = 0
+}
+
+fn _dw_sync_atlas_epoch(mut dw: GpuiDWrite, evictions: i64) {
+    if evictions != dw.glyph_cache_epoch {
+        _dw_glyph_cache_clear(mut dw)
+        dw.glyph_cache_epoch = evictions
+    }
 }
 
 struct GpuiGlyphHit {
@@ -733,6 +789,7 @@ fn gpui_dwrite_rasterize_subpixel_glyph(
     mut dw: GpuiDWrite, mut sub_atlas: GpuiAtlasBank, dev: i64, ctx: i64, d3d_scratch: i64,
     face: i64, em_bits: i64, gid: i64, phase: i64, scale: f64
 ) -> GpuiGlyphHit {
+    _dw_sync_atlas_epoch(mut dw, sub_atlas.evictions)
     sc_q := (scale * 100.0 + 0.5) as i64
     mut h1 := _dw_mix(2166136261, face)
     h1 = _dw_mix(h1, (gid << 32) | em_bits)
@@ -848,6 +905,10 @@ fn gpui_dwrite_try_color_emoji_glyph(
     mut h2 := _dw_mix(9876543210123, sc_q)
     h2 = _dw_mix(h2, 0x434F4C52) // "COLR"
 
+    // Dedicated non-COLR miss tag table so normal ASCII/Vietnamese glyphs NEVER pollute the 4096 glyph_cache!
+    cm_slot := (h1 ^ ushr64(h1, 21)) & 511
+    if ibuf_get(dw.colr_miss, cm_slot) == h1 { return _dw_glyph_miss() }
+
     cached := _dw_glyph_cache_find(dw, h1, h2)
     if cached.ok { return cached }
 
@@ -883,7 +944,7 @@ fn gpui_dwrite_try_color_emoji_glyph(
     buf_free(move args)
     en := ffi_read_i64(out_enum, 0)
     if hr < 0 or en == 0 {
-        _dw_glyph_cache_put(mut dw, h1, h2, false, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
+        ibuf_set(dw.colr_miss, cm_slot, h1)
         return _dw_glyph_miss()
     }
 
@@ -935,7 +996,7 @@ fn gpui_dwrite_try_color_emoji_glyph(
                 rl := ffi_sext32(ffi_read_u32_le(rect_p, 0)); rt := ffi_sext32(ffi_read_u32_le(rect_p, 4))
                 rr := ffi_sext32(ffi_read_u32_le(rect_p, 8)); rb := ffi_sext32(ffi_read_u32_le(rect_p, 12))
                 lw := rr - rl; lh := rb - rt
-                if lw > 0 and lh > 0 and lw * lh * 3 <= 524288 {
+                if lw > 0 and lh > 0 and lw <= 256 and lh <= 256 and lw * lh * 3 <= DW_SCRATCH_IMG_BYTES {
                     hr_lt := ffi_sext32(ffi_call5(_dw_vt(lan, 4), lan, 1, rect_p, dw.rgb_buf, lw * lh * 3))
                     if hr_lt >= 0 {
                         mut y := 0
@@ -1039,13 +1100,27 @@ fn gpui_dwrite_create_layout(
     fw := if weight >= 100 and weight <= 950 { weight } else { 400 }
     fs := if italic { 2 } else { 0 } // DWRITE_FONT_STYLE_ITALIC = 2
 
+    // Use custom in-memory font collection if loaded and family exists in it; otherwise system collection!
+    mut use_col := 0
+    if dw.custom_font_col != 0 {
+        out_idx := dw.scratch + 56
+        out_ex := dw.scratch + 60
+        ffi_write_u32_le(out_idx, 0, 0)
+        ffi_write_u32_le(out_ex, 0, 0)
+        // IDWriteFontCollection::FindFamilyName (slot 5)
+        hr_ff := ffi_sext32(ffi_call4(_dw_vt(dw.custom_font_col, 5), dw.custom_font_col, wfam, out_idx, out_ex))
+        if hr_ff >= 0 and ffi_read_u32_le(out_ex, 0) != 0 {
+            use_col = dw.custom_font_col
+        }
+    }
+
     out_fmt := dw.scratch + 64
     ffi_write_i64(out_fmt, 0, 0)
     // IDWriteFactory::CreateTextFormat (slot 15 — 9 args, 0 XMM regs!)
     fa := ibuf_new(10)
     ibuf_push(fa, dw.factory)
     ibuf_push(fa, wfam)
-    ibuf_push(fa, 0)      // system font collection
+    ibuf_push(fa, use_col)
     ibuf_push(fa, fw)
     ibuf_push(fa, fs)
     ibuf_push(fa, 5)      // DWRITE_FONT_STRETCH_NORMAL
@@ -1059,6 +1134,11 @@ fn gpui_dwrite_create_layout(
     if hr_f < 0 or fmt == 0 {
         ffi_free(wtxt)
         return 0
+    }
+
+    // Auto UAX #9 RTL reading direction (IDWriteTextFormat::SetReadingDirection = slot 6, 1 = RIGHT_TO_LEFT)
+    if gpui_utf8_is_rtl(txt) {
+        _ := ffi_call2(_dw_vt(fmt, 6), fmt, 1)
     }
 
     // SetTextAlignment (slot 3): 0=LEADING, 1=CENTER -> DWRITE 2, 2=RIGHT -> DWRITE 1
@@ -1105,7 +1185,7 @@ fn gpui_dwrite_create_layout(
     return ffi_read_i64(out_lay, 0)
 }
 
-// Apply inline rich-text formatting spans (bold, italic, monospace, underline, strikethrough, color tag) to an IDWriteTextLayout!
+// Apply inline rich-text formatting spans (bold, italic, monospace, underline, strikethrough, per-span color & underline style/color)!
 fn gpui_dwrite_apply_span(dw: GpuiDWrite, layout: i64, sp: GpuiTextSpan) {
     if layout == 0 or sp.len_u16 <= 0 { return }
     rng := (sp.start_u16 & 0xFFFFFFFF) | ((sp.len_u16 & 0xFFFFFFFF) << 32)
@@ -1120,6 +1200,40 @@ fn gpui_dwrite_apply_span(dw: GpuiDWrite, layout: i64, sp: GpuiTextSpan) {
     }
     if sp.underline_style > 0 { _ := ffi_call3(_dw_vt(layout, 36), layout, 1, rng) }
     if sp.strikethrough { _ := ffi_call3(_dw_vt(layout, 37), layout, 1, rng) }
+    if dw.effect_pool != 0 and dw.effect_vt != 0
+       and (sp.color != 0 or sp.bg_color != 0 or sp.underline_style > 1 or sp.underline_color != 0) {
+        cur := ffi_read_i64(dw.effect_pool, 0)
+        slot := cur % DW_EFFECT_SLOTS
+        ffi_write_i64(dw.effect_pool, 0, cur + 1)
+        ep := dw.effect_pool + 16 + slot * 48
+        ffi_write_i64(ep, 0, dw.effect_vt)
+        ffi_write_i64(ep, 1, DW_EFFECT_MAGIC)
+        ffi_write_i64(ep, 2, sp.color)
+        ffi_write_i64(ep, 3, sp.bg_color)
+        ffi_write_i64(ep, 4, sp.underline_style)
+        ffi_write_i64(ep, 5, sp.underline_color)
+        // IDWriteTextLayout::SetDrawingEffect (slot 38)
+        _ := ffi_call3(_dw_vt(layout, 38), layout, ep, rng)
+    }
+}
+
+// Explicit OpenType typography feature setter (e.g. "liga", "calt", "tnum", "ss01") on a layout range!
+fn gpui_dwrite_set_typography_feature(dw: GpuiDWrite, layout: i64, start_u16: i64, len_u16: i64, tag4: i64, param: i64) -> bool {
+    if not dw.ok or dw.factory == 0 or layout == 0 or len_u16 <= 0 { return false }
+    out_ty := dw.scratch + 960
+    ffi_write_i64(out_ty, 0, 0)
+    // IDWriteFactory::CreateTypography (slot 21)
+    if ffi_sext32(ffi_call2(_dw_vt(dw.factory, 21), dw.factory, out_ty)) < 0 { return false }
+    ty := ffi_read_i64(out_ty, 0)
+    if ty == 0 { return false }
+    // IDWriteTypography::AddFontFeature (slot 3): DWRITE_FONT_FEATURE { UINT32 nameTag, UINT32 parameter } packed in 64-bit reg!
+    feat := (tag4 & 0xFFFFFFFF) | ((param & 0xFFFFFFFF) << 32)
+    _ := ffi_call2(_dw_vt(ty, 3), ty, feat)
+    rng := (start_u16 & 0xFFFFFFFF) | ((len_u16 & 0xFFFFFFFF) << 32)
+    // IDWriteTextLayout::SetTypography (slot 40)
+    hr := ffi_sext32(ffi_call3(_dw_vt(layout, 40), layout, ty, rng))
+    _dw_release(ty)
+    return hr >= 0
 }
 
 // Execute `IDWriteTextLayout::Draw` into our Pure-Vyn COM renderer capture buffer -> returns (run_count, glyph_count, dec_count)!
@@ -1162,9 +1276,11 @@ fn gpui_dwrite_hit_test_point(dw: GpuiDWrite, layout: i64, px: f64, py: f64) -> 
     )
     if hr < 0 { return (0, false, false) }
     pos := ffi_read_u32_le(out_hm, 0)
+    mlen := ffi_read_u32_le(out_hm, 4)
+    step := if mlen > 0 { mlen } else { 1 }
     is_tr := ffi_read_u32_le(out_tr, 0) != 0
     is_in := ffi_read_u32_le(out_in, 0) != 0
-    return (if is_tr { pos + 1 } else { pos }, is_tr, is_in)
+    return (if is_tr { pos + step } else { pos }, is_tr, is_in)
 }
 
 // Exact caret X/Y coordinate for a UTF-16 character index (`x_for_index`) via `IDWriteTextLayout::HitTestTextPosition` (slot 65 — 0 XMM!)
@@ -1390,13 +1506,16 @@ fn gpui_dwrite_load_memory_font(mut dw: GpuiDWrite, font_bytes_ptr: i64, font_le
     ff := ffi_read_i64(out_ff, 0)
     if hr_ff < 0 or ff == 0 { _dw_release(fac5); return false }
 
-    // IDWriteFactory5::CreateFontSetBuilder (slot 45 -> IDWriteFontSetBuilder1*)
-    out_sb := dw.scratch + 1064
-    ffi_write_i64(out_sb, 0, 0)
-    hr_sb := ffi_sext32(ffi_call2(_dw_vt(fac5, 45), fac5, out_sb))
-    sb := ffi_read_i64(out_sb, 0)
+    // Retain IDWriteFontSetBuilder1* across calls so multiple custom fonts accumulate cleanly!
+    if dw.custom_font_set_builder == 0 {
+        out_sb := dw.scratch + 1064
+        ffi_write_i64(out_sb, 0, 0)
+        hr_sb := ffi_sext32(ffi_call2(_dw_vt(fac5, 45), fac5, out_sb))
+        if hr_sb >= 0 { dw.custom_font_set_builder = ffi_read_i64(out_sb, 0) }
+    }
+    sb := dw.custom_font_set_builder
     mut ok := false
-    if hr_sb >= 0 and sb != 0 {
+    if sb != 0 {
         // IDWriteFontSetBuilder1::AddFontFile (slot 6) + CreateFontSet (slot 5)
         hr_add := ffi_sext32(ffi_call2(_dw_vt(sb, 6), sb, ff))
         if hr_add >= 0 {
@@ -1418,10 +1537,30 @@ fn gpui_dwrite_load_memory_font(mut dw: GpuiDWrite, font_bytes_ptr: i64, font_le
                 _dw_release(fs)
             }
         }
-        _dw_release(sb)
     }
     _dw_release(ff)
     _dw_release(fac5)
+    return ok
+}
+
+// Load a `.ttf`/`.otf` font directly from disk into the custom in-memory DirectWrite font collection!
+fn gpui_dwrite_load_font_file(mut dw: GpuiDWrite, path: str) -> bool {
+    if not dw.ok or str_len(path) == 0 { return false }
+    raw := fs_read_file(path) or return false
+    n := buf_len(raw)
+    if n <= 16 or n > 67108864 {
+        buf_free(move raw)
+        return false
+    }
+    mem := ffi_alloc(n)
+    if mem == 0 {
+        buf_free(move raw)
+        return false
+    }
+    unsafe { mem_copy(mem, (raw as i64) + 16, n) }
+    buf_free(move raw)
+    ok := gpui_dwrite_load_memory_font(mut dw, mem, n)
+    ffi_free(mem)
     return ok
 }
 
@@ -1498,13 +1637,28 @@ fn gpui_utf8_grapheme_next(s: str, idx: i64) -> i64 {
     return pos
 }
 
-// Step 1 full Extended Grapheme Cluster (UAX #29) backward from byte offset `idx`
+// Step 1 full Extended Grapheme Cluster (UAX #29) backward from byte offset `idx` — O(1) bounded local window!
 fn gpui_utf8_grapheme_prev(s: str, idx: i64) -> i64 {
     if idx <= 0 { return 0 }
     n := str_len(s)
     target := if idx > n { n } else { idx }
-    mut cur := 0
-    mut prev := 0
+    // Walk back at most 64 bytes to a safe UTF-8 character boundary (handles ZWJ chains + combining clusters locally!)
+    mut start := target - 64
+    if start < 0 { start = 0 }
+    while start > 0 and start < target and ((str_byte(s, start) & 0xC0) == 0x80) {
+        start -= 1
+    }
+    // Step back past any combining/ZWJ/RI continuation at window boundary
+    while start > 0 {
+        (cp, _cl) := _dw_utf8_decode(s, start)
+        is_ext := (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0xFE00 and cp <= 0xFE0F)
+                  or cp == 0x200D or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0x1F1E6 and cp <= 0x1F1FF)
+        if not is_ext { break }
+        start -= 1
+        while start > 0 and ((str_byte(s, start) & 0xC0) == 0x80) { start -= 1 }
+    }
+    mut cur := start
+    mut prev := start
     while cur < target {
         prev = cur
         nxt := gpui_utf8_grapheme_next(s, cur)
@@ -1517,8 +1671,14 @@ fn gpui_utf8_grapheme_prev(s: str, idx: i64) -> i64 {
 fn _dw_is_word_cp(cp: i64) -> bool {
     if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95 { return true }
     if cp >= 0x00C0 and cp <= 0x024F { return true } // Latin Extended (Vietnamese precomposed)
-    if cp >= 0x1E00 and cp <= 0x1EFF { return true } // Latin Extended Additional (Vietnamese ế, ệ, ữ, ợ...)
+    if cp >= 0x1E00 and cp <= 0x1EFF { return true } // Latin Extended Additional (Vietnamese)
     if cp >= 0x0300 and cp <= 0x036F { return true } // Combining accents
+    if cp >= 0x0370 and cp <= 0x052F { return true } // Greek + Cyrillic
+    if cp >= 0x0590 and cp <= 0x06FF { return true } // Hebrew + Arabic
+    if cp >= 0x0E00 and cp <= 0x0E7F { return true } // Thai
+    if cp >= 0x3040 and cp <= 0x30FF { return true } // Hiragana + Katakana
+    if cp >= 0x4E00 and cp <= 0x9FFF { return true } // CJK Unified Ideographs
+    if cp >= 0xAC00 and cp <= 0xD7AF { return true } // Hangul Syllables
     return false
 }
 

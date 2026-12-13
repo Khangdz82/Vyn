@@ -14,6 +14,7 @@
 use std::os
 use std::str
 use std::ffi
+use std::sys
 use std::gpui_scene
 use std::gpui_shaders_xplat
 
@@ -27,6 +28,7 @@ const MTL_LOAD_ACTION_DONT_CARE: i64 = 0            // Apple TBDR tile-discard (
 const MTL_LOAD_ACTION_CLEAR: i64 = 2
 const MTL_STORE_ACTION_STORE: i64 = 1
 const MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP: i64 = 4    // MTLPrimitiveTypeTriangleStrip = 4!
+const MTL_RING_FRAMES: i64 = 3                      // Triple-buffered instance ring (zero CPU/GPU race!)
 const NS_WINDOW_STYLE_FRAMELESS: i64 = 32783        // Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8) | FullSizeContentView(32768)
 const CG_BITMAP_BGRA_PREMUL: i64 = 0x2002           // kCGBitmapByteOrder32Little(0x2000) | kCGImageAlphaPremultipliedFirst(2)
 
@@ -50,16 +52,29 @@ struct GpuiMetalBackend {
     bin_archive: i64      // id<MTLBinaryArchive> (warm shader cache!)
     pso_quad: i64         // id<MTLRenderPipelineState>
     pso_shadow: i64       // id<MTLRenderPipelineState>
+    pso_mono: i64         // id<MTLRenderPipelineState>
+    pso_underline: i64    // id<MTLRenderPipelineState>
     pso_subpixel: i64     // id<MTLRenderPipelineState> (Dual-Source LCD!)
     pso_poly: i64         // id<MTLRenderPipelineState>
     pso_nv12: i64         // id<MTLRenderPipelineState>
     pso_kawase_down: i64
     pso_kawase_up: i64
     pso_backdrop: i64
-    inst_buf: i64         // id<MTLBuffer> (Shared Unified Memory 128B * cap!)
-    inst_buf_ptr: i64     // CPU direct pointer `[inst_buf contents]`
+    pso_filter_fx: i64
+    samp_linear: i64      // id<MTLSamplerState>
+    // Triple-buffered Shared Unified Memory instance ring (zero CPU/GPU write race!)
+    inst_ring_bufs: IntBuf
+    inst_ring_ptrs: IntBuf
+    ring_slot: i64
+    inst_buf: i64         // Active slot id<MTLBuffer>
+    inst_buf_ptr: i64     // Active slot CPU pointer `[inst_buf contents]`
     inst_cap: i64
+    // Optional bound subpixel/polychrome atlas texture pages (up to 8 per bank)
+    sub_texs: IntBuf
+    poly_texs: IntBuf
     globals_scratch: i64  // 32-byte aligned Globals uniform staging block
+    clear_inst_buf: i64   // 128-byte clear quad MTLBuffer (100% ARM64/x64 ABI-safe color clear!)
+    clear_inst_ptr: i64
     // Native Cocoa Window + ProMotion CAMetalLayer
     ns_app: i64
     ns_window: i64
@@ -73,9 +88,12 @@ struct GpuiMetalBackend {
     clear_skips: i64      // Count of frames using MTLLoadActionDontCare!
     closed: bool
     // Unified Cocoa Input State (parity with Win32 GpuiWindow & Linux GpuiLinuxWindow!)
+    mouse_x: i64
+    mouse_y: i64
     mouse_down: bool
     mouse_clicked: bool
     right_clicked: bool
+    wheel_delta: i64
     last_key: i64
     last_char: i64
     modifiers: i64        // bit0=Shift, bit1=Ctrl/Cmd, bit2=Alt
@@ -119,6 +137,14 @@ fn _gmtl_nsurl_file(b: GpuiMetalBackend, path: str) -> i64 {
     return ffi_call3(b.f_msg_send, cls, sel, ns)
 }
 
+fn _gmtl_retain(b: GpuiMetalBackend, obj: i64) -> i64 {
+    if obj != 0 and b.f_msg_send != 0 {
+        sel := _gmtl_sel(b, "retain")
+        if sel != 0 { return ffi_call2(b.f_msg_send, obj, sel) }
+    }
+    return obj
+}
+
 fn _gmtl_release(b: GpuiMetalBackend, obj: i64) {
     if obj != 0 and b.f_msg_send != 0 {
         sel := _gmtl_sel(b, "release")
@@ -137,18 +163,28 @@ fn gpui_metal_pool_pop(b: GpuiMetalBackend, pool: i64) {
     }
 }
 
+fn _gmtl_zero_ibuf(n: i64) -> IntBuf {
+    b := ibuf_new(n)
+    mut i := 0
+    while i < n { ibuf_push(b, 0); i += 1 }
+    return b
+}
+
 fn gpui_metal_empty() -> GpuiMetalBackend {
     return GpuiMetalBackend(
         ok = false, objc_lib = 0, metal_lib = 0, appkit_lib = 0, qc_lib = 0, cg_lib = 0, ct_lib = 0,
         f_get_class = 0, f_sel_reg = 0, f_msg_send = 0, f_pool_push = 0, f_pool_pop = 0,
         mtl_device = 0, cmd_queue = 0, shader_lib = 0, bin_archive = 0,
-        pso_quad = 0, pso_shadow = 0, pso_subpixel = 0, pso_poly = 0, pso_nv12 = 0,
-        pso_kawase_down = 0, pso_kawase_up = 0, pso_backdrop = 0,
-        inst_buf = 0, inst_buf_ptr = 0, inst_cap = 0, globals_scratch = 0,
+        pso_quad = 0, pso_shadow = 0, pso_mono = 0, pso_underline = 0, pso_subpixel = 0, pso_poly = 0, pso_nv12 = 0,
+        pso_kawase_down = 0, pso_kawase_up = 0, pso_backdrop = 0, pso_filter_fx = 0, samp_linear = 0,
+        inst_ring_bufs = _gmtl_zero_ibuf(MTL_RING_FRAMES), inst_ring_ptrs = _gmtl_zero_ibuf(MTL_RING_FRAMES),
+        ring_slot = 0, inst_buf = 0, inst_buf_ptr = 0, inst_cap = 0,
+        sub_texs = _gmtl_zero_ibuf(8), poly_texs = _gmtl_zero_ibuf(8),
+        globals_scratch = 0, clear_inst_buf = 0, clear_inst_ptr = 0,
         ns_app = 0, ns_window = 0, metal_layer = 0, w = 0, h = 0, scale_factor = 2.0,
         unified_memory = false, is_low_power = false, gpu_tier = 2, clear_skips = 0, closed = false,
-        mouse_down = false, mouse_clicked = false, right_clicked = false,
-        last_key = 0, last_char = 0, modifiers = 0
+        mouse_x = 0, mouse_y = 0, mouse_down = false, mouse_clicked = false, right_clicked = false,
+        wheel_delta = 0, last_key = 0, last_char = 0, modifiers = 0
     )
 }
 
@@ -203,19 +239,96 @@ fn _gmtl_build_pso(b: GpuiMetalBackend, vs_name: str, fs_name: str, dual_source:
     return pso
 }
 
-// Initialize optional Metal Binary Archive shader cache on macOS 11+ (eliminates cold PSO hitch!)
+// Initialize optional Metal Binary Archive shader cache on macOS 11+ (handles cold start where file does not yet exist!)
 fn _gmtl_init_binary_archive(mut b: GpuiMetalBackend, cache_path: str) {
     if b.mtl_device == 0 or str_len(cache_path) == 0 { return }
     cls := _gmtl_cls(b, "MTLBinaryArchiveDescriptor")
     if cls == 0 { return }
     desc := ffi_call2(b.f_msg_send, cls, _gmtl_sel(b, "new"))
     if desc == 0 { return }
-    url := _gmtl_nsurl_file(b, cache_path)
-    if url != 0 { _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setUrl:"), url) }
+    // Only set url if cache file already exists on disk; otherwise create an empty archive that can be serialized!
+    if sys_fs_exists(cache_path) {
+        url := _gmtl_nsurl_file(b, cache_path)
+        if url != 0 { _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setUrl:"), url) }
+    }
     err_box := ffi_alloc(16)
     b.bin_archive = ffi_call4(b.f_msg_send, b.mtl_device, _gmtl_sel(b, "newBinaryArchiveWithDescriptor:error:"), desc, err_box)
     ffi_free(err_box)
     _gmtl_release(b, desc)
+}
+
+fn _gmtl_alloc_inst_ring(mut b: GpuiMetalBackend, cap: i64) -> bool {
+    if b.mtl_device == 0 or cap <= 0 { return false }
+    sel_buf := _gmtl_sel(b, "newBufferWithLength:options:")
+    sel_cnt := _gmtl_sel(b, "contents")
+    mut i := 0
+    while i < MTL_RING_FRAMES {
+        old_b := ibuf_get(b.inst_ring_bufs, i)
+        if old_b != 0 { _gmtl_release(b, old_b); ibuf_set(b.inst_ring_bufs, i, 0); ibuf_set(b.inst_ring_ptrs, i, 0) }
+        nb := ffi_call4(b.f_msg_send, b.mtl_device, sel_buf, cap * 128, MTL_RESOURCE_STORAGE_MODE_SHARED)
+        if nb == 0 { return false }
+        np := ffi_call2(b.f_msg_send, nb, sel_cnt)
+        ibuf_set(b.inst_ring_bufs, i, nb)
+        ibuf_set(b.inst_ring_ptrs, i, np)
+        i += 1
+    }
+    b.inst_cap = cap
+    b.ring_slot = 0
+    b.inst_buf = ibuf_get(b.inst_ring_bufs, 0)
+    b.inst_buf_ptr = ibuf_get(b.inst_ring_ptrs, 0)
+    return b.inst_buf != 0 and b.inst_buf_ptr != 0
+}
+
+fn _gmtl_ensure_inst_cap(mut b: GpuiMetalBackend, need: i64) -> bool {
+    if need <= b.inst_cap { return true }
+    mut ncap := if b.inst_cap > 0 { b.inst_cap * 2 } else { 4096 }
+    while ncap < need and ncap < 262144 { ncap *= 2 }
+    if ncap > 262144 { ncap = 262144 }
+    return _gmtl_alloc_inst_ring(mut b, ncap)
+}
+
+fn _gmtl_build_sampler(b: GpuiMetalBackend) -> i64 {
+    if b.mtl_device == 0 { return 0 }
+    cls := _gmtl_cls(b, "MTLSamplerDescriptor")
+    if cls == 0 { return 0 }
+    desc := ffi_call2(b.f_msg_send, cls, _gmtl_sel(b, "new"))
+    if desc == 0 { return 0 }
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setMinFilter:"), 1) // MTLSamplerMinMagFilterLinear
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setMagFilter:"), 1)
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setSAddressMode:"), 0) // ClampToEdge
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setTAddressMode:"), 0)
+    s := ffi_call3(b.f_msg_send, b.mtl_device, _gmtl_sel(b, "newSamplerStateWithDescriptor:"), desc)
+    _gmtl_release(b, desc)
+    return s
+}
+
+// Create a shared BGRA8 MTLTexture and upload CPU pixels (for CoreText/SVG/Image atlas pages!)
+fn gpui_metal_create_texture_bgra(b: GpuiMetalBackend, w: i64, h: i64, src_bgra: i64) -> i64 {
+    if not b.ok or b.mtl_device == 0 or w <= 0 or h <= 0 { return 0 }
+    cls := _gmtl_cls(b, "MTLTextureDescriptor")
+    if cls == 0 { return 0 }
+    desc := ffi_call6(b.f_msg_send, cls, _gmtl_sel(b, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), MTL_PIXEL_FORMAT_BGRA8_UNORM, w, h, 0)
+    if desc == 0 { return 0 }
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setUsage:"), 1) // MTLTextureUsageShaderRead
+    _ := ffi_call3(b.f_msg_send, desc, _gmtl_sel(b, "setStorageMode:"), MTL_RESOURCE_STORAGE_MODE_SHARED)
+    tex := ffi_call3(b.f_msg_send, b.mtl_device, _gmtl_sel(b, "newTextureWithDescriptor:"), desc)
+    if tex != 0 and src_bgra != 0 {
+        // MTLRegion { origin=(0,0,0), size=(w,h,1) } passed as 6 integer regs on x64/ARM64 via replaceRegion:mipmapLevel:withBytes:bytesPerRow:
+        args := ibuf_new(12)
+        ibuf_push(args, tex)
+        ibuf_push(args, _gmtl_sel(b, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:"))
+        ibuf_push(args, 0); ibuf_push(args, 0); ibuf_push(args, 0)
+        ibuf_push(args, w); ibuf_push(args, h); ibuf_push(args, 1)
+        ibuf_push(args, 0); ibuf_push(args, src_bgra); ibuf_push(args, w * 4)
+        _ := ffi_call_arr(b.f_msg_send, 11, args)
+        buf_free(move args)
+    }
+    return tex
+}
+
+fn gpui_metal_bind_atlas_page(mut b: GpuiMetalBackend, is_poly: bool, page: i64, mtl_tex: i64) {
+    if page < 0 or page >= 8 { return }
+    if is_poly { ibuf_set(b.poly_texs, page, mtl_tex) } else { ibuf_set(b.sub_texs, page, mtl_tex) }
 }
 
 fn gpui_metal_save_binary_archive(b: GpuiMetalBackend, cache_path: str) -> bool {
@@ -268,21 +381,25 @@ fn gpui_metal_init(inst_cap_in: i64 = 4096, cache_path: str = "") -> GpuiMetalBa
 
     b.pso_quad = _gmtl_build_pso(b, "vs_main", "ps_quad", false, true)
     b.pso_shadow = _gmtl_build_pso(b, "vs_main", "ps_shadow", false, true)
+    b.pso_mono = _gmtl_build_pso(b, "vs_sprite", "ps_sprite_mono", false, true)
+    b.pso_underline = _gmtl_build_pso(b, "vs_main", "ps_underline", false, true)
     b.pso_subpixel = _gmtl_build_pso(b, "vs_sprite", "ps_sprite_subpixel", true, true)
     b.pso_poly = _gmtl_build_pso(b, "vs_sprite", "ps_sprite_poly", false, true)
     b.pso_nv12 = _gmtl_build_pso(b, "vs_main", "ps_surface_nv12", false, true)
     b.pso_kawase_down = _gmtl_build_pso(b, "vs_full", "ps_kawase_down", false, false)
     b.pso_kawase_up = _gmtl_build_pso(b, "vs_full", "ps_kawase_up", false, false)
     b.pso_backdrop = _gmtl_build_pso(b, "vs_main", "ps_backdrop", false, true)
+    b.pso_filter_fx = _gmtl_build_pso(b, "vs_full", "ps_filter_fx", false, true)
+    b.samp_linear = _gmtl_build_sampler(b)
 
     if str_len(cache_path) > 0 and b.bin_archive != 0 { _ := gpui_metal_save_binary_archive(b, cache_path) }
 
-    // Allocate Apple Silicon Unified-Memory Shared MTLBuffer (0-copy CPU->GPU upload!)
+    // Allocate Triple-Buffered Apple Silicon Unified-Memory Shared MTLBuffer ring (zero CPU/GPU race!)
     cap := if inst_cap_in < 1024 { 1024 } else { inst_cap_in }
-    b.inst_buf = ffi_call4(b.f_msg_send, b.mtl_device, _gmtl_sel(b, "newBufferWithLength:options:"), cap * 128, MTL_RESOURCE_STORAGE_MODE_SHARED)
-    if b.inst_buf != 0 {
-        b.inst_buf_ptr = ffi_call2(b.f_msg_send, b.inst_buf, _gmtl_sel(b, "contents"))
-        b.inst_cap = cap
+    _ := _gmtl_alloc_inst_ring(mut b, cap)
+    b.clear_inst_buf = ffi_call4(b.f_msg_send, b.mtl_device, _gmtl_sel(b, "newBufferWithLength:options:"), 128, MTL_RESOURCE_STORAGE_MODE_SHARED)
+    if b.clear_inst_buf != 0 {
+        b.clear_inst_ptr = ffi_call2(b.f_msg_send, b.clear_inst_buf, _gmtl_sel(b, "contents"))
     }
     b.globals_scratch = ffi_alloc(64)
     gpui_metal_pool_pop(b, pool)
@@ -332,8 +449,9 @@ fn gpui_metal_window_open(mut b: GpuiMetalBackend, title: str, w: i64, h: i64) -
     }
     _ := ffi_call3(b.f_msg_send, win, _gmtl_sel(b, "makeKeyAndOrderFront:"), 0)
 
+    // `[CAMetalLayer layer]` returns an autoreleased (+0) object — retain it so `gpui_metal_free` never over-releases!
     b.ns_window = win
-    b.metal_layer = layer
+    b.metal_layer = _gmtl_retain(b, layer)
     b.w = w; b.h = h; b.closed = false
     gpui_metal_pool_pop(b, pool)
     return true
@@ -351,7 +469,10 @@ fn _gmtl_process_nsevent(mut b: GpuiMetalBackend, ev: i64) {
     if etype == 1 { b.mouse_down = true; b.mouse_clicked = true }       // LeftMouseDown
     else if etype == 2 { b.mouse_down = false }                          // LeftMouseUp
     else if etype == 3 { b.right_clicked = true }                        // RightMouseDown
-    else if etype == 10 {                                                // KeyDown
+    else if etype == 22 {                                                // ScrollWheel
+        dy := ffi_sext32(ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "deltaY")))
+        b.wheel_delta += dy * 120
+    } else if etype == 10 {                                              // KeyDown
         b.last_key = ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "keyCode")) & 0xFFFF
         ch_ns := ffi_call2(b.f_msg_send, ev, _gmtl_sel(b, "characters"))
         if ch_ns != 0 {
@@ -367,7 +488,7 @@ fn _gmtl_process_nsevent(mut b: GpuiMetalBackend, ev: i64) {
 // 0.00% Idle CPU macOS Cocoa Event Pump (blocks inside Mach kernel via distantFuture when idle!)
 fn gpui_metal_window_poll(mut b: GpuiMetalBackend, is_animating: bool) -> bool {
     if b.ns_app == 0 or b.ns_window == 0 or b.closed { return false }
-    b.mouse_clicked = false; b.right_clicked = false; b.last_key = 0; b.last_char = 0
+    b.mouse_clicked = false; b.right_clicked = false; b.wheel_delta = 0; b.last_key = 0; b.last_char = 0
     pool := gpui_metal_pool_push(b)
     date_cls := _gmtl_cls(b, "NSDate")
     until_dt := ffi_call2(b.f_msg_send, date_cls, _gmtl_sel(b, if is_animating { "distantPast" } else { "distantFuture" }))
@@ -395,10 +516,17 @@ fn gpui_metal_window_poll(mut b: GpuiMetalBackend, is_animating: bool) -> bool {
     return not b.closed
 }
 
-// Execute unified `GpuiScene` into Metal Shared Unified Buffer (0-copy on Apple Silicon!)
-fn gpui_metal_upload_scene(b: GpuiMetalBackend, mut sc: GpuiScene) -> i64 {
-    if not b.ok or b.inst_buf_ptr == 0 { return 0 }
+// Execute unified `GpuiScene` into active Metal Triple-Buffered Shared Buffer (0-copy on Apple Silicon!)
+fn gpui_metal_upload_scene(mut b: GpuiMetalBackend, mut sc: GpuiScene) -> i64 {
+    if not b.ok { return 0 }
     gpui_scene_finish(mut sc)
+    if sc.count > b.inst_cap {
+        _ := _gmtl_ensure_inst_cap(mut b, sc.count)
+    }
+    b.ring_slot = (b.ring_slot + 1) % MTL_RING_FRAMES
+    b.inst_buf = ibuf_get(b.inst_ring_bufs, b.ring_slot)
+    b.inst_buf_ptr = ibuf_get(b.inst_ring_ptrs, b.ring_slot)
+    if b.inst_buf_ptr == 0 { return 0 }
     n := if sc.count > b.inst_cap { b.inst_cap } else { sc.count }
     if n > 0 {
         unsafe { mem_copy(b.inst_buf_ptr, (sc.inst_buf as i64) + 16, n * 128) }
@@ -411,16 +539,21 @@ fn _gmtl_root_covers(sc: GpuiScene, w: i64, h: i64) -> bool {
     p0 := unsafe { (sc.inst_buf as i64) + 16 }
     rx := unsafe { ptr_read_f32(p0, 0) }; ry := unsafe { ptr_read_f32(p0, 1) }
     rw := unsafe { ptr_read_f32(p0, 2) }; rh := unsafe { ptr_read_f32(p0, 3) }
+    cx0 := unsafe { ptr_read_f32(p0, 4) }; cy0 := unsafe { ptr_read_f32(p0, 5) }
+    cx1 := unsafe { ptr_read_f32(p0, 6) }; cy1 := unsafe { ptr_read_f32(p0, 7) }
     if rx > 0.5 or ry > 0.5 or rx + rw < (w as f64) - 0.5 or ry + rh < (h as f64) - 0.5 { return false }
-    if unsafe { ptr_read_f32(p0, 8) } > 0.01 or unsafe { ptr_read_f32(p0, 9) } > 0.01 { return false }
+    if cx0 > 0.5 or cy0 > 0.5 or cx1 < (w as f64) - 0.5 or cy1 < (h as f64) - 0.5 { return false }
+    if unsafe { ptr_read_f32(p0, 8) } > 0.01 or unsafe { ptr_read_f32(p0, 9) } > 0.01
+       or unsafe { ptr_read_f32(p0, 10) } > 0.01 or unsafe { ptr_read_f32(p0, 11) } > 0.01 { return false }
+    if unsafe { ptr_read_f32(p0, 14) } > 0.5 or unsafe { ptr_read_f32(p0, 30) } > 0.5 { return false }
     return unsafe { ptr_read_f32(p0, 19) } >= 0.999 and unsafe { ptr_read_f32(p0, 31) } >= 0.999
 }
 
-// Full Real-Hardware Metal 2.4 Render Pass: AutoreleasePool + nextDrawable + MTLLoadActionDontCare + Instanced Batches + Present!
+// Full Real-Hardware Metal 2.4 Render Pass: Triple-Buffered Ring + Sampler + Fragment Globals + Instanced Batches + Present!
 fn gpui_metal_render_scene(mut b: GpuiMetalBackend, mut sc: GpuiScene) -> bool {
     if not b.ok or b.metal_layer == 0 or b.cmd_queue == 0 or b.globals_scratch == 0 { return false }
     pool := gpui_metal_pool_push(b)
-    n := gpui_metal_upload_scene(b, mut sc)
+    n := gpui_metal_upload_scene(mut b, mut sc)
     drawable := ffi_call2(b.f_msg_send, b.metal_layer, _gmtl_sel(b, "nextDrawable"))
     if drawable == 0 { gpui_metal_pool_pop(b, pool); return false }
     tex := ffi_call2(b.f_msg_send, drawable, _gmtl_sel(b, "texture"))
@@ -434,7 +567,9 @@ fn gpui_metal_render_scene(mut b: GpuiMetalBackend, mut sc: GpuiScene) -> bool {
     if skip_clear { b.clear_skips += 1 }
     if att0 != 0 {
         _ := ffi_call3(b.f_msg_send, att0, _gmtl_sel(b, "setTexture:"), tex)
-        _ := ffi_call3(b.f_msg_send, att0, _gmtl_sel(b, "setLoadAction:"), if skip_clear { MTL_LOAD_ACTION_DONT_CARE } else { MTL_LOAD_ACTION_CLEAR })
+        // Always use MTLLoadActionDontCare on TBDR when we either skip clear or draw exact ABI-safe clear quad!
+        use_dont_care := skip_clear or b.clear_inst_buf != 0
+        _ := ffi_call3(b.f_msg_send, att0, _gmtl_sel(b, "setLoadAction:"), if use_dont_care { MTL_LOAD_ACTION_DONT_CARE } else { MTL_LOAD_ACTION_CLEAR })
         _ := ffi_call3(b.f_msg_send, att0, _gmtl_sel(b, "setStoreAction:"), MTL_STORE_ACTION_STORE)
     }
 
@@ -443,32 +578,86 @@ fn gpui_metal_render_scene(mut b: GpuiMetalBackend, mut sc: GpuiScene) -> bool {
     enc := ffi_call3(b.f_msg_send, cmd_buf, _gmtl_sel(b, "renderCommandEncoderWithDescriptor:"), rpd)
     if enc == 0 { gpui_metal_pool_pop(b, pool); return false }
 
-    // Bind Shared Unified-Memory instance buffer ONCE at vertex/fragment buffer(1)
     sel_vbuf := _gmtl_sel(b, "setVertexBuffer:offset:atIndex:")
     sel_fbuf := _gmtl_sel(b, "setFragmentBuffer:offset:atIndex:")
     sel_vbytes := _gmtl_sel(b, "setVertexBytes:length:atIndex:")
+    sel_fbytes := _gmtl_sel(b, "setFragmentBytes:length:atIndex:")
+    sel_ftex := _gmtl_sel(b, "setFragmentTexture:atIndex:")
+    sel_fsamp := _gmtl_sel(b, "setFragmentSamplerState:atIndex:")
     sel_pso := _gmtl_sel(b, "setRenderPipelineState:")
     sel_draw := _gmtl_sel(b, "drawPrimitives:vertexStart:vertexCount:instanceCount:")
-    _ := ffi_call5(b.f_msg_send, enc, sel_vbuf, b.inst_buf, 0, 1)
-    _ := ffi_call5(b.f_msg_send, enc, sel_fbuf, b.inst_buf, 0, 1)
 
     fw := if b.w > 0 { b.w as f64 } else { 1.0 }
     fh := if b.h > 0 { b.h as f64 } else { 1.0 }
+    if b.samp_linear != 0 {
+        _ := ffi_call4(b.f_msg_send, enc, sel_fsamp, b.samp_linear, 0)
+    }
+
+    // ABI-safe exact `sc.clear_color` background clear quad when root does not cover viewport
     mut cur_pso := 0
+    if not skip_clear and b.clear_inst_buf != 0 and b.clear_inst_ptr != 0 and b.pso_quad != 0 {
+        cp := b.clear_inst_ptr
+        cc := sc.clear_color
+        unsafe {
+            mem_set(cp, 0, 128)
+            ptr_write_f32(cp, 2, fw); ptr_write_f32(cp, 3, fh)
+            ptr_write_f32(cp, 6, fw); ptr_write_f32(cp, 7, fh)
+            ptr_write_f32(cp, 16, (((cc >> 16) & 255) as f64) / 255.0)
+            ptr_write_f32(cp, 17, (((cc >> 8) & 255) as f64) / 255.0)
+            ptr_write_f32(cp, 18, ((cc & 255) as f64) / 255.0)
+            ptr_write_f32(cp, 19, 1.0)
+            ptr_write_f32(cp, 31, 1.0)
+            ptr_write_f32(b.globals_scratch, 0, fw); ptr_write_f32(b.globals_scratch, 1, fh)
+            ptr_write_f32(b.globals_scratch, 2, 1.0 / fw); ptr_write_f32(b.globals_scratch, 3, 1.0 / fh)
+            ptr_write_f32(b.globals_scratch, 4, 1.0 / fw); ptr_write_f32(b.globals_scratch, 5, 1.0 / fh)
+            ptr_write_f32(b.globals_scratch, 6, 1.0); ptr_write_u32(b.globals_scratch, 7, 0)
+        }
+        _ := ffi_call3(b.f_msg_send, enc, sel_pso, b.pso_quad); cur_pso = b.pso_quad
+        _ := ffi_call5(b.f_msg_send, enc, sel_vbuf, b.clear_inst_buf, 0, 1)
+        _ := ffi_call5(b.f_msg_send, enc, sel_fbuf, b.clear_inst_buf, 0, 1)
+        _ := ffi_call5(b.f_msg_send, enc, sel_vbytes, b.globals_scratch, 32, 0)
+        _ := ffi_call5(b.f_msg_send, enc, sel_fbytes, b.globals_scratch, 32, 0)
+        _ := ffi_call6(b.f_msg_send, enc, sel_draw, MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP, 0, 4, 1)
+    }
+
+    // Bind active Triple-Buffered Unified-Memory instance buffer at vertex/fragment buffer(1)
+    _ := ffi_call5(b.f_msg_send, enc, sel_vbuf, b.inst_buf, 0, 1)
+    _ := ffi_call5(b.f_msg_send, enc, sel_fbuf, b.inst_buf, 0, 1)
+
     mut idx := 0
     while idx < n {
         k := ibuf_get(sc.kinds, idx)
         pg := ibuf_get(sc.pages, idx)
         mut run_end := idx + 1
         while run_end < n and ibuf_get(sc.kinds, run_end) == k and ibuf_get(sc.pages, run_end) == pg { run_end += 1 }
-        pso := if k == 1 { b.pso_quad }
-               else if k == 2 { b.pso_shadow }
-               else if k == 6 { b.pso_subpixel }
-               else if k == 4 { b.pso_poly }
-               else if k == 11 { b.pso_nv12 }
-               else { 0 }
+        mut pso := 0
+        mut bind_tex0 := 0
+        mut bind_tex1 := 0
+        if k == 1 { pso = b.pso_quad }
+        else if k == 2 { pso = b.pso_shadow }
+        else if k == 3 {
+            pso = b.pso_mono
+            if pg >= 0 and pg < 8 { bind_tex0 = ibuf_get(b.sub_texs, pg) }
+        } else if k == 4 {
+            pso = b.pso_poly
+            if pg >= 0 and pg < 8 { bind_tex0 = ibuf_get(b.poly_texs, pg) }
+        } else if k == 6 {
+            pso = b.pso_subpixel
+            if pg >= 0 and pg < 8 { bind_tex0 = ibuf_get(b.sub_texs, pg) }
+        } else if k == 7 {
+            pso = b.pso_underline
+        } else if k == 11 {
+            // Distinguish NV12 (`slot 30 == raw u32 1`) vs RGBA/BGRA surface (`pso_poly`)!
+            sp := b.inst_buf_ptr + idx * 128
+            is_nv12 := unsafe { ptr_read_u32(sp, 30) } == 1
+            pso = if is_nv12 { b.pso_nv12 } else { b.pso_poly }
+            bind_tex0 = unsafe { ptr_read_i64(sp, 10) }
+            if is_nv12 { bind_tex1 = unsafe { ptr_read_i64(sp, 12) } }
+        }
         if pso != 0 {
             if pso != cur_pso { _ := ffi_call3(b.f_msg_send, enc, sel_pso, pso); cur_pso = pso }
+            if bind_tex0 != 0 { _ := ffi_call4(b.f_msg_send, enc, sel_ftex, bind_tex0, 0) }
+            if bind_tex1 != 0 { _ := ffi_call4(b.f_msg_send, enc, sel_ftex, bind_tex1, 1) }
             unsafe {
                 ptr_write_f32(b.globals_scratch, 0, fw); ptr_write_f32(b.globals_scratch, 1, fh)
                 ptr_write_f32(b.globals_scratch, 2, 1.0 / fw); ptr_write_f32(b.globals_scratch, 3, 1.0 / fh)
@@ -476,6 +665,7 @@ fn gpui_metal_render_scene(mut b: GpuiMetalBackend, mut sc: GpuiScene) -> bool {
                 ptr_write_f32(b.globals_scratch, 6, 1.0); ptr_write_u32(b.globals_scratch, 7, idx)
             }
             _ := ffi_call5(b.f_msg_send, enc, sel_vbytes, b.globals_scratch, 32, 0)
+            _ := ffi_call5(b.f_msg_send, enc, sel_fbytes, b.globals_scratch, 32, 0)
             _ := ffi_call6(b.f_msg_send, enc, sel_draw, MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP, 0, 4, run_end - idx)
         }
         idx = run_end
@@ -522,6 +712,17 @@ fn gpui_coretext_raster_glyph(
     if f_aa != 0 { _ := ffi_call2(f_aa, cg_ctx, 1) }
     if f_sm != 0 { _ := ffi_call2(f_sm, cg_ctx, 1) }
     if f_sp != 0 { _ := ffi_call2(f_sp, cg_ctx, 1) }
+    // Set white fill color via pure pointer-ABI `CGColorGetConstantColor(kCGColorWhite)` (fixes black-on-black invisible glyphs!)
+    f_ccol := ffi_sym(b.cg_lib, "CGColorGetConstantColor")
+    f_sfill := ffi_sym(b.cg_lib, "CGContextSetFillColorWithColor")
+    sym_w := ffi_sym(b.cg_lib, "kCGColorWhite")
+    if f_ccol != 0 and f_sfill != 0 and sym_w != 0 {
+        w_name := ffi_read_i64(sym_w, 0)
+        if w_name != 0 {
+            w_col := ffi_call1(f_ccol, w_name)
+            if w_col != 0 { _ := ffi_call2(f_sfill, cg_ctx, w_col) }
+        }
+    }
 
     sc := ffi_alloc(48)
     mut ok := false
@@ -545,18 +746,27 @@ fn gpui_metal_abi_selftest() -> bool {
        and MTL_BLEND_FACTOR_INV_SRC1_COLOR == 17
        and MTL_LOAD_ACTION_DONT_CARE == 0
        and MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP == 4
+       and MTL_RING_FRAMES == 3
        and NS_WINDOW_STYLE_FRAMELESS == 32783
        and CG_BITMAP_BGRA_PREMUL == 0x2002
 }
 
 fn gpui_metal_free(move b: GpuiMetalBackend) {
     _gmtl_release(b, b.metal_layer); _gmtl_release(b, b.ns_window)
-    _gmtl_release(b, b.inst_buf)
-    _gmtl_release(b, b.pso_backdrop); _gmtl_release(b, b.pso_kawase_up); _gmtl_release(b, b.pso_kawase_down)
-    _gmtl_release(b, b.pso_nv12); _gmtl_release(b, b.pso_poly)
+    mut ri := 0
+    while ri < MTL_RING_FRAMES {
+        _gmtl_release(b, ibuf_get(b.inst_ring_bufs, ri))
+        ri += 1
+    }
+    _gmtl_release(b, b.clear_inst_buf)
+    _gmtl_release(b, b.samp_linear)
+    _gmtl_release(b, b.pso_filter_fx); _gmtl_release(b, b.pso_backdrop); _gmtl_release(b, b.pso_kawase_up); _gmtl_release(b, b.pso_kawase_down)
+    _gmtl_release(b, b.pso_nv12); _gmtl_release(b, b.pso_poly); _gmtl_release(b, b.pso_underline); _gmtl_release(b, b.pso_mono)
     _gmtl_release(b, b.pso_subpixel); _gmtl_release(b, b.pso_shadow); _gmtl_release(b, b.pso_quad)
     _gmtl_release(b, b.bin_archive); _gmtl_release(b, b.shader_lib)
     _gmtl_release(b, b.cmd_queue); _gmtl_release(b, b.mtl_device)
+    buf_free(move b.inst_ring_bufs); buf_free(move b.inst_ring_ptrs)
+    buf_free(move b.sub_texs); buf_free(move b.poly_texs)
     if b.globals_scratch != 0 { ffi_free(b.globals_scratch) }
     if b.ct_lib != 0 { ffi_close(b.ct_lib) }
     if b.cg_lib != 0 { ffi_close(b.cg_lib) }

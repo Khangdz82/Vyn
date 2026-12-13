@@ -38,6 +38,7 @@ struct GpuiAtlasBank {
     shelf_cnt: IntBuf   // 4 * shelf count per page
     entries: IntBuf     // HASH_CAP * 8
     entry_count: i64
+    tombstones: i64
     evictions: i64
     hits: i64
     misses: i64
@@ -93,11 +94,18 @@ fn gpui_atlas_bank_new_dim(dxgi_format: i64, page_dim_in: i64) -> GpuiAtlasBank 
         shelf_cnt = sc,
         entries = en,
         entry_count = 0,
+        tombstones = 0,
         evictions = 0,
         hits = 0,
         misses = 0,
         box_buf = ffi_alloc(32)
     )
+}
+
+fn gpui_atlas_bank_touch_page(mut b: GpuiAtlasBank, page_idx: i64) {
+    if page_idx >= 0 and page_idx < b.page_count {
+        ibuf_set(b.pages_used, page_idx, b.frame_seq)
+    }
 }
 
 fn gpui_atlas_bank_new(dxgi_format: i64) -> GpuiAtlasBank {
@@ -172,7 +180,7 @@ fn gpui_atlas_bank_find(mut b: GpuiAtlasBank, h1: i64, h2: i64) -> (bool, i64, i
     if h1 == 0 and h2 == 0 { return (false, 0, 0, 0, 0, 0) }
     mut slot := _ga_hash_slot(h1, h2)
     mut probe := 0
-    while probe < 32 {
+    while probe < 64 {
         base := slot * GPUI_ATLAS_ENTRY_STRIDE
         pf := ibuf_get(b.entries, base + 2)
         if pf == 0 {
@@ -211,6 +219,7 @@ fn _ga_evict_page(mut b: GpuiAtlasBank, page_idx: i64) {
             ibuf_set(b.entries, base + 1, 0)
             ibuf_set(b.entries, base + 2, -1) // tombstone preserves linear probe chains!
             if b.entry_count > 0 { b.entry_count -= 1 }
+            b.tombstones += 1
         }
         i += 1
     }
@@ -237,6 +246,7 @@ fn _ga_compact_hash(mut b: GpuiAtlasBank) {
     }
     n_live := ibuf_len(live) / GPUI_ATLAS_ENTRY_STRIDE
     b.entry_count = 0
+    b.tombstones = 0
     mut j := 0
     while j < n_live {
         lb := j * GPUI_ATLAS_ENTRY_STRIDE
@@ -324,12 +334,16 @@ fn gpui_atlas_bank_upload(
     }
     // Fast duplicate check: if key already resides on GPU with identical size, return UV without leaking shelf space!
     (hit_e, epg, eax, eay, eaw, eah) := gpui_atlas_bank_find(mut b, h1, h2)
-    if hit_e and eaw == w and eah == h {
-        inv_w := 1.0 / (b.page_w as f64)
-        inv_h := 1.0 / (b.page_h as f64)
-        return (true, epg, (eax as f64) * inv_w, (eay as f64) * inv_h, ((eax + eaw) as f64) * inv_w, ((eay + eah) as f64) * inv_h)
+    if hit_e {
+        if eaw == w and eah == h {
+            inv_w := 1.0 / (b.page_w as f64)
+            inv_h := 1.0 / (b.page_h as f64)
+            return (true, epg, (eax as f64) * inv_w, (eay as f64) * inv_h, ((eax + eaw) as f64) * inv_w, ((eay + eah) as f64) * inv_h)
+        }
+        // Key resized -> release previous shelf refcount cleanly before re-allocating!
+        _ := gpui_atlas_bank_dealloc(mut b, h1, h2)
     }
-    if b.entry_count > (GPUI_ATLAS_HASH_CAP * 7) / 10 {
+    if b.entry_count + b.tombstones > (GPUI_ATLAS_HASH_CAP * 7) / 10 {
         _ga_compact_hash(mut b)
     }
     // Try allocating on any existing page first
@@ -367,46 +381,71 @@ fn gpui_atlas_bank_upload(
     tex := ibuf_get(b.pages_tex, page)
     if tex == 0 { return (false, 0, 0.0, 0.0, 0.0, 0.0) }
 
-    // Upload exact `(ax, ay, ax+w, ay+h)` sub-rect via ID3D11DeviceContext::UpdateSubresource (slot 48)
+    // Upload exact `(ax, ay, ax+w, ay+h)` sub-rect via ID3D11DeviceContext::UpdateSubresource (slot 48 — 7 args incl. SrcDepthPitch=0!)
     ffi_write_u32_le(b.box_buf, 0, ax)
     ffi_write_u32_le(b.box_buf, 4, ay)
     ffi_write_u32_le(b.box_buf, 8, 0)
     ffi_write_u32_le(b.box_buf, 12, ax + w)
     ffi_write_u32_le(b.box_buf, 16, ay + h)
     ffi_write_u32_le(b.box_buf, 20, 1)
-    _ := ffi_call6(_ga_vt(ctx, 48), ctx, tex, 0, b.box_buf, src_ptr, src_pitch)
+    _ := ffi_call7(_ga_vt(ctx, 48), ctx, tex, 0, b.box_buf, src_ptr, src_pitch, 0)
 
-    // Record in open-addressed hash table
-    mut slot := _ga_hash_slot(h1, h2)
-    mut first_tomb := -1
-    mut probe := 0
-    while probe < 64 {
-        base := slot * GPUI_ATLAS_ENTRY_STRIDE
-        pf := ibuf_get(b.entries, base + 2)
-        if pf == 0 {
-            ins := if first_tomb >= 0 { first_tomb } else { slot }
-            ib := ins * GPUI_ATLAS_ENTRY_STRIDE
-            ibuf_set(b.entries, ib, h1)
-            ibuf_set(b.entries, ib + 1, h2)
-            ibuf_set(b.entries, ib + 2, page + 1)
-            ibuf_set(b.entries, ib + 3, (ax << 16) | ay)
-            ibuf_set(b.entries, ib + 4, (w << 16) | h)
-            ibuf_set(b.entries, ib + 5, b.frame_seq)
-            ibuf_set(b.entries, ib + 6, asi)
-            b.entry_count += 1
-            break
+    // Record in open-addressed hash table (compact & retry if 64-probe chain saturated)
+    mut inserted := false
+    mut attempt := 0
+    while attempt < 2 and not inserted {
+        mut slot := _ga_hash_slot(h1, h2)
+        mut first_tomb := -1
+        mut probe := 0
+        while probe < 64 {
+            base := slot * GPUI_ATLAS_ENTRY_STRIDE
+            pf := ibuf_get(b.entries, base + 2)
+            if pf == 0 {
+                ins := if first_tomb >= 0 { first_tomb } else { slot }
+                if first_tomb >= 0 and b.tombstones > 0 { b.tombstones -= 1 }
+                ib := ins * GPUI_ATLAS_ENTRY_STRIDE
+                ibuf_set(b.entries, ib, h1)
+                ibuf_set(b.entries, ib + 1, h2)
+                ibuf_set(b.entries, ib + 2, page + 1)
+                ibuf_set(b.entries, ib + 3, (ax << 16) | ay)
+                ibuf_set(b.entries, ib + 4, (w << 16) | h)
+                ibuf_set(b.entries, ib + 5, b.frame_seq)
+                ibuf_set(b.entries, ib + 6, asi)
+                b.entry_count += 1
+                inserted = true
+                break
+            }
+            if pf == -1 and first_tomb < 0 { first_tomb = slot }
+            if pf > 0 and ibuf_get(b.entries, base) == h1 and ibuf_get(b.entries, base + 1) == h2 {
+                ibuf_set(b.entries, base + 2, page + 1)
+                ibuf_set(b.entries, base + 3, (ax << 16) | ay)
+                ibuf_set(b.entries, base + 4, (w << 16) | h)
+                ibuf_set(b.entries, base + 5, b.frame_seq)
+                ibuf_set(b.entries, base + 6, asi)
+                inserted = true
+                break
+            }
+            slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
+            probe += 1
         }
-        if pf == -1 and first_tomb < 0 { first_tomb = slot }
-        if pf > 0 and ibuf_get(b.entries, base) == h1 and ibuf_get(b.entries, base + 1) == h2 {
-            ibuf_set(b.entries, base + 2, page + 1)
-            ibuf_set(b.entries, base + 3, (ax << 16) | ay)
-            ibuf_set(b.entries, base + 4, (w << 16) | h)
-            ibuf_set(b.entries, base + 5, b.frame_seq)
-            ibuf_set(b.entries, base + 6, asi)
-            break
+        if not inserted {
+            if first_tomb >= 0 {
+                if b.tombstones > 0 { b.tombstones -= 1 }
+                ib := first_tomb * GPUI_ATLAS_ENTRY_STRIDE
+                ibuf_set(b.entries, ib, h1)
+                ibuf_set(b.entries, ib + 1, h2)
+                ibuf_set(b.entries, ib + 2, page + 1)
+                ibuf_set(b.entries, ib + 3, (ax << 16) | ay)
+                ibuf_set(b.entries, ib + 4, (w << 16) | h)
+                ibuf_set(b.entries, ib + 5, b.frame_seq)
+                ibuf_set(b.entries, ib + 6, asi)
+                b.entry_count += 1
+                inserted = true
+            } else {
+                _ga_compact_hash(mut b)
+            }
         }
-        slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
-        probe += 1
+        attempt += 1
     }
     ibuf_set(b.pages_used, page, b.frame_seq)
     inv_w := 1.0 / (b.page_w as f64)
@@ -418,7 +457,7 @@ fn gpui_atlas_bank_upload(
 fn gpui_atlas_bank_dealloc(mut b: GpuiAtlasBank, h1: i64, h2: i64) -> bool {
     mut slot := _ga_hash_slot(h1, h2)
     mut probe := 0
-    while probe < 32 {
+    while probe < 64 {
         base := slot * GPUI_ATLAS_ENTRY_STRIDE
         pf := ibuf_get(b.entries, base + 2)
         if pf == 0 { return false }
@@ -438,6 +477,7 @@ fn gpui_atlas_bank_dealloc(mut b: GpuiAtlasBank, h1: i64, h2: i64) -> bool {
             ibuf_set(b.entries, base + 1, 0)
             ibuf_set(b.entries, base + 2, -1)
             if b.entry_count > 0 { b.entry_count -= 1 }
+            b.tombstones += 1
             return true
         }
         slot = (slot + 1) & GPUI_ATLAS_HASH_MASK
