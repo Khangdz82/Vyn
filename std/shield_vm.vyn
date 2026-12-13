@@ -1,0 +1,364 @@
+// Vyn Anti-Crack Shield — Polymorphic Encrypted Bytecode VM, Opaque Predicates & Key-Entangled CFI (`std/shield_vm.vyn`)
+// 100% Pure Vyn, Zero External Dependencies, BLAKE3-256 Authenticated Bytecode, Register Zeroization.
+// Defenses:
+//   1. Number-Theoretic Opaque Predicates over Z/2^64Z (algebraic invariants resisting CFG recovery)
+//   2. `ShieldCfiChain`: Non-commutative rolling BLAKE3 execution-path attestation chain whose final state
+//      derives downstream decryption keys (NOP-ing or patching ANY check silently yields wrong keys!)
+//   3. `ShieldVm`: Register-based bytecode VM with per-key Fisher-Yates opcode permutation,
+//      PC-entangled BLAKE3 instruction encryption, BLAKE3-256 program MAC, MBA ALU, and step cap
+
+use std::aead
+use std::crypto
+use std::shield_mba
+
+// ============================================================================
+// 1. Number-Theoretic Opaque Predicates over Z/2^64Z
+// ============================================================================
+
+// Always `true` for all 64-bit `x`: `x(x+1) == 0 (mod 2)` AND `(2x+1)^2 == 1 (mod 8)`.
+@no_alloc
+fn shield_opaque_true(x: i64) -> bool {
+    even_prod := (x *% (x +% 1)) & 1
+    odd_sq := ((2 *% x +% 1) *% (2 *% x +% 1)) & 7
+    return even_prod == 0 and odd_sq == 1
+}
+
+// Always `false` for all 64-bit `x, y`: `7*y^2 - 1 (mod 8)` is in `{3, 6, 7}`, NEVER a quadratic residue `{0, 1, 4}`!
+@no_alloc
+fn shield_opaque_false(x: i64, y: i64) -> bool {
+    lhs := (7 *% (y *% y) -% 1) & 7
+    rhs := (x *% x) & 7
+    return lhs == rhs
+}
+
+// ============================================================================
+// 2. Key-Entangled Control-Flow Integrity Execution Chain (`ShieldCfiChain`)
+// ============================================================================
+
+struct ShieldCfiChain {
+    state: ByteBuf
+    steps: i64
+}
+
+fn shield_cfi_init(domain: str, seed: i64) -> ShieldCfiChain ! i64 {
+    inp := buf_new(str_len(domain) + 16)
+    buf_push_str(inp, domain)
+    buf_push_u64(inp, seed)
+    st := blake3_derive_key("vyn-shield-cfi-init-v1", inp, 32) or buf_new(0)
+    _aead_wipe_bytes(inp); buf_free(move inp)
+    if buf_len(st) != 32 { buf_free(move st); return err(500) }
+    return ok(ShieldCfiChain(state = st, steps = 0))
+}
+
+fn _cfi_update_state(mut c: ShieldCfiChain, msg: ByteBuf) -> bool {
+    if buf_len(c.state) != 32 { return false }
+    nxt := blake3_keyed_mac(c.state, msg, 32) or buf_new(0)
+    if buf_len(nxt) != 32 { buf_free(move nxt); return false }
+    mut i := 0
+    while i < 32 {
+        buf_set(c.state, i, buf_get(nxt, i) & 255)
+        i += 1
+    }
+    _aead_wipe_bytes(nxt); buf_free(move nxt)
+    c.steps += 1
+    return true
+}
+
+fn shield_cfi_step_u64(mut c: ShieldCfiChain, checkpoint_id: i64, proof_val: i64) -> bool {
+    msg := buf_new(24)
+    buf_push_u64(msg, checkpoint_id)
+    buf_push_u64(msg, c.steps)
+    buf_push_u64(msg, proof_val)
+    ok_u := _cfi_update_state(mut c, msg)
+    _aead_wipe_bytes(msg); buf_free(move msg)
+    return ok_u
+}
+
+fn shield_cfi_step_bytes(mut c: ShieldCfiChain, checkpoint_id: i64, proof: ByteBuf) -> bool {
+    plen := buf_len(proof)
+    if plen < 0 or plen > 1048576 { return false }
+    msg := buf_new(24 + plen)
+    buf_push_u64(msg, checkpoint_id)
+    buf_push_u64(msg, c.steps)
+    buf_push_u64(msg, plen)
+    mut i := 0
+    while i < plen { buf_push(msg, buf_get(proof, i) & 255); i += 1 }
+    ok_u := _cfi_update_state(mut c, msg)
+    _aead_wipe_bytes(msg); buf_free(move msg)
+    return ok_u
+}
+
+// Branchless stealth entanglement: mixes `threat_mask` directly into CFI key state!
+// Clean run mixes 0; tampered/debugged run silently diverges EVERY derived downstream key!
+fn shield_cfi_entangle_threat(mut c: ShieldCfiChain, checkpoint_id: i64, threat_mask: i64) -> bool {
+    return shield_cfi_step_u64(mut c, checkpoint_id, threat_mask *% 0x9E3779B97F4A7C15)
+}
+
+fn shield_cfi_derive_key32(c: ShieldCfiChain, context: str) -> ByteBuf ! i64 {
+    if buf_len(c.state) != 32 { return err(400) }
+    return blake3_derive_key(context, c.state, 32)
+}
+
+fn shield_cfi_token64(c: ShieldCfiChain) -> i64 {
+    if buf_len(c.state) != 32 { return 0 }
+    return unsafe { ptr_read_i64((c.state as i64) + 16, 0) }
+}
+
+fn shield_cfi_free(move c: ShieldCfiChain) {
+    _aead_wipe_bytes(c.state); buf_free(move c.state)
+}
+
+// ============================================================================
+// 3. Polymorphic Encrypted Bytecode Virtual Machine (`ShieldVm`)
+// ============================================================================
+
+fn VM_OP_NOP() -> i64      { return 0 }
+fn VM_OP_LOAD_IMM() -> i64 { return 1 }
+fn VM_OP_MOV() -> i64      { return 2 }
+fn VM_OP_ADD() -> i64      { return 3 }
+fn VM_OP_SUB() -> i64      { return 4 }
+fn VM_OP_XOR() -> i64      { return 5 }
+fn VM_OP_AND() -> i64      { return 6 }
+fn VM_OP_OR() -> i64       { return 7 }
+fn VM_OP_MUL() -> i64      { return 8 }
+fn VM_OP_ROTL() -> i64     { return 9 }
+fn VM_OP_ROTR() -> i64     { return 10 }
+fn VM_OP_CMP_EQ() -> i64   { return 11 }
+fn VM_OP_CMP_LT() -> i64   { return 12 }
+fn VM_OP_SELECT() -> i64   { return 13 }
+fn VM_OP_JMP() -> i64      { return 14 }
+fn VM_OP_JNZ() -> i64      { return 15 }
+fn VM_OP_JZ() -> i64       { return 16 }
+fn VM_OP_CFI_MIX() -> i64  { return 17 }
+fn VM_OP_MBA_MIX() -> i64  { return 18 }
+fn VM_OP_HALT() -> i64     { return 19 }
+
+struct ShieldVmBuilder {
+    raw_ops: ByteBuf
+    insn_count: i64
+}
+
+struct ShieldVmProg {
+    blob: ByteBuf
+    insn_count: i64
+}
+
+struct ShieldVmResult {
+    r0: i64
+    r1: i64
+    cfi_acc: i64
+    steps: i64
+}
+
+fn shield_vm_builder_new(cap_insns: i64 = 64) -> ShieldVmBuilder {
+    c := if cap_insns < 8 { 8 } else if cap_insns > 4096 { 4096 } else { cap_insns }
+    return ShieldVmBuilder(raw_ops = buf_new(c * 16 + 16), insn_count = 0)
+}
+
+fn shield_vm_emit(mut b: ShieldVmBuilder, op: i64, dst: i64, src_a: i64, src_b: i64, imm: i64) -> bool {
+    if b.insn_count >= 4096 or op < 0 or op >= 20 { return false }
+    if dst < 0 or dst >= 8 or src_a < 0 or src_a >= 8 or src_b < 0 or src_b >= 8 { return false }
+    buf_push(b.raw_ops, op & 255)
+    buf_push(b.raw_ops, dst & 7)
+    buf_push(b.raw_ops, src_a & 7)
+    buf_push(b.raw_ops, src_b & 7)
+    buf_push_u32(b.raw_ops, 0)
+    buf_push_u64(b.raw_ops, imm)
+    b.insn_count += 1
+    return true
+}
+
+fn _vm_build_op_perm(vm_key32: ByteBuf) -> IntBuf ! i64 {
+    seed_b := blake3_derive_key("vyn-shield-vm-opmap-v1", vm_key32, 32) or return err(500)
+    perm := ibuf_new(20)
+    mut i := 0
+    while i < 20 { ibuf_push(perm, i); i += 1 }
+    mut st := unsafe { ptr_read_i64((seed_b as i64) + 16, 0) } ^ 0x9E3779B97F4A7C15
+    _aead_wipe_bytes(seed_b); buf_free(move seed_b)
+    i = 19
+    while i > 0 {
+        st = (st ^ ushr64(st, 12)) *% 0x2545F4914F6CDD1D
+        j := (st & 0x7FFFFFFFFFFFFFFF) % (i + 1)
+        tmp := ibuf_get(perm, i)
+        ibuf_set(perm, i, ibuf_get(perm, j))
+        ibuf_set(perm, j, tmp)
+        i -= 1
+    }
+    return ok(perm)
+}
+
+fn _vm_pc_mask16(vm_key32: ByteBuf, pc: i64) -> ByteBuf ! i64 {
+    inp := buf_new(16)
+    buf_push_str(inp, "VYNVM1")
+    buf_push_u64(inp, pc)
+    ks := blake3_keyed_mac(vm_key32, inp, 16) or buf_new(0)
+    buf_free(move inp)
+    if buf_len(ks) != 16 { buf_free(move ks); return err(500) }
+    return ok(ks)
+}
+
+// Seals plaintext VM instructions with per-key opcode permutation, PC-entangled encryption, and BLAKE3-256 MAC.
+fn shield_vm_seal(move b: ShieldVmBuilder, vm_key32: ByteBuf) -> ShieldVmProg ! i64 {
+    if buf_len(vm_key32) != 32 or b.insn_count <= 0 or b.insn_count > 4096 {
+        _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
+        return err(400)
+    }
+    perm := _vm_build_op_perm(vm_key32) or ibuf_new(0)
+    if ibuf_len(perm) != 20 {
+        buf_free(move perm); _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
+        return err(500)
+    }
+    n_bytes := b.insn_count * 16
+    enc := buf_new(8 + n_bytes + 32)
+    buf_push_str(enc, "VVM1")
+    buf_push_u32(enc, b.insn_count)
+
+    mut pc := 0
+    while pc < b.insn_count {
+        ks := _vm_pc_mask16(vm_key32, pc) or buf_new(0)
+        if buf_len(ks) != 16 {
+            buf_free(move ks); _aead_wipe_words(perm); buf_free(move perm)
+            _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
+            _aead_wipe_bytes(enc); buf_free(move enc)
+            return err(500)
+        }
+        base := pc * 16
+        logical_op := buf_get(b.raw_ops, base) & 255
+        mapped_op := ibuf_get(perm, logical_op) & 255
+        buf_push(enc, (mapped_op ^ (buf_get(ks, 0) & 255)) & 255)
+        mut k := 1
+        while k < 16 {
+            buf_push(enc, ((buf_get(b.raw_ops, base + k) ^ buf_get(ks, k)) & 255))
+            k += 1
+        }
+        _aead_wipe_bytes(ks); buf_free(move ks)
+        pc += 1
+    }
+    _aead_wipe_words(perm); buf_free(move perm)
+    _aead_wipe_bytes(b.raw_ops); buf_free(move b.raw_ops)
+
+    mac := blake3_keyed_mac(vm_key32, enc, 32) or buf_new(0)
+    if buf_len(mac) != 32 {
+        buf_free(move mac); _aead_wipe_bytes(enc); buf_free(move enc)
+        return err(500)
+    }
+    mut mi := 0
+    while mi < 32 { buf_push(enc, buf_get(mac, mi) & 255); mi += 1 }
+    _aead_wipe_bytes(mac); buf_free(move mac)
+    return ok(ShieldVmProg(blob = enc, insn_count = b.insn_count))
+}
+
+fn shield_vm_prog_free(move p: ShieldVmProg) {
+    _aead_wipe_bytes(p.blob); buf_free(move p.blob)
+}
+
+fn _vm_verify_prog_mac(prog: ShieldVmProg, vm_key32: ByteBuf) -> bool {
+    blen := buf_len(prog.blob)
+    if buf_len(vm_key32) != 32 or blen < 56 { return false }
+    if buf_get(prog.blob, 0) != 86 or buf_get(prog.blob, 1) != 86 or buf_get(prog.blob, 2) != 77 or buf_get(prog.blob, 3) != 49 {
+        return false
+    }
+    cnt := unsafe { ptr_read_u32((prog.blob as i64) + 16 + 4, 0) }
+    if cnt <= 0 or cnt > 4096 or cnt != prog.insn_count or 8 + cnt * 16 + 32 != blen { return false }
+    body_len := blen - 32
+    body := buf_new(body_len + 4)
+    unsafe {
+        mem_copy((body as i64) + 16, (prog.blob as i64) + 16, body_len)
+        ptr_write_i64(body as i64, 0, body_len)
+    }
+    mac := blake3_keyed_mac(vm_key32, body, 32) or buf_new(0)
+    buf_free(move body)
+    ok_m := buf_len(mac) == 32 and aead_ct_eq_bytes(mac, 0, prog.blob, body_len, 32)
+    _aead_wipe_bytes(mac); buf_free(move mac)
+    return ok_m
+}
+
+fn _vm_exec_alu(op: i64, va: i64, vb: i64, imm: i64, dst_cur: i64) -> i64 {
+    if op == VM_OP_LOAD_IMM() { return imm }
+    if op == VM_OP_MOV() { return va }
+    if op == VM_OP_ADD() { return _smba_add(va, vb) }
+    if op == VM_OP_SUB() { return _smba_sub(va, vb) }
+    if op == VM_OP_XOR() { return shield_mba_xor(va, vb) }
+    if op == VM_OP_AND() { return va & vb }
+    if op == VM_OP_OR() { return shield_mba_or(va, vb) }
+    if op == VM_OP_MUL() { return va *% vb }
+    if op == VM_OP_ROTL() { return rotl64(va, imm & 63) }
+    if op == VM_OP_ROTR() { return rotr64(va, imm & 63) }
+    if op == VM_OP_CMP_EQ() { return if ct_eq_i64(va, vb) { 1 } else { 0 } }
+    if op == VM_OP_CMP_LT() { return if va < vb { 1 } else { 0 } }
+    if op == VM_OP_SELECT() { return if dst_cur != 0 { va } else { vb } }
+    if op == VM_OP_MBA_MIX() { return shield_mba_seal_v2(va, vb, imm, 1) }
+    return dst_cur
+}
+
+fn _vm_decode_imm64(blob: ByteBuf, ks: ByteBuf, base: i64) -> i64 {
+    mut imm := 0
+    mut bi := 0
+    while bi < 8 {
+        bval := (buf_get(blob, base + 8 + bi) ^ buf_get(ks, 8 + bi)) & 255
+        imm = imm | (bval << (bi * 8))
+        bi += 1
+    }
+    return imm
+}
+
+fn _vm_build_inv_perm(vm_key32: ByteBuf) -> IntBuf ! i64 {
+    perm := _vm_build_op_perm(vm_key32) or return err(500)
+    inv_perm := ibuf_new(20)
+    mut i := 0
+    while i < 20 { ibuf_push(inv_perm, 0); i += 1 }
+    i = 0
+    while i < 20 { ibuf_set(inv_perm, ibuf_get(perm, i), i); i += 1 }
+    _aead_wipe_words(perm); buf_free(move perm)
+    return ok(inv_perm)
+}
+
+// Authenticates bytecode MAC, builds inverse per-key opcode map, executes with MBA ALU & step cap, wipes regs!
+fn shield_vm_exec(prog: ShieldVmProg, vm_key32: ByteBuf, in_r0: i64, in_r1: i64, in_r2: i64, max_steps: i64 = 8192) -> ShieldVmResult ! i64 {
+    if not _vm_verify_prog_mac(prog, vm_key32) { return err(498) }
+    inv_perm := _vm_build_inv_perm(vm_key32) or return err(500)
+    regs := ibuf_new(8)
+    ibuf_push(regs, in_r0); ibuf_push(regs, in_r1); ibuf_push(regs, in_r2)
+    mut i := 3
+    while i < 8 { ibuf_push(regs, 0); i += 1 }
+
+    lim := if max_steps <= 0 { 1 } else if max_steps > 65536 { 65536 } else { max_steps }
+    mut pc := 0; mut steps := 0
+    mut cfi := 0x243F6A8885A308D3 ^ (prog.insn_count *% 0x9E3779B97F4A7C15)
+    mut halted := false; mut bad_op := false
+
+    while steps < lim and pc >= 0 and pc < prog.insn_count {
+        ks := _vm_pc_mask16(vm_key32, pc) or buf_new(0)
+        if buf_len(ks) != 16 { buf_free(move ks); bad_op = true; break }
+        base := 8 + pc * 16
+        enc_op := (buf_get(prog.blob, base) ^ buf_get(ks, 0)) & 255
+        if enc_op >= 20 { _aead_wipe_bytes(ks); buf_free(move ks); bad_op = true; break }
+        op := ibuf_get(inv_perm, enc_op)
+        dst := (buf_get(prog.blob, base + 1) ^ buf_get(ks, 1)) & 7
+        sa := (buf_get(prog.blob, base + 2) ^ buf_get(ks, 2)) & 7
+        sb := (buf_get(prog.blob, base + 3) ^ buf_get(ks, 3)) & 7
+        imm := _vm_decode_imm64(prog.blob, ks, base)
+        _aead_wipe_bytes(ks); buf_free(move ks)
+
+        steps += 1
+        cfi = rotl64(cfi ^ ((op +% 1) *% 0x9E3779B97F4A7C15) ^ pc, 11)
+        if op == VM_OP_HALT() { halted = true; break }
+        if op == VM_OP_JMP() { pc = imm; continue }
+        if op == VM_OP_JNZ() { pc = if ibuf_get(regs, sa) != 0 { imm } else { pc + 1 }; continue }
+        if op == VM_OP_JZ() { pc = if ibuf_get(regs, sa) == 0 { imm } else { pc + 1 }; continue }
+        if op == VM_OP_CFI_MIX() {
+            cfi = shield_mba_seal_v2(cfi ^ ibuf_get(regs, sa), imm, pc, steps)
+            ibuf_set(regs, dst, cfi); pc += 1; continue
+        }
+        if op != VM_OP_NOP() {
+            ibuf_set(regs, dst, _vm_exec_alu(op, ibuf_get(regs, sa), ibuf_get(regs, sb), imm, ibuf_get(regs, dst)))
+        }
+        pc += 1
+    }
+
+    r0 := ibuf_get(regs, 0); r1 := ibuf_get(regs, 1)
+    _aead_wipe_words(regs); buf_free(move regs)
+    _aead_wipe_words(inv_perm); buf_free(move inv_perm)
+    if bad_op or not halted { return err(498) }
+    return ok(ShieldVmResult(r0 = r0, r1 = r1, cfi_acc = cfi, steps = steps))
+}
