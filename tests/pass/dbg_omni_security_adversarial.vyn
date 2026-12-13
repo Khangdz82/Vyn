@@ -1,0 +1,523 @@
+// Adversarial Red-Team Security & International Standards Audit Test Suite for Vyn Omni-Debugger v2
+// Covers: CWE-200 (@secret taint/oracle), CWE-79 (HTML XSS), CWE-22/40/78 (path/UNC/cmd),
+// CWE-369 (INT64_MIN/-1 crash DoS), CWE-787/125 (OOB/slot-reclaim/crafted binary),
+// IEEE-754 f64 exactness, RFC 4648 strict Base64, RFC 8259 JSON, DAP 1.68+ negative offsets & key order,
+// DWARF 5 malformed headers, and unsorted PDB VYNS verification.
+
+use compiler::debug::dbg_io
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+use compiler::debug::expr_eval
+use compiler::debug::os_native
+use compiler::debug::omni_trace
+use compiler::debug::tui_cli
+use compiler::debug::dap_mcp
+use compiler::linker::debug_info
+
+fn _assert_contains(hay: str, needle: str) -> bool {
+    return odbg_str_contains(hay, needle)
+}
+
+fn _count_substr(hay: str, needle: str) -> i64 {
+    hn := str_len(hay)
+    nn := str_len(needle)
+    if nn <= 0 or nn > hn { return 0 }
+    mut cnt := 0
+    mut i := 0
+    while i + nn <= hn {
+        mut ok := true
+        mut j := 0
+        while j < nn {
+            if str_byte(hay, i + j) != str_byte(needle, j) { ok = false; break }
+            j += 1
+        }
+        if ok { cnt += 1; i += nn } else { i += 1 }
+    }
+    return cnt
+}
+
+fn _parse_json_str(j: str, info: OmniDebugInfo) -> bool {
+    b := buf_new(str_len(j) + 16)
+    buf_push_str(b, j)
+    ok := odbg_parse_vyndbg_json(b, info)
+    buf_free(move b)
+    return ok
+}
+
+fn _build_test_info_with_secret() -> OmniDebugInfo {
+    j := "{\"version\":2,\"text_rva\":4096,\"binary\":\"sec_test.exe\",\"files\":[\"sec_app.vyn\"],\"symbols\":[{\"fidx\":0,\"name\":\"main\",\"file_id\":0,\"line\":10,\"offset\":0,\"size\":64}],\"statements\":[[0,0,0,10,1,1],[16,0,0,12,1,0]],\"locals\":[{\"fn\":0,\"name\":\"pub_x\",\"type\":\"i64\",\"slot\":1,\"gpr\":0,\"xmm\":0,\"flags\":2,\"line\":10},{\"fn\":0,\"name\":\"api_tok\",\"type\":\"i64\",\"slot\":2,\"gpr\":0,\"xmm\":0,\"flags\":8,\"line\":11}],\"structs\":[]}"
+    info := odbg_info_new()
+    ok := _parse_json_str(j, info)
+    assert(ok)
+    return info
+}
+
+fn _setup_secret_sess(sess: OnatSession, info: OmniDebugInfo) -> i64 {
+    // Synthetic stack window at VA 0x300000..0x300400, RBP = 0x300200
+    // slot 1 (`pub_x`)   = RBP - 8  = 0x3001F8 -> 42
+    // slot 2 (`api_tok`) = RBP - 16 = 0x3001F0 -> 987654321
+    base := 0x300000
+    rbp := 0x300200
+    ibuf_set(sess.ctx.mem_meta, 0, base)
+    ibuf_set(sess.ctx.mem_meta, 1, 1024)
+    buf_truncate(sess.ctx.mem_bytes, 0)
+    mut z := 0
+    while z < 1024 { buf_push(sess.ctx.mem_bytes, 0x90); z += 1 }
+    // Write 64-bit little-endian values into synthetic memory
+    mut v1 := 42
+    mut b := 0
+    while b < 8 { buf_set(sess.ctx.mem_bytes, (rbp - 8 - base) + b, ushr64(v1, b * 8) & 255); b += 1 }
+    mut v2 := 987654321
+    b = 0
+    while b < 8 { buf_set(sess.ctx.mem_bytes, (rbp - 16 - base) + b, ushr64(v2, b * 8) & 255); b += 1 }
+    // Put a real x86-64 NOP + RET sequence at base + 0x100 for disassemble negative-offset testing
+    buf_set(sess.ctx.mem_bytes, 0x100, 0x90) // nop
+    buf_set(sess.ctx.mem_bytes, 0x101, 0x90) // nop
+    buf_set(sess.ctx.mem_bytes, 0x102, 0x90) // nop
+    buf_set(sess.ctx.mem_bytes, 0x103, 0x90) // nop
+    buf_set(sess.ctx.mem_bytes, 0x104, 0xC3) // ret
+    ibuf_set(sess.ctx.regs, 5, rbp)
+    ibuf_set(sess.ctx.regs, 16, 0x140001000)
+    ibuf_set(sess.ctx.regs, 18, 0x140000000)
+    ibuf_set(sess.ctx.regs, 19, 0)
+    ibuf_set(sess.ctrl, 6, 0x140000000)
+    return rbp
+}
+
+// ============================================================================
+// 1. CWE-200 `@secret` Sticky Taint & Zero-Oracle Proof
+// ============================================================================
+@test
+fn test_cwe200_secret_sticky_taint_and_zero_oracle() {
+    info := _build_test_info_with_secret()
+    sess := onat_session_new()
+    tr := ott_trace_new(64)
+    rbp := _setup_secret_sess(sess, info)
+    rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+
+    // Public variable works normally
+    pv := oeval_expr("pub_x", sess.ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 1)
+    assert(pv == 42)
+    assert(ibuf_get(rm, 2) == rbp - 8)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) == 0)
+
+    // Address-of `&pub_x` works normally
+    pa := oeval_expr("&pub_x", sess.ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 1)
+    assert(pa == rbp - 8)
+
+    // Direct `@secret` access: value=0, addr=0, secret bit set
+    sv0 := oeval_expr("api_tok", sess.ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 1)
+    assert(sv0 == 0)
+    assert(ibuf_get(rm, 2) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+
+    // Arithmetic taint-erasure bypass attempts: ALL MUST return val=0 and keep @secret bit!
+    assert(oeval_expr("api_tok + 0", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+    assert(oeval_expr("api_tok * 1", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+    assert(oeval_expr("api_tok ^ 0", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+    assert(oeval_expr("pub_x + api_tok", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+
+    // Conditional-breakpoint 1-bit oracle bypass attempts: ALL MUST return 0!
+    assert(oeval_expr("api_tok == 987654321", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+    assert(oeval_expr("api_tok > 100", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+    assert(oeval_expr("api_tok == 0", sess.ctx, info, rm) == 0)
+    assert((ibuf_get(rm, 5) & odbg_vf_secret()) != 0)
+
+    // Address-of `&api_tok` MUST be blocked with err == 8!
+    sa := oeval_expr("&api_tok", sess.ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0)
+    assert(ibuf_get(rm, 1) == 8)
+    assert(sa == 0)
+
+    // Logpoint interpolation MUST redact `api_tok + 0`!
+    lout := buf_new(256)
+    oeval_format_logpoint("tok={api_tok + 0} pub={pub_x}", sess.ctx, info, lout)
+    ls := "" + buf_slice_str(lout, 0, buf_len(lout))
+    assert(_assert_contains(ls, "[REDACTED @secret]"))
+    assert(_assert_contains(ls, "pub=42"))
+    assert(not _assert_contains(ls, "987654321"))
+    buf_free(move lout)
+
+    // DAP `evaluate`, `setVariable`, and `setDataBreakpoints` MUST enforce zero leakage!
+    dap_st := ibuf_new(8); ibuf_push(dap_st, 1); ibuf_push(dap_st, 0); ibuf_push(dap_st, 0); ibuf_push(dap_st, 0)
+    resp := buf_new(4096); ev := buf_new(1024)
+    _ := odap_handle_request("{\"seq\":1,\"command\":\"evaluate\",\"arguments\":{\"expression\":\"api_tok + 0\"}}", sess, tr, info, dap_st, resp, ev)
+    rs1 := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(rs1, "[REDACTED @secret]"))
+    assert(not _assert_contains(rs1, "987654321"))
+
+    _ := odap_handle_request("{\"seq\":2,\"command\":\"setVariable\",\"arguments\":{\"variablesReference\":1,\"name\":\"pub_x\",\"value\":\"api_tok\"}}", sess, tr, info, dap_st, resp, ev)
+    rs2 := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(rs2, "\"success\":false"))
+    assert(oeval_expr("pub_x", sess.ctx, info, rm) == 42)
+
+    _ := odap_handle_request("{\"seq\":3,\"command\":\"setVariable\",\"arguments\":{\"variablesReference\":1,\"name\":\"api_tok\",\"value\":\"111\"}}", sess, tr, info, dap_st, resp, ev)
+    rs3 := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(rs3, "\"success\":false"))
+
+    _ := odap_handle_request("{\"seq\":4,\"command\":\"setDataBreakpoints\",\"arguments\":{\"breakpoints\":[{\"dataId\":\"api_tok\",\"accessType\":\"write\"}]}}", sess, tr, info, dap_st, resp, ev)
+    rs4 := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(rs4, "\"verified\":false"))
+
+    // Trace diff MUST NOT print or diff `@secret` variables
+    tr_a := ott_trace_new(64); tr_b := ott_trace_new(64)
+    s0a := ott_push_step(tr_a, 1, 0, 0, 10, 0x1000, 0, 0, 1, sess.ctx.regs)
+    s0b := ott_push_step(tr_b, 1, 0, 0, 10, 0x1000, 0, 0, 1, sess.ctx.regs)
+    ott_push_step_var(tr_a, s0a, "api_tok", 111111, "i64", odbg_vf_secret())
+    ott_push_step_var(tr_b, s0b, "api_tok", 222222, "i64", odbg_vf_secret())
+    // Even if tampered in memory, diff must skip @secret vars!
+    ibuf_set(tr_a.var_snaps, 2, 111111)
+    ibuf_set(tr_b.var_snaps, 2, 222222)
+    dout := buf_new(1024)
+    div := ott_diff_traces(tr_a, tr_b, info, dout)
+    ds := "" + buf_slice_str(dout, 0, buf_len(dout))
+    assert(div == -1)
+    assert(not _assert_contains(ds, "111111"))
+    assert(not _assert_contains(ds, "222222"))
+
+    buf_free(move dout); ott_trace_free(move tr_b); ott_trace_free(move tr_a)
+    buf_free(move ev); buf_free(move resp); buf_free(move dap_st); buf_free(move rm)
+    ott_trace_free(move tr); onat_session_free(move sess); odbg_info_free(move info)
+}
+
+// ============================================================================
+// 2. CWE-79 OWASP Stored XSS Breakout Guard in HTML Time-Travel Notebook
+// ============================================================================
+@test
+fn test_cwe79_html_notebook_xss_escape() {
+    src_p := "_tmp_sec_xss_src.vyn"
+    html_p := "_tmp_sec_xss_out.html"
+    sb := buf_new(256)
+    buf_push_str(sb, "fn main() { // </script><img src=x onerror=alert(1)><!-- & x\n}\n")
+    w0 := fs_write_file(src_p, sb) or -1
+    buf_free(move sb)
+    assert(w0 > 0)
+
+    j := "{\"version\":2,\"text_rva\":4096,\"binary\":\"xss.exe\",\"files\":[\"_tmp_sec_xss_src.vyn\"],\"symbols\":[{\"fidx\":0,\"name\":\"fn</script>\",\"file_id\":0,\"line\":1,\"offset\":0,\"size\":16}],\"statements\":[[0,0,0,1,1,1]],\"locals\":[],\"structs\":[]}"
+    info := odbg_info_new()
+    assert(_parse_json_str(j, info))
+    tr := ott_trace_new(64)
+    r0 := ibuf_new(20); mut zi := 0; while zi < 18 { ibuf_push(r0, 0); zi += 1 }
+    s0 := ott_push_step(tr, 1, 0, 0, 1, 0x1000, 0, 0, 1, r0)
+    ott_push_step_var(tr, s0, "v</script><svg onload=1>", 7, "i64", 0)
+
+    wh := ott_export_html_notebook(tr, info, html_p)
+    assert(wh > 0)
+    raw := fs_read_file(html_p) or buf_new(0)
+    hs := "" + buf_slice_str(raw, 0, buf_len(raw))
+    assert(not _assert_contains(hs, "</script><img"))
+    assert(not _assert_contains(hs, "<svg onload"))
+    assert(_assert_contains(hs, "\\u003c\\/script\\u003e"))
+    // Exactly ONE `</script>` tag may exist in the entire document (the legitimate closing tag at EOF!)
+    assert(_count_substr(hs, "</script>") == 1)
+
+    odbg_remove_file(html_p)
+    odbg_remove_file(src_p)
+    buf_free(move raw); buf_free(move r0); ott_trace_free(move tr); odbg_info_free(move info)
+}
+
+// ============================================================================
+// 3. CWE-22 / CWE-40 / CWE-78 Path Traversal, UNC/SMB & Cmd Injection Matrix
+// ============================================================================
+@test
+fn test_cwe22_cwe40_cwe78_path_guard() {
+    // Reject UNC/SMB NTLM leak paths (CWE-40)
+    assert(not odbg_is_safe_path("\\\\evil.host\\share\\a.exe"))
+    assert(not odbg_is_safe_path("//evil.host/share/a.exe"))
+    // Reject directory traversal (CWE-22)
+    assert(not odbg_is_safe_path(".."))
+    assert(not odbg_is_safe_path("../secret.txt"))
+    assert(not odbg_is_safe_path("foo/../../etc/passwd"))
+    assert(not odbg_is_safe_path("foo\\..\\bar.vyn"))
+    assert(not odbg_is_safe_path("foo/.."))
+    // Reject flag injection, trailing backslash, shell metachars, control chars (CWE-78)
+    assert(not odbg_is_safe_path(""))
+    assert(not odbg_is_safe_path("-flag.vyn"))
+    assert(not odbg_is_safe_path("dir\\"))
+    assert(not odbg_is_safe_path("a.vyn;calc.exe"))
+    assert(not odbg_is_safe_path("a.vyn|whoami"))
+    assert(not odbg_is_safe_path("a.vyn&dir"))
+    assert(not odbg_is_safe_path("a.vyn\" --arg"))
+    assert(not odbg_is_safe_path("a\nb.vyn"))
+    // Allow legitimate workspace & drive paths
+    assert(odbg_is_safe_path("tests/pass/app.vyn"))
+    assert(odbg_is_safe_path("C:/Users/dev/app.vyn"))
+    assert(odbg_is_safe_path("foo_bar/v1.2.6/test..vyn"))
+
+    // Verify trace/notebook writers enforce path guard directly
+    tr := ott_trace_new(64)
+    info := odbg_info_new()
+    assert(ott_save_binary(tr, "../escape.vyntrace") == -1)
+    assert(ott_save_binary(tr, "\\\\evil\\share\\t.vyntrace") == -1)
+    assert(ott_export_html_notebook(tr, info, "../escape.html") == -1)
+    assert(ott_export_html_notebook(tr, info, "//evil/share/x.html") == -1)
+    odbg_info_free(move info); ott_trace_free(move tr)
+}
+
+// ============================================================================
+// 4. CWE-369 Division Overflow (`INT64_MIN / -1` & `% -1`) + Exact `f64` Suite
+// ============================================================================
+@test
+fn test_cwe369_div_overflow_and_f64_exactness() {
+    info := odbg_info_new()
+    ctx := oeval_ctx_new()
+    rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+
+    // INT64_MIN / -1 and INT64_MIN % -1 MUST NOT crash with hardware #DE!
+    _ := oeval_expr("(-9223372036854775807 - 1) / -1", ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0 and ibuf_get(rm, 1) == 6)
+    _ := oeval_expr("(-9223372036854775807 - 1) % -1", ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0 and ibuf_get(rm, 1) == 6)
+    _ := oeval_expr("42 / 0", ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0 and ibuf_get(rm, 1) == 6)
+    _ := oeval_expr("42 % 0", ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0 and ibuf_get(rm, 1) == 6)
+
+    // Overflow-free exact IEEE-754 f64 decimal formatting across full spectrum
+    fb := buf_new(64)
+    oeval_push_f64_bits(fb, 0x400921F9F01B866E) // 3.14159
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "3.14159")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, -4620693217682128896) // -0.5 (0xBFE0000000000000)
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "-0.5")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0) // 0.0
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "0.0")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, -9223372036854775807 -% 1) // -0.0
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "-0.0")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0x3FF0000000000000) // 1.0
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "1.0")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0x40FE240C9FBE76C9) // 123456.789
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "123456.789")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0x3FEFFFFFCB923A29) // 0.9999999 -> rounds to 1.0
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "1.0")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0x7FF8000000000000) // NaN
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "NaN")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, 0x7FF0000000000000) // +Inf
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "+Inf")
+
+    buf_truncate(fb, 0); oeval_push_f64_bits(fb, -4503599627370496) // -Inf (0xFFF0000000000000)
+    assert(buf_slice_str(fb, 0, buf_len(fb)) == "-Inf")
+
+    buf_free(move fb); buf_free(move rm); oeval_ctx_free(move ctx); odbg_info_free(move info)
+}
+
+// ============================================================================
+// 5. CWE-787 Temporary Breakpoint Slot Reclamation Stress (250 Steps > 102 Cap)
+// ============================================================================
+@test
+fn test_cwe787_temp_bp_reclamation_250_steps() {
+    sess := onat_session_new()
+    // Place 1 persistent user breakpoint at 0x140001000
+    ubp := onat_add_bp(sess, 0x140001000, false, "", 0, "")
+    assert(ubp > 0)
+    // Attempting a temp BP at an EXISTING user BP VA must return 0 (no duplicate 0xCC corruption!)
+    dup_t := onat_add_bp(sess, 0x140001000, true, "", 0, "")
+    assert(dup_t == 0)
+    assert(onat_bp_count(sess) == 1)
+
+    // Sequentially allocate & consume 250 temporary BPs (old code trapped OOB at step #103!)
+    mut i := 0
+    while i < 250 {
+        tb := onat_add_bp(sess, 0x140002000 + i * 4, true, "", 0, "")
+        assert(tb > 0)
+        assert(onat_remove_bp_by_id(sess, tb))
+        i += 1
+    }
+    // Reclaimed in-place: total slots stayed bounded at 2 (1 user BP + 1 recycled temp slot)!
+    assert(onat_bp_count(sess) == 2)
+    onat_session_free(move sess)
+}
+
+// ============================================================================
+// 6. CWE-787 / CWE-125 Crafted `.vyntrace` + Malformed DWARF 5 + Unsorted PDB
+// ============================================================================
+fn _write_crafted_vyntrace(path: str, scnt: i64, vcnt: i64, bad_var_start: i64, bad_name_off: i64, secret_val: i64) {
+    body := buf_new(scnt * 96 + vcnt * 48 + 64)
+    buf_push_u32(body, scnt)
+    buf_push_u32(body, vcnt)
+    buf_push_u32(body, 8) // plen = 8 ("tok\0i64\0")
+    mut s := 0
+    while s < scnt {
+        mut w := 0
+        while w < 10 { buf_push_u64(body, 0); w += 1 }
+        buf_push_u64(body, if s == 0 { bad_var_start } else { 0 })
+        buf_push_u64(body, if s == 0 and vcnt > 0 { 1 } else { 0 })
+        s += 1
+    }
+    mut v := 0
+    while v < vcnt {
+        buf_push_u64(body, if v == 0 { bad_name_off } else { 0 })
+        buf_push_u64(body, 3)
+        buf_push_u64(body, secret_val)
+        buf_push_u64(body, 4)
+        buf_push_u64(body, 3)
+        buf_push_u64(body, if secret_val != 0 { odbg_vf_secret() } else { 0 })
+        v += 1
+    }
+    buf_push_str(body, "tok"); buf_push(body, 0)
+    buf_push_str(body, "i64"); buf_push(body, 0)
+
+    mut h := -3750763034362895579
+    mut i := 0
+    while i < buf_len(body) { h = (h ^ (buf_get(body, i) & 255)) *% 1099511628211; i += 1 }
+    out := buf_new(buf_len(body) + 32)
+    buf_push(out, 86); buf_push(out, 89); buf_push(out, 78); buf_push(out, 84)
+    buf_push_u32(out, 2)
+    buf_push_u64(out, h)
+    i = 0
+    while i < buf_len(body) { buf_push(out, buf_get(body, i)); i += 1 }
+    _ := fs_write_file(path, out) or -1
+    buf_free(move out); buf_free(move body)
+}
+
+@test
+fn test_crafted_vyntrace_dwarf5_and_unsorted_pdb() {
+    p1 := "_tmp_crafted_cap.vyntrace"
+    p2 := "_tmp_crafted_vstart.vyntrace"
+    p3 := "_tmp_crafted_noff.vyntrace"
+    p4 := "_tmp_crafted_sec.vyntrace"
+
+    // (a) scnt=80 into trace with cap=64 -> MUST reject cleanly (no OOB!)
+    _write_crafted_vyntrace(p1, 80, 0, 0, 0, 0)
+    tr64 := ott_trace_new(64)
+    assert(not ott_load_binary(p1, tr64))
+
+    // (b) Out-of-range var_start=500 -> MUST reject atomically!
+    _write_crafted_vyntrace(p2, 1, 1, 500, 0, 0)
+    assert(not ott_load_binary(p2, tr64))
+
+    // (c) Out-of-range name_off=9999 -> MUST reject atomically!
+    _write_crafted_vyntrace(p3, 1, 1, 0, 9999, 0)
+    assert(not ott_load_binary(p3, tr64))
+
+    // (d) Valid structure but tampered non-zero `@secret` value -> MUST sanitize to 0 on load!
+    _write_crafted_vyntrace(p4, 1, 1, 0, 0, 777777)
+    assert(ott_load_binary(p4, tr64))
+    assert(ibuf_get(tr64.var_snaps, 2) == 0)
+
+    odbg_remove_file(p1); odbg_remove_file(p2); odbg_remove_file(p3); odbg_remove_file(p4)
+    ott_trace_free(move tr64)
+
+    // Malformed DWARF 5 `.debug_line` headers MUST return -1 without crashing!
+    bad_dw1 := buf_new(32)
+    buf_push_u32(bad_dw1, 20) // unit_len
+    buf_push_u16(bad_dw1, 5)  // ver=5
+    buf_push(bad_dw1, 8)      // addr_sz=8
+    buf_push(bad_dw1, 0)      // seg_sel=0
+    buf_push_u32(bad_dw1, 2)  // INVALID hdr_len=2 (< 6!)
+    mut zi := 0; while zi < 16 { buf_push(bad_dw1, 0); zi += 1 }
+    assert(bt_dwarf5_lookup_line(bad_dw1, 0x1000) == -1)
+    buf_free(move bad_dw1)
+
+    // Unsorted VYNS PDB blob: `[0x1010 -> L10, 0x1030 -> L30, 0x1020 -> L20]` -> query 0x1020 MUST return 20!
+    pdb := buf_new(256)
+    buf_push_str(pdb, "Microsoft C/C++ MSF 7.00")
+    buf_push(pdb, 13); buf_push(pdb, 10); buf_push(pdb, 26); buf_push(pdb, 68); buf_push(pdb, 83)
+    buf_push(pdb, 0); buf_push(pdb, 0); buf_push(pdb, 0)
+    zi = 0; while zi < 6 { buf_push_u32(pdb, 0); zi += 1 }
+    buf_push_str(pdb, "RSDS")
+    zi = 0; while zi < 20 { buf_push(pdb, 0); zi += 1 }
+    buf_push_str(pdb, "t.exe"); buf_push(pdb, 0)
+    buf_push_str(pdb, "AXDB"); buf_push_u32(pdb, 0)
+    buf_push_str(pdb, "VYNS"); buf_push_u32(pdb, 3)
+    // Out-of-order statement records!
+    buf_push_u32(pdb, 0x1010); buf_push_u32(pdb, 0); buf_push_u16(pdb, 0); buf_push_u16(pdb, 1); buf_push_u32(pdb, 10)
+    buf_push_u32(pdb, 0x1030); buf_push_u32(pdb, 0); buf_push_u16(pdb, 0); buf_push_u16(pdb, 1); buf_push_u32(pdb, 30)
+    buf_push_u32(pdb, 0x1020); buf_push_u32(pdb, 0); buf_push_u16(pdb, 0); buf_push_u16(pdb, 1); buf_push_u32(pdb, 20)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x1020) == 20)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x1030) == 30)
+    buf_free(move pdb)
+}
+
+// ============================================================================
+// 7. Strict RFC 4648 Base64, RFC 8259 JSON, DAP Negative Offsets & Reload
+// ============================================================================
+@test
+fn test_rfc4648_rfc8259_dap_negative_offsets_and_reload() {
+    // Strict RFC 4648 Base64 rejection of malformed encodings
+    dec := buf_new(16)
+    assert(odbg_base64_decode("A", dec) == -1)       // len % 4 == 1
+    assert(odbg_base64_decode("AB=C", dec) == -1)    // data after '='
+    assert(odbg_base64_decode("@@@=", dec) == -1)    // illegal chars
+    assert(odbg_base64_decode("A===", dec) == -1)    // >2 padding chars
+    small_out := buf_new(2) // minimum Vyn slab cap is 64B; 92 Base64 chars = 69 bytes > 64B -> MUST reject cleanly!
+    big_b64 := "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB"
+    assert(odbg_base64_decode(big_b64, small_out) == -1)
+    buf_free(move small_out)
+    buf_truncate(dec, 0)
+    assert(odbg_base64_decode("SGVsbG8=", dec) == 5)
+    assert(buf_slice_str(dec, 0, 5) == "Hello")
+    buf_free(move dec)
+
+    // RFC 8259 `\u00XX`, `\b`, `\f`, `\/` JSON string decoding + signed `get_num_or`
+    sc := buf_new(128)
+    j1 := "{\"s\":\"\\u003c\\/a\\u003e\\b\\f\",\"neg\":-16}"
+    s1 := "" + odbg_json_get_str(j1, "s", sc)
+    assert(str_len(s1) == 6)
+    assert(str_byte(s1, 0) == 60 and str_byte(s1, 1) == 47 and str_byte(s1, 2) == 97 and str_byte(s1, 3) == 62)
+    assert(str_byte(s1, 4) == 8 and str_byte(s1, 5) == 12)
+    assert(odbg_json_get_num_or(j1, "neg", 0) == -16)
+    assert(odbg_json_get_num_or(j1, "missing_key", 77) == 77)
+    buf_free(move sc)
+
+    // DAP 1.68+ negative `offset` in `writeMemory` / `readMemory`, negative `byteOffset` in `disassemble`,
+    // and key-order-independent `setBreakpoints` (`breakpoints` BEFORE `source`!)
+    info := _build_test_info_with_secret()
+    sess := onat_session_new()
+    tr := ott_trace_new(64)
+    rbp := _setup_secret_sess(sess, info)
+    dap_st := ibuf_new(8); ibuf_push(dap_st, 1); ibuf_push(dap_st, 0); ibuf_push(dap_st, 0); ibuf_push(dap_st, 0)
+    resp := buf_new(4096); ev := buf_new(1024)
+
+    // Write "VYN!" at `rbp - 8` using negative offset `-8`!
+    _ := odap_handle_request(f"{{\"seq\":1,\"command\":\"writeMemory\",\"arguments\":{{\"memoryReference\":\"{rbp}\",\"offset\":-8,\"data\":\"VllOIQ==\"}}}}", sess, tr, info, dap_st, resp, ev)
+    assert(_assert_contains(buf_slice_str(resp, 0, buf_len(resp)), "\"bytesWritten\":4"))
+
+    // Read back from `rbp` with negative offset `-8`!
+    _ := odap_handle_request(f"{{\"seq\":2,\"command\":\"readMemory\",\"arguments\":{{\"memoryReference\":\"{rbp}\",\"offset\":-8,\"count\":4}}}}", sess, tr, info, dap_st, resp, ev)
+    assert(_assert_contains(buf_slice_str(resp, 0, buf_len(resp)), "\"data\":\"VllOIQ==\""))
+
+    // Disassemble with negative `byteOffset: -4` from `0x300104` -> starts at `0x300100` (4x `nop` + `ret`)
+    _ := odap_handle_request("{\"seq\":3,\"command\":\"disassemble\",\"arguments\":{\"memoryReference\":\"0x300104\",\"byteOffset\":-4,\"instructionCount\":5}}", sess, tr, info, dap_st, resp, ev)
+    ds_r := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(ds_r, "0x300100"))
+    assert(_assert_contains(ds_r, "ret"))
+
+    // `setBreakpoints` with `"breakpoints"` BEFORE `"source"`!
+    _ := odap_handle_request("{\"seq\":4,\"command\":\"setBreakpoints\",\"arguments\":{\"breakpoints\":[{\"line\":12}],\"source\":{\"path\":\"sec_app.vyn\"}}}", sess, tr, info, dap_st, resp, ev)
+    bp_r := "" + buf_slice_str(resp, 0, buf_len(resp))
+    assert(_assert_contains(bp_r, "\"verified\":true"))
+    assert(_assert_contains(bp_r, "\"line\":12"))
+
+    // Double reload on same `OmniDebugInfo` MUST NOT leave stale files/functions!
+    j_reload := "{\"version\":2,\"text_rva\":4096,\"binary\":\"new.exe\",\"files\":[\"fresh.vyn\"],\"symbols\":[{\"fidx\":0,\"name\":\"fresh_fn\",\"file_id\":0,\"line\":1,\"offset\":0,\"size\":8}],\"statements\":[],\"locals\":[],\"structs\":[]}"
+    assert(_parse_json_str(j_reload, info))
+    assert(odbg_file_count(info) == 1)
+    assert(odbg_fn_count(info) == 1)
+    assert(odbg_find_fn_by_name(info, "main") == -1)
+    assert(odbg_find_fn_by_name(info, "fresh_fn") == 0)
+
+    buf_free(move ev); buf_free(move resp); buf_free(move dap_st)
+    ott_trace_free(move tr); onat_session_free(move sess); odbg_info_free(move info)
+}
+
+fn main() -> i32 {
+    println("dbg_omni_security_adversarial: run via `vync test`")
+    return 0
+}

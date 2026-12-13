@@ -248,7 +248,7 @@ fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
     ver := dbg_read_u16(debug_line, 4)
     addr_sz := buf_get(debug_line, 6)
     hdr_len := dbg_read_u32(debug_line, 8)
-    if ver != 5 or addr_sz != 8 or 4 + unit_len > n or 12 + hdr_len > 4 + unit_len {
+    if ver != 5 or addr_sz != 8 or unit_len < 14 or hdr_len < 6 or 4 + unit_len > n or 12 + hdr_len > 4 + unit_len {
         return -1
     }
     min_ilen := buf_get(debug_line, 12) & 255
@@ -257,6 +257,7 @@ fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
     line_base := if lb_raw >= 128 { lb_raw - 256 } else { lb_raw }
     line_range := buf_get(debug_line, 16) & 255
     opcode_base := buf_get(debug_line, 17) & 255
+    if opcode_base < 1 { return -1 }
 
     pos_box := ibuf_new(2); ibuf_push(pos_box, 12 + hdr_len)
     end_pos := 4 + unit_len
@@ -804,11 +805,68 @@ fn bt_emit_codeview_pdb_omni(pool: ByteBuf, sym: IntBuf, exe_path: str, text_rva
         var_base = voff + 1
     }
     // Stream 4: `"VYNS"` statement line records [rva:u32, fidx:u32, file_id:u16, col:u16, line:u32] (16 bytes each)
+    // Emit strictly sorted ascending by RVA (heapsort O(N log N)) so `O(log N)` PDB binary search is always exact!
+    stmt_ord := ibuf_new(stmt_cnt + 4)
+    mut si0 := 0
+    while si0 < stmt_cnt { ibuf_push(stmt_ord, si0); si0 += 1 }
+    mut hs_i := (stmt_cnt / 2) - 1
+    while hs_i >= 0 {
+        mut root := hs_i
+        while true {
+            mut big := root
+            l := root * 2 + 1
+            r := l + 1
+            if l < stmt_cnt {
+                a := ibuf_get(stmt_ord, l); b := ibuf_get(stmt_ord, big)
+                pa := ibuf_get(sym, dbg_base + 1 + a * 4); pb := ibuf_get(sym, dbg_base + 1 + b * 4)
+                if pa > pb or (pa == pb and a > b) { big = l }
+            }
+            if r < stmt_cnt {
+                a := ibuf_get(stmt_ord, r); b := ibuf_get(stmt_ord, big)
+                pa := ibuf_get(sym, dbg_base + 1 + a * 4); pb := ibuf_get(sym, dbg_base + 1 + b * 4)
+                if pa > pb or (pa == pb and a > b) { big = r }
+            }
+            if big == root { break }
+            tmp := ibuf_get(stmt_ord, root)
+            ibuf_set(stmt_ord, root, ibuf_get(stmt_ord, big))
+            ibuf_set(stmt_ord, big, tmp)
+            root = big
+        }
+        hs_i -= 1
+    }
+    mut hs_end := stmt_cnt - 1
+    while hs_end > 0 {
+        tmp := ibuf_get(stmt_ord, 0)
+        ibuf_set(stmt_ord, 0, ibuf_get(stmt_ord, hs_end))
+        ibuf_set(stmt_ord, hs_end, tmp)
+        mut root := 0
+        while true {
+            mut big := root
+            l := root * 2 + 1
+            r := l + 1
+            if l < hs_end {
+                a := ibuf_get(stmt_ord, l); b := ibuf_get(stmt_ord, big)
+                pa := ibuf_get(sym, dbg_base + 1 + a * 4); pb := ibuf_get(sym, dbg_base + 1 + b * 4)
+                if pa > pb or (pa == pb and a > b) { big = l }
+            }
+            if r < hs_end {
+                a := ibuf_get(stmt_ord, r); b := ibuf_get(stmt_ord, big)
+                pa := ibuf_get(sym, dbg_base + 1 + a * 4); pb := ibuf_get(sym, dbg_base + 1 + b * 4)
+                if pa > pb or (pa == pb and a > b) { big = r }
+            }
+            if big == root { break }
+            t2 := ibuf_get(stmt_ord, root)
+            ibuf_set(stmt_ord, root, ibuf_get(stmt_ord, big))
+            ibuf_set(stmt_ord, big, t2)
+            root = big
+        }
+        hs_end -= 1
+    }
     buf_push(out_pdb, 86); buf_push(out_pdb, 89); buf_push(out_pdb, 78); buf_push(out_pdb, 83) // "VYNS"
     buf_push_u32(out_pdb, stmt_cnt)
     mut sti := 0
     while sti < stmt_cnt {
-        sb_off := dbg_base + 1 + sti * 4
+        sb_off := dbg_base + 1 + ibuf_get(stmt_ord, sti) * 4
         spc := ibuf_get(sym, sb_off)
         sfidx := ibuf_get(sym, sb_off + 1)
         sloc := ibuf_get(sym, sb_off + 2)
@@ -822,6 +880,7 @@ fn bt_emit_codeview_pdb_omni(pool: ByteBuf, sym: IntBuf, exe_path: str, text_rva
         buf_push_u32(out_pdb, sln)
         sti += 1
     }
+    buf_free(move stmt_ord)
     // Stream 5: `"VYNL"` CodeView `S_BPREL32` / register local records
     // [fidx:u32, rbp_off:i32, gpr:u8, xmm:u8, flags:u8, pad:u8, decl_line:u32, nlen:u16, name]
     buf_push(out_pdb, 86); buf_push(out_pdb, 89); buf_push(out_pdb, 78); buf_push(out_pdb, 76) // "VYNL"
@@ -875,14 +934,18 @@ fn bt_verify_pdb_stmt_lookup(pdb: ByteBuf, query_rva: i64) -> i64 {
     }
     scnt := dbg_read_u32(pdb, p + 4)
     p += 8
-    // O(log N) binary search over fixed-16B `VYNS` records (with automatic linear fallback if out-of-order!)
+    // O(log N) binary search over fixed-16B `VYNS` records (with monotonicity check + linear fallback on unsorted blobs!)
     if scnt > 0 and p + scnt * 16 <= n {
         mut lo := 0
         mut hi := scnt - 1
         mut best_idx := -1
-        while lo <= hi {
+        mut unsorted := false
+        if scnt >= 2 and dbg_read_u32(pdb, p) > dbg_read_u32(pdb, p + (scnt - 1) * 16) { unsorted = true }
+        while not unsorted and lo <= hi {
             mid := (lo + hi) >> 1
             rva_m := dbg_read_u32(pdb, p + mid * 16)
+            if mid > 0 and dbg_read_u32(pdb, p + (mid - 1) * 16) > rva_m { unsorted = true; break }
+            if mid + 1 < scnt and rva_m > dbg_read_u32(pdb, p + (mid + 1) * 16) { unsorted = true; break }
             if rva_m <= query_rva {
                 best_idx = mid
                 lo = mid + 1
@@ -890,7 +953,7 @@ fn bt_verify_pdb_stmt_lookup(pdb: ByteBuf, query_rva: i64) -> i64 {
                 hi = mid - 1
             }
         }
-        if best_idx >= 0 {
+        if not unsorted and best_idx >= 0 {
             bln := dbg_read_u32(pdb, p + best_idx * 16 + 12)
             if bln > 0 { return bln }
         }

@@ -187,8 +187,9 @@ fn _oeval_fetch_page(ctx: OevalCtx, page_va: i64) -> i64 {
     sp := _oeval_ensure_os_io(ctx)
     if sp == 0 { return -1 }
     tmp_p := sp + 256
-    got := _oeval_raw_os_read(ctx, page_va, tmp_p, 4096)
-    if got <= 0 { return -1 }
+    got_raw := _oeval_raw_os_read(ctx, page_va, tmp_p, 4096)
+    if got_raw <= 0 { return -1 }
+    got := if got_raw > 4096 { 4096 } else { got_raw }
     slot := ibuf_get(ctx.mem_meta, 11) & 3
     ibuf_set(ctx.mem_meta, 11, (slot + 1) & 3)
     dst_base := slot * 4096
@@ -504,6 +505,13 @@ fn _oe_parse_primary(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, 
         mut cur_to := ibuf_get(info.locals, lb + 3)
         mut cur_tl := ibuf_get(info.locals, lb + 4)
         cur_vf := ibuf_get(info.locals, lb + 8)
+        // SECURITY (CWE-200): Latch sticky `@secret` taint BEFORE any arithmetic/comparison/deref
+        // so `secret + 0`, `secret == N`, `&secret`, and conditional breakpoints CANNOT leak a single bit!
+        if (cur_vf & odbg_vf_secret()) != 0 {
+            ibuf_set(st, 6, 1)
+            cur_val = 0
+            cur_addr = 0
+        }
         ibuf_set(st, 2, cur_addr); ibuf_set(st, 3, cur_to); ibuf_set(st, 4, cur_tl); ibuf_set(st, 5, cur_vf)
 
         // Postfix chain: `.field` and `[idx]`
@@ -588,10 +596,11 @@ fn _oe_parse_unary(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, de
         if b == 126 { ibuf_set(st, 0, p + 1); return -1 ^ _oe_parse_unary(expr, st, ctx, info, depth + 1) }
         if b == 33 { ibuf_set(st, 0, p + 1); return if _oe_parse_unary(expr, st, ctx, info, depth + 1) == 0 { 1 } else { 0 } }
         if b == 38 {
-            // Address-of `&var` (returns variable/field VA in target memory!)
+            // Address-of `&var` (returns variable/field VA in target memory; forbidden on `@secret`!)
             ibuf_set(st, 0, p + 1)
             _ := _oe_parse_unary(expr, st, ctx, info, depth + 1)
             if ibuf_get(st, 1) != 0 { return 0 }
+            if ibuf_get(st, 6) != 0 { ibuf_set(st, 1, 8); return 0 }
             addr := ibuf_get(st, 2)
             if addr <= 0 { ibuf_set(st, 1, 3); return 0 }
             ibuf_set(st, 2, 0); ibuf_set(st, 3, 0); ibuf_set(st, 4, 0); ibuf_set(st, 5, 0)
@@ -627,18 +636,10 @@ fn _oe_parse_mul(expr: str, st: IntBuf, ctx: OevalCtx, info: OmniDebugInfo, dept
         if b == 42 or b == 47 or b == 37 {
             ibuf_set(st, 0, p + 1)
             rhs := _oe_parse_unary(expr, st, ctx, info, depth + 1)
-            if b == 38 {
-            // Address-of `&var` (returns variable/field VA in target memory!)
-            ibuf_set(st, 0, p + 1)
-            _ := _oe_parse_unary(expr, st, ctx, info, depth + 1)
-            if ibuf_get(st, 1) != 0 { return 0 }
-            addr := ibuf_get(st, 2)
-            if addr <= 0 { ibuf_set(st, 1, 3); return 0 }
-            ibuf_set(st, 2, 0); ibuf_set(st, 3, 0); ibuf_set(st, 4, 0); ibuf_set(st, 5, 0)
-            return addr
-        }
-        if b == 42 { lhs = lhs *% rhs }
-            else if rhs == 0 { ibuf_set(st, 1, 6); return 0 }
+            if b == 42 { lhs = lhs *% rhs }
+            else if rhs == 0 or (lhs == (-9223372036854775807 -% 1) and rhs == -1) {
+                ibuf_set(st, 1, 6); return 0
+            }
             else if b == 47 { lhs = lhs / rhs }
             else { lhs = lhs % rhs }
             ibuf_set(st, 3, 0); ibuf_set(st, 4, 0)
@@ -775,8 +776,9 @@ fn oeval_err_message(err_code: i64) -> str {
     if err_code == 3 { return "unreadable or unmapped memory address (or register-only value has no address)" }
     if err_code == 4 { return "unknown struct type or field name" }
     if err_code == 5 { return "buffer index out of bounds or null buffer" }
-    if err_code == 6 { return "division or modulo by zero" }
+    if err_code == 6 { return "division or modulo by zero (or INT64_MIN / -1 overflow)" }
     if err_code == 7 { return "unexpected trailing token" }
+    if err_code == 8 { return "access to @secret address is forbidden" }
     return "evaluation error"
 }
 
@@ -785,23 +787,31 @@ fn oeval_err_message(err_code: i64) -> str {
 fn oeval_expr(expr: str, ctx: OevalCtx, info: OmniDebugInfo, res_meta: IntBuf) -> i64 {
     st := ibuf_new(8)
     mut i := 0
-    while i < 6 { ibuf_push(st, 0); i += 1 }
+    while i < 7 { ibuf_push(st, 0); i += 1 }
     val := _oe_parse_or(expr, st, ctx, info, 0)
     _oe_ws(expr, st)
     if ibuf_get(st, 1) == 0 and ibuf_get(st, 0) < str_len(expr) {
         ibuf_set(st, 1, 7) // trailing unparsed tokens
     }
     err := ibuf_get(st, 1)
+    mut out_val := val
+    mut out_addr := ibuf_get(st, 2)
+    mut out_vf := ibuf_get(st, 5)
+    if ibuf_get(st, 6) != 0 {
+        out_val = 0
+        out_addr = 0
+        out_vf = out_vf | odbg_vf_secret()
+    }
     if ibuf_len(res_meta) >= 6 {
         ibuf_set(res_meta, 0, if err == 0 { 1 } else { 0 })
         ibuf_set(res_meta, 1, err)
-        ibuf_set(res_meta, 2, ibuf_get(st, 2))
+        ibuf_set(res_meta, 2, out_addr)
         ibuf_set(res_meta, 3, ibuf_get(st, 3))
         ibuf_set(res_meta, 4, ibuf_get(st, 4))
-        ibuf_set(res_meta, 5, ibuf_get(st, 5))
+        ibuf_set(res_meta, 5, out_vf)
     }
     buf_free(move st)
-    return val
+    return out_val
 }
 
 // ============================================================================
@@ -833,22 +843,24 @@ fn oeval_push_f64_bits(out: ByteBuf, bits: i64) {
         buf_push_str(out, f", 2^{unbiased})")
         return
     }
-    // Scale 53-bit significand `m = (1<<52) | frac` by `2^(unbiased - 52)` * 1000000
+    // Overflow-free exact integer + 40-bit fractional split (`f40 * 1000000 < 1.1e18 < INT64_MAX`)!
     m := (1 << 52) | frac
-    sh := unbiased - 52
-    mut scaled := 0
-    if sh >= 0 {
-        scaled = (m << sh) * 1000000
+    rsh := 52 - unbiased // in [7..70] because unbiased in [-18..45]
+    mut ip := 0
+    mut f40 := 0
+    if rsh <= 52 {
+        ip = m >> rsh
+        rem := m & ((1 << rsh) - 1)
+        f40 = if rsh <= 40 { rem << (40 - rsh) } else { rem >> (rsh - 40) }
     } else {
-        rsh := 0 - sh
-        if rsh < 52 {
-            scaled = (m * 1000000) >> rsh
-        } else {
-            scaled = (m >> (rsh - 20)) * 1000000 >> 20
-        }
+        ip = 0
+        f40 = m >> (rsh - 40)
     }
-    ip := scaled / 1000000
-    fp := scaled % 1000000
+    mut fp := ((f40 * 1000000) + (1 << 39)) >> 40
+    if fp >= 1000000 {
+        ip += 1
+        fp -= 1000000
+    }
     buf_push_str(out, f"{ip}.")
     // Format 6 fractional digits, trimming trailing zeros (keep at least 1 digit)
     mut d_buf := ibuf_new(8)
@@ -1167,20 +1179,24 @@ fn oeval_inspect_owners(ctx: OevalCtx, info: OmniDebugInfo, fidx: i64, out: Byte
             if (vfl & odbg_vf_owned()) != 0 {
                 vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 1), ibuf_get(info.locals, b + 2))
                 vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, b + 3), ibuf_get(info.locals, b + 4))
-                val := oeval_read_local(ctx, info, i, mo)
                 found += 1
-                buf_push_str(out, f"  {vnm}: {vty} @ ")
-                if ibuf_get(mo, 0) == 0 {
-                    buf_push_str(out, "<unreadable>\n")
-                } else if val == 0 {
-                    buf_push_str(out, "0x0 [MOVED / FREED — 0-GC clean]\n")
+                if (vfl & odbg_vf_secret()) != 0 {
+                    buf_push_str(out, f"  {vnm}: {vty} = [REDACTED @secret]\n")
                 } else {
-                    odis_push_hex_min(out, val)
-                    blen := oeval_read_i64(ctx, val, okb)
-                    bcap := oeval_read_i64(ctx, val + 8, okb)
-                    elem_sz := if vty == "IntBuf" { 8 } else { 1 }
-                    scn := oeval_slab_class_name(bcap * elem_sz + 16)
-                    buf_push_str(out, f" [LIVE len={blen} cap={bcap} class={scn}]\n")
+                    val := oeval_read_local(ctx, info, i, mo)
+                    buf_push_str(out, f"  {vnm}: {vty} @ ")
+                    if ibuf_get(mo, 0) == 0 {
+                        buf_push_str(out, "<unreadable>\n")
+                    } else if val == 0 {
+                        buf_push_str(out, "0x0 [MOVED / FREED — 0-GC clean]\n")
+                    } else {
+                        odis_push_hex_min(out, val)
+                        blen := oeval_read_i64(ctx, val, okb)
+                        bcap := oeval_read_i64(ctx, val + 8, okb)
+                        elem_sz := if vty == "IntBuf" { 8 } else { 1 }
+                        scn := oeval_slab_class_name(bcap * elem_sz + 16)
+                        buf_push_str(out, f" [LIVE len={blen} cap={bcap} class={scn}]\n")
+                    }
                 }
             }
         }
