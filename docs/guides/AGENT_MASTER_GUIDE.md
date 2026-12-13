@@ -70,7 +70,7 @@ Always verify every `.vyn` file immediately after writing or editing:
 | **TCP / UDP / HTTP/1.1 / TLS 1.3** | `use std::net`, `use std::http`, `use std::tls`, `use std::async_io` | `tcp_listen`, `tcp_accept`, `tcp_connect`, `tcp_send_str`, `tcp_recv`, `https_get`, `https_post_json`, `https_request`, `http_get_header`, `http_is_safe_path` |
 | **RFC-3986 URL & SSRF Guard** | `use std::url` | `Url`, `url_parse(s) -> Url ! i64`, `url_build(u)`, `url_query_parse(q) -> StrMap`, `url_query_get(q, k, def)`, `url_is_public_http(u)`, `url_str_is_public_http(raw_url)` (blocks `127.*`, `10.*`, `169.254.*`, `192.168.*`, `172.16..31.*`, `localhost`, `[::1]`, octal/hex/decimal IP bypasses!) |
 | **Web Router, `:param` & Static Server** | `use std::web` | `web_route_match(req_method, req_path, expect_method, pattern)`, `web_param(req_path, pattern, name)`, `web_json(status, body)`, `web_html`, `web_text`, `web_redirect(status, loc)`, `web_bearer_token(raw_req)`, `web_serve_static(root_dir, req_path)` |
-| **JWT (HS256) & Password Hashing** | `use std::jwt` | `jwt_sign_hs256(payload_json, secret) -> str ! i64`, `jwt_verify_hs256(token, secret, now_unix) -> str ! i64` (blocks `"alg":"none"`, constant-time MAC, enforces `exp`/`nbf`), `password_hash_sha256`, `password_verify_sha256` |
+| **JWT (HS256) & Password Hashing** | `use std::jwt` | `jwt_sign_hs256(payload_json, secret) -> str ! i64`, `jwt_verify_hs256(token, secret, now_unix = -1) -> str ! i64` (secret >= 32 bytes; blocks `"alg":"none"`, constant-time MAC, enforces `exp`/`nbf` against the system clock by default), `password_hash_sha256`, `password_verify_sha256` |
 | **RFC-6455 WebSockets** | `use std::ws` | `WsFrame`, `ws_accept_key(key)`, `ws_build_upgrade_request`, `ws_build_upgrade_response`, `ws_encode_frame(op, payload, use_mask, mask_u32, fin) -> ByteBuf`, `ws_decode_frame(raw, offset, max_payload) -> WsFrame ! i64` |
 | **SQLite3 / PostgreSQL / MySQL / gRPC** | `use std::sqlite`, `use std::postgres`, `use std::mysql`, `use std::grpc` | `sqlite_open`, `sqlite_exec`, `sqlite_prepare`, `sqlite_bind_i64`/`text`, `sqlite_step` (`100`=ROW, `101`=DONE), `sqlite_col_i64`/`text`, `sqlite_finalize`, `sqlite_close`; `pg_connect`/`pg_query`; `mysql_connect`/`mysql_query`; `grpc_connect`/`grpc_unary_call` |
 
@@ -125,7 +125,7 @@ fn handle_request(db: i64, secret: str, raw_req: str) -> str {
     }
     if web_route_match(req.method, req.path, "GET", "/users/:id") {
         bearer := web_bearer_token(raw_req)
-        _ := jwt_verify_hs256(bearer, secret, 1900000000) or return web_json(401, "{\"error\":\"unauthorized\"}")
+        _ := jwt_verify_hs256(bearer, secret) or return web_json(401, "{\"error\":\"unauthorized\"}")
         uid := parse_i64(web_param(req.path, "/users/:id", "id")) or return web_json(400, "{\"error\":\"bad id\"}")
         stmt := sqlite_prepare(db, "SELECT name FROM users WHERE id = ?1;") or return web_json(500, "{\"error\":\"db\"}")
         _ := sqlite_bind_i64(stmt, 1, uid)
