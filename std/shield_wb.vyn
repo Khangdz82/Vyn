@@ -1,0 +1,412 @@
+// Vyn Anti-Crack Shield — White-Box PRF, Anti-Replay Nonce Gate, Encrypted String Vault & Disk-vs-RAM PE Check (`std/shield_wb.vyn`)
+// 100% Pure Vyn, Zero External Dependencies, Constant-Time, CSPRNG-Backed.
+// Defenses:
+//   1. `@whitebox` GF(2^8) S-Box + 4-Round MBA Feistel Keyed PRF & Challenge-Response
+//   2. `ShieldNonceGuard`: Anti-replay sliding-window nonce & timestamp gate for DRM heartbeats/activations
+//   3. `ShieldStrTable`: Split-key XChaCha20-Poly1305 runtime encrypted string table (defeats `strings`/IDA search)
+//   4. Live-Memory vs On-Disk PE `.text` Cross-Check + Strict Ed25519 Live-Binary Signature Verification
+
+use std::ffi
+use std::aead
+use std::sign
+use std::secrets
+use std::crypto
+use std::shield_mba
+
+// ============================================================================
+// 1. White-Box GF(2^8) S-Box + 4-Round MBA Feistel Keyed PRF & Challenge
+// ============================================================================
+
+@whitebox
+@no_alloc
+fn _wb_feistel_f(x: i64, rk: i64) -> i64 {
+    m := _smba_add(x ^ rk, 0x9E3779B97F4A7C15)
+    s0 := whitebox_sbox(0x7319A5C39E3779B9, m & 255)
+    s1 := whitebox_sbox(0xBF58476D1CE4E5B9, (m >> 8) & 255)
+    s2 := whitebox_sbox(0x94D049BB133111EB, (m >> 16) & 255)
+    s3 := whitebox_sbox(0x6A09E667F3BCC909, (m >> 24) & 255)
+    sub := s0 | (s1 << 8) | (s2 << 16) | (s3 << 24)
+    return rotl64((sub ^ (m & 0xFFFFFFFF)) *% ((rk ^ 0xBF58476D1CE4E5B9) | 1), 13) & 0xFFFFFFFF
+}
+
+// 4-round `@whitebox` GF(2^8) + MBA Feistel 64-bit PRF (zero plaintext round keys in `.rdata`).
+@whitebox
+@no_alloc
+fn shield_wb_prf64(input: i64, domain_salt: i64, secret_tag: i64) -> i64 {
+    mut lo := input & 0xFFFFFFFF
+    mut hi := ushr64(input, 32) & 0xFFFFFFFF
+    rk0 := shield_mba_seal_v2(secret_tag, domain_salt, 1, 1)
+    rk1 := shield_mba_seal_v2(secret_tag, domain_salt, 2, 2)
+    rk2 := shield_mba_seal_v2(secret_tag, domain_salt, 3, 3)
+    rk3 := shield_mba_seal_v2(secret_tag, domain_salt, 4, 4)
+
+    t0 := lo ^ _wb_feistel_f(hi, rk0); lo = hi; hi = t0 & 0xFFFFFFFF
+    t1 := lo ^ _wb_feistel_f(hi, rk1); lo = hi; hi = t1 & 0xFFFFFFFF
+    t2 := lo ^ _wb_feistel_f(hi, rk2); lo = hi; hi = t2 & 0xFFFFFFFF
+    t3 := lo ^ _wb_feistel_f(hi, rk3); lo = hi; hi = t3 & 0xFFFFFFFF
+    return (hi << 32) | (lo & 0xFFFFFFFF)
+}
+
+// Constant-time challenge-response verification for online/offline anti-crack heartbeats.
+@whitebox
+@no_alloc
+fn shield_challenge_answer(challenge: i64, hwid_tag: i64, cfi_token: i64, secret_tag: i64) -> i64 {
+    mixed := shield_mba_seal_v2(challenge ^ hwid_tag, cfi_token, 0x51A7, 1)
+    return shield_wb_prf64(mixed, hwid_tag ^ cfi_token, secret_tag)
+}
+
+@no_alloc
+fn shield_challenge_verify(challenge: i64, hwid_tag: i64, cfi_token: i64, secret_tag: i64, response: i64) -> bool {
+    expected := shield_challenge_answer(challenge, hwid_tag, cfi_token, secret_tag)
+    return ct_eq_i64(expected, response)
+}
+
+// ============================================================================
+// 2. Anti-Replay Sliding-Window Nonce & Timestamp Guard (`ShieldNonceGuard`)
+// ============================================================================
+
+struct ShieldNonceGuard {
+    ring: IntBuf
+    ring_ts: IntBuf
+    head: i64
+    count: i64
+    cap: i64
+    min_ts: i64
+}
+
+fn shield_nonce_guard_new(max_nonces: i64 = 512, min_ts: i64 = 1) -> ShieldNonceGuard {
+    c := if max_nonces < 16 { 16 } else if max_nonces > 16384 { 16384 } else { max_nonces }
+    r := ibuf_new(c)
+    rt := ibuf_new(c)
+    mut i := 0
+    while i < c { ibuf_push(r, 0); ibuf_push(rt, 0); i += 1 }
+    return ShieldNonceGuard(ring = r, ring_ts = rt, head = 0, count = 0, cap = c, min_ts = min_ts)
+}
+
+// Accepts `(nonce, ts)` iff timestamp is inside `[now - max_age, now + 60]`, `>= min_ts`, and nonce not replayed!
+fn shield_nonce_guard_accept(mut g: ShieldNonceGuard, nonce: i64, ts: i64, now_unix: i64, max_age_sec: i64 = 300) -> bool {
+    if nonce == 0 or ts <= 0 or ts < g.min_ts or now_unix <= 0 or max_age_sec < 0 { return false }
+    if ts > now_unix {
+        if ts - now_unix > 60 { return false }
+    } else {
+        if now_unix - ts > max_age_sec { return false }
+    }
+    // Constant-time duplicate scan over all active entries
+    mut dup := 0
+    mut i := 0
+    while i < g.count {
+        if ct_eq_i64(ibuf_get(g.ring, i), nonce) { dup = 1 }
+        i += 1
+    }
+    if dup != 0 { return false }
+    if g.count == g.cap {
+        evicted_ts := ibuf_get(g.ring_ts, g.head)
+        if evicted_ts < 0x7FFFFFFFFFFFFFFF and evicted_ts + 1 > g.min_ts {
+            g.min_ts = evicted_ts + 1
+        }
+    }
+    ibuf_set(g.ring, g.head, nonce)
+    ibuf_set(g.ring_ts, g.head, ts)
+    g.head = (g.head + 1) % g.cap
+    if g.count < g.cap { g.count += 1 }
+    return true
+}
+
+fn shield_nonce_guard_free(move g: ShieldNonceGuard) {
+    _aead_wipe_words(g.ring); buf_free(move g.ring)
+    _aead_wipe_words(g.ring_ts); buf_free(move g.ring_ts)
+}
+
+// ============================================================================
+// 3. Split-Key XChaCha20-Poly1305 Encrypted Runtime String Table (`ShieldStrTable`)
+// ============================================================================
+
+struct ShieldStrTable {
+    key_a: ByteBuf
+    key_b: ByteBuf
+    data: ByteBuf
+    offs: IntBuf
+    lens: IntBuf
+    count: i64
+    cap: i64
+}
+
+fn shield_strtab_new(max_entries: i64 = 64) -> ShieldStrTable ! i64 {
+    c := if max_entries < 4 { 4 } else if max_entries > 2048 { 2048 } else { max_entries }
+    ka := secrets_urandom(32) or return err(503)
+    kb := secrets_urandom(32) or buf_new(0)
+    if buf_len(kb) != 32 { _aead_wipe_bytes(ka); buf_free(move ka); buf_free(move kb); return err(503) }
+    return ok(ShieldStrTable(
+        key_a = ka, key_b = kb, data = buf_new(c * 96 + 64),
+        offs = ibuf_new(c), lens = ibuf_new(c), count = 0, cap = c
+    ))
+}
+
+fn _strtab_key_and_aad(t: ShieldStrTable, idx: i64) -> ByteBuf ! i64 {
+    k := buf_new(32)
+    mut i := 0
+    while i < 32 { buf_push(k, (buf_get(t.key_a, i) ^ buf_get(t.key_b, i)) & 255); i += 1 }
+    return ok(k)
+}
+
+fn _strtab_ensure_data(mut data: ByteBuf, add: i64) -> bool {
+    cur := buf_len(data)
+    cap := unsafe { ptr_read_i64(data as i64, 1) }
+    if add < 0 or cur > 33554432 - add { return false }
+    if cur + add <= cap { return true }
+    mut nc := if cap > 0 { cap * 2 } else { 256 }
+    while nc < cur + add { nc = nc * 2 }
+    if nc > 33554432 { nc = 33554432 }
+    if nc < cur + add { return false }
+    nb := buf_new(nc)
+    if cur > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (data as i64) + 16, cur)
+            ptr_write_i64(nb as i64, 0, cur)
+            mem_set((data as i64) + 16, 0, cur)
+        }
+    }
+    buf_free(move data)
+    data = nb
+    return true
+}
+
+fn shield_strtab_add(mut t: ShieldStrTable, s: str) -> i64 ! i64 {
+    slen := str_len(s)
+    if t.count >= t.cap or slen <= 0 or slen > 8192 { return err(400) }
+    idx := t.count
+    k := _strtab_key_and_aad(t, idx) or return err(500)
+    plain := aead_str_to_bytes(s)
+    aad := buf_new(16)
+    buf_push_str(aad, "VYNST1"); buf_push_u64(aad, idx)
+    env := xchacha20_seal_envelope(k, aad, plain) or buf_new(0)
+    _aead_wipe_bytes(k); buf_free(move k)
+    _aead_wipe_bytes(plain); buf_free(move plain)
+    buf_free(move aad)
+    elen := buf_len(env)
+    if elen <= 40 { buf_free(move env); return err(500) }
+    if not _strtab_ensure_data(mut t.data, elen) {
+        _aead_wipe_bytes(env); buf_free(move env)
+        return err(500)
+    }
+    off := buf_len(t.data)
+    mut i := 0
+    while i < elen { buf_push(t.data, buf_get(env, i) & 255); i += 1 }
+    _aead_wipe_bytes(env); buf_free(move env)
+    ibuf_push(t.offs, off); ibuf_push(t.lens, elen)
+    t.count = idx + 1
+    return ok(idx)
+}
+
+// Decrypts a single string entry into an owned `ByteBuf` (caller MUST wipe & free after use!).
+fn shield_strtab_get_bytes(t: ShieldStrTable, idx: i64) -> ByteBuf ! i64 {
+    if idx < 0 or idx >= t.count { return err(404) }
+    off := ibuf_get(t.offs, idx)
+    elen := ibuf_get(t.lens, idx)
+    if off < 0 or elen <= 40 or off + elen > buf_len(t.data) { return err(498) }
+    env := buf_new(elen + 4)
+    unsafe {
+        mem_copy((env as i64) + 16, (t.data as i64) + 16 + off, elen)
+        ptr_write_i64(env as i64, 0, elen)
+    }
+    k := _strtab_key_and_aad(t, idx) or buf_new(0)
+    aad := buf_new(16)
+    buf_push_str(aad, "VYNST1"); buf_push_u64(aad, idx)
+    plain := xchacha20_open_envelope(k, aad, env) or buf_new(0)
+    _aead_wipe_bytes(k); buf_free(move k)
+    _aead_wipe_bytes(env); buf_free(move env)
+    buf_free(move aad)
+    if buf_len(plain) == 0 { buf_free(move plain); return err(401) }
+    return ok(plain)
+}
+
+fn shield_strtab_free(move t: ShieldStrTable) {
+    _aead_wipe_bytes(t.key_a); buf_free(move t.key_a)
+    _aead_wipe_bytes(t.key_b); buf_free(move t.key_b)
+    _aead_wipe_bytes(t.data); buf_free(move t.data)
+    _aead_wipe_words(t.offs); buf_free(move t.offs)
+    _aead_wipe_words(t.lens); buf_free(move t.lens)
+}
+
+// ============================================================================
+// 4. Live-Memory vs On-Disk PE `.text` Cross-Check & Ed25519 Binary Attestation
+// ============================================================================
+
+fn shield_os_self_exe_path() -> str {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 != 0 {
+        f_gmf := ffi_sym(k32, "GetModuleFileNameW")
+        mut out := ""
+        if f_gmf != 0 {
+            buf := ffi_alloc(8192)
+            if buf != 0 {
+                n := ffi_call3(f_gmf, 0, buf, 4095) & 0xFFFFFFFF
+                if n > 0 and n < 4095 { out = ffi_read_wstr(buf, n) }
+                ffi_free(buf)
+            }
+        }
+        ffi_close(k32)
+        if str_len(out) > 0 { return out }
+    }
+    lc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
+    if lc != 0 {
+        mut out := ""
+        os := sys_target_os()
+        if os == 3 or os == 5 {
+            f_ns := ffi_sym(lc, "_NSGetExecutablePath")
+            if f_ns != 0 {
+                buf := ffi_alloc(4096)
+                szp := ffi_alloc(8)
+                if buf != 0 and szp != 0 {
+                    ffi_write_u32_le(szp, 0, 4095)
+                    if ffi_sext32(ffi_call2(f_ns, buf, szp)) == 0 {
+                        out = ffi_read_cstr(buf, 4095)
+                    }
+                }
+                if buf != 0 { ffi_free(buf) }
+                if szp != 0 { ffi_free(szp) }
+            }
+        } else {
+            f_rl := ffi_sym(lc, "readlink")
+            if f_rl != 0 {
+                p := ffi_cstr("/proc/self/exe")
+                buf := ffi_alloc(4096)
+                if p != 0 and buf != 0 {
+                    n := ffi_call3(f_rl, p, buf, 4095)
+                    if n > 0 and n < 4096 { out = ffi_read_cstr(buf, n) }
+                }
+                if p != 0 { ffi_free(p) }
+                if buf != 0 { ffi_free(buf) }
+            }
+        }
+        ffi_close(lc)
+        return out
+    }
+    return ""
+}
+
+fn _wb_buf_u16_le(b: ByteBuf, off: i64) -> i64 {
+    return (buf_get(b, off) & 255) | ((buf_get(b, off + 1) & 255) << 8)
+}
+
+fn _wb_buf_u32_le(b: ByteBuf, off: i64) -> i64 {
+    return (buf_get(b, off) & 255)
+         | ((buf_get(b, off + 1) & 255) << 8)
+         | ((buf_get(b, off + 2) & 255) << 16)
+         | ((buf_get(b, off + 3) & 255) << 24)
+}
+
+// Hashes exact `.text` code bytes (`min(VirtualSize, SizeOfRawData)`) from the on-disk PE file.
+fn shield_disk_pe_text_hash(exe_path: str) -> ByteBuf ! i64 {
+    if str_len(exe_path) == 0 { return err(400) }
+    img := fs_read_file(exe_path) or return err(404)
+    n := buf_len(img)
+    if n < 256 or _wb_buf_u16_le(img, 0) != 0x5A4D { buf_free(move img); return err(498) }
+    lfanew := _wb_buf_u32_le(img, 0x3C)
+    if lfanew <= 0 or lfanew + 24 >= n or _wb_buf_u32_le(img, lfanew) != 0x00004550 {
+        buf_free(move img); return err(498)
+    }
+    nsec := _wb_buf_u16_le(img, lfanew + 6)
+    opt_sz := _wb_buf_u16_le(img, lfanew + 20)
+    sec_tbl := lfanew + 24 + opt_sz
+    if nsec <= 0 or nsec > 96 or sec_tbl + nsec * 40 > n { buf_free(move img); return err(498) }
+
+    mut si := 0
+    while si < nsec {
+        sh := sec_tbl + si * 40
+        if buf_get(img, sh) == 0x2E and buf_get(img, sh + 1) == 0x74 and buf_get(img, sh + 2) == 0x65 and buf_get(img, sh + 3) == 0x78 and buf_get(img, sh + 4) == 0x74 and buf_get(img, sh + 5) == 0 {
+            vsize := _wb_buf_u32_le(img, sh + 8)
+            raw_sz := _wb_buf_u32_le(img, sh + 16)
+            raw_ptr := _wb_buf_u32_le(img, sh + 20)
+            cmp_len := if vsize < raw_sz { vsize } else { raw_sz }
+            if cmp_len <= 0 or cmp_len > 67108864 or raw_ptr <= 0 or raw_ptr + cmp_len > n {
+                buf_free(move img); return err(498)
+            }
+            snap := buf_new(cmp_len + 8)
+            unsafe {
+                mem_copy((snap as i64) + 16, (img as i64) + 16 + raw_ptr, cmp_len)
+                ptr_write_i64(snap as i64, 0, cmp_len)
+            }
+            buf_free(move img)
+            dig := blake3_bytes(snap, 32) or buf_new(0)
+            buf_free(move snap)
+            if buf_len(dig) != 32 { buf_free(move dig); return err(500) }
+            return ok(dig)
+        }
+        si += 1
+    }
+    buf_free(move img)
+    return err(404)
+}
+
+// Hashes exact `min(VirtualSize, SizeOfRawData)` bytes of live in-memory PE `.text` section.
+fn shield_live_pe_text_hash_exact() -> ByteBuf ! i64 {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 == 0 { return err(501) }
+    f_gmh := ffi_sym(k32, "GetModuleHandleA")
+    if f_gmh == 0 { ffi_close(k32); return err(501) }
+    base := ffi_call1(f_gmh, 0)
+    ffi_close(k32)
+    if base == 0 or ffi_read_u16_le(base, 0) != 0x5A4D { return err(498) }
+    lfanew := ffi_read_u32_le(base, 0x3C)
+    if lfanew <= 0 or lfanew > 65536 { return err(498) }
+    pe := base + lfanew
+    if ffi_read_u32_le(pe, 0) != 0x00004550 { return err(498) }
+    nsec := ffi_read_u16_le(pe, 6)
+    opt_sz := ffi_read_u16_le(pe, 20)
+    if nsec <= 0 or nsec > 96 or opt_sz < 64 or opt_sz > 4096 { return err(498) }
+    opt := pe + 24
+    magic := ffi_read_u16_le(opt, 0)
+    if magic != 0x020B and magic != 0x010B { return err(498) }
+    img_sz := ffi_read_u32_le(opt, 56)
+    hdr_sz := ffi_read_u32_le(opt, 60)
+    if hdr_sz <= 0 or img_sz <= 0 or hdr_sz > img_sz or img_sz > 536870912 { return err(498) }
+    sec_off := lfanew + 24 + opt_sz
+    if sec_off + nsec * 40 > hdr_sz { return err(498) }
+    sec_tbl := base + sec_off
+
+    mut si := 0
+    while si < nsec {
+        sh := sec_tbl + si * 40
+        if ffi_read_u8(sh, 0) == 0x2E and ffi_read_u8(sh, 1) == 0x74 and ffi_read_u8(sh, 2) == 0x65 and ffi_read_u8(sh, 3) == 0x78 and ffi_read_u8(sh, 4) == 0x74 and ffi_read_u8(sh, 5) == 0 {
+            vsize := ffi_read_u32_le(sh, 8)
+            vaddr := ffi_read_u32_le(sh, 12)
+            raw_sz := ffi_read_u32_le(sh, 16)
+            cmp_len := if vsize < raw_sz { vsize } else { raw_sz }
+            if cmp_len <= 0 or cmp_len > 67108864 or vsize <= 0 or vaddr <= 0 or vaddr > img_sz or vsize > img_sz - vaddr or cmp_len > img_sz - vaddr { return err(498) }
+            snap := buf_new(cmp_len + 8)
+            unsafe {
+                mem_copy((snap as i64) + 16, base + vaddr, cmp_len)
+                ptr_write_i64(snap as i64, 0, cmp_len)
+            }
+            dig := blake3_bytes(snap, 32) or buf_new(0)
+            buf_free(move snap)
+            if buf_len(dig) != 32 { buf_free(move dig); return err(500) }
+            return ok(dig)
+        }
+        si += 1
+    }
+    return err(404)
+}
+
+// Constant-time cross-check: detects ANY in-memory `.text` patch, INT3 breakpoint, or Frida/CE code hook
+// without requiring any hardcoded expected hash!
+fn shield_verify_mem_vs_disk_text() -> bool {
+    exe := shield_os_self_exe_path()
+    if str_len(exe) == 0 { return false }
+    dh := shield_disk_pe_text_hash(exe) or return false
+    mh := shield_live_pe_text_hash_exact() or buf_new(0)
+    ok_eq := buf_len(dh) == 32 and buf_len(mh) == 32 and aead_ct_eq_bytes(dh, 0, mh, 0, 32)
+    _aead_wipe_bytes(dh); buf_free(move dh)
+    _aead_wipe_bytes(mh); buf_free(move mh)
+    return ok_eq
+}
+
+// Strict Ed25519 signature verification over the live in-memory PE `.text` BLAKE3-256 digest (blocks disk+RAM patches!).
+fn shield_verify_live_text_sig(pk32: ByteBuf, sig64: ByteBuf) -> bool {
+    if buf_len(pk32) != 32 or buf_len(sig64) != 64 { return false }
+    mh := shield_live_pe_text_hash_exact() or return false
+    ok_s := ed25519_verify(pk32, mh, sig64)
+    _aead_wipe_bytes(mh); buf_free(move mh)
+    return ok_s
+}

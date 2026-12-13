@@ -1,0 +1,256 @@
+// Vyn Anti-Crack Shield — Unix/Linux/macOS Process Hardening & ELF64 `.text` Attestation (`std/shield_unix.vyn`)
+// 100% Pure Vyn, Zero External Dependencies, Cross-Platform ELF64 Parser + Direct Linux Syscalls.
+// Defenses:
+//   1. `PR_SET_DUMPABLE = 0` + `RLIMIT_CORE = 0` + macOS `PT_DENY_ATTACH` (blocks core-dump & gcore secret theft)
+//   2. `PR_SET_NO_NEW_PRIVS = 1` (locks out setuid privilege escalation)
+//   3. `/proc/self/maps` Frida / Preload / Anonymous-RWX shellcode detector
+//   4. Pure-Vyn 64-bit ELF (`.text`) BLAKE3-256 Self-Integrity Hasher & Strict Ed25519 Binary Signature Verifier
+
+use std::ffi
+use std::sys
+use std::str
+use std::aead
+use std::sign
+
+fn SHIELD_MAPS_FRIDA() -> i64    { return 1 }
+fn SHIELD_MAPS_PRELOAD() -> i64  { return 2 }
+fn SHIELD_MAPS_RWX_ANON() -> i64 { return 4 }
+
+// ============================================================================
+// 1. Unix Process Hardening: Disable Core Dumps, Ptrace Attach & New Privs
+// ============================================================================
+
+// Disables core dumps & ptrace dumps (`PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, macOS `PT_DENY_ATTACH=31`).
+fn shield_unix_disable_core_dumps() -> bool {
+    os := sys_target_os()
+    if os <= 1 or os == 6 { return false }
+    mut ok_any := false
+    if os == 2 or os == 4 {
+        // Direct Linux syscall: prctl(PR_SET_DUMPABLE=4, 0, 0, 0, 0)
+        sys_prctl := if os == 4 { 167 } else { 157 }
+        if unsafe { sys_linux_syscall6(sys_prctl, 4, 0, 0, 0, 0, 0) } == 0 { ok_any = true }
+    }
+    lc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
+    if lc != 0 {
+        f_rl := ffi_sym(lc, "setrlimit")
+        if f_rl != 0 {
+            rl := ffi_alloc(16)
+            if rl != 0 {
+                ffi_write_i64(rl, 0, 0); ffi_write_i64(rl, 1, 0)
+                // RLIMIT_CORE = 4 on both Linux and macOS
+                if ffi_sext32(ffi_call2(f_rl, 4, rl)) == 0 { ok_any = true }
+                ffi_free(rl)
+            }
+        }
+        if os == 3 or os == 5 {
+            f_pt := ffi_sym(lc, "ptrace")
+            if f_pt != 0 and ffi_sext32(ffi_call4(f_pt, 31, 0, 0, 0)) == 0 { ok_any = true }
+        }
+        ffi_close(lc)
+    }
+    return ok_any
+}
+
+// Irreversibly sets `PR_SET_NO_NEW_PRIVS = 1` on Linux x86_64/ARM64 (blocks setuid escalation).
+fn shield_unix_no_new_privs() -> bool {
+    os := sys_target_os()
+    if os != 2 and os != 4 { return false }
+    sys_prctl := if os == 4 { 167 } else { 157 }
+    return unsafe { sys_linux_syscall6(sys_prctl, 38, 1, 0, 0, 0, 0) } == 0
+}
+
+// ============================================================================
+// 2. `/proc/self/maps` Injection & Anonymous RWX Memory Scanner
+// ============================================================================
+
+fn _sunix_line_contains(s: str, st: i64, en: i64, needle: str) -> bool {
+    nl := str_len(needle)
+    if nl == 0 or en - st < nl { return false }
+    mut i := st
+    while i + nl <= en {
+        if str_eq(str_slice(s, i, i + nl), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Scans `/proc/self/maps` text for Frida agents, preload hijackers, or anonymous RWX shellcode mappings.
+fn shield_unix_scan_proc_maps_text(maps_text: str) -> i64 {
+    low := str_to_lower(maps_text)
+    n := str_len(low)
+    mut mask := 0
+    mut pos := 0
+    while pos < n {
+        mut en := pos
+        while en < n and str_byte(low, en) != 10 { en += 1 }
+        if en > pos {
+            if _sunix_line_contains(low, pos, en, "frida-agent") or _sunix_line_contains(low, pos, en, "frida-gadget") {
+                mask = mask | SHIELD_MAPS_FRIDA()
+            }
+            if _sunix_line_contains(low, pos, en, "libpreload") or _sunix_line_contains(low, pos, en, "libinject") {
+                mask = mask | SHIELD_MAPS_PRELOAD()
+            }
+            if _sunix_line_contains(low, pos, en, " rwxp ") {
+                has_path := _sunix_line_contains(low, pos, en, "/")
+                if not has_path { mask = mask | SHIELD_MAPS_RWX_ANON() }
+            }
+        }
+        pos = en + 1
+    }
+    return mask
+}
+
+// Streaming procfs reader using direct Linux openat/read/close (avoids SEEK_END `-EINVAL` on `/proc/self/*`).
+fn _unix_read_procfs_file(path: str, max_bytes: i64) -> str {
+    os := sys_target_os()
+    if os != 2 and os != 4 { return "" }
+    if str_len(path) == 0 or str_has_nul(path) or max_bytes <= 0 { return "" }
+    lim := if max_bytes > 4194304 { 4194304 } else { max_bytes }
+    cp := ffi_cstr(path)
+    if cp == 0 { return "" }
+    sys_openat := if os == 4 { 56 } else { 257 }
+    sys_read   := if os == 4 { 63 } else { 0 }
+    sys_close  := if os == 4 { 57 } else { 3 }
+    // AT_FDCWD = -100, O_RDONLY | O_CLOEXEC = 0x80000
+    fd := unsafe { sys_linux_syscall6(sys_openat, -100, cp, 0x80000, 0, 0, 0) }
+    ffi_free(cp)
+    if fd < 0 { return "" }
+    tmp := ffi_alloc(4096)
+    if tmp == 0 {
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return ""
+    }
+    mut cap := if lim < 4096 { lim } else { 4096 }
+    mut out := buf_new(cap + 4)
+    mut total := 0
+    while total < lim {
+        rem := lim - total
+        want := if rem > 4096 { 4096 } else { rem }
+        r := unsafe { sys_linux_syscall6(sys_read, fd, tmp, want, 0, 0, 0) }
+        if r == -4 { continue } // -EINTR
+        if r <= 0 { break }
+        if total + r > cap {
+            mut ncap := cap * 2
+            while ncap < total + r { ncap = ncap * 2 }
+            if ncap > lim { ncap = lim }
+            nb := buf_new(ncap + 4)
+            if total > 0 {
+                unsafe {
+                    mem_copy((nb as i64) + 16, (out as i64) + 16, total)
+                    ptr_write_i64(nb as i64, 0, total)
+                }
+            }
+            buf_free(move out)
+            out = nb
+            cap = ncap
+        }
+        unsafe {
+            mem_copy((out as i64) + 16 + total, tmp, r)
+            total += r
+            ptr_write_i64(out as i64, 0, total)
+        }
+    }
+    ffi_free(tmp)
+    _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+    if total <= 0 { buf_free(move out); return "" }
+    return buf_to_owned_str(move out)
+}
+
+fn shield_unix_check_proc_maps() -> i64 {
+    txt := _unix_read_procfs_file("/proc/self/maps", 2097152)
+    if str_len(txt) == 0 { return 0 }
+    return shield_unix_scan_proc_maps_text(txt)
+}
+
+// ============================================================================
+// 3. Pure-Vyn 64-Bit Little-Endian ELF `.text` BLAKE3-256 Attestation
+// ============================================================================
+
+fn _elf_u16_le(b: ByteBuf, off: i64) -> i64 {
+    return (buf_get(b, off) & 255) | ((buf_get(b, off + 1) & 255) << 8)
+}
+
+fn _elf_u32_le(b: ByteBuf, off: i64) -> i64 {
+    return (buf_get(b, off) & 255) | ((buf_get(b, off + 1) & 255) << 8)
+         | ((buf_get(b, off + 2) & 255) << 16) | ((buf_get(b, off + 3) & 255) << 24)
+}
+
+fn _elf_u64_le(b: ByteBuf, off: i64) -> i64 {
+    lo := _elf_u32_le(b, off) & 0xFFFFFFFF
+    hi := _elf_u32_le(b, off + 4) & 0xFFFFFFFF
+    return (hi << 32) | lo
+}
+
+fn _elf_name_is_dot_text(b: ByteBuf, off: i64, limit: i64) -> bool {
+    if off < 0 or off + 6 > limit { return false }
+    return (buf_get(b, off) & 255) == 0x2E and (buf_get(b, off + 1) & 255) == 0x74
+       and (buf_get(b, off + 2) & 255) == 0x65 and (buf_get(b, off + 3) & 255) == 0x78
+       and (buf_get(b, off + 4) & 255) == 0x74 and (buf_get(b, off + 5) & 255) == 0
+}
+
+// Parses an ELF64 little-endian binary image and returns the BLAKE3-256 digest of its `.text` section.
+fn shield_elf_text_hash(elf_bytes: ByteBuf) -> ByteBuf ! i64 {
+    n := buf_len(elf_bytes)
+    if n < 64 { return err(498) }
+    // Magic `\x7FELF`, EI_CLASS=2 (64-bit), EI_DATA=1 (LE)
+    if (buf_get(elf_bytes, 0) & 255) != 0x7F or (buf_get(elf_bytes, 1) & 255) != 0x45
+       or (buf_get(elf_bytes, 2) & 255) != 0x4C or (buf_get(elf_bytes, 3) & 255) != 0x46
+       or (buf_get(elf_bytes, 4) & 255) != 2 or (buf_get(elf_bytes, 5) & 255) != 1 {
+        return err(498)
+    }
+    shoff := _elf_u64_le(elf_bytes, 40)
+    shentsz := _elf_u16_le(elf_bytes, 58)
+    shnum := _elf_u16_le(elf_bytes, 60)
+    shstrndx := _elf_u16_le(elf_bytes, 62)
+    if shentsz != 64 or shnum <= 0 or shnum > 4096 or shstrndx >= shnum { return err(498) }
+    if shoff <= 0 or shoff > n or shnum * 64 > n - shoff { return err(498) }
+
+    str_sh := shoff + shstrndx * 64
+    str_off := _elf_u64_le(elf_bytes, str_sh + 24)
+    str_sz := _elf_u64_le(elf_bytes, str_sh + 32)
+    if str_off <= 0 or str_sz <= 0 or str_off > n or str_sz > n - str_off { return err(498) }
+    str_end := str_off + str_sz
+
+    mut si := 0
+    while si < shnum {
+        sh := shoff + si * 64
+        nm_off := _elf_u32_le(elf_bytes, sh)
+        if nm_off < str_sz and _elf_name_is_dot_text(elf_bytes, str_off + nm_off, str_end) {
+            t_off := _elf_u64_le(elf_bytes, sh + 24)
+            t_sz := _elf_u64_le(elf_bytes, sh + 32)
+            if t_off <= 0 or t_sz <= 0 or t_sz > 67108864 or t_off > n or t_sz > n - t_off {
+                return err(498)
+            }
+            snap := buf_new(t_sz + 8)
+            unsafe {
+                mem_copy((snap as i64) + 16, (elf_bytes as i64) + 16 + t_off, t_sz)
+                ptr_write_i64(snap as i64, 0, t_sz)
+            }
+            dig := blake3_bytes(snap, 32) or buf_new(0)
+            buf_free(move snap)
+            if buf_len(dig) != 32 { buf_free(move dig); return err(500) }
+            return ok(dig)
+        }
+        si += 1
+    }
+    return err(404)
+}
+
+// Hashes the running Linux executable's ELF64 `.text` section via `/proc/self/exe`.
+fn shield_unix_self_elf_text_hash() -> ByteBuf ! i64 {
+    if not sys_fs_exists("/proc/self/exe") { return err(501) }
+    img := fs_read_file("/proc/self/exe") or return err(404)
+    dig := shield_elf_text_hash(img) or buf_new(0)
+    buf_free(move img)
+    if buf_len(dig) != 32 { buf_free(move dig); return err(498) }
+    return ok(dig)
+}
+
+// Verifies strict RFC 8032 Ed25519 signature over an ELF64 image's `.text` BLAKE3-256 digest.
+fn shield_unix_verify_elf_sig(elf_bytes: ByteBuf, pk32: ByteBuf, sig64: ByteBuf) -> bool {
+    if buf_len(pk32) != 32 or buf_len(sig64) != 64 { return false }
+    dig := shield_elf_text_hash(elf_bytes) or return false
+    ok_s := ed25519_verify(pk32, dig, sig64)
+    _aead_wipe_bytes(dig); buf_free(move dig)
+    return ok_s
+}

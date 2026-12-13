@@ -1,0 +1,418 @@
+// Vyn Anti-Crack Shield — Deep OS Anti-Debug, HWBP, Syscall Hook, Injection & PE Integrity (`std/shield_os.vyn`)
+// 100% Pure Vyn via `std::ffi` (`ffi_open_system`, CWE-427 immune), Cross-Platform (Win64 + Linux + macOS).
+// Layers: PEB/Win32/NT/TracerPid anti-debug, DR0..DR7 HWBP, ThreadHideFromDebugger, NTDLL hook scan,
+// injected RE module/env scan, median RDTSC timing oracle, and live PE `.text` BLAKE3-256 hash.
+
+use std::ffi
+use std::sys
+use std::str
+use std::aead
+use std::shield_guard
+use std::shield_unix
+
+fn SHIELD_THREAT_PEB_DEBUG() -> i64    { return 1 }
+fn SHIELD_THREAT_WIN32_DEBUG() -> i64  { return 2 }
+fn SHIELD_THREAT_NT_DEBUG() -> i64     { return 4 }
+fn SHIELD_THREAT_LINUX_TRACER() -> i64 { return 8 }
+fn SHIELD_THREAT_HWBP() -> i64         { return 16 }
+fn SHIELD_THREAT_NTDLL_HOOK() -> i64   { return 32 }
+fn SHIELD_THREAT_INJECTED_MOD() -> i64 { return 64 }
+fn SHIELD_THREAT_TIMING_SKEW() -> i64  { return 128 }
+fn SHIELD_THREAT_PE_TAMPER() -> i64    { return 256 }
+
+// ============================================================================
+// 1. Cross-Platform Wall-Clock Unix Timestamp (Seconds)
+// ============================================================================
+
+fn shield_os_unix_now() -> i64 ! i64 {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 != 0 {
+        f_ft := ffi_sym(k32, "GetSystemTimeAsFileTime")
+        if f_ft != 0 {
+            box := ffi_alloc(16)
+            if box != 0 {
+                _ := ffi_call1(f_ft, box)
+                ft := ffi_read_i64(box, 0)
+                ffi_free(box)
+                ffi_close(k32)
+                // Windows FILETIME epoch (1601-01-01) -> Unix epoch (1970-01-01) in 100ns ticks
+                if ft >= 116444736000000000 {
+                    return ok((ft - 116444736000000000) / 10000000)
+                }
+                return err(500)
+            }
+        }
+        ffi_close(k32)
+    }
+    lc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
+    if lc != 0 {
+        f_cg := ffi_sym(lc, "clock_gettime")
+        if f_cg != 0 {
+            ts := ffi_alloc(24)
+            if ts != 0 {
+                rc := ffi_sext32(ffi_call2(f_cg, 0, ts))
+                sec := ffi_read_i64(ts, 0)
+                ffi_free(ts)
+                ffi_close(lc)
+                if rc == 0 and sec > 0 { return ok(sec) }
+                return err(500)
+            }
+        }
+        ffi_close(lc)
+    }
+    return err(501)
+}
+
+// ============================================================================
+// 2. Multi-Layer Debugger, NT Kernel & Linux TracerPid Detection
+// ============================================================================
+
+fn _sos_check_nt_debug(h_proc: i64) -> i64 {
+    nt := ffi_open_system("ntdll.dll")
+    if nt == 0 { return 0 }
+    f_nq := ffi_sym(nt, "NtQueryInformationProcess")
+    if f_nq == 0 { ffi_close(nt); return 0 }
+    mut mask := 0
+    out_p := ffi_alloc(16)
+    rlen_p := ffi_alloc(16)
+    if out_p != 0 and rlen_p != 0 {
+        // Class 7: ProcessDebugPort (PVOID -> non-zero iff debugged)
+        ffi_write_i64(out_p, 0, 0)
+        st7 := ffi_sext32(ffi_call5(f_nq, h_proc, 7, out_p, 8, rlen_p))
+        if st7 == 0 and ffi_read_i64(out_p, 0) != 0 { mask = mask | SHIELD_THREAT_NT_DEBUG() }
+        // Class 30: ProcessDebugObjectHandle (HANDLE -> STATUS_SUCCESS & non-null iff debugged; close returned handle!)
+        ffi_write_i64(out_p, 0, 0)
+        st30 := ffi_sext32(ffi_call5(f_nq, h_proc, 30, out_p, 8, rlen_p))
+        dbg_h := ffi_read_i64(out_p, 0)
+        if st30 == 0 and dbg_h != 0 {
+            mask = mask | SHIELD_THREAT_NT_DEBUG()
+            f_nc := ffi_sym(nt, "NtClose")
+            if f_nc != 0 { _ := ffi_call1(f_nc, dbg_h) }
+        }
+        // Class 31: ProcessDebugFlags (ULONG -> 0 means debugger attached, 1 means clean)
+        ffi_write_i64(out_p, 0, 1)
+        st31 := ffi_sext32(ffi_call5(f_nq, h_proc, 31, out_p, 4, rlen_p))
+        if st31 == 0 and ffi_read_u32_le(out_p, 0) == 0 { mask = mask | SHIELD_THREAT_NT_DEBUG() }
+    }
+    if out_p != 0 { ffi_free(out_p) }
+    if rlen_p != 0 { ffi_free(rlen_p) }
+    ffi_close(nt)
+    return mask
+}
+
+fn shield_os_check_linux_tracer() -> bool {
+    txt := _unix_read_procfs_file("/proc/self/status", 65536)
+    n := str_len(txt)
+    if n <= 10 { return false }
+    mut found := false
+    mut i := 0
+    while i + 10 <= n {
+        at_line_start := i == 0 or (str_byte(txt, i - 1) & 255) == 10
+        if at_line_start and (str_byte(txt, i) & 255) == 84 and str_eq(str_slice(txt, i, i + 10), "TracerPid:") {
+            mut j := i + 10
+            while j < n and ((str_byte(txt, j) & 255) == 32 or (str_byte(txt, j) & 255) == 9) { j += 1 }
+            mut pid := 0
+            while j < n {
+                ch := str_byte(txt, j) & 255
+                if ch < 48 or ch > 57 { break }
+                if pid <= 214748364 { pid = pid * 10 + (ch - 48) }
+                j += 1
+            }
+            found = pid > 0
+            break
+        }
+        i += 1
+    }
+    return found
+}
+
+fn shield_os_check_debugger() -> i64 {
+    mut mask := 0
+    if anti_debug_check() { mask = mask | SHIELD_THREAT_PEB_DEBUG() }
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 != 0 {
+        f_idp := ffi_sym(k32, "IsDebuggerPresent")
+        if f_idp != 0 and (ffi_call0(f_idp) & 0xFFFFFFFF) != 0 {
+            mask = mask | SHIELD_THREAT_WIN32_DEBUG()
+        }
+        f_cur := ffi_sym(k32, "GetCurrentProcess")
+        f_crdp := ffi_sym(k32, "CheckRemoteDebuggerPresent")
+        mut h_proc := -1
+        if f_cur != 0 { h_proc = ffi_call0(f_cur) }
+        if f_crdp != 0 {
+            box := ffi_alloc(16)
+            if box != 0 {
+                ok_c := ffi_call2(f_crdp, h_proc, box) & 0xFFFFFFFF
+                if ok_c != 0 and ffi_read_u32_le(box, 0) != 0 {
+                    mask = mask | SHIELD_THREAT_WIN32_DEBUG()
+                }
+                ffi_free(box)
+            }
+        }
+        mask = mask | _sos_check_nt_debug(h_proc)
+        ffi_close(k32)
+    }
+    if shield_os_check_linux_tracer() { mask = mask | SHIELD_THREAT_LINUX_TRACER() }
+    return mask
+}
+
+// ============================================================================
+// 3. Hardware Breakpoint (DR0..DR3 / DR7) & Thread Cloaking
+// ============================================================================
+
+// Returns non-zero bitmask if any hardware debug register (DR0..DR3 or DR7 local/global enable) is set.
+fn shield_os_check_hwbp() -> i64 {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 == 0 { return 0 }
+    f_thr := ffi_sym(k32, "GetCurrentThread")
+    f_gtc := ffi_sym(k32, "GetThreadContext")
+    if f_thr == 0 or f_gtc == 0 { ffi_close(k32); return 0 }
+    raw := ffi_alloc(1312)
+    if raw == 0 { ffi_close(k32); return 0 }
+    // Win64 `CONTEXT` strictly requires 16-byte alignment (`sizeof(CONTEXT) == 1232`).
+    ctx := (raw + 15) & (-16)
+    // `ContextFlags` at offset 0x30 = CONTEXT_AMD64 (0x100000) | CONTEXT_DEBUG_REGISTERS (0x10)
+    ffi_write_u32_le(ctx, 0x30, 0x00100010)
+    h_thr := ffi_call0(f_thr)
+    ok_g := ffi_call2(f_gtc, h_thr, ctx) & 0xFFFFFFFF
+    mut hmask := 0
+    if ok_g != 0 {
+        if ffi_read_i64(ctx + 0x48, 0) != 0 { hmask = hmask | 1 }
+        if ffi_read_i64(ctx + 0x50, 0) != 0 { hmask = hmask | 2 }
+        if ffi_read_i64(ctx + 0x58, 0) != 0 { hmask = hmask | 4 }
+        if ffi_read_i64(ctx + 0x60, 0) != 0 { hmask = hmask | 8 }
+        if (ffi_read_i64(ctx + 0x70, 0) & 0xFF) != 0 { hmask = hmask | 16 }
+    }
+    ffi_free(raw)
+    ffi_close(k32)
+    return hmask
+}
+
+// Opt-in thread cloaking: hides current thread from attached Win32 debuggers (`ThreadHideFromDebugger = 0x11`).
+fn shield_os_hide_thread_from_debugger() -> bool {
+    k32 := ffi_open_system("kernel32.dll")
+    nt := ffi_open_system("ntdll.dll")
+    mut res := false
+    if k32 != 0 and nt != 0 {
+        f_thr := ffi_sym(k32, "GetCurrentThread")
+        f_sit := ffi_sym(nt, "NtSetInformationThread")
+        if f_thr != 0 and f_sit != 0 {
+            h_thr := ffi_call0(f_thr)
+            st := ffi_sext32(ffi_call4(f_sit, h_thr, 0x11, 0, 0))
+            res = st == 0
+        }
+    }
+    if nt != 0 { ffi_close(nt) }
+    if k32 != 0 { ffi_close(k32) }
+    return res
+}
+
+// ============================================================================
+// 4. NTDLL Syscall Inline-Hook Scanner & Injected RE/Cheat Module Detector
+// ============================================================================
+
+// Verifies genuine x86_64 Win64 ntdll syscall stub prologue: `4C 8B D1 B8` (`mov r10, rcx; mov eax, ssn`)
+unsafe fn shield_os_verify_x64_syscall_stub(fn_ptr: i64) -> bool {
+    if fn_ptr == 0 { return false }
+    b0 := ffi_read_u8(fn_ptr, 0) & 255
+    b1 := ffi_read_u8(fn_ptr, 1) & 255
+    b2 := ffi_read_u8(fn_ptr, 2) & 255
+    b3 := ffi_read_u8(fn_ptr, 3) & 255
+    return b0 == 0x4C and b1 == 0x8B and b2 == 0xD1 and b3 == 0xB8
+}
+
+fn _sos_scan_nt_sym(nt: i64, sym_name: str, bit: i64) -> i64 {
+    p := ffi_sym(nt, sym_name)
+    if p == 0 { return 0 }
+    th := unsafe { shield_scan_raw_code(p, 16) }
+    if th != 0 { return bit }
+    if sys_target_os() == 1 and not unsafe { shield_os_verify_x64_syscall_stub(p) } { return bit }
+    return 0
+}
+
+// Scans 6 critical `ntdll.dll` syscall stubs for inline detours, breakpoints, or trampolines.
+fn shield_os_check_ntdll_hooks() -> i64 {
+    nt := ffi_open_system("ntdll.dll")
+    if nt == 0 { return 0 }
+    mut hmask := 0
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtQueryInformationProcess", 1)
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtSetInformationThread", 2)
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtProtectVirtualMemory", 4)
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtReadVirtualMemory", 8)
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtWriteVirtualMemory", 16)
+    hmask = hmask | _sos_scan_nt_sym(nt, "NtClose", 32)
+    ffi_close(nt)
+    return hmask
+}
+
+fn _sos_has_module(f_gmh: i64, mod_name: str) -> bool {
+    cs := ffi_cstr(mod_name)
+    if cs == 0 { return false }
+    h := ffi_call1(f_gmh, cs)
+    ffi_free(cs)
+    return h != 0
+}
+
+// Detects injected RE/hooking/cheat DLLs (Windows) and preload hijacking environment variables (all OS).
+fn shield_os_check_injection() -> i64 {
+    mut imask := 0
+    if str_len(sys_env_get("LD_PRELOAD")) > 0 { imask = imask | 1 }
+    if str_len(sys_env_get("LD_AUDIT")) > 0 { imask = imask | 2 }
+    if str_len(sys_env_get("DYLD_INSERT_LIBRARIES")) > 0 { imask = imask | 4 }
+    if str_len(sys_env_get("DYLD_FORCE_FLAT_NAMESPACE")) > 0 { imask = imask | 8 }
+    if str_len(sys_env_get("FRIDA_SCRIPT")) > 0 { imask = imask | 16 }
+    if str_len(sys_env_get("VYN_DISABLE_SHIELD")) > 0 { imask = imask | 32 }
+
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 != 0 {
+        f_gmh := ffi_sym(k32, "GetModuleHandleA")
+        if f_gmh != 0 {
+            if _sos_has_module(f_gmh, "frida-agent.dll") or _sos_has_module(f_gmh, "frida-gadget.dll") { imask = imask | 64 }
+            if _sos_has_module(f_gmh, "scylla_hide.dll") or _sos_has_module(f_gmh, "HookLibraryx64.dll") { imask = imask | 128 }
+            if _sos_has_module(f_gmh, "vehdebug-x86_64.dll") or _sos_has_module(f_gmh, "x64dbg.dll") { imask = imask | 256 }
+            if _sos_has_module(f_gmh, "cheatengine-x86_64.dll") or _sos_has_module(f_gmh, "speedhack-x86_64.dll") { imask = imask | 512 }
+            if _sos_has_module(f_gmh, "titanengine.dll") { imask = imask | 1024 }
+        }
+        ffi_close(k32)
+    }
+    return imask
+}
+
+// ============================================================================
+// 5. Median-Filtered RDTSC vs Monotonic Timing Oracle & Live PE `.text` Hash
+// ============================================================================
+
+fn shield_os_check_timing_oracle(max_median_cycles: i64 = 100000000) -> bool {
+    samples := ibuf_new(5)
+    mut back_ns := 0
+    mut s := 0
+    while s < 5 {
+        ns0 := clock_ns()
+        t0 := cpu_rdtsc()
+        mut acc := 0x9E3779B97F4A7C15 ^ s
+        mut k := 0
+        while k < 256 {
+            acc = rotl64(acc +% 0xBF58476D1CE4E5B9, 13) ^ k
+            k += 1
+        }
+        t1 := cpu_rdtsc()
+        ns1 := clock_ns()
+        if ns1 < ns0 { back_ns += 1 }
+        ibuf_push(samples, (t1 -% t0) +% (acc & 0))
+        s += 1
+    }
+    // Insertion sort 5 samples to get median (immune to single OS reschedule spike)
+    mut i := 1
+    while i < 5 {
+        key := ibuf_get(samples, i)
+        mut j := i - 1
+        while j >= 0 and ibuf_get(samples, j) > key {
+            ibuf_set(samples, j + 1, ibuf_get(samples, j))
+            j -= 1
+        }
+        ibuf_set(samples, j + 1, key)
+        i += 1
+    }
+    med := ibuf_get(samples, 2)
+    buf_free(move samples)
+    return med <= 0 or med > max_median_cycles or back_ns >= 3
+}
+
+// Computes BLAKE3-256 digest of the current process's live in-memory PE `.text` code section (Windows).
+fn shield_os_pe_text_hash() -> ByteBuf ! i64 {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 == 0 { return err(501) }
+    f_gmh := ffi_sym(k32, "GetModuleHandleA")
+    if f_gmh == 0 { ffi_close(k32); return err(501) }
+    base := ffi_call1(f_gmh, 0)
+    ffi_close(k32)
+    if base == 0 { return err(500) }
+    if ffi_read_u16_le(base, 0) != 0x5A4D { return err(498) }
+    lfanew := ffi_read_u32_le(base, 0x3C)
+    if lfanew <= 0 or lfanew > 65536 { return err(498) }
+    pe := base + lfanew
+    if ffi_read_u32_le(pe, 0) != 0x00004550 { return err(498) }
+    nsec := ffi_read_u16_le(pe, 6)
+    opt_sz := ffi_read_u16_le(pe, 20)
+    if nsec <= 0 or nsec > 96 or opt_sz < 64 or opt_sz > 4096 { return err(498) }
+    opt := pe + 24
+    magic := ffi_read_u16_le(opt, 0)
+    if magic != 0x020B and magic != 0x010B { return err(498) }
+    img_sz := ffi_read_u32_le(opt, 56)
+    hdr_sz := ffi_read_u32_le(opt, 60)
+    if hdr_sz <= 0 or img_sz <= 0 or hdr_sz > img_sz or img_sz > 536870912 { return err(498) }
+    sec_off := lfanew + 24 + opt_sz
+    if sec_off + nsec * 40 > hdr_sz { return err(498) }
+    sec_tbl := base + sec_off
+
+    mut si := 0
+    while si < nsec {
+        sh := sec_tbl + si * 40
+        // Match `.text\0` (0x2E 0x74 0x65 0x78 0x74 0x00)
+        if ffi_read_u8(sh, 0) == 0x2E and ffi_read_u8(sh, 1) == 0x74 and ffi_read_u8(sh, 2) == 0x65 and ffi_read_u8(sh, 3) == 0x78 and ffi_read_u8(sh, 4) == 0x74 and ffi_read_u8(sh, 5) == 0 {
+            vsize := ffi_read_u32_le(sh, 8)
+            vaddr := ffi_read_u32_le(sh, 12)
+            if vsize <= 0 or vsize > 67108864 or vaddr <= 0 or vaddr > img_sz or vsize > img_sz - vaddr { return err(498) }
+            snap := buf_new(vsize + 8)
+            unsafe {
+                mem_copy((snap as i64) + 16, base + vaddr, vsize)
+                ptr_write_i64(snap as i64, 0, vsize)
+            }
+            digest := blake3_bytes(snap, 32) or buf_new(0)
+            buf_free(move snap)
+            if buf_len(digest) != 32 { buf_free(move digest); return err(500) }
+            return ok(digest)
+        }
+        si += 1
+    }
+    return err(404)
+}
+
+// ============================================================================
+// 6. Unified Non-Destructive OS Threat Audit & Witness Generator
+// ============================================================================
+
+struct ShieldAuditResult {
+    threat_mask: i64
+    risk_score: i64
+    pe_hash_ok: bool
+    witness: i64
+}
+
+fn shield_os_full_audit(expected_text_hash: ByteBuf) -> ShieldAuditResult {
+    os := sys_target_os()
+    mut mask := shield_os_check_debugger()
+    if shield_os_check_hwbp() != 0 { mask = mask | SHIELD_THREAT_HWBP() }
+    if shield_os_check_ntdll_hooks() != 0 { mask = mask | SHIELD_THREAT_NTDLL_HOOK() }
+    if shield_os_check_injection() != 0 { mask = mask | SHIELD_THREAT_INJECTED_MOD() }
+    if (os == 2 or os == 4) and shield_unix_check_proc_maps() != 0 { mask = mask | SHIELD_THREAT_INJECTED_MOD() }
+    if shield_os_check_timing_oracle() { mask = mask | SHIELD_THREAT_TIMING_SKEW() }
+
+    mut pe_ok := true
+    mut pe_w := 0x6A09E667F3BCC909
+    if buf_len(expected_text_hash) == 32 {
+        cur_h := if os == 1 {
+            shield_os_pe_text_hash() or buf_new(0)
+        } else if os == 2 or os == 4 {
+            shield_unix_self_elf_text_hash() or buf_new(0)
+        } else {
+            buf_new(0)
+        }
+        if buf_len(cur_h) == 32 and aead_ct_eq_bytes(cur_h, 0, expected_text_hash, 0, 32) {
+            pe_w = unsafe { ptr_read_i64((cur_h as i64) + 16, 0) }
+        } else {
+            pe_ok = false; mask = mask | SHIELD_THREAT_PE_TAMPER()
+        }
+        buf_free(move cur_h)
+    }
+    mut score := 0
+    if (mask & 15) != 0 { score += 40 }
+    if (mask & SHIELD_THREAT_HWBP()) != 0 { score += 25 }
+    if (mask & SHIELD_THREAT_NTDLL_HOOK()) != 0 { score += 35 }
+    if (mask & SHIELD_THREAT_INJECTED_MOD()) != 0 { score += 30 }
+    if (mask & SHIELD_THREAT_TIMING_SKEW()) != 0 { score += 20 }
+    if (mask & SHIELD_THREAT_PE_TAMPER()) != 0 { score += 50 }
+    if score > 100 { score = 100 }
+    w := ((pe_w ^ (mask *% 0xDEAD0BADCAFEBABE)) +% 0x9E3779B97F4A7C15) *% 0xBF58476D1CE4E5B9
+    return ShieldAuditResult(threat_mask = mask, risk_score = score, pe_hash_ok = pe_ok, witness = w ^ ushr64(w, 32))
+}

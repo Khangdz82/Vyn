@@ -1,0 +1,388 @@
+// Vyn Anti-Crack Shield — Ed25519 Offline License, Salted HWID, Anti-Rollback & Stealth Key Poisoning (`std/shield_drm.vyn`)
+// 100% Pure Vyn, Strict RFC 8032 Ed25519 + XChaCha20-Poly1305 + BLAKE3 + Shamir Pubkey Shielding.
+// Defenses:
+//   1. Salted Privacy-Preserving Hardware Fingerprint (`shield_hwid_compute` / `shield_hwid_verify`)
+//   2. Strict Ed25519 Signed Offline License (`VYNLIC1`, immune to keygens, rejects torsion/malleable sigs,
+//      enforces product/HWID binding, expiry & clock-backdate protection, Shamir-reconstructed pubkey verify)
+//   3. AEAD Anti-Rollback Monotonic Timestamp & Launch Counter (`shield_rollback_seal` / `shield_rollback_verify`)
+//   4. Key-Entangled Entitlement Envelopes & Branchless Silent Anti-Tamper Key Poisoning
+
+use std::ffi
+use std::os_auth
+use std::sys
+use std::str
+use std::aead
+use std::sign
+use std::secrets
+use std::crypto
+use std::shield_mba
+
+// ============================================================================
+// 1. Salted Privacy-Preserving Hardware Fingerprint (HWID)
+// ============================================================================
+
+fn _drm_win_machine_guid() -> str {
+    adv := ffi_open_system("advapi32.dll")
+    if adv == 0 { return "" }
+    f_rgv := ffi_sym(adv, "RegGetValueA")
+    if f_rgv == 0 { ffi_close(adv); return "" }
+    sub := ffi_cstr("SOFTWARE\\Microsoft\\Cryptography")
+    val := ffi_cstr("MachineGuid")
+    buf := ffi_alloc(128)
+    cb := ffi_alloc(16)
+    mut out := ""
+    if sub != 0 and val != 0 and buf != 0 and cb != 0 {
+        ffi_write_u32_le(cb, 0, 120)
+        // HKEY_LOCAL_MACHINE = -2147483646 (0xFFFFFFFF80000002), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY = 0x00010002
+        rc := ffi_sext32(ffi_call7(f_rgv, -2147483646, sub, val, 0x00010002, 0, buf, cb))
+        if rc == 0 { out = ffi_read_cstr(buf, 120) }
+    }
+    if sub != 0 { ffi_free(sub) }
+    if val != 0 { ffi_free(val) }
+    if buf != 0 { ffi_free(buf) }
+    if cb != 0 { ffi_free(cb) }
+    ffi_close(adv)
+    return out
+}
+
+fn _drm_win_sys_vol_serial() -> i64 {
+    k32 := ffi_open_system("kernel32.dll")
+    if k32 == 0 { return 0 }
+    f_gvi := ffi_sym(k32, "GetVolumeInformationA")
+    if f_gvi == 0 { ffi_close(k32); return 0 }
+    root := ffi_cstr("C:\\")
+    ser := ffi_alloc(16)
+    mut s := 0
+    if root != 0 and ser != 0 {
+        ok_v := ffi_call8(f_gvi, root, 0, 0, ser, 0, 0, 0, 0) & 0xFFFFFFFF
+        if ok_v != 0 { s = ffi_read_u32_le(ser, 0) & 0xFFFFFFFF }
+    }
+    if root != 0 { ffi_free(root) }
+    if ser != 0 { ffi_free(ser) }
+    ffi_close(k32)
+    return s
+}
+
+// Computes 64-char hex BLAKE3-256 hardware fingerprint salted with `app_domain` (never leaks raw OS IDs).
+// Dynamically sized and length-prefixed per component (zero fixed-buffer overflow or `|` delimiter collision).
+fn shield_hwid_compute(app_domain: str) -> str ! i64 {
+    dl := str_len(app_domain)
+    if dl == 0 or dl > 256 { return err(400) }
+    mg := _drm_win_machine_guid()
+    mut mach_id := mg
+    if str_len(mach_id) == 0 {
+        if sys_fs_exists("/etc/machine-id") {
+            mb := fs_read_file("/etc/machine-id") or buf_new(0)
+            ml := if buf_len(mb) > 128 { 128 } else { buf_len(mb) }
+            if ml > 0 { mach_id = buf_slice_str(mb, 0, ml) }
+            buf_free(move mb)
+        } else if sys_fs_exists("/var/lib/dbus/machine-id") {
+            mb := fs_read_file("/var/lib/dbus/machine-id") or buf_new(0)
+            ml := if buf_len(mb) > 128 { 128 } else { buf_len(mb) }
+            if ml > 0 { mach_id = buf_slice_str(mb, 0, ml) }
+            buf_free(move mb)
+        }
+    }
+    vol := _drm_win_sys_vol_serial()
+    uid := os_user_sid_or_uid()
+    hn0 := sys_env_get("COMPUTERNAME")
+    hn := if str_len(hn0) > 0 { hn0 } else { sys_env_get("HOSTNAME") }
+
+    need := 16 + (4 + dl) + (4 + str_len(mach_id)) + 8 + (4 + str_len(uid)) + (4 + str_len(hn)) + 32
+    raw := buf_new(need)
+    buf_push_str(raw, "VYN-HWID-V1")
+    buf_push_u32(raw, dl); buf_push_str(raw, app_domain)
+    buf_push_u32(raw, str_len(mach_id)); if str_len(mach_id) > 0 { buf_push_str(raw, mach_id) }
+    buf_push_u64(raw, vol)
+    buf_push_u32(raw, str_len(uid)); if str_len(uid) > 0 { buf_push_str(raw, uid) }
+    buf_push_u32(raw, str_len(hn)); if str_len(hn) > 0 { buf_push_str(raw, hn) }
+
+    dig := blake3_derive_key("vyn-shield-hwid-kdf-v1", raw, 32) or buf_new(0)
+    _aead_wipe_bytes(raw); buf_free(move raw)
+    if buf_len(dig) != 32 { buf_free(move dig); return err(500) }
+    hx := aead_bytes_to_hex(dig)
+    _aead_wipe_bytes(dig); buf_free(move dig)
+    return ok(hx)
+}
+
+fn shield_hwid_verify(expected_hwid: str, actual_hwid: str) -> bool {
+    if str_len(expected_hwid) != 64 or str_len(actual_hwid) != 64 { return false }
+    return ct_eq_str(expected_hwid, actual_hwid)
+}
+
+// ============================================================================
+// 2. Strict RFC 8032 Ed25519 Signed Offline License (`VYNLIC1`)
+// ============================================================================
+
+struct ShieldLicense {
+    version: i64
+    issued_at: i64
+    expires_at: i64
+    tier: i64
+    feature_mask: i64
+    nonce: i64
+    product_id: str
+    subject: str
+    hwid_hash: str
+    witness: i64
+}
+
+fn _drm_push_u16_le(b: ByteBuf, v: i64) {
+    buf_push(b, v & 255)
+    buf_push(b, (v >> 8) & 255)
+}
+
+fn _drm_read_u16_le(b: ByteBuf, off: i64) -> i64 {
+    return (buf_get(b, off) & 255) | ((buf_get(b, off + 1) & 255) << 8)
+}
+
+fn _drm_read_i64_le(b: ByteBuf, off: i64) -> i64 {
+    return unsafe { ptr_read_i64((b as i64) + 16 + off, 0) }
+}
+
+// Server-side license signing: outputs canonical `VYNLIC1` payload + 64-byte strict Ed25519 signature.
+fn shield_license_issue(
+    sk64: ByteBuf,
+    product_id: str,
+    subject: str,
+    hwid_hash: str,
+    tier: i64,
+    feature_mask: i64,
+    issued_at: i64,
+    expires_at: i64
+) -> ByteBuf ! i64 {
+    pl := str_len(product_id); sl := str_len(subject); hl := str_len(hwid_hash)
+    if buf_len(sk64) != 64 or pl <= 0 or pl > 128 or sl <= 0 or sl > 256 { return err(400) }
+    if hl != 0 and hl != 64 { return err(400) }
+    if issued_at <= 0 or (expires_at != 0 and expires_at <= issued_at) or tier < 0 { return err(400) }
+    nonce := secrets_rand_u64() or return err(503)
+
+    pay := buf_new(64 + pl + sl + hl + 72)
+    buf_push_str(pay, "VYNLIC1")
+    buf_push(pay, 1)
+    buf_push_u64(pay, issued_at)
+    buf_push_u64(pay, expires_at)
+    buf_push_u64(pay, tier)
+    buf_push_u64(pay, feature_mask)
+    buf_push_u64(pay, nonce)
+    _drm_push_u16_le(pay, pl); buf_push_str(pay, product_id)
+    _drm_push_u16_le(pay, sl); buf_push_str(pay, subject)
+    _drm_push_u16_le(pay, hl); if hl > 0 { buf_push_str(pay, hwid_hash) }
+
+    sig := ed25519_sign(sk64, pay) or buf_new(0)
+    if buf_len(sig) != 64 { buf_free(move pay); buf_free(move sig); return err(500) }
+    mut i := 0
+    while i < 64 { buf_push(pay, buf_get(sig, i) & 255); i += 1 }
+    buf_free(move sig)
+    return ok(pay)
+}
+
+fn _drm_verify_ed25519_slice(lic: ByteBuf, pay_len: i64, pk32: ByteBuf) -> bool {
+    pay := buf_new(pay_len + 4)
+    sig := buf_new(64)
+    unsafe {
+        lp := (lic as i64) + 16
+        mem_copy((pay as i64) + 16, lp, pay_len)
+        ptr_write_i64(pay as i64, 0, pay_len)
+        mem_copy((sig as i64) + 16, lp + pay_len, 64)
+        ptr_write_i64(sig as i64, 0, 64)
+    }
+    ok_sig := ed25519_verify(pk32, pay, sig)
+    buf_free(move pay); buf_free(move sig)
+    return ok_sig
+}
+
+fn _drm_lic_witness(lic: ByteBuf) -> i64 {
+    d := blake3_bytes(lic, 16) or buf_new(0)
+    mut w := 0
+    if buf_len(d) >= 16 {
+        unsafe { w = ptr_read_i64((d as i64) + 16, 0) ^ ptr_read_i64((d as i64) + 16, 1) }
+    }
+    _aead_wipe_bytes(d); buf_free(move d)
+    return w
+}
+
+// Client-side strict verification: Ed25519 signature, product binding, HWID binding, expiry & backdate check.
+fn shield_license_verify(
+    lic_bytes: ByteBuf,
+    pk32: ByteBuf,
+    expected_product: str,
+    expected_hwid: str,
+    now_unix: i64,
+    max_skew_sec: i64 = 300
+) -> ShieldLicense ! i64 {
+    n := buf_len(lic_bytes)
+    if buf_len(pk32) != 32 or n < 120 or n > 2048 or now_unix <= 0 or max_skew_sec < 0 { return err(400) }
+    pay_len := n - 64
+    if not str_eq(buf_slice_str(lic_bytes, 0, 7), "VYNLIC1") or (buf_get(lic_bytes, 7) & 255) != 1 {
+        return err(400)
+    }
+    if not _drm_verify_ed25519_slice(lic_bytes, pay_len, pk32) { return err(401) }
+
+    issued := _drm_read_i64_le(lic_bytes, 8)
+    expires := _drm_read_i64_le(lic_bytes, 16)
+    tier := _drm_read_i64_le(lic_bytes, 24)
+    fmask := _drm_read_i64_le(lic_bytes, 32)
+    nonce := _drm_read_i64_le(lic_bytes, 40)
+
+    mut pos := 48
+    if pos + 2 > pay_len { return err(400) }
+    pl := _drm_read_u16_le(lic_bytes, pos); pos += 2
+    if pl <= 0 or pl > 128 or pos + pl + 2 > pay_len { return err(400) }
+    prod := buf_slice_str(lic_bytes, pos, pos + pl); pos += pl
+
+    sl := _drm_read_u16_le(lic_bytes, pos); pos += 2
+    if sl <= 0 or sl > 256 or pos + sl + 2 > pay_len { return err(400) }
+    subj := buf_slice_str(lic_bytes, pos, pos + sl); pos += sl
+
+    hl := _drm_read_u16_le(lic_bytes, pos); pos += 2
+    if (hl != 0 and hl != 64) or pos + hl != pay_len { return err(400) }
+    hwid := if hl > 0 { buf_slice_str(lic_bytes, pos, pos + hl) } else { "" }
+
+    if not ct_eq_str(prod, expected_product) { return err(403) }
+    if str_len(expected_hwid) > 0 {
+        if hl != 64 or not shield_hwid_verify(hwid, expected_hwid) { return err(403) }
+    } else if hl == 64 {
+        return err(403)
+    }
+    if issued <= 0 or issued > now_unix + max_skew_sec { return err(409) }
+    if expires != 0 and (expires <= issued or now_unix > expires) { return err(410) }
+
+    return ok(ShieldLicense(
+        version = 1, issued_at = issued, expires_at = expires, tier = tier, feature_mask = fmask,
+        nonce = nonce, product_id = prod, subject = subj, hwid_hash = hwid, witness = _drm_lic_witness(lic_bytes)
+    ))
+}
+
+// Reconstructs Ed25519 public key from Shamir (k, n) shares only for verification, then wipes it immediately!
+fn shield_license_verify_shamir_pk(
+    lic_bytes: ByteBuf,
+    pk_shares_bundle: ByteBuf,
+    threshold_k: i64,
+    expected_product: str,
+    expected_hwid: str,
+    now_unix: i64,
+    max_skew_sec: i64 = 300
+) -> ShieldLicense ! i64 {
+    pk := shield_shamir_reconstruct(pk_shares_bundle, threshold_k) or return err(400)
+    if buf_len(pk) != 32 { _aead_wipe_bytes(pk); buf_free(move pk); return err(400) }
+    // Preserve clean cleanup even if verify fails
+    mut ok_v := true
+    lic := shield_license_verify(lic_bytes, pk, expected_product, expected_hwid, now_unix, max_skew_sec) or ShieldLicense(
+        version = 0, issued_at = 0, expires_at = 0, tier = 0, feature_mask = 0,
+        nonce = 0, product_id = "", subject = "", hwid_hash = "", witness = 0
+    )
+    if lic.version == 0 { ok_v = false }
+    _aead_wipe_bytes(pk); buf_free(move pk)
+    if not ok_v { return err(401) }
+    return ok(lic)
+}
+
+// ============================================================================
+// 3. Anti-Rollback Monotonic Timestamp & Launch Counter (`VYNRB1`)
+// ============================================================================
+
+struct ShieldRollbackState {
+    last_unix: i64
+    launch_count: i64
+}
+
+fn shield_rollback_seal(key32: ByteBuf, hwid_hash: str, now_unix: i64, launch_count: i64) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or str_len(hwid_hash) == 0 or now_unix <= 0 or launch_count <= 0 { return err(400) }
+    pay := buf_new(32)
+    buf_push_str(pay, "VYNRB1")
+    buf_push_u64(pay, now_unix)
+    buf_push_u64(pay, launch_count)
+    aad := aead_str_to_bytes(hwid_hash)
+    env := xchacha20_seal_envelope(key32, aad, pay) or buf_new(0)
+    _aead_wipe_bytes(pay); buf_free(move pay); buf_free(move aad)
+    if buf_len(env) <= 40 { buf_free(move env); return err(500) }
+    return ok(env)
+}
+
+// Verifies AEAD + HWID AAD binding and detects system-clock rollback (`now_unix + max_backward_skew < prev_unix`).
+fn shield_rollback_verify(
+    key32: ByteBuf,
+    hwid_hash: str,
+    blob: ByteBuf,
+    now_unix: i64,
+    max_backward_skew: i64 = 60
+) -> ShieldRollbackState ! i64 {
+    if buf_len(key32) != 32 or str_len(hwid_hash) == 0 or buf_len(blob) <= 40 or now_unix <= 0 or max_backward_skew < 0 {
+        return err(400)
+    }
+    aad := aead_str_to_bytes(hwid_hash)
+    pay := xchacha20_open_envelope(key32, aad, blob) or buf_new(0)
+    buf_free(move aad)
+    if buf_len(pay) != 22 or not str_eq(buf_slice_str(pay, 0, 6), "VYNRB1") {
+        _aead_wipe_bytes(pay); buf_free(move pay)
+        return err(401)
+    }
+    prev_unix := _drm_read_i64_le(pay, 6)
+    prev_cnt := _drm_read_i64_le(pay, 14)
+    _aead_wipe_bytes(pay); buf_free(move pay)
+    if prev_unix <= 0 or prev_cnt <= 0 { return err(401) }
+    if now_unix + max_backward_skew < prev_unix { return err(409) }
+    return ok(ShieldRollbackState(last_unix = prev_unix, launch_count = prev_cnt))
+}
+
+// ============================================================================
+// 4. Key-Entangled Entitlement Envelopes & Branchless Silent Poisoning
+// ============================================================================
+
+// Branchless silent key poisoning: returns real derived key iff `threat_mask == 0` and `cfi_token` is clean!
+// Zero `if (debugged) exit()` branch for crackers to locate or NOP!
+fn shield_entangle_secret_key(base_key32: ByteBuf, threat_mask: i64, cfi_token: i64) -> ByteBuf ! i64 {
+    if buf_len(base_key32) != 32 { return err(400) }
+    msg := buf_new(24)
+    buf_push_str(msg, "VYNEK1")
+    buf_push_u64(msg, threat_mask)
+    buf_push_u64(msg, cfi_token)
+    out := blake3_keyed_mac(base_key32, msg, 32) or buf_new(0)
+    _aead_wipe_bytes(msg); buf_free(move msg)
+    if buf_len(out) != 32 { buf_free(move out); return err(500) }
+    return ok(out)
+}
+
+fn _drm_entitlement_aad(product_id: str, hwid_hash: str, tier: i64, feature_mask: i64) -> ByteBuf {
+    pl := str_len(product_id)
+    hl := str_len(hwid_hash)
+    aad := buf_new(pl + hl + 40)
+    buf_push_str(aad, "VYNENT1")
+    buf_push_u32(aad, pl); if pl > 0 { buf_push_str(aad, product_id) }
+    buf_push_u32(aad, hl); if hl > 0 { buf_push_str(aad, hwid_hash) }
+    buf_push_u64(aad, tier); buf_push_u64(aad, feature_mask)
+    return aad
+}
+
+fn shield_entitlement_seal(
+    cfi_key32: ByteBuf,
+    product_id: str,
+    hwid_hash: str,
+    tier: i64,
+    feature_mask: i64,
+    payload: ByteBuf
+) -> ByteBuf ! i64 {
+    if buf_len(cfi_key32) != 32 or buf_len(payload) <= 0 { return err(400) }
+    aad := _drm_entitlement_aad(product_id, hwid_hash, tier, feature_mask)
+    env := xchacha20_seal_envelope(cfi_key32, aad, payload) or buf_new(0)
+    buf_free(move aad)
+    if buf_len(env) <= 40 { buf_free(move env); return err(500) }
+    return ok(env)
+}
+
+fn shield_entitlement_open(
+    cfi_key32: ByteBuf,
+    product_id: str,
+    hwid_hash: str,
+    tier: i64,
+    feature_mask: i64,
+    envelope: ByteBuf
+) -> ByteBuf ! i64 {
+    if buf_len(cfi_key32) != 32 or buf_len(envelope) <= 40 { return err(400) }
+    aad := _drm_entitlement_aad(product_id, hwid_hash, tier, feature_mask)
+    plain := xchacha20_open_envelope(cfi_key32, aad, envelope) or buf_new(0)
+    buf_free(move aad)
+    if buf_len(plain) == 0 { buf_free(move plain); return err(401) }
+    return ok(plain)
+}

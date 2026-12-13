@@ -1,0 +1,220 @@
+// Vyn Anti-Crack Shield — Guard-Page & Split-Key Encrypted Memory Vaults (`std/shield_vault.vyn`)
+// 100% Pure Vyn, Zero External Dependencies, CSPRNG-Backed, XChaCha20-Poly1305 AEAD.
+// Defenses:
+//   1. `ShieldBlob`: Split-key XChaCha20-Poly1305 heap secret blob with in-place key rotation & scrub
+//   2. `ShieldVault`: Hardware Guard-Page (`PAGE_NOACCESS` + `VirtualLock`/`mlock` + `MADV_DONTDUMP`)
+//      + XChaCha20-Poly1305 encryption-at-rest + split key shares + automatic `PAGE_NOACCESS` lock when idle
+
+use std::secrets
+use std::aead
+use std::secret_mem
+
+fn _sv_combine_key(a: ByteBuf, b: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(a) != 32 or buf_len(b) != 32 { return err(400) }
+    k := buf_new(32)
+    mut i := 0
+    while i < 32 {
+        buf_push(k, (buf_get(a, i) ^ buf_get(b, i)) & 255)
+        i += 1
+    }
+    return ok(k)
+}
+
+fn _sv_seal_payload(plain: ByteBuf, domain: str, key_a: ByteBuf, key_b: ByteBuf) -> ByteBuf ! i64 {
+    k := _sv_combine_key(key_a, key_b) or return err(400)
+    aad := aead_str_to_bytes(domain)
+    env := xchacha20_seal_envelope(k, aad, plain) or buf_new(0)
+    _aead_wipe_bytes(k); buf_free(move k)
+    buf_free(move aad)
+    if buf_len(env) <= 40 {
+        buf_free(move env)
+        return err(500)
+    }
+    return ok(env)
+}
+
+// ============================================================================
+// 1. Ephemeral Split-Key XChaCha20-Poly1305 Secret Blob (`ShieldBlob`)
+// ============================================================================
+
+struct ShieldBlob {
+    key_share_a: ByteBuf
+    key_share_b: ByteBuf
+    envelope: ByteBuf
+    epoch: i64
+}
+
+fn shield_blob_seal(plain: ByteBuf, aad_ctx: str) -> ShieldBlob ! i64 {
+    if buf_len(plain) <= 0 or buf_len(plain) > 1048576 { return err(400) }
+    sa := secrets_urandom(32) or return err(503)
+    sb := secrets_urandom(32) or buf_new(0)
+    if buf_len(sb) != 32 {
+        _aead_wipe_bytes(sa); buf_free(move sa); buf_free(move sb)
+        return err(503)
+    }
+    env := _sv_seal_payload(plain, aad_ctx, sa, sb) or buf_new(0)
+    if buf_len(env) <= 40 {
+        _aead_wipe_bytes(sa); buf_free(move sa)
+        _aead_wipe_bytes(sb); buf_free(move sb); buf_free(move env)
+        return err(500)
+    }
+    return ok(ShieldBlob(key_share_a = sa, key_share_b = sb, envelope = env, epoch = 1))
+}
+
+fn shield_blob_open(blob: ShieldBlob, aad_ctx: str) -> ByteBuf ! i64 {
+    if blob.epoch <= 0 or buf_len(blob.envelope) <= 40 { return err(403) }
+    key := _sv_combine_key(blob.key_share_a, blob.key_share_b) or return err(400)
+    aad := aead_str_to_bytes(aad_ctx)
+    plain := xchacha20_open_envelope(key, aad, blob.envelope) or buf_new(0)
+    _aead_wipe_bytes(key); buf_free(move key); buf_free(move aad)
+    if buf_len(plain) == 0 {
+        buf_free(move plain)
+        return err(401)
+    }
+    return ok(plain)
+}
+
+fn shield_blob_rekey(mut blob: ShieldBlob, aad_ctx: str) -> bool {
+    plain := shield_blob_open(blob, aad_ctx) or return false
+    nsa := secrets_urandom(32) or buf_new(0)
+    nsb := secrets_urandom(32) or buf_new(0)
+    if buf_len(nsa) != 32 or buf_len(nsb) != 32 {
+        _aead_wipe_bytes(plain); buf_free(move plain)
+        _aead_wipe_bytes(nsa); buf_free(move nsa); _aead_wipe_bytes(nsb); buf_free(move nsb)
+        return false
+    }
+    nenv := _sv_seal_payload(plain, aad_ctx, nsa, nsb) or buf_new(0)
+    _aead_wipe_bytes(plain); buf_free(move plain)
+    if buf_len(nenv) != buf_len(blob.envelope) {
+        _aead_wipe_bytes(nsa); buf_free(move nsa); _aead_wipe_bytes(nsb); buf_free(move nsb)
+        _aead_wipe_bytes(nenv); buf_free(move nenv)
+        return false
+    }
+    mut i := 0
+    while i < 32 {
+        buf_set(blob.key_share_a, i, buf_get(nsa, i) & 255)
+        buf_set(blob.key_share_b, i, buf_get(nsb, i) & 255)
+        i += 1
+    }
+    i = 0
+    while i < buf_len(nenv) {
+        buf_set(blob.envelope, i, buf_get(nenv, i) & 255)
+        i += 1
+    }
+    _aead_wipe_bytes(nsa); buf_free(move nsa); _aead_wipe_bytes(nsb); buf_free(move nsb)
+    _aead_wipe_bytes(nenv); buf_free(move nenv)
+    blob.epoch = blob.epoch +% 1
+    return true
+}
+
+fn shield_blob_free(move blob: ShieldBlob) {
+    _aead_wipe_bytes(blob.key_share_a); buf_free(move blob.key_share_a)
+    _aead_wipe_bytes(blob.key_share_b); buf_free(move blob.key_share_b)
+    _aead_wipe_bytes(blob.envelope); buf_free(move blob.envelope)
+}
+
+// ============================================================================
+// 2. Hardware Guard-Page + XChaCha20-Poly1305 Encrypted RAM Vault (`ShieldVault`)
+// ============================================================================
+
+struct ShieldVault {
+    mem: SecretMem
+    key_a: ByteBuf
+    key_b: ByteBuf
+    ct_len: i64
+    epoch: i64
+}
+
+// Allocates a guard-paged, RAM-locked (`VirtualLock`/`mlock`), encrypted vault and seals it `PAGE_NOACCESS`!
+fn shield_vault_create(plain: ByteBuf, domain: str) -> ShieldVault ! i64 {
+    plen := buf_len(plain)
+    if plen <= 0 or plen > 1048576 { return err(400) }
+    elen := plen + 40
+    mut sm := secret_mem_alloc(elen) or return err(500)
+    ka := secrets_urandom(32) or buf_new(0)
+    kb := secrets_urandom(32) or buf_new(0)
+    if buf_len(ka) != 32 or buf_len(kb) != 32 {
+        secret_mem_free(move sm)
+        _aead_wipe_bytes(ka); buf_free(move ka); _aead_wipe_bytes(kb); buf_free(move kb)
+        return err(503)
+    }
+    env := _sv_seal_payload(plain, domain, ka, kb) or buf_new(0)
+    wr_n := if buf_len(env) == elen { secret_mem_write_bytes(sm, env) or -1 } else { -1 }
+    _aead_wipe_bytes(env); buf_free(move env)
+    if wr_n != elen or not secret_mem_protect_noaccess(mut sm) {
+        secret_mem_free(move sm)
+        _aead_wipe_bytes(ka); buf_free(move ka); _aead_wipe_bytes(kb); buf_free(move kb)
+        return err(500)
+    }
+    return ok(ShieldVault(mem = sm, key_a = ka, key_b = kb, ct_len = elen, epoch = 1))
+}
+
+// Temporarily unlocks RO, verifies canary, reads ciphertext, immediately re-locks `PAGE_NOACCESS`, decrypts & verifies AEAD!
+fn shield_vault_read(mut v: ShieldVault, domain: str) -> ByteBuf ! i64 {
+    if v.epoch <= 0 or v.ct_len <= 40 { return err(403) }
+    if not secret_mem_protect_readonly(mut v.mem) { return err(403) }
+    if not secret_mem_verify_canary(v.mem) {
+        _ := secret_mem_protect_noaccess(mut v.mem)
+        return err(498)
+    }
+    ct := secret_mem_read_bytes(v.mem) or buf_new(0)
+    if not secret_mem_protect_noaccess(mut v.mem) {
+        _aead_wipe_bytes(ct); buf_free(move ct)
+        return err(500)
+    }
+    if buf_len(ct) != v.ct_len {
+        _aead_wipe_bytes(ct); buf_free(move ct)
+        return err(498)
+    }
+    k := _sv_combine_key(v.key_a, v.key_b) or buf_new(0)
+    if buf_len(k) != 32 {
+        _aead_wipe_bytes(ct); buf_free(move ct); buf_free(move k)
+        return err(500)
+    }
+    aad := aead_str_to_bytes(domain)
+    plain := xchacha20_open_envelope(k, aad, ct) or buf_new(0)
+    _aead_wipe_bytes(k); buf_free(move k)
+    _aead_wipe_bytes(ct); buf_free(move ct)
+    buf_free(move aad)
+    if buf_len(plain) == 0 {
+        buf_free(move plain)
+        return err(401)
+    }
+    return ok(plain)
+}
+
+// Rotates split keys + 192-bit nonce in place for a same-length secret update; re-locks `PAGE_NOACCESS`.
+fn shield_vault_rekey_same_len(mut v: ShieldVault, new_plain: ByteBuf, domain: str) -> bool {
+    if v.epoch <= 0 or buf_len(new_plain) + 40 != v.ct_len { return false }
+    nka := secrets_urandom(32) or return false
+    nkb := secrets_urandom(32) or buf_new(0)
+    if buf_len(nkb) != 32 { _aead_wipe_bytes(nka); buf_free(move nka); buf_free(move nkb); return false }
+    env := _sv_seal_payload(new_plain, domain, nka, nkb) or buf_new(0)
+    if buf_len(env) != v.ct_len or not secret_mem_protect_readwrite(mut v.mem) {
+        _aead_wipe_bytes(nka); buf_free(move nka); _aead_wipe_bytes(nkb); buf_free(move nkb)
+        _aead_wipe_bytes(env); buf_free(move env)
+        return false
+    }
+    wr_n := secret_mem_write_bytes(v.mem, env) or -1
+    re_locked := secret_mem_protect_noaccess(mut v.mem)
+    _aead_wipe_bytes(env); buf_free(move env)
+    if wr_n != v.ct_len or not re_locked {
+        _aead_wipe_bytes(nka); buf_free(move nka); _aead_wipe_bytes(nkb); buf_free(move nkb)
+        return false
+    }
+    mut i := 0
+    while i < 32 {
+        buf_set(v.key_a, i, buf_get(nka, i) & 255)
+        buf_set(v.key_b, i, buf_get(nkb, i) & 255)
+        i += 1
+    }
+    _aead_wipe_bytes(nka); buf_free(move nka); _aead_wipe_bytes(nkb); buf_free(move nkb)
+    v.epoch = v.epoch +% 1
+    return true
+}
+
+fn shield_vault_destroy(move v: ShieldVault) {
+    _aead_wipe_bytes(v.key_a); buf_free(move v.key_a)
+    _aead_wipe_bytes(v.key_b); buf_free(move v.key_b)
+    secret_mem_free(move v.mem)
+}
