@@ -2,7 +2,7 @@
 
 ## 1. Ownership & Memory Model Mapping
 
-| Rust / C++ Construct | Pure Vyn (`v1.2.5`) |
+| Rust / C++ Construct | Pure Vyn (`v1.2.6`) |
 |---|---|
 | `let x = 5; let mut y = 10;` | `x := 5; mut y := 10` |
 | `fn update(st: &mut State)` / `update(&mut st)` | `fn update(mut st: State)` / `update(mut st)` |

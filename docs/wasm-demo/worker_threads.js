@@ -1,4 +1,4 @@
-// Vyn v1.2.5 — Real Multi-Core Web Worker (`SharedArrayBuffer` + W3C `0xFE` Atomics)
+// Vyn v1.2.6 — Real Multi-Core Web Worker (`SharedArrayBuffer` + W3C `0xFE` Atomics)
 import { instantiate } from "./dist/vyn_threads.mjs";
 
 let cachedApi = null;

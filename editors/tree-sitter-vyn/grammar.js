@@ -1,5 +1,5 @@
 /**
- * Official Tree-sitter Grammar for the Vyn Programming Language (.vyn, v1.2.5)
+ * Official Tree-sitter Grammar for the Vyn Programming Language (.vyn, v1.2.6)
  * Enables syntax highlighting on GitHub Linguist, Neovim, Zed, Helix, and Emacs.
  */
 module.exports = grammar({

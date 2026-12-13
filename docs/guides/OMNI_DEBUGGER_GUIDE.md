@@ -1,4 +1,4 @@
-# Vyn Omni-Debugger Guide (`vync debug` & `vync dap`, v1.2.5)
+# Vyn Omni-Debugger Guide (`vync debug` & `vync dap`, v1.2.6)
 
 Zero-config, 100% Pure-Vyn native debugger combining live OS process control (Win64 Debug API + Linux `ptrace`), real CPU `DR0..DR3` hardware watchpoints, Omniscient Time-Travel (`sb`/`sf`/`rn`/`rc`), Whyline interrogative causality (`why` / `why-not`), Pernosco variable history, Replay.io retroactive logpoints, automated trace diff, Tracy-style flamegraphs, XSS-safe interactive HTML Time-Travel Notebooks, Debug Adapter Protocol (`vync dap`), and AI-native MCP tools (`vyn_debug_*`).
 

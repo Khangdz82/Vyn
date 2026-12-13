@@ -4,8 +4,8 @@
 
 | Version | Status | Security Fixes |
 | :--- | :--- | :--- |
-| `v1.2.5` (`master`) | Active | Supported |
-| `< v1.2.5` | End of life | Unsupported |
+| `v1.2.6` (`master`) | Active | Supported |
+| `< v1.2.6` | End of life | Unsupported |
 
 ## Reporting a Vulnerability
 

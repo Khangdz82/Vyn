@@ -4,6 +4,33 @@ All notable changes to the Vyn programming language and toolchain are documented
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-13
+
+### Added
+- **Strict Borrow Checker V3 (`compiler/sema/borrow_summary.vyn`, `compiler/sema/borrow.vyn`):**
+  - Hyper-Polonius + SMT Deep-View Borrow, Ownership, Leak & Concurrency Checker (`E0201`–`E0216`) with flat 0-malloc arenas, O(1) intrusive hash-chain environment, relational & modular-congruence disjointness, partial & nested struct-field tracking (`col >= 62` routed via `sub_moves`, verified on 104-field `GpuiD3D11`), iterative O(1)-depth `else if` flattening, Polonius note diagnostics, and clean split into `borrow_summary.vyn` (`1,582` LOC) + `borrow.vyn` (`4,535` LOC).
+- **Rust+Vyn Fusion Core & Vyn Fortress (`compiler/sema/traits.vyn`, `drop_borrow.vyn`, `fortress.vyn`, `compiler/frontend/closure_lower.vyn`, `compiler/middle/mir_fusion_opt.vyn`, `miri_lite.vyn`, `compiler/linker/obj_emit.vyn`, `std/fortress.vyn`, `std/safe_sync.vyn`):**
+  - Traits & multi-hop supertraits (`E0801`–`E0805`), capturing closures with zero-overhead lambda-free skip, compact width-exact niche enums, RAII `impl Drop` glue & dynamic drop flags (`E0806`–`E0808`), `Send`/`Sync` thread-safety checks (`E0809`–`E0810`), COFF/ELF64 relocatable object emission (`--emit-obj`), Miri-Lite UB verifier (`vync miri`, `E0821`–`E0826`), multi-error diagnostic ring (`sym[47]` unified 30-slot registry + 4-word entries), and SemVer 2.0 `vync lock --verify`.
+  - **Vyn Fortress (`--fortress`, `E0830`–`E0837`)**: compile-time `@constant_time`, secret exfiltration prevention, transitive call-graph `@forbid_unsafe`, `@must_use`, narrowing-cast & hardcoded-credential checks, and hardware `@zeroize` stack + by-value parameter scrubbing.
+- **MIR-Primary Dual-Bank x86-64 & ARM64 Codegen (`compiler/middle/mir*.vyn`, `compiler/codegen/mir_*.vyn`):**
+  - Promoted dual-bank GPR + FP64/XMM MIR backend to the primary `-O2` / `-O3` / `-Os` compilation path across x86-64 and ARM64 with SHA-256 constant-time authenticated incremental `.vyncache` (`compiler/jit/merkle_cache.vyn`) and O(1) epoch-tracked MIR fusion passes.
+- **Vyn Omni-Debugger (`compiler/debug/*.vyn`, `tools/vyndbg.vyn`, `std/omni_debug.vyn`, `editors/vscode-vyn/`):**
+  - Full DWARF5 / PDB / `.vyndbg.json` debug emitter, Win64 & Linux native debuggers, DR0–DR3 hardware watchpoints, omniscient Time-Travel `.vyntrace` recording/replay, Whyline backward causality (`why`/`why-not`), XSS-safe HTML notebooks, DAP server (`vync dap`), VS Code integration, and 4 sandboxed AI MCP tools (`vyn_debug_run`, `vyn_debug_why`, `vyn_debug_inspect`, `vyn_debug_diff` -> **22-tool `vync mcp`**).
+- **Zero-HTML Native GPU UI (`std/gpui*.vyn`, Hardening v2) & Lumina v5–v7 / GPUI-Lite (`std/lumina.vyn`, `std/ui_*.vyn`):**
+  - Direct3D 11 / Metal / Vulkan native GPU UI framework (Phases 1–9 + Hardening v2), DirectWrite subpixel + color emoji engine, 1M-row block-chunked SumTree editor + Vietnamese IME, 120Hz AI Markdown streaming, CSS/3D HLSL/MSL/GLSL FX, GPUI-lite reactive elements/keymaps/motion/headless test harness, and Lumina v5–v7 155+ Lucide icons & 7-viewport × 24-detector UI Doctor.
+- **Wave-3 Python Parity, Extreme Resource Opt & Real-World Security/Memory Stress Suites (`std/py/*`, `tests/pass/*`, `tests/fail_compile/*`, `tests/audit/`):**
+  - Added Wave-3 AWS SigV4/httpx, soup/lxml, SQLite ORM, Rich/Typer CLI, turnkey FastMCP generator (`tools/vyn_mcp_gen.vyn`), plus 34 real-world stress/red-team/allocator/model-check/optimizer-differential suites (`tests/audit/deep_security_diff_trap_runner.vyn`).
+
+### Fixed
+- **P0 MIR If-Conversion Shift-Speculation (`compiler/middle/mir.vyn`, `compiler/middle/mir_opt.vyn`):** Removed `mflag_no_trap()` from shielded `op_shl`/`op_shr` and raw `ptr_read_*` and blocked shift speculation in `mopt_branch_pure_store_val`, eliminating spurious `--shield` shift traps on structs with `>= 64` fields.
+- **All 9/9 Real-World Security & Memory Audit Findings Closed (`deep_security_diff_trap_runner.vyn`: `0` active findings):**
+  - Same-call borrow+move UAF (`killer(x, move x)` -> `E0205`) & struct-field `move h.b` UAF/double-free (`E0201`/`E0209`); temporal tiled AVX2 SIMD register-promotion miscompilation/hang (`compiler/codegen/x86_64/stmt.vyn`); typestate inline-constructor bypass (`E0720`/`E0722`); `checked_dec_mul` exact raw-tick overflow guard (`std/decimal.vyn`); `shttp_parse_req` security parity with `http_parse_request` (`std/simd_json.vyn`); `kv_compact` in-memory TTL eviction (`std/kv_acid.vyn`); `graph_dijkstra` `i64` distance overflow (`std/graph.vyn`); `perceus_memory_leak_stress.vyn` length/exit contract.
+- **Deep Security Hardening (`vibe_coder_safe` + Omni-Debugger + GPUI Hardening v2 + Fusion):**
+  - Closed 14 deep-audit compiler/stdlib/HTTP/TLS/MCP/LSP vulnerabilities plus Omni-Debugger MCP/DAP batch/path/ident injection & sandbox file-write guards; fixed `gpui_dwrite_load_font_file` `ByteBuf` length/leak, duplicate `gpui_window_enable_file_drop`, `_gl_solve_grid` OOB, Vulkan swapchain fence deadlock/UAF, Metal/GLSL/MSL shader parity, `winmm.dll` `ffi_open_system`, `MutexI64.try_lock` immediate unlock, `@lifetime` provenance enforcement, `compiler/jit/core.vyn` `E0208` use-after-truncate, `std/ui.vyn` `E0205` mutable alias, and cross-target `@extern_callback` reachability (`verify_target_extern_callbacks`).
+
+### Changed
+- Standardized toolchain, compiler (`94` files, `156,409` LOC), stdlib (`290` modules: `230` core + `60` `std/py`, `207,640` LOC), test suite (`242` `pass`, `293` `fail_compile`, `208` WASM32 suites), manifests, `vyn_mcp.json` (`22` tools), installers, editors, `vync.wasm` (`vync_wasm_version = 10206`, WIT `@1.2.6`), and multi-OS 3-stage deterministic binaries (`win-x64`, `linux-x64`, `macos-arm64`, `vync_jit.dll`) to **`v1.2.6`**.
+
 ## [1.2.5] - 2026-12-12
 
 ### Added

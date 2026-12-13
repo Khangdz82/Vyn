@@ -2,7 +2,7 @@
 
 ## 1. Idiom Translation Cheatsheet
 
-| Python / Data Science | Pure Vyn (`v1.2.5`) |
+| Python / Data Science | Pure Vyn (`v1.2.6`) |
 |---|---|
 | `df = pd.read_csv("sales.csv")` | `df := df_read_csv("sales.csv") or return -1` (`use std::dataframe`) |
 | `df[df["price"] > 50.0]` | `sub := df_filter_f64(df, "price", ">", 50.0)` |

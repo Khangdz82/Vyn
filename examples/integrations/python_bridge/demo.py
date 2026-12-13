@@ -1,4 +1,4 @@
-"""Live verification of Vyn v1.2.5 `--py-ext` native Python extension bridge."""
+"""Live verification of Vyn v1.2.6 `--py-ext` native Python extension bridge."""
 import os
 import sys
 import time

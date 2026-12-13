@@ -1,4 +1,4 @@
-# Vyn Documentation Index (`v1.2.5`)
+# Vyn Documentation Index (`v1.2.6`)
 
 Canonical engineering documentation for the Vyn programming language (`.vyn`), self-hosted 9-subsystem compiler ([`compiler/`](../compiler/README.md)), and pure-Vyn standard library ([`std/`](../std/README.md)).
 

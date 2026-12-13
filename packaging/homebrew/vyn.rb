@@ -3,19 +3,19 @@
 class Vyn < Formula
   desc "Self-hosted Pythonic native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP"
   homepage "https://github.com/Khangdz82/Vyn"
-  version "1.2.5"
+  version "1.2.6"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.5/vyn-v1.2.5-macos-arm64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-macos-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.5/vyn-v1.2.5-linux-x64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-linux-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_X64"
     end
   end
@@ -29,6 +29,6 @@ class Vyn < Formula
   end
 
   test do
-    assert_match "vync 1.2.5", shell_output("#{bin}/vync version")
+    assert_match "vync 1.2.6", shell_output("#{bin}/vync version")
   end
 end

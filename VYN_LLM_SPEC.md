@@ -1,4 +1,4 @@
-# Vyn Programming Language v1.2.5 Compact Language Specification (`VYN_LLM_SPEC.md`)
+# Vyn Programming Language v1.2.6 Compact Language Specification (`VYN_LLM_SPEC.md`)
 
 Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Vyn Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Vyn), sub-millisecond static verification (`vync check --json <file.vyn>`), a **230-module pure-Vyn standard library**, and an embedded JSON-RPC 2.0 MCP server (`vync mcp`).
 

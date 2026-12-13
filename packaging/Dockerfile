@@ -1,4 +1,4 @@
-# Minimal Vyn v1.2.5 Native Compiler Container (Zero LLVM, Zero GCC)
+# Minimal Vyn v1.2.6 Native Compiler Container (Zero LLVM, Zero GCC)
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="Vyn Programming Language"

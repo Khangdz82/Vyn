@@ -246,7 +246,7 @@ self.addEventListener("message", async (ev) => {
       const exec = await runCompiledWasm(bytes);
       const runMs = (performance.now() - t1).toFixed(2);
       const summary = [
-        `[vync.wasm v1.2.5] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,
+        `[vync.wasm v1.2.6] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,
         `[sandbox]         Executed main() -> exit=${exec.exitCode} in ${runMs} ms`,
         "--- stdout ---",
         exec.stdout || "(no output)",

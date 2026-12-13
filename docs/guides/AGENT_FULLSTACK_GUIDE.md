@@ -1,4 +1,4 @@
-# Vyn v1.2.5 Full-Stack Production Guide for AI Coding Agents
+# Vyn v1.2.6 Full-Stack Production Guide for AI Coding Agents
 
 This guide provides **complete, verified, copy-pasteable recipes** for building real-world applications **100% in pure Vyn** — covering Networking, TLS/OpenSSL/HTTPS, PostgreSQL, MySQL, SQLite3, gRPC/Protobuf/HTTP2, Cross-Platform Desktop GUI, Arbitrary C-DLL FFI, OS/Filesystem/Env, Generics, AI/CUDA, and Security — with **zero C or Python fallbacks**.
 

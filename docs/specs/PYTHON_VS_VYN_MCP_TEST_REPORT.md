@@ -1,6 +1,6 @@
 # Deep Research, Adversarial Parity & Benchmark Report: Pure Vyn vs Python 3.11
 
-- **Branch:** `feat/mcp-testing-py-parity` (base `2ecd276`, Vyn `v1.2.5`)
+- **Branch:** `feat/mcp-testing-py-parity` (base `2ecd276`, Vyn `v1.2.6`)
 - **Python Baseline:** `Python 3.11.0` (`jsonschema 4.26.0`, `pydantic 2.13.5` [Rust `pydantic-core`], `pytest 9.2.0`, official `mcp` `FastMCP` SDK, `scipy.stats`, `botocore`, `httpx`, C-backed `lxml`, `sqlite3`, `rich`, `typer`)
 - **Reproduce Core Suite:** `python benchmarks/vs_python_mcp_test/run_vs_python_mcp_test.py`
 - **Reproduce Adversarial Proof (Parity + Large-N + Live FastMCP + 100K Soak + Parallel Fail-Fast):** `python benchmarks/vs_python_mcp_test/run_adversarial_proof.py`

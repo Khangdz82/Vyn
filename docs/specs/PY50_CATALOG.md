@@ -1,4 +1,4 @@
-# Vyn `std::py::*` — 50-Library Python & AI High-Performance Ecosystem (`v1.2.5`)
+# Vyn `std::py::*` — 50-Library Python & AI High-Performance Ecosystem (`v1.2.6`)
 
 **Implementation:** **50 Pure-Vyn libraries** (`std/py/*.vyn`), **zero Python/C/CRT fallbacks**, Perceus 0-GC deterministic memory safety, `--shield` overflow-hardened, hardware AVX2+FMA3 (`VFMADD231PD` / `avx_gemm_f32`), zero symbol collisions across all 50 `std/py/*.vyn` libraries and 168 core `std/*.vyn` modules (`218` modules total).
 

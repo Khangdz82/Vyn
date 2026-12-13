@@ -1,4 +1,4 @@
-// Vyn v1.2.5 Self-Hosted In-Browser Compiler Worker (`vync.wasm`)
+// Vyn v1.2.6 Self-Hosted In-Browser Compiler Worker (`vync.wasm`)
 // Compiles pure Vyn source directly to WebAssembly 3.0, WebAssembly 2.0, W3C WIT & WebGPU WGSL off the main thread.
 import { instantiate } from "./dist/vync.mjs";
 

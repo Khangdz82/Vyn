@@ -1,6 +1,8 @@
 # Real-World Security, Memory & Compiler Audit Findings
 
-Empirical bugs and vulnerabilities discovered by the real-world test, memory-check, adversarial security, optimizer-differential, and compiler-soundness suites on branch `test/realworld-security-memory-stress` against `vync 1.2.5-selfhosted` (commit `b2bd7b4`).
+> **Resolution Status (`v1.2.6`, commit `4d6f4d5`):** **All 9 / 9 findings below are RESOLVED and verified fixed** (`./bin/vync.exe run tests/audit/deep_security_diff_trap_runner.vyn` -> `opt_diff_fails=0 | trap_fails=0 | compiler_crashes=0 | active_vuln_findings=0`).
+
+Empirical bugs and vulnerabilities originally discovered by the real-world test, memory-check, adversarial security, optimizer-differential, and compiler-soundness suites on branch `test/realworld-security-memory-stress` against `vync 1.2.5-selfhosted` (commit `b2bd7b4`).
 
 All 9 findings below are dynamically reproduced on demand via:
 

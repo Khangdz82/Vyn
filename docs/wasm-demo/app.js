@@ -1,4 +1,4 @@
-// Vyn v1.2.5 WebAssembly 3.0 Studio — Interactive Controller
+// Vyn v1.2.6 WebAssembly 3.0 Studio — Interactive Controller
 // Zero external dependencies. 100% Pure Vyn `.wasm` engines + self-hosted `vync.wasm` in-browser compiler.
 import { instantiate as initStudio, detectWasmFeatures } from "./dist/vyn_studio.mjs";
 import { inspectWasmBinary } from "./wasm_xray.js";
@@ -19,7 +19,7 @@ const MANDEL_SPOTS = [
 ];
 
 const IDE_PRESETS = {
-  shader: `// Live 60 FPS Procedural Plasma Shader compiled INSIDE your browser by vync.wasm v1.2.5!
+  shader: `// Live 60 FPS Procedural Plasma Shader compiled INSIDE your browser by vync.wasm v1.2.6!
 // Edit the wave frequencies or colors below and press Ctrl+Enter -> instant ~1.2 KB Wasm 3.0!
 @no_alloc
 fn fast_sin(x: f64) -> f64 {
@@ -1062,7 +1062,7 @@ async function runSimdArena() {
   }
 }
 
-// --- Engine 4: Self-Hosted In-Browser Compiler (`vync.wasm` v1.2.5) ---
+// --- Engine 4: Self-Hosted In-Browser Compiler (`vync.wasm` v1.2.6) ---
 const IDE_SANDBOX_WORKER_SRC = `
 const MAX_STDOUT_BYTES = ${MAX_STDOUT_BYTES};
 const RANDOM_CHUNK_BYTES = ${RANDOM_CHUNK_BYTES};
@@ -1267,7 +1267,7 @@ async function ensureIdeCompiler() {
   const res = await sendIdeWorker({ action: "init" });
   if (res.ok) {
     ide.ready = true;
-    $("ide-compiler-status").textContent = `vync.wasm 1.2.5 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
+    $("ide-compiler-status").textContent = `vync.wasm 1.2.6 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
     $("ide-compiler-status").style.color = "var(--forest)";
     return;
   }
@@ -1488,13 +1488,13 @@ async function runIdeCompile() {
       ide.shaderFpsTimer = performance.now();
       tickIdeShader(performance.now());
       con.textContent =
-        `[vync.wasm v1.2.5] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
+        `[vync.wasm v1.2.6] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
         `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) directly from fresh WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
     } else {
       $("ide-canvas-wrap").style.display = "none";
       const exec = await runIdeModuleInWorker(bytes);
       con.textContent =
-        `[vync.wasm v1.2.5] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${exec.runMs.toFixed(2)} ms (exit=${exec.rc ?? 0})\n` +
+        `[vync.wasm v1.2.6] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${exec.runMs.toFixed(2)} ms (exit=${exec.rc ?? 0})\n` +
         `----------------------------------------------------------------\n` +
         (exec.outText || "(no stdout output)");
     }

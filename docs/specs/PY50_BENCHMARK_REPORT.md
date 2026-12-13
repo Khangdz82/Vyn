@@ -1,7 +1,7 @@
 # PY50 Pure-Vyn vs Python 3.11 Benchmark & Parity Report
 
 - **Git Commit:** `2ecd276`
-- **Vyn Compiler:** `vync 1.2.5-selfhosted (100% Pure Vyn Multi-OS Native Compiler + VynIR Optimizer + Semantic LSP + Capability-Safe Package Manager: x86_64 AVX-512 / ARM64 NEON / RV64GC / WASM32 / SPIR-V / PTX)` (`-O3`, standalone `178,176` B binary built in `123.2 ms`)
+- **Vyn Compiler:** `vync 1.2.6-selfhosted (100% Pure Vyn Multi-OS Native Compiler + VynIR Optimizer + Semantic LSP + Capability-Safe Package Manager: x86_64 AVX-512 / ARM64 NEON / RV64GC / WASM32 / SPIR-V / PTX)` (`-O3`, standalone `178,176` B binary built in `123.2 ms`)
 - **Python Baseline:** `Python 3.11.0` (NumPy `1.23.5`, SciPy `1.15.3`, scikit-learn `1.7.2`, PyTorch `2.14.1+cpu`, NetworkX `3.6.1`, msgpack `1.2.3`, Jinja2 `3.1.6`)
 - **Protocol:** Median of 3 runs (Vyn `-O3`) vs median of 2 runs (Python 3.11); relative numerical parity checked per workload (`EXACT < 1e-4`, `CLOSE < 5e-2`).
 - **Reproduce:** `python benchmarks/py50_bench/run_py50_benchmarks.py`

@@ -1,6 +1,6 @@
 # Vyn Porting Rules for AI Coding Agents (`.agents/rules/vyn-porting-rules.md`)
 
-> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.5 — 230 Native `std/*.vyn` Modules: 180 core + 50 `std/py`):**
+> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.6 — 230 Native `std/*.vyn` Modules: 180 core + 50 `std/py`):**
 > When translating, migrating, or porting ANY codebase or algorithm from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, or Lua** into Vyn (`.vyn`), you MUST write **100% pure Vyn** using Vyn's built-in 230 `std/*.vyn` modules and `std::ffi`.
 > - **NEVER** shell out to Python/Node/C helper scripts to implement ported logic.
 > - **NEVER** modify or delete legacy source files in place during migration (always work on an isolated branch and keep legacy code as the read-only oracle).

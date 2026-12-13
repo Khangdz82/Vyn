@@ -1,6 +1,6 @@
 # The Official Vyn Programming Guide — From Zero to Expert (`LEARN_VYN_EN.md`)
 
-> **Vyn Flow Syntax Edition (`v1.2.5`)** — A sleek, distinctive native language that is **easier to learn than Python**, eliminates indentation bugs, compiles in ~15 ms to bare-metal **AVX2 / FMA3 / NEON / WASM-SIMD128** machine code with **Perceus 0-GC**, enforces **fail-closed compile-time security**, and ships a **143-module (`3,208`-API) pure-Vyn standard library**.
+> **Vyn Flow Syntax Edition (`v1.2.6`)** — A sleek, distinctive native language that is **easier to learn than Python**, eliminates indentation bugs, compiles in ~15 ms to bare-metal **AVX2 / FMA3 / NEON / WASM-SIMD128** machine code with **Perceus 0-GC**, enforces **fail-closed compile-time security**, and ships a **143-module (`3,208`-API) pure-Vyn standard library**.
 
 ---
 

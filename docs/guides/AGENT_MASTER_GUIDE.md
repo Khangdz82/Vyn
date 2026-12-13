@@ -1,6 +1,6 @@
 # AI Agent Master Guide for Vyn (`docs/guides/AGENT_MASTER_GUIDE.md`)
 
-> **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.vyn` + `50` `std/py/*.vyn`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`vync` v1.2.5).**
+> **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.vyn` + `50` `std/py/*.vyn`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`vync` v1.2.6).**
 > Read this guide to generate **100% first-try compiling, zero-leak, memory-safe pure Vyn (`.vyn`)** without falling back to C, Python, Node.js, or PowerShell.
 
 ---
