@@ -839,21 +839,78 @@ fn argon2id_raw_bytes(password: ByteBuf, salt: ByteBuf, m_cost_kib: i64 = 64, t_
     }
 }
 
-// Produces PHC-formatted Argon2id hash string: `$argon2id$v=19$m=<m>,t=<t>,p=1$<salt_hex>$<tag_hex>`
-// Default `m_cost_kib = 19456` (OWASP 19 MiB minimum) and `t_cost = 2`.
+// Cost caps shared by hash and verify: verify must accept everything hash emits, while
+// still bounding CPU/RAM spent on untrusted PHC strings (CWE-400).
+fn _AUTH_A2_M_MAX() -> i64 { return 262144 } // KiB (256 MiB)
+fn _AUTH_A2_T_MAX() -> i64 { return 64 }
+
+// PHC base64: standard alphabet, no `=` padding.
+fn _auth_b64_nopad(b: ByteBuf) -> str {
+    s := base64_encode_bytes(b)
+    mut n := str_len(s)
+    while n > 0 and str_byte(s, n - 1) == 61 { n -= 1 }
+    return str_slice(s, 0, n)
+}
+
+fn _auth_b64_val(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c - 65 }
+    if c >= 97 and c <= 122 { return c - 71 }
+    if c >= 48 and c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+// Strict PHC base64 decode: rejects padding, bad chars, impossible lengths and non-zero
+// trailing bits (canonical form only). Returns an empty buffer on any error.
+fn _auth_b64_nopad_decode(s: str) -> ByteBuf {
+    n := str_len(s)
+    out := buf_new((n * 3) / 4 + 8)
+    if n == 0 or (n & 3) == 1 { return out }
+    mut acc := 0
+    mut bits := 0
+    mut i := 0
+    while i < n {
+        v := _auth_b64_val(str_byte(s, i))
+        if v < 0 { buf_free(move out); return buf_new(8) }
+        acc = ((acc << 6) | v) & 0xFFFFFF
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            buf_push(out, (acc >> bits) & 255)
+        }
+        i += 1
+    }
+    if (acc & ((1 << bits) - 1)) != 0 { buf_free(move out); return buf_new(8) }
+    return out
+}
+
+// Produces a standard PHC Argon2id string (interoperable with libargon2, argon2-cffi, passlib, ...):
+// `$argon2id$v=19$m=<m>,t=<t>,p=1$<salt_b64>$<tag_b64>`.
+// Default `m_cost_kib = 19456` (OWASP 19 MiB minimum) and `t_cost = 2`. Costs are clamped to the
+// range `argon2id_verify` accepts. Salt must be >= 8 bytes (RFC 9106); otherwise returns "" (fail-closed).
+// Prefer `argon2id_hash_new`, which generates a random 16-byte salt.
 fn argon2id_hash(password: str, salt: str, m_cost_kib: i64 = 19456, t_cost: i64 = 2) -> str {
-    m_clamped := if m_cost_kib < 8 { 8 } else if m_cost_kib > 4194304 { 4194304 } else { m_cost_kib }
+    if str_len(salt) < 8 or str_len(salt) > 128 { return "" }
+    m_clamped := if m_cost_kib < 8 { 8 } else if m_cost_kib > _AUTH_A2_M_MAX() { _AUTH_A2_M_MAX() } else { m_cost_kib }
     m_eff := (m_clamped >> 2) << 2
-    t_eff := if t_cost < 1 { 1 } else { t_cost }
+    t_eff := if t_cost < 1 { 1 } else if t_cost > _AUTH_A2_T_MAX() { _AUTH_A2_T_MAX() } else { t_cost }
     pb := _auth_str_to_bytes(password)
     sb := _auth_str_to_bytes(salt)
     tag := argon2id_raw_bytes(pb, sb, m_eff, t_eff, 32)
-    s_hex := _auth_bytes_to_hex(sb)
-    t_hex := _auth_bytes_to_hex(tag)
+    s_b64 := _auth_b64_nopad(sb)
+    t_b64 := _auth_b64_nopad(tag)
     if buf_len(pb) > 0 { unsafe { mem_set((pb as i64) + 16, 0, buf_len(pb)) } }
     if buf_len(tag) > 0 { unsafe { mem_set((tag as i64) + 16, 0, buf_len(tag)) } }
     buf_free(move pb); buf_free(move sb); buf_free(move tag)
-    return f"$argon2id$v=19$m={m_eff},t={t_eff},p=1${s_hex}${t_hex}"
+    return f"$argon2id$v=19$m={m_eff},t={t_eff},p=1${s_b64}${t_b64}"
+}
+
+// Hashes with a fresh 16-byte OS CSPRNG salt. Errors only if the OS RNG is unavailable.
+fn argon2id_hash_new(password: str, m_cost_kib: i64 = 19456, t_cost: i64 = 2) -> str ! i64 {
+    sb := os_csprng_bytes(16) or return
+    salt := buf_to_owned_str(move sb)
+    return ok(argon2id_hash(password, salt, m_cost_kib, t_cost))
 }
 
 fn _auth_is_valid_hex(hx: str) -> bool {
@@ -900,6 +957,7 @@ fn _auth_parse_pos_int_strict(s: str, prefix_len: i64) -> i64 {
 }
 
 // Constant-time verification of PHC `$argon2id$v=19$...` encoded password hashes (DoS & weak-hash hardened)!
+// Accepts standard PHC base64 salt/tag, plus the legacy hex encoding emitted by vync <= 1.2.5.
 fn argon2id_verify(password: str, encoded: str) -> bool {
     ranges := str_split_ranges(encoded, 36) // '$' = 36
     cnt := str_split_count(ranges)
@@ -908,29 +966,35 @@ fn argon2id_verify(password: str, encoded: str) -> bool {
     alg := str_split_at(encoded, ranges, 1)
     ver := str_split_at(encoded, ranges, 2)
     params := str_split_at(encoded, ranges, 3)
-    s_hex := str_split_at(encoded, ranges, 4)
-    exp_hex := str_split_at(encoded, ranges, 5)
+    s_enc := str_split_at(encoded, ranges, 4)
+    t_enc := str_split_at(encoded, ranges, 5)
     buf_free(move ranges)
     if not str_eq(alg, "argon2id") or not str_eq(ver, "v=19") { return false }
-    exp_len := str_len(exp_hex)
-    if exp_len < 32 or exp_len > 256 or not _auth_is_valid_hex(exp_hex) { return false }
-    if str_len(s_hex) < 16 or str_len(s_hex) > 256 or not _auth_is_valid_hex(s_hex) { return false }
+    if str_len(s_enc) > 256 or str_len(t_enc) > 256 { return false }
+    // Legacy iff both fields are even-length hex (a real base64 32-byte tag is 43 chars: odd).
+    legacy := _auth_is_valid_hex(s_enc) and _auth_is_valid_hex(t_enc)
+    sb := if legacy { _auth_hex_to_bytes(s_enc) } else { _auth_b64_nopad_decode(s_enc) }
+    exp := if legacy { _auth_hex_to_bytes(t_enc) } else { _auth_b64_nopad_decode(t_enc) }
+    s_len := buf_len(sb)
+    exp_len := buf_len(exp)
+    exp_hex := _auth_bytes_to_hex(exp)
+    buf_free(move exp)
+    if s_len < 8 or exp_len < 16 or exp_len > 128 { buf_free(move sb); return false }
 
     pr := str_split_ranges(params, 44)
-    if str_split_count(pr) != 3 { buf_free(move pr); return false }
+    if str_split_count(pr) != 3 { buf_free(move pr); buf_free(move sb); return false }
     p0 := str_split_at(params, pr, 0)
     p1 := str_split_at(params, pr, 1)
     p2 := str_split_at(params, pr, 2)
     buf_free(move pr)
-    if not str_starts_with(p0, "m=") or not str_starts_with(p1, "t=") or not str_eq(p2, "p=1") { return false }
+    if not str_starts_with(p0, "m=") or not str_starts_with(p1, "t=") or not str_eq(p2, "p=1") { buf_free(move sb); return false }
     m_val := _auth_parse_pos_int_strict(p0, 2)
     t_val := _auth_parse_pos_int_strict(p1, 2)
     // Cap cost params to prevent untrusted PHC string CPU/RAM DoS (CWE-400) and reject 0-cost or non-canonical m hashes
-    if m_val < 8 or m_val > 262144 or (m_val & 3) != 0 or t_val < 1 or t_val > 64 { return false }
+    if m_val < 8 or m_val > _AUTH_A2_M_MAX() or (m_val & 3) != 0 or t_val < 1 or t_val > _AUTH_A2_T_MAX() { buf_free(move sb); return false }
 
     pb := _auth_str_to_bytes(password)
-    sb := _auth_hex_to_bytes(s_hex)
-    tag := argon2id_raw_bytes(pb, sb, m_val, t_val, exp_len >> 1)
+    tag := argon2id_raw_bytes(pb, sb, m_val, t_val, exp_len)
     got_hex := _auth_bytes_to_hex(tag)
     if buf_len(pb) > 0 { unsafe { mem_set((pb as i64) + 16, 0, buf_len(pb)) } }
     if buf_len(tag) > 0 { unsafe { mem_set((tag as i64) + 16, 0, buf_len(tag)) } }
