@@ -9,6 +9,7 @@ use std::net
 use std::crypto
 use std::str
 use std::socket
+use std::ds
 
 struct OpenSslApi {
     lib_ssl: i64
@@ -55,8 +56,10 @@ struct HttpsResponse {
 fn tls_load_openssl() -> OpenSslApi ! i64 {
     mut lib := ffi_open_safe("libssl-3-x64.dll")
     if lib == 0 { lib = ffi_open_safe("libssl-1_1-x64.dll") }
-    if lib == 0 { lib = ffi_open("", "libssl.so.3", "libssl.3.dylib") }
-    if lib == 0 { lib = ffi_open("", "libssl.so.1.1", "libssl.dylib") }
+    // macOS: never dlopen the unversioned /usr/lib/libssl.dylib (LibreSSL shim abort()s since 10.15)
+    if lib == 0 { lib = ffi_open("", "libssl.so.3", "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib") }
+    if lib == 0 { lib = ffi_open("", "", "/usr/local/opt/openssl@3/lib/libssl.3.dylib") }
+    if lib == 0 { lib = ffi_open("", "libssl.so.1.1", "libssl.3.dylib") }
     if lib == 0 { return err(-100) }
     api := OpenSslApi(
         lib_ssl = lib,
@@ -600,20 +603,158 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
         return ok(HttpsResponse(status = status_code, body = buf_to_owned_str(move out_buf)))
     }
 
-    // OpenSSL fallback for Linux / macOS
+    // OpenSSL path (Linux / macOS, or Windows without WinHTTP)
+    r := tls_openssl_https_request(method, host, port, path, headers, body, allow_private) or return
+    return ok(HttpsResponse(status = r.status, body = r.body))
+}
+
+struct HttpsFullResponse {
+    status: i64
+    headers_raw: str
+    body: str
+}
+
+// Case-insensitive lookup of the first `name:` header in a raw HTTP/1.x header block (value trimmed).
+fn tls_http_header_get(hdr_block: str, name: str) -> str {
+    lname := str_to_lower(name)
+    nlen := str_len(lname)
+    n := str_len(hdr_block)
+    mut pos := str_find_byte(hdr_block, 10, 0)
+    if pos < 0 { return "" }
+    pos += 1
+    while pos < n {
+        mut nl := str_find_byte(hdr_block, 10, pos)
+        if nl < 0 { nl = n }
+        colon := str_find_byte(hdr_block, 58, pos)
+        if colon > pos and colon < nl and colon - pos == nlen {
+            if str_eq(str_to_lower(str_slice(hdr_block, pos, colon)), lname) {
+                return str_trim(str_slice(hdr_block, colon + 1, nl))
+            }
+        }
+        pos = nl + 1
+    }
+    return ""
+}
+
+// RFC 9112 7.1 chunked transfer decoding (strict hex sizes, requires the terminating 0-size chunk).
+fn http1_decode_chunked(raw_body: str, max_bytes: i64 = 16777216) -> str ! i64 {
+    n := str_len(raw_body)
+    mut parts := svec_new(16, n + 16)
+    mut pos := 0
+    mut total := 0
+    mut saw_zero := false
+    while pos < n {
+        nl := str_find_byte(raw_body, 10, pos)
+        if nl < 0 { svec_free(move parts); return err(-203) }
+        mut lend := nl
+        if lend > pos and str_byte(raw_body, lend - 1) == 13 { lend -= 1 }
+        mut sz := 0
+        mut k := pos
+        mut digits := 0
+        while k < lend {
+            b := str_byte(raw_body, k)
+            if b == 59 or b == 32 or b == 9 { break }
+            mut d := -1
+            if b >= 48 and b <= 57 { d = b - 48 }
+            else if b >= 65 and b <= 70 { d = b - 55 }
+            else if b >= 97 and b <= 102 { d = b - 87 }
+            else { svec_free(move parts); return err(-203) }
+            if sz > 16777216 { svec_free(move parts); return err(413) }
+            sz = (sz << 4) | d
+            digits += 1
+            k += 1
+        }
+        pos = nl + 1
+        if digits == 0 { svec_free(move parts); return err(-203) }
+        if sz == 0 { saw_zero = true; break }
+        if sz > max_bytes or total > max_bytes - sz { svec_free(move parts); return err(413) }
+        if sz > n - pos { svec_free(move parts); return err(-203) }
+        svec_push(mut parts, str_slice(raw_body, pos, pos + sz))
+        total += sz
+        pos = pos + sz
+        if pos < n and str_byte(raw_body, pos) == 13 { pos += 1 }
+        if pos < n and str_byte(raw_body, pos) == 10 { pos += 1 }
+    }
+    if not saw_zero { svec_free(move parts); return err(-203) }
+    out := svec_join(parts, "")
+    svec_free(move parts)
+    return ok(out)
+}
+
+// Parses a complete HTTP/1.x response with RFC 9112 message framing: chunked decoding,
+// Content-Length enforcement (truncated bodies -> err(-136)), no body for HEAD/1xx/204/304.
+fn http1_parse_response(full: str, method: str = "GET", max_bytes: i64 = 16777216) -> HttpsFullResponse ! i64 {
+    if not str_starts_with(full, "HTTP/1.") { return err(-134) }
+    sep := str_find(full, "\r\n\r\n", 0)
+    if sep < 12 { return err(-134) }
+    hdr_block := str_slice(full, 0, sep)
+    sp1 := str_find_byte(full, 32, 0)
+    if sp1 <= 0 or sp1 + 4 > sep { return err(-134) }
+    st := parse_i64(str_slice(full, sp1 + 1, sp1 + 4)) or return err(-134)
+    if st < 100 or st > 599 { return err(-134) }
+    raw_body := str_slice(full, sep + 4, str_len(full))
+    if str_eq(method, "HEAD") or st < 200 or st == 204 or st == 304 {
+        return ok(HttpsFullResponse(status = st, headers_raw = hdr_block, body = ""))
+    }
+    te := str_to_lower(tls_http_header_get(hdr_block, "Transfer-Encoding"))
+    if str_len(te) > 0 {
+        if not str_ends_with(te, "chunked") { return err(-134) } // only chunked is supported as final coding
+        dec := http1_decode_chunked(raw_body, max_bytes) or return
+        return ok(HttpsFullResponse(status = st, headers_raw = hdr_block, body = dec))
+    }
+    cl_s := tls_http_header_get(hdr_block, "Content-Length")
+    if str_len(cl_s) > 0 {
+        if str_len(cl_s) > 15 { return err(-134) }
+        mut cl := 0
+        mut i := 0
+        while i < str_len(cl_s) {
+            c := str_byte(cl_s, i)
+            if c < 48 or c > 57 { return err(-134) }
+            cl = cl * 10 + (c - 48)
+            i += 1
+        }
+        if str_len(raw_body) < cl { return err(-136) } // truncated
+        return ok(HttpsFullResponse(status = st, headers_raw = hdr_block, body = str_slice(raw_body, 0, cl)))
+    }
+    return ok(HttpsFullResponse(status = st, headers_raw = hdr_block, body = raw_body))
+}
+
+fn _tls_full_fail_ctx(ctx: TlsCtx, code: i64) -> HttpsFullResponse ! i64 {
+    tls_ctx_free(ctx)
+    return err(code)
+}
+
+fn _tls_full_fail_sock(ctx: TlsCtx, sock: TcpStream, code: i64) -> HttpsFullResponse ! i64 {
+    tcp_close(sock)
+    tls_ctx_free(ctx)
+    return err(code)
+}
+
+// HTTPS request over OpenSSL (system CA store, hostname verification, TLS >= 1.2). With
+// `allow_private = false` it connects to a single pre-checked public IP (no DNS rebinding).
+fn tls_openssl_https_request(method: str, host: str, port: i64, path: str, headers: str = "", body: str = "", allow_private: bool = false, timeout_ms: i64 = 30000, max_bytes: i64 = 4194304) -> HttpsFullResponse ! i64 {
+    if port < 1 or port > 65535 { return err(-128) }
+    if not tls_is_safe_http_token(method) or not tls_is_safe_host(host) or not tls_is_safe_http_token(path) or str_byte(path, 0) != 47 {
+        return err(-129)
+    }
+    if str_len(headers) > 0 and not tls_is_safe_http_headers(headers) { return err(-129) }
     ctx := tls_ctx_client() or return
     sock := if allow_private {
-        tcp_connect(host, port) or return _tls_https_fail_ctx(ctx, -131)
+        tcp_connect(host, port) or return _tls_full_fail_ctx(ctx, -131)
     } else {
-        tcp_connect_public(host, port) or return _tls_https_fail_ctx(ctx, 403)
+        tcp_connect_public(host, port) or return _tls_full_fail_ctx(ctx, 403)
     }
-    _ := tcp_set_timeout_ms(sock, 30000)
-    ts := tls_wrap_client(ctx, sock, host) or return _tls_https_fail_sock(ctx, sock, -133)
+    _ := tcp_set_timeout_ms(sock, if timeout_ms > 0 { timeout_ms } else { 30000 })
+    ts := tls_wrap_client(ctx, sock, host) or return _tls_full_fail_sock(ctx, sock, -133)
     host_for_hdr := if str_byte(host, 0) != 91 and str_find_byte(host, 58, 0) >= 0 { f"[{host}]" } else { host }
     host_hdr := if port == 443 { host_for_hdr } else { f"{host_for_hdr}:{port}" }
     req := buf_new(str_len(method) + str_len(host_hdr) + str_len(path) + str_len(headers) + str_len(body) + 256)
     buf_push_str(req, f"{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n")
-    if str_len(headers) > 0 { buf_push_str(req, headers); buf_push_str(req, "\r\n") }
+    if str_len(headers) > 0 {
+        buf_push_str(req, headers)
+        // Avoid a blank line (premature end of headers) when the caller already terminated them
+        if not str_ends_with(headers, "\n") { buf_push_str(req, "\r\n") }
+    }
     if str_len(body) > 0 { buf_push_str(req, f"Content-Length: {str_len(body)}\r\n") }
     buf_push_str(req, "\r\n")
     if str_len(body) > 0 { buf_push_str(req, body) }
@@ -624,7 +765,7 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
         tls_ctx_free(ctx)
         return err(-134)
     }
-    max_ssl_cap := 4194304
+    max_ssl_cap := if max_bytes > 0 and max_bytes < 33554432 { max_bytes } else { 4194304 }
     mut ssl_cap := 65536
     mut raw_resp := buf_new(ssl_cap)
     mut ssl_too_large := false
@@ -671,16 +812,7 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
         return err(-135)
     }
     full := buf_to_owned_str(move raw_resp)
-    // Parse HTTP/1.1 status code & strip response headers properly (fail closed if truncated/missing HTTP status line!)
-    if not str_starts_with(full, "HTTP/1.") { return err(-134) }
-    sep := str_find(full, "\r\n\r\n", 0)
-    if sep < 12 { return err(-134) }
-    sp1 := str_find_byte(full, 32, 0)
-    if sp1 <= 0 or sp1 + 4 > sep { return err(-134) }
-    parsed_st := parse_i64(str_slice(full, sp1 + 1, sp1 + 4)) or return err(-134)
-    if parsed_st < 100 or parsed_st > 599 { return err(-134) }
-    parsed_body := str_slice(full, sep + 4, str_len(full))
-    return ok(HttpsResponse(status = parsed_st, body = parsed_body))
+    return http1_parse_response(full, method, max_ssl_cap)
 }
 
 fn _tls_https_fail_ctx(ctx: TlsCtx, code: i64) -> HttpsResponse ! i64 {
@@ -747,8 +879,9 @@ fn tls_verify_peer_cert_sha256(s: TlsStream, expected_sha256_hex: str) -> bool {
     if f_get_cert == 0 { return false }
     mut lib_crypto := ffi_open_safe("libcrypto-3-x64.dll")
     if lib_crypto == 0 { lib_crypto = ffi_open_safe("libcrypto-1_1-x64.dll") }
-    if lib_crypto == 0 { lib_crypto = ffi_open("", "libcrypto.so.3", "libcrypto.3.dylib") }
-    if lib_crypto == 0 { lib_crypto = ffi_open("", "libcrypto.so.1.1", "libcrypto.dylib") }
+    if lib_crypto == 0 { lib_crypto = ffi_open("", "libcrypto.so.3", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib") }
+    if lib_crypto == 0 { lib_crypto = ffi_open("", "", "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib") }
+    if lib_crypto == 0 { lib_crypto = ffi_open("", "libcrypto.so.1.1", "libcrypto.3.dylib") }
     if lib_crypto == 0 { lib_crypto = s.api.lib_ssl }
     f_i2d := ffi_sym(lib_crypto, "i2d_X509")
     f_xfree := ffi_sym(lib_crypto, "X509_free")

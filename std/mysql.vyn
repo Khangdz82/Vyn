@@ -240,13 +240,20 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
     pos += 2 + 1 + 2 + 2 + 1 + 10 // cap_lo, charset, status, cap_hi, auth_len, reserved
     i = 0
     while i < 12 and pos < hlen { buf_push(scramble, buf_get(hs, pos)); pos += 1; i += 1 }
+    // auth_plugin_name (CLIENT_PLUGIN_AUTH) follows the NUL-terminated scramble part 2
+    if pos < hlen and buf_get(hs, pos) == 0 { pos += 1 }
+    mut plug_end := pos
+    while plug_end < hlen and buf_get(hs, plug_end) != 0 { plug_end += 1 }
+    srv_plugin := if pos < hlen { "" + buf_slice_str(hs, pos, plug_end) } else { "" }
     buf_free(move hs)
     if str_len(password) > 0 and buf_len(scramble) < 20 {
         buf_free(move scramble); tcp_close(sock); return err(-401)
     }
 
     // 2. Build HandshakeResponse41 packet (seq = 1)
-    tok := mysql_native_auth_token(password, scramble)
+    // MySQL 8.0+ defaults to caching_sha2_password (8.4 disables, 9.x removes mysql_native_password)
+    use_sha2 := str_eq(srv_plugin, "caching_sha2_password")
+    tok := if use_sha2 { mysql_caching_sha2_auth_token(password, scramble) } else { mysql_native_auth_token(password, scramble) }
     buf_free(move scramble)
     resp := buf_new(str_len(user) + str_len(database) + 128)
     mut caps := 0x00000200 | 0x00008000 | 0x00080000 // PROTOCOL_41 | SECURE_CONN | PLUGIN_AUTH
@@ -265,19 +272,62 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
     _my_wipe_bytes(tok)
     buf_free(move tok)
     if str_len(database) > 0 { buf_push_str(resp, database); buf_push(resp, 0) }
-    buf_push_str(resp, "mysql_native_password"); buf_push(resp, 0)
+    buf_push_str(resp, if use_sha2 { "caching_sha2_password" } else { "mysql_native_password" }); buf_push(resp, 0)
 
     sent := _my_send_pkt(sock, 1, resp)
     _my_wipe_bytes(resp)
     buf_free(move resp)
     if not sent { tcp_close(sock); return err(-402) }
 
-    // 3. Read Auth OK/ERR packet
-    auth_r := _my_recv_pkt(sock) or buf_new(0)
-    ok_a := buf_len(auth_r) > 0 and buf_get(auth_r, 0) == 0
-    buf_free(move auth_r)
-    if not ok_a { tcp_close(sock); return err(-404) }
+    // 3. Auth exchange: OK (0x00) | ERR (0xFF) | AuthSwitchRequest (0xFE) | AuthMoreData (0x01)
+    ar := _my_auth_exchange(sock, password)
+    if ar != 0 { tcp_close(sock); return err(ar) }
     return ok(MysqlConn(sock = sock, conn_id = cid, server_ver = ver, connected = true))
+}
+
+// Drives the post-HandshakeResponse auth exchange; returns 0 on OK or a negative error code.
+// Never sends the password in cleartext: caching_sha2 "full authentication" (0x01 0x04) and
+// `mysql_clear_password` switches are refused on this unencrypted connection (-405 / -406).
+fn _my_auth_exchange(sock: TcpStream, password: str) -> i64 {
+    mut cseq := 1 // sequence id of the last client packet
+    mut switched := false
+    mut guard := 0
+    while guard < 4 {
+        guard += 1
+        pk := _my_recv_pkt(sock) or buf_new(0)
+        pl := buf_len(pk)
+        if pl == 0 { buf_free(move pk); return -404 }
+        k0 := buf_get(pk, 0)
+        if k0 == 0 { buf_free(move pk); return 0 }
+        if k0 == 0xFE and pl > 1 and not switched {
+            switched = true
+            mut q := 1
+            while q < pl and buf_get(pk, q) != 0 { q += 1 }
+            plug := "" + buf_slice_str(pk, 1, q)
+            sc2 := buf_new(24)
+            mut j := q + 1
+            while j < pl and buf_len(sc2) < 20 { buf_push(sc2, buf_get(pk, j)); j += 1 }
+            buf_free(move pk)
+            if buf_len(sc2) < 20 { buf_free(move sc2); return -401 }
+            is_sha2 := str_eq(plug, "caching_sha2_password")
+            if not is_sha2 and not str_eq(plug, "mysql_native_password") { buf_free(move sc2); return -406 }
+            tk := if is_sha2 { mysql_caching_sha2_auth_token(password, sc2) } else { mysql_native_auth_token(password, sc2) }
+            buf_free(move sc2)
+            sent := _my_send_pkt(sock, cseq + 2, tk)
+            _my_wipe_bytes(tk)
+            buf_free(move tk)
+            if not sent { return -402 }
+            cseq += 2
+        } else if k0 == 1 and pl >= 2 {
+            st := buf_get(pk, 1)
+            buf_free(move pk)
+            if st != 3 { return -405 } // 0x04 = full auth: needs TLS or RSA, refuse cleartext
+        } else {
+            buf_free(move pk)
+            return -404
+        }
+    }
+    return -404
 }
 
 fn mysql_ping(conn: MysqlConn) -> bool {
