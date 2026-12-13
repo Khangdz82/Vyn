@@ -13,25 +13,36 @@ use std::postgres
 // ---- shared mock plumbing: ctx = [0]=listen fd, [1]=mode, [2]=result flags ----
 fn _ln_from(ctx: i64) -> TcpListener {
     api := net_init() or return TcpListener(fd = -1, port = 0, api = NetApi())
-    return TcpListener(fd = ffi_read_i64(ctx, 0), port = 0, api = api)
+    fd := unsafe { ffi_read_i64(ctx, 0) }
+    return TcpListener(fd = fd, port = 0, api = api)
 }
 
 fn _my_pkt(sock: TcpStream, seq: i64, payload: ByteBuf) {
     n := buf_len(payload)
     b := buf_new(n + 8)
-    buf_push(b, n & 255); buf_push(b, (n >> 8) & 255); buf_push(b, (n >> 16) & 255); buf_push(b, seq)
+    buf_push(b, n & 255); buf_push(b, (n >> 8) & 255); buf_push(b, (n >> 16) & 255); buf_push(b, seq & 255)
     mut i := 0
     while i < n { buf_push(b, buf_get(payload, i)); i += 1 }
     _ := tcp_send_bytes(sock, b) or 0
     buf_free(move b)
 }
 
-fn _my_read(sock: TcpStream) -> ByteBuf {
+fn _my_read_seq(sock: TcpStream, seq_out: IntBuf) -> ByteBuf {
     h := tcp_recv_exact(sock, 4) or return buf_new(0)
     n := buf_get(h, 0) | (buf_get(h, 1) << 8) | (buf_get(h, 2) << 16)
+    pseq := buf_get(h, 3) & 255
     buf_free(move h)
+    if ibuf_len(seq_out) == 0 { ibuf_push(seq_out, pseq) } else { ibuf_set(seq_out, 0, pseq) }
     if n <= 0 { return buf_new(0) }
     return tcp_recv_exact(sock, n) or buf_new(0)
+}
+
+fn _my_read(sock: TcpStream) -> ByteBuf {
+    sb := ibuf_new(2)
+    ibuf_push(sb, -1)
+    r := _my_read_seq(sock, sb)
+    buf_free(move sb)
+    return r
 }
 
 fn _scr(seed: i64) -> ByteBuf {
@@ -65,12 +76,18 @@ fn _bytes_eq(a: ByteBuf, b: ByteBuf) -> bool {
 }
 
 fn _mysql_mock(ctx: i64) -> i64 {
-    mode := ffi_read_i64(ctx, 1)
+    mode := unsafe { ffi_read_i64(ctx, 1) }
     ln := _ln_from(ctx)
     s := tcp_accept(ln) or return 0
     _ := tcp_set_timeout_ms(s, 5000)
     sc := _scr(1)
-    plugin := if mode == 2 { "mysql_native_password" } else { "caching_sha2_password" }
+    plugin := if mode == 2 or mode == 8 or mode == 10 {
+        "mysql_native_password"
+    } else if mode == 6 {
+        "auth_pam"
+    } else {
+        "caching_sha2_password"
+    }
     hs := buf_new(128)
     buf_push(hs, 10); buf_push_str(hs, "8.4.0"); buf_push(hs, 0)
     buf_push(hs, 7); buf_push(hs, 0); buf_push(hs, 0); buf_push(hs, 0)
@@ -88,9 +105,20 @@ fn _mysql_mock(ctx: i64) -> i64 {
     _my_pkt(s, 0, hs)
     buf_free(move hs)
 
-    r := _my_read(s)
     mut flags := 0
-    exp1 := if mode == 2 { mysql_native_auth_token("s3cret!", sc) } else { mysql_caching_sha2_auth_token("s3cret!", sc) }
+    if mode == 6 {
+        // Unknown initial server plugin: client must close without sending any HandshakeResponse41
+        r_unk := _my_read(s)
+        if buf_len(r_unk) == 0 { flags = flags | 4 }
+        buf_free(move r_unk)
+        buf_free(move sc)
+        unsafe { ffi_write_i64(ctx, 2, flags) }
+        tcp_close(s)
+        return 0
+    }
+
+    r := _my_read(s)
+    exp1 := if str_eq(plugin, "mysql_native_password") { mysql_native_auth_token("s3cret!", sc) } else { mysql_caching_sha2_auth_token("s3cret!", sc) }
     if _resp_ok(r, exp1, plugin) { flags = flags | 1 }
     buf_free(move exp1)
     buf_free(move r)
@@ -127,9 +155,54 @@ fn _mysql_mock(ctx: i64) -> i64 {
         r4 := _my_read(s)
         if not str_contains(buf_slice_str(r4, 0, buf_len(r4)), "s3cret!") { flags = flags | 4 }
         buf_free(move r4)
+    } else if mode == 5 {
+        // Downgrade attack: caching_sha2_password -> AuthSwitchRequest(mysql_native_password) MUST be refused
+        sc2 := _scr(9)
+        sw := buf_new(64); buf_push(sw, 0xFE); buf_push_str(sw, "mysql_native_password"); buf_push(sw, 0)
+        i = 0
+        while i < 20 { buf_push(sw, buf_get(sc2, i)); i += 1 }
+        buf_push(sw, 0)
+        _my_pkt(s, 2, sw); buf_free(move sw); buf_free(move sc2)
+        r5 := _my_read(s)
+        if buf_len(r5) == 0 { flags = flags | 4 }
+        buf_free(move r5)
+    } else if mode == 7 {
+        // Malformed AuthMoreData: extra trailing byte (len=3 != 2) MUST be refused
+        f := buf_new(4); buf_push(f, 1); buf_push(f, 3); buf_push(f, 0x99); _my_pkt(s, 2, f); buf_free(move f)
+        okp := buf_new(8); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 2); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0)
+        _my_pkt(s, 3, okp); buf_free(move okp)
+    } else if mode == 8 {
+        // AuthMoreData(0x01 0x03) sent while negotiating mysql_native_password MUST be refused
+        f := buf_new(4); buf_push(f, 1); buf_push(f, 3); _my_pkt(s, 2, f); buf_free(move f)
+        okp := buf_new(8); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 2); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0)
+        _my_pkt(s, 3, okp); buf_free(move okp)
+    } else if mode == 9 {
+        // AuthMoreData(0x01 0x03) NOT immediately followed by OK (0x00) MUST be refused
+        f1 := buf_new(4); buf_push(f1, 1); buf_push(f1, 3); _my_pkt(s, 2, f1); buf_free(move f1)
+        f2 := buf_new(4); buf_push(f2, 1); buf_push(f2, 3); _my_pkt(s, 3, f2); buf_free(move f2)
+        okp := buf_new(8); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 2); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0)
+        _my_pkt(s, 4, okp); buf_free(move okp)
+    } else if mode == 10 {
+        // Sequence tracking: AuthSwitchRequest carries non-default srv_seq=7 -> client MUST reply with seq=8
+        sc2 := _scr(11)
+        sw := buf_new(64); buf_push(sw, 0xFE); buf_push_str(sw, "caching_sha2_password"); buf_push(sw, 0)
+        i = 0
+        while i < 20 { buf_push(sw, buf_get(sc2, i)); i += 1 }
+        buf_push(sw, 0)
+        _my_pkt(s, 7, sw); buf_free(move sw)
+        seq_b := ibuf_new(2); ibuf_push(seq_b, -1)
+        r10 := _my_read_seq(s, seq_b)
+        got_seq := ibuf_get(seq_b, 0)
+        buf_free(move seq_b)
+        exp10 := mysql_caching_sha2_auth_token("s3cret!", sc2)
+        if _bytes_eq(r10, exp10) and got_seq == 8 { flags = flags | 2 }
+        buf_free(move exp10); buf_free(move r10); buf_free(move sc2)
+        f := buf_new(4); buf_push(f, 1); buf_push(f, 3); _my_pkt(s, 9, f); buf_free(move f)
+        okp := buf_new(8); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 2); buf_push(okp, 0); buf_push(okp, 0); buf_push(okp, 0)
+        _my_pkt(s, 10, okp); buf_free(move okp)
     }
     buf_free(move sc)
-    ffi_write_i64(ctx, 2, flags)
+    unsafe { ffi_write_i64(ctx, 2, flags) }
     tcp_close(s)
     return 0
 }
@@ -155,7 +228,7 @@ fn _pg_mock(ctx: i64) -> i64 {
     reply := tcp_recv(s, 4096) or buf_new(0)
     leaked := str_contains(buf_slice_str(reply, 0, buf_len(reply)), "s3cret!")
     buf_free(move reply)
-    ffi_write_i64(ctx, 2, if leaked { 0 } else { 4 })
+    unsafe { ffi_write_i64(ctx, 2, if leaked { 0 } else { 4 }) }
     tcp_close(s)
     return 0
 }
@@ -163,12 +236,12 @@ fn _pg_mock(ctx: i64) -> i64 {
 fn run_mysql(mode: i64, port: i64) -> i64 {
     ln := tcp_listen("127.0.0.1", port, 4) or return -1000
     ctx := ffi_alloc(64)
-    ffi_write_i64(ctx, 0, ln.fd); ffi_write_i64(ctx, 1, mode); ffi_write_i64(ctx, 2, 0)
+    unsafe { ffi_write_i64(ctx, 0, ln.fd); ffi_write_i64(ctx, 1, mode); ffi_write_i64(ctx, 2, 0) }
     mut t := thread_spawn(fn_addr(_mysql_mock), ctx) or return -1001
     rc := _mysql_try(port)
     _ := thread_join(mut t) or 0
-    flags := ffi_read_i64(ctx, 2)
-    ffi_free(ctx)
+    flags := unsafe { ffi_read_i64(ctx, 2) }
+    unsafe { ffi_free(ctx) }
     tcp_listener_close(ln)
     return rc * 100 + flags
 }
@@ -186,7 +259,7 @@ fn _pg_try(port: i64) -> i64 {
 }
 
 fn main() -> i32 {
-    // rc*100 + flags. flags: 1=initial token+plugin correct, 2=switch token correct, 4=password not leaked
+    // rc*100 + flags. flags: 1=initial token+plugin correct, 2=switch token(+seq) correct, 4=password/handshake not leaked
     m1 := run_mysql(1, 49231)
     if m1 != 101 { println(f"mysql caching_sha2 fast-auth: {m1}"); return 1 }
     m2 := run_mysql(2, 49232)
@@ -195,17 +268,39 @@ fn main() -> i32 {
     if m3 != 5 { println(f"mysql full-auth refusal: {m3}"); return 3 }
     m4 := run_mysql(4, 49234)
     if m4 != 5 { println(f"mysql clear_password refusal: {m4}"); return 4 }
+    m5 := run_mysql(5, 49236)
+    if m5 != 5 { println(f"mysql sha2->native downgrade refusal: {m5}"); return 8 }
+    m6 := run_mysql(6, 49237)
+    if m6 != 4 { println(f"mysql unknown initial plugin refusal: {m6}"); return 9 }
+    m7 := run_mysql(7, 49238)
+    if m7 != 1 { println(f"mysql malformed AuthMoreData len!=2 refusal: {m7}"); return 10 }
+    m8 := run_mysql(8, 49239)
+    if m8 != 1 { println(f"mysql AuthMoreData under native refusal: {m8}"); return 11 }
+    m9 := run_mysql(9, 49240)
+    if m9 != 1 { println(f"mysql AuthMoreData not followed by OK refusal: {m9}"); return 12 }
+    m10 := run_mysql(10, 49241)
+    if m10 != 103 { println(f"mysql auth-switch seq tracking (srv_seq=7 -> cli_seq=8): {m10}"); return 13 }
 
     ln := tcp_listen("127.0.0.1", 49235, 4) or return 5
     ctx := ffi_alloc(64)
-    ffi_write_i64(ctx, 0, ln.fd); ffi_write_i64(ctx, 2, 0)
+    unsafe { ffi_write_i64(ctx, 0, ln.fd); ffi_write_i64(ctx, 2, 0) }
     mut t := thread_spawn(fn_addr(_pg_mock), ctx) or return 6
     pc := _pg_try(49235)
     _ := thread_join(mut t) or 0
-    pf := ffi_read_i64(ctx, 2)
-    ffi_free(ctx)
+    pf := unsafe { ffi_read_i64(ctx, 2) }
+    unsafe { ffi_free(ctx) }
     tcp_listener_close(ln)
     if pc != 0 or pf != 4 { println(f"pg cleartext refusal: connected={pc} flags={pf}"); return 7 }
+
+    // PostgreSQL SCRAM base64 salt validation: reject control/whitespace bytes and misplaced mid-string `=`
+    exp_sig := buf_new(128)
+    cn := "rOprNGfwEbeRWgbNEkqO"
+    cfb := "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    sf_ctl := "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7s\noEsUEjb6gQ==,i=4096"
+    sf_pad := "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ=SNY7soEsUEjb6gQ==,i=4096"
+    if str_len(pg_scram_compute_final("pencil", cn, cfb, sf_ctl, exp_sig) or "") != 0 { buf_free(move exp_sig); return 14 }
+    if str_len(pg_scram_compute_final("pencil", cn, cfb, sf_pad, exp_sig) or "") != 0 { buf_free(move exp_sig); return 15 }
+    buf_free(move exp_sig)
 
     println("DB AUTH NEGOTIATION: ALL PASSED")
     return 0

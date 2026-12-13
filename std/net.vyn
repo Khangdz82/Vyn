@@ -344,60 +344,7 @@ fn net_host_resolves_public(host: str) -> bool {
     return net_is_public_ipv4_net(ip_net)
 }
 
-fn _tcp_connect_impl(host: str, port: i64, require_public: bool) -> TcpStream ! i64 {
-    api := net_init() or return
-    mut ip_net := -1
-    if require_public {
-        hn := str_len(host)
-        if hn == 0 or hn > 255 { return err(-3) }
-        mut hi := 0
-        while hi < hn {
-            if str_byte(host, hi) == 0 { return err(-3) }
-            hi += 1
-        }
-        lit := net_parse_ipv4(host) or -1
-        if lit >= 0 {
-            if not net_is_public_ipv4_net(lit) { return err(403) }
-            ip_net = lit
-        } else if api.fn_getaddrinfo != 0 and api.fn_freeaddrinfo != 0 {
-            hints := ffi_alloc(64)
-            res_box := ffi_alloc(16)
-            ch := ffi_cstr(host)
-            if hints == 0 or res_box == 0 or ch == 0 {
-                ffi_free(hints); ffi_free(res_box); ffi_free(ch)
-                return err(-5)
-            }
-            ffi_write_u32_le(hints, 4, 2) // AF_INET
-            rc := ffi_sext32(ffi_call4(api.fn_getaddrinfo, ch, 0, hints, res_box))
-            ffi_free(ch); ffi_free(hints)
-            if rc != 0 { ffi_free(res_box); return err(-4) }
-            ai_head := ffi_read_i64(res_box, 0)
-            ffi_free(res_box)
-            if ai_head == 0 { return err(-4) }
-            mut cur := ai_head
-            mut all_pub := true
-            mut guard := 0
-            while cur != 0 and guard < 64 {
-                guard += 1
-                sa := if api.is_win or api.is_mac { ffi_read_i64(cur, 4) } else { ffi_read_i64(cur, 3) }
-                if sa != 0 {
-                    iv := ffi_read_u32_le(sa, 4)
-                    if not net_is_public_ipv4_net(iv) { all_pub = false; break }
-                    if ip_net < 0 { ip_net = iv }
-                }
-                cur = ffi_read_i64(cur, 5)
-            }
-            if cur != 0 { all_pub = false } // Fail closed if DNS returned >64 records (CWE-918)
-            _ := ffi_call1(api.fn_freeaddrinfo, ai_head)
-            if not all_pub { return err(403) }
-            if ip_net < 0 { return err(-4) }
-        } else {
-            ip_net = net_resolve_ipv4(api, host) or return
-            if not net_is_public_ipv4_net(ip_net) { return err(403) }
-        }
-    } else {
-        ip_net = net_resolve_ipv4(api, host) or return
-    }
+fn _tcp_connect_ipv4_fd(api: NetApi, ip_net: i64, port: i64) -> TcpStream ! i64 {
     fd := ffi_call3(api.fn_socket, 2, 1, 6)
     if fd == -1 or (fd & 0xFFFFFFFF) == 0xFFFFFFFF { return err(-20) }
     sa := _net_make_sockaddr_in(ip_net, port)
@@ -412,6 +359,108 @@ fn _tcp_connect_impl(host: str, port: i64, require_public: bool) -> TcpStream ! 
         return err(-21)
     }
     return ok(TcpStream(fd = fd, api = api))
+}
+
+fn _tcp_connect_impl(host: str, port: i64, require_public: bool) -> TcpStream ! i64 {
+    if port < 1 or port > 65535 { return err(-3) }
+    hn := str_len(host)
+    if hn == 0 or hn > 255 { return err(-3) }
+    mut hi := 0
+    while hi < hn {
+        if str_byte(host, hi) == 0 { return err(-3) }
+        hi += 1
+    }
+    mut qhost := host
+    if hn >= 4 and str_byte(host, 0) == 91 and str_byte(host, hn - 1) == 93 and str_find_byte(host, 58, 0) >= 0 {
+        qhost = str_slice(host, 1, hn - 1)
+    }
+    api := net_init() or return
+    lit := net_parse_ipv4(qhost) or -1
+    if lit >= 0 {
+        if require_public and not net_is_public_ipv4_net(lit) { return err(403) }
+        return _tcp_connect_ipv4_fd(api, lit, port)
+    }
+    if api.fn_getaddrinfo != 0 and api.fn_freeaddrinfo != 0 {
+        hints := ffi_alloc(64)
+        res_box := ffi_alloc(16)
+        ch := ffi_cstr(qhost)
+        cport := ffi_cstr(str_from_i64(port))
+        if hints == 0 or res_box == 0 or ch == 0 or cport == 0 {
+            ffi_free(hints); ffi_free(res_box); ffi_free(ch); ffi_free(cport)
+            return err(-5)
+        }
+        // ai_family = AF_UNSPEC (0) for IPv4 + IPv6 dual-stack; ai_socktype = SOCK_STREAM (1)
+        ffi_write_u32_le(hints, 8, 1)
+        rc := ffi_sext32(ffi_call4(api.fn_getaddrinfo, ch, cport, hints, res_box))
+        ffi_free(ch); ffi_free(cport); ffi_free(hints)
+        if rc != 0 { ffi_free(res_box); return err(-4) }
+        ai_head := ffi_read_i64(res_box, 0)
+        ffi_free(res_box)
+        if ai_head == 0 { return err(-4) }
+        af_inet6 := if api.is_win { 23 } else if api.is_mac { 30 } else { 10 }
+        if require_public {
+            // Verify EVERY returned A/AAAA record is strictly public BEFORE connecting (zero DNS rebinding!)
+            mut cur := ai_head
+            mut saw_any := false
+            mut all_pub := true
+            mut guard := 0
+            while cur != 0 and guard < 64 {
+                guard += 1
+                fam := ffi_read_u32_le(cur, 4)
+                sa := if api.is_win or api.is_mac { ffi_read_i64(cur, 4) } else { ffi_read_i64(cur, 3) }
+                if sa == 0 { all_pub = false; break }
+                if fam == 2 {
+                    saw_any = true
+                    if not net_is_public_ipv4_net(ffi_read_u32_le(sa, 4)) { all_pub = false; break }
+                } else if fam == af_inet6 {
+                    saw_any = true
+                    if not _net_is_public_ipv6_sa(sa) { all_pub = false; break }
+                } else {
+                    all_pub = false; break
+                }
+                cur = ffi_read_i64(cur, 5)
+            }
+            if cur != 0 { all_pub = false } // Fail closed if DNS returned >64 records (CWE-918)
+            if not all_pub {
+                _ := ffi_call1(api.fn_freeaddrinfo, ai_head)
+                return err(403)
+            }
+            if not saw_any {
+                _ := ffi_call1(api.fn_freeaddrinfo, ai_head)
+                return err(-4)
+            }
+        }
+        // Connect to the first reachable resolved IPv4/IPv6 sockaddr directly from the pinned getaddrinfo list
+        mut cur2 := ai_head
+        mut tried := 0
+        mut connected_fd := -1
+        while cur2 != 0 and tried < 16 {
+            tried += 1
+            fam := ffi_read_u32_le(cur2, 4)
+            sa := if api.is_win or api.is_mac { ffi_read_i64(cur2, 4) } else { ffi_read_i64(cur2, 3) }
+            if sa != 0 and (fam == 2 or fam == af_inet6) {
+                salen := if fam == 2 { 16 } else { 28 }
+                fd := ffi_call3(api.fn_socket, fam, 1, 6)
+                if fd != -1 and (fd & 0xFFFFFFFF) != 0xFFFFFFFF {
+                    crc := ffi_sext32(ffi_call3(api.fn_connect, fd, sa, salen))
+                    if crc == 0 {
+                        connected_fd = fd
+                        break
+                    }
+                    _ := ffi_call1(api.fn_close, fd)
+                }
+            }
+            cur2 = ffi_read_i64(cur2, 5)
+        }
+        _ := ffi_call1(api.fn_freeaddrinfo, ai_head)
+        if connected_fd != -1 {
+            return ok(TcpStream(fd = connected_fd, api = api))
+        }
+        return err(-21)
+    }
+    ip_net := net_resolve_ipv4(api, qhost) or return
+    if require_public and not net_is_public_ipv4_net(ip_net) { return err(403) }
+    return _tcp_connect_ipv4_fd(api, ip_net, port)
 }
 
 // Single-resolution SSRF-safe TCP connect (resolves once, verifies public IPv4, connects to pinned IP — zero DNS rebinding!)

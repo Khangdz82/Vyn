@@ -176,6 +176,17 @@ fn _my_send_pkt(sock: TcpStream, seq: i64, payload: ByteBuf) -> bool {
     return r >= 0
 }
 
+fn _my_recv_pkt_seq(sock: TcpStream, seq_out: IntBuf) -> ByteBuf ! i64 {
+    hdr := tcp_recv_exact(sock, 4) or return
+    plen := buf_get(hdr, 0) | (buf_get(hdr, 1) << 8) | (buf_get(hdr, 2) << 16)
+    pseq := buf_get(hdr, 3) & 255
+    buf_free(move hdr)
+    if ibuf_len(seq_out) == 0 { ibuf_push(seq_out, pseq) } else { ibuf_set(seq_out, 0, pseq) }
+    if plen <= 0 { return ok(buf_new(0)) }
+    if plen > 16777216 { return err(-414) }
+    return tcp_recv_exact(sock, plen)
+}
+
 fn _my_recv_pkt(sock: TcpStream) -> ByteBuf ! i64 {
     hdr := tcp_recv_exact(sock, 4) or return
     plen := buf_get(hdr, 0) | (buf_get(hdr, 1) << 8) | (buf_get(hdr, 2) << 16)
@@ -219,9 +230,13 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
     _ := tcp_set_timeout_ms(sock, 30000)
 
     // 1. Read Initial Handshake v10 packet
-    hs := _my_recv_pkt(sock) or buf_new(0)
+    hs_seq_box := ibuf_new(2)
+    ibuf_push(hs_seq_box, -1)
+    hs := _my_recv_pkt_seq(sock, hs_seq_box) or buf_new(0)
+    hs_seq := ibuf_get(hs_seq_box, 0)
+    buf_free(move hs_seq_box)
     hlen := buf_len(hs)
-    if hlen < 20 or buf_get(hs, 0) != 10 {
+    if hs_seq < 0 or hlen < 20 or buf_get(hs, 0) != 10 {
         buf_free(move hs); tcp_close(sock); return err(-401)
     }
     mut pos := 1
@@ -250,9 +265,13 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
         buf_free(move scramble); tcp_close(sock); return err(-401)
     }
 
-    // 2. Build HandshakeResponse41 packet (seq = 1)
-    // MySQL 8.0+ defaults to caching_sha2_password (8.4 disables, 9.x removes mysql_native_password)
+    // 2. Build HandshakeResponse41 packet (seq = (hs_seq + 1) & 255)
+    // MySQL 8.0+ defaults to caching_sha2_password (8.4 disables, 9.x removes mysql_native_password).
+    // Fail closed on unknown server plugins instead of silently falling back to SHA-1 (CWE-757).
     use_sha2 := str_eq(srv_plugin, "caching_sha2_password")
+    if not use_sha2 and not str_eq(srv_plugin, "mysql_native_password") and not str_eq(srv_plugin, "") {
+        buf_free(move scramble); tcp_close(sock); return err(-406)
+    }
     tok := if use_sha2 { mysql_caching_sha2_auth_token(password, scramble) } else { mysql_native_auth_token(password, scramble) }
     buf_free(move scramble)
     resp := buf_new(str_len(user) + str_len(database) + 128)
@@ -274,31 +293,33 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
     if str_len(database) > 0 { buf_push_str(resp, database); buf_push(resp, 0) }
     buf_push_str(resp, if use_sha2 { "caching_sha2_password" } else { "mysql_native_password" }); buf_push(resp, 0)
 
-    sent := _my_send_pkt(sock, 1, resp)
+    sent := _my_send_pkt(sock, (hs_seq + 1) & 255, resp)
     _my_wipe_bytes(resp)
     buf_free(move resp)
     if not sent { tcp_close(sock); return err(-402) }
 
     // 3. Auth exchange: OK (0x00) | ERR (0xFF) | AuthSwitchRequest (0xFE) | AuthMoreData (0x01)
-    ar := _my_auth_exchange(sock, password)
+    ar := _my_auth_exchange(sock, password, use_sha2)
     if ar != 0 { tcp_close(sock); return err(ar) }
     return ok(MysqlConn(sock = sock, conn_id = cid, server_ver = ver, connected = true))
 }
 
-// Drives the post-HandshakeResponse auth exchange; returns 0 on OK or a negative error code.
-// Never sends the password in cleartext: caching_sha2 "full authentication" (0x01 0x04) and
-// `mysql_clear_password` switches are refused on this unencrypted connection (-405 / -406).
-fn _my_auth_exchange(sock: TcpStream, password: str) -> i64 {
-    mut cseq := 1 // sequence id of the last client packet
+fn _my_auth_exchange_inner(sock: TcpStream, password: str, initial_sha2: bool, seq_box: IntBuf) -> i64 {
+    mut cur_sha2 := initial_sha2
     mut switched := false
+    mut expect_ok := false
     mut guard := 0
     while guard < 4 {
         guard += 1
-        pk := _my_recv_pkt(sock) or buf_new(0)
+        ibuf_set(seq_box, 0, -1)
+        pk := _my_recv_pkt_seq(sock, seq_box) or buf_new(0)
+        srv_seq := ibuf_get(seq_box, 0)
         pl := buf_len(pk)
-        if pl == 0 { buf_free(move pk); return -404 }
+        if srv_seq < 0 or pl == 0 { buf_free(move pk); return -404 }
         k0 := buf_get(pk, 0)
         if k0 == 0 { buf_free(move pk); return 0 }
+        // After caching_sha2 fast-auth success (0x01 0x03), the immediately following packet MUST be OK (0x00)
+        if expect_ok { buf_free(move pk); return -404 }
         if k0 == 0xFE and pl > 1 and not switched {
             switched = true
             mut q := 1
@@ -310,24 +331,48 @@ fn _my_auth_exchange(sock: TcpStream, password: str) -> i64 {
             buf_free(move pk)
             if buf_len(sc2) < 20 { buf_free(move sc2); return -401 }
             is_sha2 := str_eq(plug, "caching_sha2_password")
-            if not is_sha2 and not str_eq(plug, "mysql_native_password") { buf_free(move sc2); return -406 }
+            is_native := str_eq(plug, "mysql_native_password")
+            if not is_sha2 and not is_native { buf_free(move sc2); return -406 }
+            // CWE-757: forbid downgrade from caching_sha2_password -> mysql_native_password
+            if cur_sha2 and not is_sha2 { buf_free(move sc2); return -406 }
+            cur_sha2 = is_sha2
             tk := if is_sha2 { mysql_caching_sha2_auth_token(password, sc2) } else { mysql_native_auth_token(password, sc2) }
             buf_free(move sc2)
-            sent := _my_send_pkt(sock, cseq + 2, tk)
+            sent := _my_send_pkt(sock, (srv_seq + 1) & 255, tk)
             _my_wipe_bytes(tk)
             buf_free(move tk)
             if not sent { return -402 }
-            cseq += 2
-        } else if k0 == 1 and pl >= 2 {
-            st := buf_get(pk, 1)
-            buf_free(move pk)
-            if st != 3 { return -405 } // 0x04 = full auth: needs TLS or RSA, refuse cleartext
+        } else if k0 == 1 {
+            // AuthMoreData (0x01 0x03 fast-auth success) is valid ONLY under caching_sha2_password with exact length 2
+            if not cur_sha2 { buf_free(move pk); return -404 }
+            if pl == 2 and buf_get(pk, 1) == 3 {
+                buf_free(move pk)
+                expect_ok = true
+            } else if pl >= 2 and buf_get(pk, 1) == 4 {
+                buf_free(move pk)
+                return -405 // 0x04 = full auth: needs TLS or RSA, refuse cleartext
+            } else {
+                buf_free(move pk)
+                return -404
+            }
         } else {
             buf_free(move pk)
             return -404
         }
     }
     return -404
+}
+
+// Drives the post-HandshakeResponse auth exchange; returns 0 on OK or a negative error code.
+// Never sends the password in cleartext: caching_sha2 "full authentication" (0x01 0x04),
+// `mysql_clear_password` switches, and `caching_sha2_password` -> `mysql_native_password`
+// downgrades are refused on this unencrypted connection (-405 / -406).
+fn _my_auth_exchange(sock: TcpStream, password: str, initial_sha2: bool) -> i64 {
+    seq_box := ibuf_new(2)
+    ibuf_push(seq_box, 0)
+    rc := _my_auth_exchange_inner(sock, password, initial_sha2, seq_box)
+    buf_free(move seq_box)
+    return rc
 }
 
 fn mysql_ping(conn: MysqlConn) -> bool {

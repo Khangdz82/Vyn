@@ -16,6 +16,7 @@ use std::ds
 use std::encoding
 use std::secrets
 use std::url
+use std::net
 use std::tls
 use std::json_dom
 use std::zlib
@@ -848,6 +849,31 @@ fn _req_http1_hop(
     ))
 }
 
+fn _req_parse_raw_headers(mut s: RequestsSession, host: str, hdrs_raw: str) -> StrMap {
+    mut resp_hdrs := smap_new(16)
+    mut pos := 0
+    hn := str_len(hdrs_raw)
+    while pos < hn {
+        mut nl := str_find_byte(hdrs_raw, 10, pos)
+        if nl < 0 { nl = hn }
+        mut lend := nl
+        if lend > pos and str_byte(hdrs_raw, lend - 1) == 13 { lend -= 1 }
+        line := str_slice(hdrs_raw, pos, lend)
+        if not (pos == 0 and str_starts_with(line, "HTTP/")) {
+            col := str_find_byte(line, 58, 0)
+            if col > 0 {
+                hk := str_to_lower(str_trim(str_slice(line, 0, col)))
+                hv := str_trim(str_slice(line, col + 1, str_len(line)))
+                if str_eq(hk, "set-cookie") { _session_store_set_cookie(mut s, host, hv, true) }
+                smap_set_str(mut resp_hdrs, hk, hv)
+            }
+        }
+        if nl >= hn { break }
+        pos = nl + 1
+    }
+    return resp_hdrs
+}
+
 // --- Single-Hop HTTPS Request (WinHTTP with auto-redirect DISABLED so SSRF runs on every hop; OpenSSL fallback on Unix) ---
 fn _req_https_hop(
     mut s: RequestsSession, u: Url, method: str, target_path: str,
@@ -908,14 +934,14 @@ fn _req_https_hop(
         if str_ends_with(unix_hdrs, "\r\n") {
             unix_hdrs = str_slice(unix_hdrs, 0, str_len(unix_hdrs) - 2)
         }
-        r := https_request_ex(method, u.host, u.port, target_path, unix_hdrs, body, s.allow_private) or return err(-210)
-        rh := smap_new(8)
+        r := tls_openssl_https_request(method, u.host, u.port, target_path, unix_hdrs, body, s.allow_private, s.timeout_ms, s.max_bytes) or return
+        rh := _req_parse_raw_headers(mut s, u.host, r.headers_raw)
         return ok(RequestsResponse(
             ok_flag = (r.status >= 200 and r.status < 400),
             status = r.status,
             url = url_build(u),
             headers = rh,
-            headers_raw = "",
+            headers_raw = r.headers_raw,
             body = r.body,
             elapsed_us = (clock_ns() - t0) / 1000,
             redirects = 0,
@@ -934,7 +960,10 @@ fn _req_https_hop(
     f_qavl := ffi_sym(wh, "WinHttpQueryDataAvailable")
     f_read := ffi_sym(wh, "WinHttpReadData")
     f_cls  := ffi_sym(wh, "WinHttpCloseHandle")
-    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 { return err(-210) }
+    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_cls == 0 {
+        ffi_close(wh)
+        return err(-210)
+    }
 
     w_ag := ffi_wstr("Vyn-Requests/1.1")
     w_ho := ffi_wstr(u.host)
@@ -950,9 +979,12 @@ fn _req_https_hop(
     blen := str_len(body)
     if blen > 0 { bptr = ffi_cstr(body) }
 
-    h_ses := ffi_call5(f_open, w_ag, 0, 0, 0, 0)
+    // CWE-918: use WINHTTP_ACCESS_TYPE_NO_PROXY (1) when allow_private=false so proxies cannot bypass SSRF or falsely fail peer checks
+    access_type := if s.allow_private { 0 } else { 1 }
+    h_ses := ffi_call5(f_open, w_ag, access_type, 0, 0, 0)
     if h_ses == 0 {
         ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+        ffi_close(wh)
         return err(-211)
     }
     if f_tout != 0 and s.timeout_ms > 0 {
@@ -990,9 +1022,15 @@ fn _req_https_hop(
     }
 
     mut ok_r := false
+    mut peer_blocked := false
     if h_rq != 0 and (s.allow_private or redir_disabled) {
         if (ffi_call7(f_send, h_rq, w_hd, hlen, bptr, blen, blen, 0) & 0xFFFFFFFF) != 0 {
             ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+        }
+        // CWE-918: re-check the address actually connected to (DNS rebinding) before reading headers/body
+        if ok_r and not s.allow_private and not net_winhttp_peer_is_public(ffi_sym(wh, "WinHttpQueryOption"), h_rq) {
+            ok_r = false
+            peer_blocked = true
         }
     }
 
@@ -1053,33 +1091,17 @@ fn _req_https_hop(
     if h_rq != 0 { _ := ffi_call1(f_cls, h_rq) }
     if h_con != 0 { _ := ffi_call1(f_cls, h_con) }
     _ := ffi_call1(f_cls, h_ses)
+    ffi_close(wh)
     ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
 
     resp_body := svec_join(chunks, "")
     svec_free(move chunks)
+    if peer_blocked { return err(-403) }
     if too_large { return err(-204) }
     if not ok_r { return err(-212) }
 
     // Parse raw WinHTTP headers into `StrMap` and ingest `Set-Cookie`
-    mut resp_hdrs := smap_new(16)
-    mut pos := 0
-    hn := str_len(hdrs_raw)
-    while pos < hn {
-        mut nl := str_find_byte(hdrs_raw, 10, pos)
-        if nl < 0 { nl = hn }
-        mut lend := nl
-        if lend > pos and str_byte(hdrs_raw, lend - 1) == 13 { lend -= 1 }
-        line := str_slice(hdrs_raw, pos, lend)
-        col := str_find_byte(line, 58, 0)
-        if col > 0 {
-            hk := str_to_lower(str_trim(str_slice(line, 0, col)))
-            hv := str_trim(str_slice(line, col + 1, str_len(line)))
-            if str_eq(hk, "set-cookie") { _session_store_set_cookie(mut s, u.host, hv, true) }
-            smap_set_str(mut resp_hdrs, hk, hv)
-        }
-        if nl >= hn { break }
-        pos = nl + 1
-    }
+    resp_hdrs := _req_parse_raw_headers(mut s, u.host, hdrs_raw)
 
     return ok(RequestsResponse(
         ok_flag = (status >= 200 and status < 400),

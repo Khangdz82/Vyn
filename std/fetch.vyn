@@ -107,6 +107,16 @@ fn _fetch_decode_chunked(raw_body: str, max_bytes: i64 = 16777216) -> str ! i64 
     return http1_decode_chunked(raw_body, max_bytes)
 }
 
+fn _fetch_mark_recv_err(err_flag: IntBuf) -> ByteBuf {
+    ibuf_set(err_flag, 0, 1)
+    return buf_new(0)
+}
+
+fn _fetch_recv_chunk_checked(sock: TcpStream, max_bytes: i64, err_flag: IntBuf) -> ByteBuf {
+    ch := tcp_recv(sock, max_bytes) or return _fetch_mark_recv_err(err_flag)
+    return ch
+}
+
 fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
     t0 := clock_ns()
     sock := if allow_private {
@@ -137,15 +147,24 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     mut chunks := svec_new(16, 4096)
     mut total := 0
     mut too_large := false
+    recv_err_box := ibuf_new(1)
+    ibuf_push(recv_err_box, 0)
     while true {
-        chunk := tcp_recv(sock, 32768) or buf_new(0)
+        chunk := _fetch_recv_chunk_checked(sock, 32768, recv_err_box)
+        if ibuf_get(recv_err_box, 0) != 0 { buf_free(move chunk); break }
         cn := buf_len(chunk)
         if cn <= 0 { buf_free(move chunk); break }
         if cn > max_bytes - total { buf_free(move chunk); too_large = true; break }
         svec_push(mut chunks, buf_to_owned_str(move chunk))
         total += cn
     }
+    recv_err := ibuf_get(recv_err_box, 0) != 0
+    buf_free(move recv_err_box)
     tcp_close(sock)
+    if recv_err {
+        svec_free(move chunks)
+        return err(-202)
+    }
     if too_large {
         svec_free(move chunks)
         return err(-204)
@@ -154,38 +173,15 @@ fn _fetch_http_plain(u: Url, method: str, target_path: str, headers: str, body: 
     svec_free(move chunks)
     dur_us := (clock_ns() - t0) / 1000
 
-    // Strict RFC 9112 §2.2: require `\r\n\r\n` response header termination and reject bare `\n\n` (CWE-444)
-    sep := str_find(raw, "\r\n\r\n", 0)
-    if sep < 0 { return err(-203) }
-    lf2 := str_find(raw, "\n\n", 0)
-    if lf2 >= 0 and lf2 < sep { return err(-203) }
-    hdr_end := sep
-    body_off := sep + 4
-    hdr_block := str_slice(raw, 0, hdr_end)
-    // Parse HTTP/1.x STATUS
-    sp1 := str_find_byte(hdr_block, 32, 0)
-    mut status := 0
-    if sp1 > 0 and sp1 + 4 <= str_len(hdr_block) {
-        status = parse_i64(str_slice(hdr_block, sp1 + 1, sp1 + 4)) or 0
-    }
-    mut resp_body := str_slice(raw, body_off, str_len(raw))
-    resp := FetchResponse(
-        ok_flag = (status >= 200 and status < 400),
-        status = status,
+    parsed := http1_parse_response(raw, method, max_bytes) or return
+    return ok(FetchResponse(
+        ok_flag = (parsed.status >= 200 and parsed.status < 400),
+        status = parsed.status,
         final_url = url_build(u),
-        headers_raw = hdr_block,
-        body = resp_body,
+        headers_raw = parsed.headers_raw,
+        body = parsed.body,
         duration_us = dur_us
-    )
-    te := str_to_lower(fetch_response_header(resp, "Transfer-Encoding"))
-    if str_contains(te, "chunked") {
-        decoded := _fetch_decode_chunked(resp_body, max_bytes) or return
-        return ok(FetchResponse(
-            ok_flag = resp.ok_flag, status = status, final_url = resp.final_url,
-            headers_raw = hdr_block, body = decoded, duration_us = dur_us
-        ))
-    }
-    return ok(resp)
+    ))
 }
 
 fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, body: str, timeout_ms: i64, max_bytes: i64, allow_private: bool = false) -> FetchResponse ! i64 {
@@ -214,7 +210,10 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     f_qavl := ffi_sym(wh, "WinHttpQueryDataAvailable")
     f_read := ffi_sym(wh, "WinHttpReadData")
     f_cls  := ffi_sym(wh, "WinHttpCloseHandle")
-    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 { return err(-210) }
+    if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_cls == 0 {
+        ffi_close(wh)
+        return err(-210)
+    }
 
     w_ag := ffi_wstr("Vyn-Fetch/1.1")
     w_ho := ffi_wstr(u.host)
@@ -230,9 +229,12 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     blen := str_len(body)
     if blen > 0 { bptr = ffi_cstr(body) }
 
-    h_ses := ffi_call5(f_open, w_ag, 0, 0, 0, 0)
+    // CWE-918: use WINHTTP_ACCESS_TYPE_NO_PROXY (1) when allow_private=false so proxies cannot bypass SSRF or falsely fail peer checks
+    access_type := if allow_private { 0 } else { 1 }
+    h_ses := ffi_call5(f_open, w_ag, access_type, 0, 0, 0)
     if h_ses == 0 {
         ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
+        ffi_close(wh)
         return err(-211)
     }
     if f_tout != 0 and timeout_ms > 0 {
@@ -340,6 +342,7 @@ fn _fetch_https_winhttp(u: Url, method: str, target_path: str, headers: str, bod
     if h_rq != 0 { _ := ffi_call1(f_cls, h_rq) }
     if h_con != 0 { _ := ffi_call1(f_cls, h_con) }
     _ := ffi_call1(f_cls, h_ses)
+    ffi_close(wh)
     ffi_free(w_ag); ffi_free(w_ho); ffi_free(w_me); ffi_free(w_pa); ffi_free(w_hd); ffi_free(bptr)
 
     body_out := svec_join(chunks, "")
