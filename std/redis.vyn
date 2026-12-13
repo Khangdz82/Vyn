@@ -175,9 +175,12 @@ fn _redis_find_crlf(raw: ByteBuf, start: i64) -> i64 {
 }
 
 // Parses one RESP2/RESP3 frame starting at `off = ibuf_get(cursor, 0)` and advances `cursor[0]`.
-// Enforces recursion depth (<= 32), bulk/array caps (CWE-674/CWE-770), and overflow-safe bounds (CWE-190).
-fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisReply ! i64 {
+// Enforces recursion depth (<= 32), shared total-element budget (<= 65536), bulk/array caps (CWE-674/770), and overflow-safe bounds (CWE-190).
+fn _redis_decode_from_buf_budget(raw: ByteBuf, cursor: IntBuf, depth: i64, budget: IntBuf) -> RedisReply ! i64 {
     if depth > 32 { return err(422) }
+    rem_el := ibuf_get(budget, 0)
+    if rem_el <= 0 { return err(422) }
+    ibuf_set(budget, 0, rem_el - 1)
     unsafe {
     off := ibuf_get(cursor, 0)
     blen := buf_len(raw)
@@ -188,7 +191,7 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
     if eol < 0 or eol - off > 16384 { return err(422) }
     ibuf_set(cursor, 0, eol + 2)
 
-    if prefix == 36 {
+    if prefix == 36 or prefix == 33 or prefix == 61 {
         (ok_n, nb) := _redis_parse_i64_checked(bp, off + 1, eol)
         if not ok_n { return err(400) }
         if nb < 0 {
@@ -201,9 +204,10 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
         if ptr_read_u8(bp, cur + nb) != 13 or ptr_read_u8(bp, cur + nb + 1) != 10 { return err(400) }
         val_s := if nb > 0 { "" + buf_slice_str(raw, cur, cur + nb) } else { "" }
         ibuf_set(cursor, 0, cur + nb + 2)
+        if prefix == 33 { return ok(RedisReply(2, -1, val_s, svec_new(2, 16))) }
         return ok(RedisReply(4, nb, val_s, svec_new(2, 16)))
     }
-    if prefix == 42 or prefix == 37 {
+    if prefix == 42 or prefix == 126 or prefix == 62 or prefix == 37 or prefix == 124 {
         (ok_n, raw_cnt) := _redis_parse_i64_checked(bp, off + 1, eol)
         if not ok_n { return err(400) }
         if raw_cnt < 0 {
@@ -212,13 +216,15 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
         }
         rem_b := blen - (eol + 2)
         if raw_cnt > 65536 or raw_cnt > rem_b { return err(422) }
-        elem_cnt := if prefix == 37 { raw_cnt * 2 } else { raw_cnt }
-        if elem_cnt > rem_b { return err(422) }
+        elem_cnt := if prefix == 37 or prefix == 124 { raw_cnt * 2 } else { raw_cnt }
+        if elem_cnt > rem_b or elem_cnt > ibuf_get(budget, 0) { return err(422) }
         mut items := svec_new(if elem_cnt < 256 { elem_cnt + 4 } else { 256 }, if elem_cnt < 64 { elem_cnt * 16 + 32 } else { 1024 })
         mut cur_p := eol + 2
         mut i := 0
         while i < elem_cnt {
             if cur_p >= blen { svec_free(move items); return err(422) }
+            b_rem := ibuf_get(budget, 0)
+            if b_rem <= 0 { svec_free(move items); return err(422) }
             ep := ptr_read_u8(bp, cur_p)
             // Find CRLF inline
             mut ee := cur_p + 1
@@ -228,7 +234,8 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
                 ee += 1
             }
             if found_e < 0 or found_e - cur_p > 16384 { svec_free(move items); return err(422) }
-            if ep == 36 { // Bulk string (zero alloc)
+            if ep == 36 or ep == 33 or ep == 61 { // Bulk string / blob error / verbatim string (zero alloc)
+                ibuf_set(budget, 0, b_rem - 1)
                 (ok_e, enb) := _redis_parse_i64_checked(bp, cur_p + 1, found_e)
                 if not ok_e { svec_free(move items); return err(400) }
                 if enb < 0 {
@@ -244,26 +251,30 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
                     cur_p = ds + enb + 2
                 }
             } else if ep == 58 { // Integer
+                ibuf_set(budget, 0, b_rem - 1)
                 (ok_e, _) := _redis_parse_i64_checked(bp, cur_p + 1, found_e)
                 if not ok_e { svec_free(move items); return err(400) }
                 svec_push(mut items, if found_e > cur_p + 1 { buf_slice_str(raw, cur_p + 1, found_e) } else { "" })
                 cur_p = found_e + 2
-            } else if ep == 43 or ep == 45 { // Simple string `+` or Error `-`
+            } else if ep == 43 or ep == 44 or ep == 45 or ep == 40 { // Simple string `+`, double `,`, error `-`, bignum `(`
+                ibuf_set(budget, 0, b_rem - 1)
                 svec_push(mut items, if found_e > cur_p + 1 { buf_slice_str(raw, cur_p + 1, found_e) } else { "" })
                 cur_p = found_e + 2
             } else if ep == 35 { // Strict RESP3 Bool `#t\r\n` / `#f\r\n`
+                ibuf_set(budget, 0, b_rem - 1)
                 if found_e != cur_p + 2 { svec_free(move items); return err(400) }
                 bc := ptr_read_u8(bp, cur_p + 1)
                 if bc != 116 and bc != 102 { svec_free(move items); return err(400) }
                 svec_push(mut items, if bc == 116 { "true" } else { "false" })
                 cur_p = found_e + 2
             } else if ep == 95 { // Null
+                ibuf_set(budget, 0, b_rem - 1)
                 svec_push(mut items, "")
                 cur_p = found_e + 2
             } else {
-                // Nested array/map -> sync cursor & recurse with depth cap!
+                // Nested array/map/set/push -> sync cursor & recurse with shared depth + total-element budget!
                 ibuf_set(cursor, 0, cur_p)
-                sub := redis_decode_from_buf(raw, cursor, depth + 1) or RedisReply(-1, 0, "", svec_new(1, 4))
+                sub := _redis_decode_from_buf_budget(raw, cursor, depth + 1, budget) or RedisReply(-1, 0, "", svec_new(1, 4))
                 if sub.kind < 0 {
                     redis_reply_free(move sub)
                     svec_free(move items)
@@ -293,10 +304,18 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
     }
     if prefix == 95 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
     line := if eol > off + 1 { "" + buf_slice_str(raw, off + 1, eol) } else { "" }
-    if prefix == 43 or prefix == 44 { return ok(RedisReply(1, 0, line, svec_new(2, 16))) }
+    if prefix == 43 or prefix == 44 or prefix == 40 { return ok(RedisReply(1, 0, line, svec_new(2, 16))) }
     if prefix == 45 { return ok(RedisReply(2, -1, line, svec_new(2, 16))) }
     return err(400)
     }
+}
+
+fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisReply ! i64 {
+    budget := ibuf_new(2)
+    ibuf_push(budget, 65536)
+    res := _redis_decode_from_buf_budget(raw, cursor, depth, budget)
+    buf_free(move budget)
+    return res
 }
 
 // ============================================================================
@@ -747,10 +766,13 @@ struct RedisTlsConn {
     connected: bool
 }
 
-// Checks whether `raw[off..]` holds a complete RESP2/RESP3 frame:
+// Checks whether `raw[off..]` holds a complete RESP2/RESP3 frame with a shared total-element budget:
 // returns `(1, next_off)` when complete, `(0, off)` when more bytes are needed, or `(-1, off)` on framing error.
-fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64) {
+fn _redis_resp_frame_state_budget(raw: ByteBuf, off: i64, depth: i64, budget: IntBuf) -> (i64, i64) {
     if depth > 32 { return (-1, off) }
+    rem_el := ibuf_get(budget, 0)
+    if rem_el <= 0 { return (-1, off) }
+    ibuf_set(budget, 0, rem_el - 1)
     blen := buf_len(raw)
     if off < 0 or off >= blen { return (0, off) }
     prefix := buf_get(raw, off)
@@ -762,7 +784,7 @@ fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64)
     if eol - off > 16384 { return (-1, off) }
     next_p := eol + 2
 
-    if prefix == 43 or prefix == 44 or prefix == 45 or prefix == 95 {
+    if prefix == 43 or prefix == 44 or prefix == 45 or prefix == 40 or prefix == 95 {
         return (1, next_p)
     }
     if prefix == 58 {
@@ -775,7 +797,7 @@ fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64)
         if bc != 116 and bc != 102 { return (-1, off) }
         return (1, next_p)
     }
-    if prefix == 36 {
+    if prefix == 36 or prefix == 33 or prefix == 61 {
         (ok_b, nb) := unsafe { _redis_parse_i64_checked((raw as i64) + 16, off + 1, eol) }
         if not ok_b { return (-1, off) }
         if nb < 0 {
@@ -786,18 +808,19 @@ fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64)
         if buf_get(raw, next_p + nb) != 13 or buf_get(raw, next_p + nb + 1) != 10 { return (-1, off) }
         return (1, next_p + nb + 2)
     }
-    if prefix == 42 or prefix == 37 {
+    if prefix == 42 or prefix == 126 or prefix == 62 or prefix == 37 or prefix == 124 {
         (ok_a, raw_cnt) := unsafe { _redis_parse_i64_checked((raw as i64) + 16, off + 1, eol) }
         if not ok_a { return (-1, off) }
         if raw_cnt < 0 {
             return if raw_cnt == -1 { (1, next_p) } else { (-1, off) }
         }
         if raw_cnt > 65536 { return (-1, off) }
-        elem_cnt := if prefix == 37 { raw_cnt * 2 } else { raw_cnt }
+        elem_cnt := if prefix == 37 or prefix == 124 { raw_cnt * 2 } else { raw_cnt }
+        if elem_cnt > ibuf_get(budget, 0) { return (-1, off) }
         mut cur := next_p
         mut i := 0
         while i < elem_cnt {
-            (st, nx) := _redis_resp_frame_state(raw, cur, depth + 1)
+            (st, nx) := _redis_resp_frame_state_budget(raw, cur, depth + 1, budget)
             if st <= 0 { return (st, off) }
             cur = nx
             i += 1
@@ -807,29 +830,65 @@ fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64)
     return (-1, off)
 }
 
-fn redis_tls_exec_raw(conn: RedisTlsConn, pkt: ByteBuf) -> ByteBuf ! i64 {
+fn _redis_resp_frame_state(raw: ByteBuf, off: i64, depth: i64 = 0) -> (i64, i64) {
+    budget := ibuf_new(2)
+    ibuf_push(budget, 65536)
+    res := _redis_resp_frame_state_budget(raw, off, depth, budget)
+    buf_free(move budget)
+    return res
+}
+
+fn redis_tls_exec_raw(conn: RedisTlsConn, pkt: ByteBuf, max_bytes: i64 = 4194304) -> ByteBuf ! i64 {
     if not conn.connected { return err(-401) }
     w := tls_write_bytes(conn.tls, pkt) or return err(-401)
     if w <= 0 { return err(-401) }
-    out := buf_new(65536)
+    mut lim := if max_bytes <= 0 { 4194304 } else { max_bytes }
+    if lim > 16777216 { lim = 16777216 }
+    mut cap := 4096
+    if cap > lim { cap = lim }
+    mut out := buf_new(cap)
     mut reads := 0
     mut complete := false
-    mut bad_proto := false
-    while reads < 128 and buf_len(out) < 65536 {
-        rem := 65536 - buf_len(out)
-        ch := tls_read(conn.tls, rem) or buf_new(0)
-        cl := buf_len(ch)
-        if cl <= 0 { buf_free(move ch); break }
-        mut i := 0
-        while i < cl { buf_push(out, buf_get(ch, i)); i += 1 }
-        buf_free(move ch)
+    mut err_code := 0
+    while reads < 8192 {
+        cur_len := buf_len(out)
+        if cur_len >= lim { err_code = -402; break }
+        mut want := lim - cur_len
+        if want > 16384 { want = 16384 }
+        chunk := tls_read(conn.tls, want) or buf_new(0)
+        clen := buf_len(chunk)
+        if clen <= 0 {
+            buf_free(move chunk)
+            err_code = if cur_len == 0 { -401 } else { -402 }
+            break
+        }
+        if cur_len + clen > cap {
+            mut ncap := cap * 2
+            while ncap < cur_len + clen { ncap = ncap * 2 }
+            if ncap > lim { ncap = lim }
+            nb := buf_new(ncap)
+            unsafe {
+                if cur_len > 0 { mem_copy((nb as i64) + 16, (out as i64) + 16, cur_len) }
+                ptr_write_i64(nb as i64, 0, cur_len)
+            }
+            buf_free(move out)
+            out = nb
+            cap = ncap
+        }
+        unsafe {
+            mem_copy((out as i64) + 16 + cur_len, (chunk as i64) + 16, clen)
+            ptr_write_i64(out as i64, 0, cur_len + clen)
+        }
+        buf_free(move chunk)
         (fst, _) := _redis_resp_frame_state(out, 0, 0)
         if fst == 1 { complete = true; break }
-        if fst < 0 { bad_proto = true; break }
+        if fst < 0 { err_code = -402; break }
         reads += 1
     }
-    if buf_len(out) == 0 { buf_free(move out); return err(-401) }
-    if bad_proto or not complete { buf_free(move out); return err(-402) }
+    if err_code != 0 or not complete {
+        buf_free(move out)
+        return err(if err_code != 0 { err_code } else { -402 })
+    }
     return ok(out)
 }
 

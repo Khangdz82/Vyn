@@ -144,10 +144,9 @@ fn main() -> i32 {
 const RM_MAX_W = 480;
 const RM_MAX_H = 270;
 const RM_MAX_FB_BYTES = RM_MAX_W * RM_MAX_H * 4;
-const MAX_STDOUT_BYTES = 131072;
-const RANDOM_CHUNK_BYTES = 65536;
-const MAX_IOV_CNT = 1024;
 const IDE_RUN_TIMEOUT_MS = 5000;
+const IDE_SHADER_FRAME_TIMEOUT_MS = 2500;
+const MT_TASK_TIMEOUT_MS = 15000;
 
 const state = {
   activeTab: "raymarch",
@@ -199,9 +198,11 @@ const state = {
     lastBytes: null,
     lastWit: "",
     lastWgsl: "",
-    // Live shader loop inside IDE
-    shaderInst: null,
-    shaderFb: 0,
+    // Live shader loop inside IDE (runs off main thread inside ide_sandbox_worker.js)
+    shaderWorker: null,
+    shaderPending: false,
+    shaderTimer: null,
+    shaderEpoch: 0,
     shaderW: 240,
     shaderH: 135,
     shaderT0: performance.now(),
@@ -250,28 +251,6 @@ async function compileOptional(bytes) {
     console.warn("WASM module unsupported on this engine, falling back:", err);
     return null;
   }
-}
-
-function inBounds(mem, ptr, len) {
-  if (!mem || !mem.buffer) return false;
-  const p = ptr >>> 0;
-  const l = len >>> 0;
-  return p + l <= mem.buffer.byteLength;
-}
-
-function fillRandomChunked(mem, ptr, len) {
-  const p = ptr >>> 0;
-  const l = len >>> 0;
-  if (!inBounds(mem, p, l)) return 28;
-  let off = 0;
-  while (off < l) {
-    const step = Math.min(RANDOM_CHUNK_BYTES, l - off);
-    const tmp = new Uint8Array(step);
-    crypto.getRandomValues(tmp);
-    new Uint8Array(mem.buffer, p + off, step).set(tmp);
-    off += step;
-  }
-  return 0;
 }
 
 function safeStorageSet(storage, key, val) {
@@ -552,41 +531,37 @@ function tickParticles(now) {
   }
 }
 
-// --- Live IDE Shader Tick (when user compiles a shader inside Tab 4!) ---
+// --- Live IDE Shader Tick (runs user shader off the main thread in ide_sandbox_worker.js!) ---
+function stopIdeShader() {
+  const ide = state.ide;
+  ide.shaderEpoch += 1;
+  ide.shaderPending = false;
+  if (ide.shaderTimer !== null) {
+    clearTimeout(ide.shaderTimer);
+    ide.shaderTimer = null;
+  }
+  if (ide.shaderWorker) {
+    ide.shaderWorker.terminate();
+    ide.shaderWorker = null;
+  }
+}
+
 function tickIdeShader(now) {
   const ide = state.ide;
-  if (!ide.shaderInst || !ide.shaderInst.exports.render_shader || !ide.shaderFb) return;
-  const mem = ide.shaderInst.exports.memory;
-  const fbBytes = ide.shaderW * ide.shaderH * 4;
-  if (!mem || !inBounds(mem, ide.shaderFb, fbBytes)) {
-    throw new RangeError(`Shader framebuffer out of bounds (ptr=${ide.shaderFb}, bytes=${fbBytes})`);
-  }
+  if (!ide.shaderWorker || ide.shaderPending) return;
+  const epoch = ide.shaderEpoch;
   const tSec = (now - ide.shaderT0) * 0.001;
-  const t0 = performance.now();
-  ide.shaderInst.exports.render_shader(BigInt(ide.shaderFb), BigInt(ide.shaderW), BigInt(ide.shaderH), tSec);
-  const dt = performance.now() - t0;
-
-  if (!inBounds(mem, ide.shaderFb, fbBytes)) {
-    throw new RangeError(`Shader framebuffer out of bounds after render (ptr=${ide.shaderFb}, bytes=${fbBytes})`);
-  }
-  const cvs = $("ide-shader-canvas");
-  if (!ide.shaderCtx) ide.shaderCtx = cvs.getContext("2d");
-  if (ide.shaderImgBuf !== mem.buffer || ide.shaderImgFb !== ide.shaderFb) {
-    ide.shaderImgBuf = mem.buffer;
-    ide.shaderImgFb = ide.shaderFb;
-    ide.shaderImgData = new ImageData(new Uint8ClampedArray(mem.buffer, ide.shaderFb >>> 0, fbBytes), ide.shaderW, ide.shaderH);
-  }
-  ide.shaderCtx.putImageData(ide.shaderImgData, 0, 0);
-
-  ide.shaderSmoothMs = ide.shaderSmoothMs * 0.85 + dt * 0.15;
-  ide.shaderFrames++;
-  if (now - ide.shaderFpsTimer >= 300) {
-    const fps = (ide.shaderFrames * 1000) / (now - ide.shaderFpsTimer);
-    $("ide-sh-fps").textContent = fps.toFixed(0);
-    $("ide-sh-ms").textContent = ide.shaderSmoothMs.toFixed(2);
-    ide.shaderFrames = 0;
-    ide.shaderFpsTimer = now;
-  }
+  ide.shaderPending = true;
+  ide.shaderTimer = setTimeout(() => {
+    if (epoch !== ide.shaderEpoch) return;
+    stopIdeShader();
+    const con = $("ide-console");
+    if (con) {
+      con.classList.add("err");
+      con.textContent = `Shader frame timed out after ${IDE_SHADER_FRAME_TIMEOUT_MS} ms (sandbox worker terminated).`;
+    }
+  }, IDE_SHADER_FRAME_TIMEOUT_MS);
+  ide.shaderWorker.postMessage({ mode: "shader_frame", tSec });
 }
 
 function mainLoop(now) {
@@ -600,8 +575,7 @@ function mainLoop(now) {
       try {
         tickIdeShader(now);
       } catch (err) {
-        state.ide.shaderInst = null;
-        state.ide.shaderFb = 0;
+        stopIdeShader();
         const con = $("ide-console");
         if (con) {
           con.classList.add("err");
@@ -1063,139 +1037,13 @@ async function runSimdArena() {
 }
 
 // --- Engine 4: Self-Hosted In-Browser Compiler (`vync.wasm` v1.2.6) ---
-const IDE_SANDBOX_WORKER_SRC = `
-const MAX_STDOUT_BYTES = ${MAX_STDOUT_BYTES};
-const RANDOM_CHUNK_BYTES = ${RANDOM_CHUNK_BYTES};
-const MAX_IOV_CNT = ${MAX_IOV_CNT};
-const td = new TextDecoder();
-
-function inBounds(mem, ptr, len) {
-  if (!mem || !mem.buffer) return false;
-  const p = ptr >>> 0;
-  const l = len >>> 0;
-  return p + l <= mem.buffer.byteLength;
-}
-
-function fillRandomChunked(mem, ptr, len) {
-  const p = ptr >>> 0;
-  const l = len >>> 0;
-  if (!inBounds(mem, p, l)) return 28;
-  let off = 0;
-  while (off < l) {
-    const step = Math.min(RANDOM_CHUNK_BYTES, l - off);
-    const tmp = new Uint8Array(step);
-    crypto.getRandomValues(tmp);
-    new Uint8Array(mem.buffer, p + off, step).set(tmp);
-    off += step;
-  }
-  return 0;
-}
-
-self.onmessage = async (ev) => {
-  try {
-    const wasmBytes = ev.data && ev.data.wasmBytes;
-    const logs = [];
-    let stdoutBytes = 0;
-    let stdoutTruncated = false;
-    let mem = null;
-
-    const appendLog = (chunk) => {
-      if (stdoutBytes >= MAX_STDOUT_BYTES) {
-        stdoutTruncated = true;
-        return;
-      }
-      const rem = MAX_STDOUT_BYTES - stdoutBytes;
-      if (chunk.length > rem) {
-        logs.push(chunk.slice(0, rem));
-        stdoutBytes = MAX_STDOUT_BYTES;
-        stdoutTruncated = true;
-      } else {
-        logs.push(chunk);
-        stdoutBytes += chunk.length;
-      }
-    };
-
-    const appendMemSlice = (ptr, len) => {
-      const p = ptr >>> 0;
-      const l = len >>> 0;
-      const rem = MAX_STDOUT_BYTES - stdoutBytes;
-      if (rem <= 0) {
-        stdoutTruncated = true;
-        return;
-      }
-      const take = l > rem ? rem : l;
-      if (l > rem) stdoutTruncated = true;
-      if (take > 0) {
-        appendLog(td.decode(new Uint8Array(mem.buffer, p, take).slice()));
-      }
-    };
-
-    const imports = {
-      env: {
-        vyn_log: (ptr, len) => {
-          if (!inBounds(mem, ptr, len)) return;
-          appendMemSlice(ptr, len);
-        },
-        vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-        vyn_random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
-      },
-      wasi_snapshot_preview1: {
-        fd_write: (_fd, iovs, cnt, nwritten) => {
-          const c = cnt >>> 0;
-          if (!mem || c > MAX_IOV_CNT || !inBounds(mem, iovs, c * 8) || !inBounds(mem, nwritten, 4)) return 8;
-          const dv = new DataView(mem.buffer);
-          let total = 0;
-          for (let i = 0; i < c; i++) {
-            const p = dv.getUint32((iovs >>> 0) + i * 8, true);
-            const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
-            if (!inBounds(mem, p, l)) return 21;
-            appendMemSlice(p, l);
-            total += l;
-          }
-          dv.setUint32(nwritten >>> 0, total, true);
-          return 0;
-        },
-        proc_exit: (code) => {
-          if ((code | 0) !== 0) throw new Error("Exit status " + (code | 0));
-        },
-        clock_time_get: (_id, _p, out) => {
-          if (!inBounds(mem, out, 8)) return 21;
-          new DataView(mem.buffer).setBigUint64(out >>> 0, BigInt(Math.round(performance.now() * 1e6)), true);
-          return 0;
-        },
-        random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
-      },
-    };
-
-    const mod = await WebAssembly.compile(wasmBytes);
-    const inst = await WebAssembly.instantiate(mod, imports);
-    mem = inst.exports.memory || null;
-    const rt0 = performance.now();
-    let rc = 0;
-    if (typeof inst.exports.main === "function") {
-      rc = Number(inst.exports.main()) | 0;
-    } else if (typeof inst.exports._start === "function") {
-      inst.exports._start();
-    }
-    const runMs = performance.now() - rt0;
-    let outText = logs.join("");
-    if (stdoutTruncated) outText += "\\n[stdout truncated at 128 KB]";
-    self.postMessage({ ok: true, rc, runMs, outText });
-  } catch (err) {
-    self.postMessage({ ok: false, error: String(err && err.message ? err.message : err) });
-  }
-};
-`;
-
 function runIdeModuleInWorker(wasmBytes) {
   const ide = state.ide;
   if (ide.runWorker) {
     ide.runWorker.terminate();
     ide.runWorker = null;
   }
-  const blob = new Blob([IDE_SANDBOX_WORKER_SRC], { type: "application/javascript" });
-  const url = URL.createObjectURL(blob);
-  const worker = new Worker(url);
+  const worker = new Worker("./ide_sandbox_worker.js");
   ide.runWorker = worker;
 
   return new Promise((resolve, reject) => {
@@ -1206,7 +1054,6 @@ function runIdeModuleInWorker(wasmBytes) {
       clearTimeout(timer);
       worker.terminate();
       if (ide.runWorker === worker) ide.runWorker = null;
-      URL.revokeObjectURL(url);
       fn(val);
     };
     const timer = setTimeout(() => {
@@ -1226,7 +1073,90 @@ function runIdeModuleInWorker(wasmBytes) {
     });
 
     const copy = wasmBytes.slice();
-    worker.postMessage({ wasmBytes: copy }, [copy.buffer]);
+    worker.postMessage({ mode: "run", wasmBytes: copy }, [copy.buffer]);
+  });
+}
+
+function startIdeShaderInWorker(wasmBytes) {
+  const ide = state.ide;
+  stopIdeShader();
+  const epoch = ide.shaderEpoch;
+  const worker = new Worker("./ide_sandbox_worker.js");
+  ide.shaderWorker = worker;
+
+  return new Promise((resolve, reject) => {
+    let initialized = false;
+    const initTimer = setTimeout(() => {
+      if (!initialized && epoch === ide.shaderEpoch) {
+        stopIdeShader();
+        reject(new Error(`Shader initialization timed out after ${IDE_RUN_TIMEOUT_MS} ms.`));
+      }
+    }, IDE_RUN_TIMEOUT_MS);
+
+    const failActive = (message) => {
+      if (epoch !== ide.shaderEpoch) return;
+      clearTimeout(initTimer);
+      stopIdeShader();
+      if (!initialized) {
+        reject(new Error(message));
+      } else {
+        const con = $("ide-console");
+        if (con) {
+          con.classList.add("err");
+          con.textContent = `Shader runtime trap: ${message}`;
+        }
+      }
+    };
+
+    worker.addEventListener("message", (ev) => {
+      if (epoch !== ide.shaderEpoch) return;
+      const msg = ev.data || {};
+      if (msg.mode === "shader_init") {
+        clearTimeout(initTimer);
+        if (msg.ok) {
+          initialized = true;
+          resolve();
+        } else {
+          failActive(msg.error || "Shader initialization failed");
+        }
+        return;
+      }
+      if (msg.mode === "shader_frame") {
+        if (ide.shaderTimer !== null) {
+          clearTimeout(ide.shaderTimer);
+          ide.shaderTimer = null;
+        }
+        ide.shaderPending = false;
+        if (!msg.ok) {
+          failActive(msg.error || "Shader render failed");
+          return;
+        }
+        const cvs = $("ide-shader-canvas");
+        if (!ide.shaderCtx) ide.shaderCtx = cvs.getContext("2d");
+        const imgData = new ImageData(msg.pixels, ide.shaderW, ide.shaderH);
+        ide.shaderCtx.putImageData(imgData, 0, 0);
+
+        const now = performance.now();
+        ide.shaderSmoothMs = ide.shaderSmoothMs * 0.85 + msg.dt * 0.15;
+        ide.shaderFrames++;
+        if (now - ide.shaderFpsTimer >= 300) {
+          const fps = (ide.shaderFrames * 1000) / (now - ide.shaderFpsTimer);
+          $("ide-sh-fps").textContent = fps.toFixed(0);
+          $("ide-sh-ms").textContent = ide.shaderSmoothMs.toFixed(2);
+          ide.shaderFrames = 0;
+          ide.shaderFpsTimer = now;
+        }
+      }
+    });
+    worker.addEventListener("error", (err) => {
+      failActive(err?.message || "Shader sandbox worker crashed");
+    });
+    worker.addEventListener("messageerror", () => {
+      failActive("Shader sandbox worker message error");
+    });
+
+    const copy = wasmBytes.slice();
+    worker.postMessage({ mode: "shader_init", wasmBytes: copy, w: ide.shaderW, h: ide.shaderH }, [copy.buffer]);
   });
 }
 
@@ -1262,7 +1192,7 @@ function sendIdeWorker(payload) {
 async function ensureIdeCompiler() {
   const ide = state.ide;
   if (ide.ready) return;
-  $("ide-compiler-status").textContent = "Loading vync.wasm (755 KB)...";
+  $("ide-compiler-status").textContent = "Loading vync.wasm (1,006 KB)...";
   $("ide-compiler-status").style.color = "";
   const res = await sendIdeWorker({ action: "init" });
   if (res.ok) {
@@ -1350,8 +1280,7 @@ async function runIdeCompile() {
   runBtn.textContent = "Compiling in browser...";
 
   // Stop previous shader loop and any in-flight sandbox run before recompiling
-  ide.shaderInst = null;
-  ide.shaderFb = 0;
+  stopIdeShader();
   if (ide.runWorker) {
     ide.runWorker.terminate();
     ide.runWorker = null;
@@ -1421,75 +1350,16 @@ async function runIdeCompile() {
       info.exports.some((e) => e.kind === "function" && e.name === "vyn_alloc");
 
     if (hasShader) {
-      // Live 60 FPS Shader Mode on main thread with bounded imports & framebuffer checks
-      const logs = [];
-      let stdoutBytes = 0;
-      const td = new TextDecoder();
-      let instRef = null;
-      const getMem = () => (instRef && instRef.exports ? instRef.exports.memory : null);
-      const appendLog = (chunk) => {
-        if (stdoutBytes >= MAX_STDOUT_BYTES) return;
-        const rem = MAX_STDOUT_BYTES - stdoutBytes;
-        const slice = chunk.length > rem ? chunk.slice(0, rem) : chunk;
-        logs.push(slice);
-        stdoutBytes += slice.length;
-      };
-      const imports = {
-        env: {
-          vyn_log: (ptr, len) => {
-            const mem = getMem();
-            if (!inBounds(mem, ptr, len)) return;
-            appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
-          },
-          vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-          vyn_random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
-        },
-        wasi_snapshot_preview1: {
-          fd_write: (_fd, iovs, cnt, nwritten) => {
-            const mem = getMem();
-            const c = cnt >>> 0;
-            if (!mem || c > MAX_IOV_CNT || !inBounds(mem, iovs, c * 8) || !inBounds(mem, nwritten, 4)) return 8;
-            const dv = new DataView(mem.buffer);
-            let total = 0;
-            for (let i = 0; i < c; i++) {
-              const p = dv.getUint32((iovs >>> 0) + i * 8, true);
-              const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
-              if (!inBounds(mem, p, l)) return 21;
-              appendLog(td.decode(new Uint8Array(mem.buffer, p, l).slice()));
-              total += l;
-            }
-            dv.setUint32(nwritten >>> 0, total, true);
-            return 0;
-          },
-          proc_exit: (code) => {
-            if ((code | 0) !== 0) throw new Error(`Exit status ${code | 0}`);
-          },
-          clock_time_get: (_id, _p, out) => {
-            const mem = getMem();
-            if (!inBounds(mem, out, 8)) return 21;
-            new DataView(mem.buffer).setBigUint64(out >>> 0, BigInt(Math.round(performance.now() * 1e6)), true);
-            return 0;
-          },
-          random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
-        },
-      };
-      instRef = await WebAssembly.instantiate(mod, imports);
-      const ex = instRef.exports;
-      const fbBytes = ide.shaderW * ide.shaderH * 4;
-      const fbPtr = Number(ex.vyn_alloc(fbBytes)) >>> 0;
-      if (!fbPtr || !ex.memory || !inBounds(ex.memory, fbPtr, fbBytes)) {
-        throw new RangeError(`Shader framebuffer allocation failed or out of bounds (ptr=${fbPtr})`);
-      }
+      // Live 60 FPS Shader Mode running in off-thread sandbox worker with per-frame timeout
+      await startIdeShaderInWorker(bytes);
       $("ide-canvas-wrap").style.display = "block";
-      ide.shaderInst = instRef;
-      ide.shaderFb = fbPtr;
       ide.shaderT0 = performance.now();
       ide.shaderFrames = 0;
       ide.shaderFpsTimer = performance.now();
       tickIdeShader(performance.now());
       con.textContent =
         `[vync.wasm v1.2.6] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
-        `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) directly from fresh WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
+        `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) from sandboxed Web Worker WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
     } else {
       $("ide-canvas-wrap").style.display = "none";
       const exec = await runIdeModuleInWorker(bytes);
@@ -1499,8 +1369,7 @@ async function runIdeCompile() {
         (exec.outText || "(no stdout output)");
     }
   } catch (err) {
-    ide.shaderInst = null;
-    ide.shaderFb = 0;
+    stopIdeShader();
     if (!ide.lastBytes) {
       clearIdeArtifacts("Compiler unavailable — resolve error and retry.");
     }
@@ -1600,6 +1469,18 @@ async function ensureThreadsRuntime() {
   return mt.initPromise;
 }
 
+function resetThreadWorkerPool() {
+  const mt = state.mt;
+  for (const w of mt.workers) {
+    try {
+      w.terminate();
+    } catch (err) {
+      console.warn("Worker terminate warning:", err);
+    }
+  }
+  mt.workers = [];
+}
+
 function ensureWorkerPool(n) {
   const mt = state.mt;
   while (mt.workers.length < n) {
@@ -1610,24 +1491,32 @@ function ensureWorkerPool(n) {
 
 function runThreadWorkerTask(w, payload) {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const cleanup = () => {
+      clearTimeout(timer);
       w.removeEventListener("message", onMessage);
       w.removeEventListener("error", onError);
       w.removeEventListener("messageerror", onMessageError);
     };
-    const onMessage = (ev) => {
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
       cleanup();
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      done(reject, new Error(`Thread worker timed out after ${MT_TASK_TIMEOUT_MS} ms`));
+    }, MT_TASK_TIMEOUT_MS);
+    const onMessage = (ev) => {
       const data = ev.data || {};
-      if (data.ok) resolve(data);
-      else reject(new Error(data.error || "Worker task failed"));
+      if (data.ok) done(resolve, data);
+      else done(reject, new Error(data.error || "Worker task failed"));
     };
     const onError = (err) => {
-      cleanup();
-      reject(err instanceof Error ? err : new Error(err?.message || "Worker error"));
+      done(reject, err instanceof Error ? err : new Error(err?.message || "Worker error"));
     };
     const onMessageError = () => {
-      cleanup();
-      reject(new Error("Worker message deserialization error"));
+      done(reject, new Error("Worker message deserialization error"));
     };
     w.addEventListener("message", onMessage);
     w.addEventListener("error", onError);
@@ -1709,6 +1598,7 @@ async function renderMandelbrotThreads() {
       bars.appendChild(row);
     }
   } catch (err) {
+    resetThreadWorkerPool();
     console.error("Mandelbrot worker render failed:", err);
     $("mt-time").textContent = "ERR";
   } finally {
@@ -1777,6 +1667,7 @@ async function runAtomicStress() {
       outEl.replaceChildren(lead, document.createTextNode(` got ${got}, expected ${want}`));
     }
   } catch (err) {
+    resetThreadWorkerPool();
     console.error("Atomic stress test failed:", err);
     const outEl = $("mt-stress-out");
     const lead = makeEl("strong", "", "ERROR:");
@@ -1793,7 +1684,7 @@ async function runAtomicStress() {
 async function renderXray(binKey) {
   state.activeBinKey = binKey;
   if (binKey === "vync" && !state.bins.vync) {
-    $("xray-total-badge").textContent = "Loading vync.wasm (755 KB)...";
+    $("xray-total-badge").textContent = "Loading vync.wasm (1,006 KB)...";
     try {
       const bVync = await fetchBytes("./dist/vync.wasm");
       const modVync = await compileOptional(bVync);

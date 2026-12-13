@@ -2,12 +2,14 @@
 import { instantiate } from "./dist/vyn_threads.mjs";
 
 let cachedApi = null;
+let cachedMem = null;
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
-    if (!cachedApi) {
+    if (!cachedApi || cachedMem !== msg.memory) {
       cachedApi = await instantiate(msg.wasmModule, { memory: msg.memory });
+      cachedMem = msg.memory;
     }
     const api = cachedApi;
     if (msg.task === "mandelbrot") {

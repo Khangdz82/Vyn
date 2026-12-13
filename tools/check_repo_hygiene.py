@@ -133,8 +133,8 @@ def check_public_doc_hygiene() -> None:
         if p.suffix.lower() not in {".md", ".html", ".sh", ".ps1", ".rb", ".json", ".nix", ".yml", ".yaml"}:
             continue
         txt = p.read_text(encoding="utf-8", errors="ignore")
-        if p.suffix.lower() == ".md" and personal_re.search(txt):
-            err(f"Hardcoded personal path in public doc: {rel}")
+        if personal_re.search(txt):
+            err(f"Hardcoded personal path in public file: {rel}")
         if stale_slug_re.search(txt):
             err(f"Stale repository slug (my_languague) in {rel}")
 
@@ -177,7 +177,7 @@ def check_architecture_invariants() -> None:
         err(".gitignore must ignore .env secret files")
     wf_dir = ROOT / ".github" / "workflows"
     if wf_dir.is_dir():
-        uses_re = re.compile(r"^\s*uses:\s*([^\s#]+)")
+        uses_re = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)")
         pinned_re = re.compile(r"@[0-9a-f]{40}$")
         for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
             rel = wf.relative_to(ROOT).as_posix()

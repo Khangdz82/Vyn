@@ -28,7 +28,7 @@ def find_legacy_ax_files(root: Path) -> list[Path]:
     for path in sorted(root.rglob("*.ax")):
         if not path.is_file():
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         found.append(path)
     return found

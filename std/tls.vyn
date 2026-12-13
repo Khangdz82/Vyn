@@ -53,6 +53,12 @@ struct HttpsResponse {
     body: str
 }
 
+struct HttpsFullResponse {
+    status: i64
+    headers_raw: str
+    body: str
+}
+
 fn tls_load_openssl() -> OpenSslApi ! i64 {
     mut lib := ffi_open_safe("libssl-3-x64.dll")
     if lib == 0 { lib = ffi_open_safe("libssl-1_1-x64.dll") }
@@ -86,7 +92,11 @@ fn tls_load_openssl() -> OpenSslApi ! i64 {
         fn_ssl_shutdown = ffi_sym(lib, "SSL_shutdown"),
         fn_ssl_get_version = ffi_sym(lib, "SSL_get_version")
     )
-    if api.fn_ctx_new == 0 or api.fn_ssl_new == 0 {
+    if api.fn_tls_client_method == 0 or api.fn_tls_server_method == 0 or api.fn_ctx_new == 0
+        or api.fn_ctx_free == 0 or api.fn_ctx_use_cert == 0 or api.fn_ctx_use_key == 0
+        or api.fn_ssl_new == 0 or api.fn_ssl_free == 0 or api.fn_ssl_set_fd == 0
+        or api.fn_ssl_connect == 0 or api.fn_ssl_accept == 0 or api.fn_ssl_read == 0
+        or api.fn_ssl_write == 0 or api.fn_ssl_shutdown == 0 {
         ffi_close(lib)
         return err(-101)
     }
@@ -112,17 +122,19 @@ fn tls_openssl_available() -> bool {
 fn tls_ctx_client() -> TlsCtx ! i64 {
     api := tls_load_openssl() or return
     meth := ffi_call0(api.fn_tls_client_method)
-    if meth == 0 { return err(-102) }
+    if meth == 0 { ffi_close(api.lib_ssl); return err(-102) }
     ctx := ffi_call1(api.fn_ctx_new, meth)
-    if ctx == 0 { return err(-103) }
+    if ctx == 0 { ffi_close(api.lib_ssl); return err(-103) }
     // Secure-by-default fail-closed (CWE-295 / CWE-327): MUST enforce TLS 1.2+ minimum, peer cert verification & system CA store
     if api.fn_ctx_ctrl == 0 or api.fn_ctx_set_verify == 0 {
         _ := ffi_call1(api.fn_ctx_free, ctx)
+        ffi_close(api.lib_ssl)
         return err(-104)
     }
     // SSL_CTRL_SET_MIN_PROTO_VERSION = 123, TLS1_2_VERSION = 0x0303
     if ffi_call4(api.fn_ctx_ctrl, ctx, 123, 0x0303, 0) != 1 {
         _ := ffi_call1(api.fn_ctx_free, ctx)
+        ffi_close(api.lib_ssl)
         return err(-104)
     }
     _ := ffi_call3(api.fn_ctx_set_verify, ctx, 1, 0) // SSL_VERIFY_PEER = 1
@@ -145,12 +157,13 @@ fn tls_ctx_server(cert_pem_path: str, key_pem_path: str) -> TlsCtx ! i64 {
     }
     api := tls_load_openssl() or return
     meth := ffi_call0(api.fn_tls_server_method)
-    if meth == 0 { return err(-104) }
+    if meth == 0 { ffi_close(api.lib_ssl); return err(-104) }
     ctx := ffi_call1(api.fn_ctx_new, meth)
-    if ctx == 0 { return err(-105) }
+    if ctx == 0 { ffi_close(api.lib_ssl); return err(-105) }
     // Fail-closed TLS 1.2+ minimum on server contexts (CWE-327)
     if api.fn_ctx_ctrl == 0 or ffi_call4(api.fn_ctx_ctrl, ctx, 123, 0x0303, 0) != 1 {
         _ := ffi_call1(api.fn_ctx_free, ctx)
+        ffi_close(api.lib_ssl)
         return err(-105)
     }
     cc := ffi_cstr(cert_pem_path)
@@ -159,6 +172,7 @@ fn tls_ctx_server(cert_pem_path: str, key_pem_path: str) -> TlsCtx ! i64 {
         if cc != 0 { ffi_free(cc) }
         if ck != 0 { ffi_free(ck) }
         _ := ffi_call1(api.fn_ctx_free, ctx)
+        ffi_close(api.lib_ssl)
         return err(-106)
     }
     rc1 := ffi_sext32(ffi_call3(api.fn_ctx_use_cert, ctx, cc, 1)) // SSL_FILETYPE_PEM = 1
@@ -166,6 +180,7 @@ fn tls_ctx_server(cert_pem_path: str, key_pem_path: str) -> TlsCtx ! i64 {
     ffi_free(cc); ffi_free(ck)
     if rc1 != 1 or rc2 != 1 {
         _ := ffi_call1(api.fn_ctx_free, ctx)
+        ffi_close(api.lib_ssl)
         return err(-106)
     }
     return ok(TlsCtx(handle = ctx, api = api))
@@ -351,6 +366,9 @@ fn tls_ctx_free(ctx: TlsCtx) {
     if ctx.handle != 0 and ctx.api.fn_ctx_free != 0 {
         _ := ffi_call1(ctx.api.fn_ctx_free, ctx.handle)
     }
+    if ctx.api.lib_ssl != 0 {
+        ffi_close(ctx.api.lib_ssl)
+    }
 }
 
 // --- Zero-Dependency Native WinHTTP (Schannel TLS 1.3) + OpenSSL HTTPS Client ---
@@ -361,6 +379,177 @@ fn tls_winhttp_available() -> bool {
         return true
     }
     return false
+}
+
+// Parses an IPv4 or IPv6 literal string (with optional `[...]` brackets) and verifies it is strictly public.
+fn _tls_is_public_ipv6_literal(s: str) -> bool {
+    n := str_len(s)
+    if n < 2 or n > 45 { return false }
+    // Strip zone id (`%eth0`) -> reject link-local zoned addresses immediately
+    if str_find_byte(s, 37, 0) >= 0 { return false }
+    groups := ibuf_new(16)
+    mut g_cnt := 0
+    mut dcolon_pos := -1
+    mut i := 0
+    if n >= 2 and str_byte(s, 0) == 58 and str_byte(s, 1) == 58 {
+        dcolon_pos = 0
+        i = 2
+    }
+    mut ok_p := true
+    while i < n and ok_p {
+        if g_cnt >= 8 { ok_p = false; break }
+        mut start := i
+        mut colon := str_find_byte(s, 58, i)
+        if colon < 0 { colon = n }
+        seg := str_slice(s, start, colon)
+        slen := str_len(seg)
+        if slen == 0 { ok_p = false; break }
+        if str_find_byte(seg, 46, 0) >= 0 {
+            // Trailing IPv4 dotted quad (e.g., `::ffff:127.0.0.1`)
+            if colon != n or g_cnt > 6 { ok_p = false; break }
+            v4 := net_parse_ipv4(seg) or -1
+            if v4 < 0 { ok_p = false; break }
+            o0 := v4 & 255; o1 := (v4 >> 8) & 255; o2 := (v4 >> 16) & 255; o3 := (v4 >> 24) & 255
+            ibuf_push(groups, (o0 << 8) | o1)
+            ibuf_push(groups, (o2 << 8) | o3)
+            g_cnt += 2
+            i = n
+            break
+        }
+        if slen > 4 { ok_p = false; break }
+        mut val := 0
+        mut k := 0
+        while k < slen {
+            c := str_byte(seg, k)
+            mut d := -1
+            if c >= 48 and c <= 57 { d = c - 48 }
+            else if c >= 65 and c <= 70 { d = c - 55 }
+            else if c >= 97 and c <= 102 { d = c - 87 }
+            else { ok_p = false; break }
+            val = (val << 4) | d
+            k += 1
+        }
+        if not ok_p { break }
+        ibuf_push(groups, val)
+        g_cnt += 1
+        if colon == n { i = n; break }
+        if colon + 1 < n and str_byte(s, colon + 1) == 58 {
+            if dcolon_pos >= 0 { ok_p = false; break }
+            dcolon_pos = g_cnt
+            i = colon + 2
+        } else {
+            if colon + 1 >= n { ok_p = false; break }
+            i = colon + 1
+        }
+    }
+    if not ok_p { buf_free(move groups); return false }
+    if dcolon_pos < 0 and g_cnt != 8 { buf_free(move groups); return false }
+    if dcolon_pos >= 0 and g_cnt > 7 { buf_free(move groups); return false }
+    sa := ffi_alloc(28)
+    if sa == 0 { buf_free(move groups); return false }
+    zeros := if dcolon_pos >= 0 { 8 - g_cnt } else { 0 }
+    mut out_g := 0
+    mut gi := 0
+    while out_g < 8 {
+        if dcolon_pos >= 0 and out_g == dcolon_pos {
+            mut z := 0
+            while z < zeros {
+                ffi_write_u8(sa, 8 + out_g * 2, 0)
+                ffi_write_u8(sa, 8 + out_g * 2 + 1, 0)
+                out_g += 1
+                z += 1
+            }
+        } else {
+            gv := ibuf_get(groups, gi)
+            ffi_write_u8(sa, 8 + out_g * 2, (gv >> 8) & 255)
+            ffi_write_u8(sa, 8 + out_g * 2 + 1, gv & 255)
+            gi += 1
+            out_g += 1
+        }
+    }
+    buf_free(move groups)
+    pub_ok := sock_is_public_ipv6_sa(sa)
+    ffi_free(sa)
+    return pub_ok
+}
+
+fn tls_is_public_ip_literal(ip_s: str) -> bool {
+    mut s := str_trim(ip_s)
+    n := str_len(s)
+    if n == 0 or n > 64 { return false }
+    if str_byte(s, 0) == 91 and str_byte(s, n - 1) == 93 {
+        s = str_slice(s, 1, n - 1)
+    }
+    v4 := net_parse_ipv4(s) or -1
+    if v4 >= 0 { return net_is_public_ipv4_net(v4) }
+    if str_find_byte(s, 58, 0) >= 0 { return _tls_is_public_ipv6_literal(s) }
+    return false
+}
+
+// WinHTTP status callback closing DNS-Rebinding SSRF TOCTOU (CWE-918 / CWE-367):
+// inspects the exact resolved IP string on NAME_RESOLVED (0x2) & CONNECTING_TO_SERVER (0x4)
+// and aborts the WinHTTP request handle BEFORE connecting to any private/loopback/IMDS address!
+// `dw_ctx` layout (32B): [0]=f_close_handle, [1]=blocked_flag, [2]=h_req, [3]=h_req_closed_by_cb
+@extern_callback(os)
+fn _tls_winhttp_ssrf_cb(h_inet: i64, dw_ctx: i64, dw_status: i64, lpv_info: i64, dw_info_len: i64) {
+    st := dw_status & 0xFFFFFFFF
+    if st != 2 and st != 4 { return }
+    if dw_ctx == 0 or lpv_info == 0 { return }
+    ip_s := ffi_read_wstr(lpv_info, 128)
+    if not tls_is_public_ip_literal(ip_s) {
+        unsafe { atomic_store_rel_i64(dw_ctx, 1, 1) }
+        f_cls := ffi_read_i64(dw_ctx, 0)
+        h_req := ffi_read_i64(dw_ctx, 2)
+        if f_cls != 0 and h_inet != 0 {
+            if h_inet == h_req {
+                if unsafe { atomic_cas_i64(dw_ctx, 3, 0, 1) } == 0 {
+                    _ := ffi_call1(f_cls, h_inet)
+                }
+            } else {
+                _ := ffi_call1(f_cls, h_inet)
+            }
+        }
+    }
+}
+
+fn tls_winhttp_install_ssrf_guard(wh: i64, h_req: i64, ctx_box: i64) -> bool {
+    if wh == 0 or h_req == 0 or ctx_box == 0 { return false }
+    f_cb  := ffi_sym(wh, "WinHttpSetStatusCallback")
+    f_opt := ffi_sym(wh, "WinHttpSetOption")
+    f_cls := ffi_sym(wh, "WinHttpCloseHandle")
+    if f_cb == 0 or f_opt == 0 or f_cls == 0 { return false }
+    ffi_write_i64(ctx_box, 0, f_cls)
+    ffi_write_i64(ctx_box, 1, 0)
+    ffi_write_i64(ctx_box, 2, h_req)
+    ffi_write_i64(ctx_box, 3, 0)
+    cptr_box := ffi_alloc(8)
+    if cptr_box == 0 { return false }
+    ffi_write_i64(cptr_box, 0, ctx_box)
+    // WINHTTP_OPTION_CONTEXT_VALUE = 45
+    ok_ctx := (ffi_call4(f_opt, h_req, 45, cptr_box, 8) & 0xFFFFFFFF) != 0
+    ffi_free(cptr_box)
+    if not ok_ctx { return false }
+    cb_ptr := unsafe { callback_ptr(_tls_winhttp_ssrf_cb) }
+    // WINHTTP_CALLBACK_FLAG_RESOLVE_NAME (0x2) | WINHTTP_CALLBACK_FLAG_CONNECTING_TO_SERVER (0x4) = 0x6
+    prev := ffi_call4(f_cb, h_req, cb_ptr, 6, 0)
+    return prev != -1
+}
+
+fn tls_winhttp_remove_ssrf_guard(wh: i64, h_req: i64, ctx_box: i64) {
+    if wh == 0 or h_req == 0 { return }
+    if ctx_box != 0 and unsafe { atomic_load_i64(ctx_box, 3) } != 0 { return }
+    f_cb := ffi_sym(wh, "WinHttpSetStatusCallback")
+    if f_cb != 0 { _ := ffi_call4(f_cb, h_req, 0, 0, 0) }
+}
+
+fn tls_winhttp_ssrf_blocked(ctx_box: i64) -> bool {
+    if ctx_box == 0 { return false }
+    return unsafe { atomic_load_i64(ctx_box, 1) } != 0
+}
+
+fn tls_winhttp_ssrf_handle_closed(ctx_box: i64) -> bool {
+    if ctx_box == 0 { return false }
+    return unsafe { atomic_load_i64(ctx_box, 3) } != 0
 }
 
 // Rejects CR, LF, NUL, whitespace, and control chars to block HTTP Request-Line / CRLF Injection (CWE-113)
@@ -499,7 +688,7 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
         f_cls  := ffi_sym(wh, "WinHttpCloseHandle")
         f_opt  := ffi_sym(wh, "WinHttpSetOption")
         f_tmo  := ffi_sym(wh, "WinHttpSetTimeouts")
-        if f_open == 0 or f_conn == 0 or f_req == 0 or f_cls == 0 { ffi_close(wh); return err(-130) }
+        if f_open == 0 or f_conn == 0 or f_req == 0 or f_send == 0 or f_recv == 0 or f_qhdr == 0 or f_qavl == 0 or f_read == 0 or f_cls == 0 { ffi_close(wh); return err(-130) }
 
         w_agent := ffi_wstr("Vyn-Native-TLS/1.0")
         w_host  := ffi_wstr(host)
@@ -574,15 +763,24 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
                 }
             }
         }
+        mut ssrf_ctx := 0
+        mut ssrf_guard_ok := allow_private
+        if h_rq != 0 and not allow_private {
+            ssrf_ctx = ffi_alloc(32)
+            if ssrf_ctx != 0 {
+                ssrf_guard_ok = tls_winhttp_install_ssrf_guard(wh, h_rq, ssrf_ctx)
+            }
+        }
         mut ok_s := false
-        if h_rq != 0 and (allow_private or redir_disabled) {
-            ok_s = (ffi_call7(f_send, h_rq, w_hdrs, hlen, bptr, blen, blen, 0) & 0xFFFFFFFF) != 0
+        if h_rq != 0 and (allow_private or (redir_disabled and ssrf_guard_ok)) {
+            ok_s = (ffi_call7(f_send, h_rq, w_hdrs, hlen, bptr, blen, blen, ssrf_ctx) & 0xFFFFFFFF) != 0
         }
         mut ok_r := false
-        if ok_s { ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0 }
-        // CWE-918: re-check the address actually connected to (DNS rebinding) before exposing the response.
-        // Note: synchronous WinHTTP cannot safely abort mid-connect via callback without WINHTTP_FLAG_ASYNC;
-        // for strict pre-send IP-pinned TLS on OpenSSL hosts, use `tls_connect_pinned_public` / `tls_openssl_https_request`.
+        if ok_s and not tls_winhttp_ssrf_blocked(ssrf_ctx) {
+            ok_r = (ffi_call2(f_recv, h_rq, 0) & 0xFFFFFFFF) != 0
+        }
+        // CWE-918: defense-in-depth — pre-connect status callback aborts private IPs AND post-connect
+        // peer check verifies the connected socket address before exposing any response bytes.
         mut peer_blocked := false
         if ok_r and not allow_private and not net_winhttp_peer_is_public(ffi_sym(wh, "WinHttpQueryOption"), h_rq) {
             ok_r = false
@@ -651,13 +849,18 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
             if rd_box != 0 { ffi_free(rd_box) }
             if avl_box != 0 { ffi_free(avl_box) }
         }
-        if h_rq != 0 { _ := ffi_call1(f_cls, h_rq) }
+        ssrf_blocked := tls_winhttp_ssrf_blocked(ssrf_ctx)
+        if h_rq != 0 {
+            if ssrf_ctx != 0 { tls_winhttp_remove_ssrf_guard(wh, h_rq, ssrf_ctx) }
+            if not tls_winhttp_ssrf_handle_closed(ssrf_ctx) { _ := ffi_call1(f_cls, h_rq) }
+        }
+        if ssrf_ctx != 0 { ffi_free(ssrf_ctx) }
         if h_con != 0 { _ := ffi_call1(f_cls, h_con) }
         _ := ffi_call1(f_cls, h_ses)
         ffi_close(wh)
         ffi_free(w_agent); ffi_free(w_host); ffi_free(w_meth); ffi_free(w_path)
         ffi_free(w_hdrs); ffi_free(bptr)
-        if peer_blocked {
+        if peer_blocked or ssrf_blocked {
             buf_free(move out_buf)
             return err(403)
         }
@@ -675,12 +878,6 @@ fn https_request_ex(method: str, host: str, port: i64, path: str, headers: str =
     // OpenSSL path (Linux / macOS, or Windows without WinHTTP)
     r := tls_openssl_https_request(method, host, port, path, headers, body, allow_private) or return
     return ok(HttpsResponse(status = r.status, body = r.body))
-}
-
-struct HttpsFullResponse {
-    status: i64
-    headers_raw: str
-    body: str
 }
 
 // RFC 9110 §5.6.2 `tchar` check for HTTP header field names.
@@ -953,13 +1150,17 @@ fn tls_openssl_https_request(method: str, host: str, port: i64, path: str, heade
         return err(-129)
     }
     if str_len(headers) > 0 and not tls_is_safe_http_headers(headers) { return err(-129) }
+    mut tout := timeout_ms
+    if tout <= 0 { tout = 30000 }
+    mut max_ssl_cap := if max_bytes <= 0 { 4194304 } else if max_bytes > 33554432 { 33554432 } else { max_bytes }
+
     ctx := tls_ctx_client() or return
     sock := if allow_private {
         tcp_connect(host, port) or return _tls_full_fail_ctx(ctx, -131)
     } else {
         tcp_connect_public(host, port) or return _tls_full_fail_ctx(ctx, 403)
     }
-    _ := tcp_set_timeout_ms(sock, if timeout_ms > 0 { timeout_ms } else { 30000 })
+    _ := tcp_set_timeout_ms(sock, tout)
     ts := tls_wrap_client(ctx, sock, host) or return _tls_full_fail_sock(ctx, sock, -133)
     host_for_hdr := if str_byte(host, 0) != 91 and str_find_byte(host, 58, 0) >= 0 { f"[{host}]" } else { host }
     host_hdr := if port == 443 { host_for_hdr } else { f"{host_for_hdr}:{port}" }
@@ -980,8 +1181,8 @@ fn tls_openssl_https_request(method: str, host: str, port: i64, path: str, heade
         tls_ctx_free(ctx)
         return err(-134)
     }
-    max_ssl_cap := if max_bytes > 0 and max_bytes <= 33554432 { max_bytes } else { 4194304 }
     mut ssl_cap := 65536
+    if ssl_cap > max_ssl_cap { ssl_cap = max_ssl_cap }
     mut raw_resp := buf_new(ssl_cap)
     mut ssl_too_large := false
     ssl_err_box := ibuf_new(1)
@@ -1028,6 +1229,10 @@ fn tls_openssl_https_request(method: str, host: str, port: i64, path: str, heade
     }
     full := buf_to_owned_str(move raw_resp)
     return http1_parse_response(full, method, max_ssl_cap)
+}
+
+fn https_request_openssl_full(method: str, host: str, port: i64, path: str, headers: str = "", body: str = "", timeout_ms: i64 = 30000, max_bytes: i64 = 4194304, allow_private: bool = false) -> HttpsFullResponse ! i64 {
+    return tls_openssl_https_request(method, host, port, path, headers, body, allow_private, timeout_ms, max_bytes)
 }
 
 fn _tls_https_fail_ctx(ctx: TlsCtx, code: i64) -> HttpsResponse ! i64 {
@@ -1148,13 +1353,22 @@ fn tls_verify_peer_cert_sha256(s: TlsStream, expected_sha256_hex: str) -> bool {
     return eq
 }
 
+fn _tls_pinned_fail_sock(mut psock: Socket, code: i64) -> TlsStream ! i64 {
+    socket_close(mut psock)
+    return err(code)
+}
+
 // Eliminates DNS-Rebinding SSRF TOCTOU: resolves hostname ONCE, blocks all private/loopback/link-local IPs
 // via `socket_create_connection_public`, connects to that pinned IP, and verifies TLS SNI + cert against `host`.
 fn tls_connect_pinned_public(ctx: TlsCtx, host: str, port: i64, timeout_ms: i64 = 15000) -> TlsStream ! i64 {
     if str_len(host) == 0 or port <= 0 or port > 65535 { return err(-400) }
-    psock := socket_create_connection_public(host, port, timeout_ms) or return err(-403)
-    napi := net_init() or return err(-403)
-    tsock := TcpStream(fd = psock.fd, api = napi)
+    mut psock := socket_create_connection_public(host, port, timeout_ms) or return err(-403)
+    napi := net_init() or return _tls_pinned_fail_sock(mut psock, -403)
+    tsock := TcpStream(fd = psock.fd, api = napi, owns_lib = true)
+    if psock.owns_lib and psock.api.lib != 0 {
+        ffi_close(psock.api.lib)
+        psock.owns_lib = false
+    }
     ts := tls_wrap_client(ctx, tsock, host) or TlsStream(ssl = 0, sock = tsock, api = ctx.api)
     if ts.ssl == 0 {
         tcp_close(tsock)

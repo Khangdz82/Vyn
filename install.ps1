@@ -31,24 +31,50 @@ function Expand-SafeZip {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $fullDest = [System.IO.Path]::GetFullPath($DestDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $hasStd = $false
     try {
         foreach ($entry in $zip.Entries) {
             $targetPath = [System.IO.Path]::GetFullPath((Join-Path $DestDir $entry.FullName))
             if (-not $targetPath.StartsWith($fullDest, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "Zip Slip blocked: archive entry '$($entry.FullName)' escapes destination"
             }
+            if ($entry.FullName -match '^std[/\\]') {
+                $hasStd = $true
+            }
         }
     } finally {
         $zip.Dispose()
+    }
+    if ($hasStd) {
+        $destStd = Join-Path $DestDir "std"
+        if (Test-Path -LiteralPath $destStd) { Remove-Item -LiteralPath $destStd -Recurse -Force }
     }
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $DestDir -Force
 }
 
 if ($Uninstall) {
     $ResolvedRoot = [System.IO.Path]::GetFullPath($VynRoot).TrimEnd('\', '/')
-    $ResolvedHome = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
-    if ([string]::IsNullOrWhiteSpace($ResolvedRoot) -or $ResolvedRoot.Length -le 3 -or $ResolvedRoot -ieq $ResolvedHome) {
-        throw "Refusing to remove unsafe VYN_HOME path: $VynRoot"
+    $BlockedRoots = @(
+        $env:USERPROFILE,
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        $env:APPDATA,
+        $env:LOCALAPPDATA,
+        $(if ($env:SystemDrive) { "$($env:SystemDrive)\Users" } else { $null })
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+        [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/')
+    }
+    $IsUnsafeRoot = [string]::IsNullOrWhiteSpace($ResolvedRoot) -or $ResolvedRoot.Length -le 3
+    foreach ($b in $BlockedRoots) {
+        if ($ResolvedRoot -ieq $b -or $b.StartsWith($ResolvedRoot + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $IsUnsafeRoot = $true
+            break
+        }
+    }
+    if ($IsUnsafeRoot) {
+        throw "Refusing to remove unsafe VYN_HOME path: $VynRoot (resolved: $ResolvedRoot)"
     }
     if (Test-Path -LiteralPath $VynRoot) { Remove-Item -LiteralPath $VynRoot -Recurse -Force }
     $UserPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)

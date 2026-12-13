@@ -1,0 +1,786 @@
+// Vyn Borrow Checker — Interval/Fact Solver, Polonius NLL Liveness & Path Disjointness Oracle
+// Extracted from `compiler/sema/borrow.vyn` for modular architecture (`<= 4800` LOC per compiler file).
+
+use compiler::frontend::ast
+use compiler::sema::types
+use compiler::sema::pass_registry
+use compiler::sema::borrow_summary
+
+fn bc_eval_interval(ctx: BorrowCtx, enid: i64, out2_off: i64, depth: i64) {
+    if enid <= 0 or depth > 12 {
+        ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf())
+        ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+        return
+    }
+    k := ast_kind(ctx.nodes, enid)
+    if k == nk_int() {
+        cv := ast_get(ctx.nodes, enid, 1)
+        if cv > bc_neg_inf() + 1000000000 and cv < bc_inf() - 1000000000 {
+            ibuf_set(ctx.p_scratch, out2_off, cv)
+            ibuf_set(ctx.p_scratch, out2_off + 1, cv)
+            return
+        }
+        ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf())
+        ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+        return
+    }
+    if k == nk_call() or k == nk_method_call() or k == nk_str() or k == nk_fstr() or k == nk_float() or k == nk_field() or k == nk_index() or k == nk_tuple() {
+        ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf())
+        ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+        return
+    }
+    if k == nk_ident() {
+        vid := bc_env_find(ctx, ast_get(ctx.nodes, enid, 1), ast_get(ctx.nodes, enid, 2))
+        if vid >= 0 {
+            vb := vid << 4
+            ibuf_set(ctx.p_scratch, out2_off, ibuf_get(ctx.env, vb + 14))
+            ibuf_set(ctx.p_scratch, out2_off + 1, ibuf_get(ctx.env, vb + 15))
+            return
+        }
+        if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, enid) {
+            cv := eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, enid)
+            if cv > bc_neg_inf() + 1000000000 and cv < bc_inf() - 1000000000 {
+                ibuf_set(ctx.p_scratch, out2_off, cv)
+                ibuf_set(ctx.p_scratch, out2_off + 1, cv)
+                return
+            }
+        }
+        ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf())
+        ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+        return
+    }
+    if k == nk_unary() and ast_get(ctx.nodes, enid, 1) == uop_neg() {
+        bc_eval_interval(ctx, ast_get(ctx.nodes, enid, 2), out2_off, depth + 1)
+        ulo := ibuf_get(ctx.p_scratch, out2_off); uhi := ibuf_get(ctx.p_scratch, out2_off + 1)
+        ibuf_set(ctx.p_scratch, out2_off, if uhi > -1000000000 and uhi < 1000000000 { 0 -% uhi } else { bc_neg_inf() })
+        ibuf_set(ctx.p_scratch, out2_off + 1, if ulo > -1000000000 and ulo < 1000000000 { 0 -% ulo } else { bc_inf() })
+        return
+    }
+    if k == nk_binary() {
+        op := ast_get(ctx.nodes, enid, 1)
+        l := ast_get(ctx.nodes, enid, 2)
+        r := ast_get(ctx.nodes, enid, 3)
+        if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() {
+            bc_eval_interval(ctx, l, out2_off, depth + 1)
+            l_lo := ibuf_get(ctx.p_scratch, out2_off); l_hi := ibuf_get(ctx.p_scratch, out2_off + 1)
+            // Short-circuit: `[-inf, +inf] +/- anything` is ALWAYS `[-inf, +inf]` (skips evaluating `r` ~95% of the time!)
+            if l_lo <= bc_neg_inf() + 1000000000 and l_hi >= bc_inf() - 1000000000 {
+                ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf()); ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+                return
+            }
+            bc_eval_interval(ctx, r, out2_off, depth + 1)
+            r_lo := ibuf_get(ctx.p_scratch, out2_off); r_hi := ibuf_get(ctx.p_scratch, out2_off + 1)
+            if op == op_add() or op == op_wrap_add() {
+                nlo := if l_lo > -1000000000 and l_lo < 1000000000 and r_lo > -1000000000 and r_lo < 1000000000 { l_lo +% r_lo } else { bc_neg_inf() }
+                nhi := if l_hi > -1000000000 and l_hi < 1000000000 and r_hi > -1000000000 and r_hi < 1000000000 { l_hi +% r_hi } else { bc_inf() }
+                ibuf_set(ctx.p_scratch, out2_off, nlo); ibuf_set(ctx.p_scratch, out2_off + 1, nhi)
+            } else {
+                nlo := if l_lo > -1000000000 and l_lo < 1000000000 and r_hi > -1000000000 and r_hi < 1000000000 { l_lo -% r_hi } else { bc_neg_inf() }
+                nhi := if l_hi > -1000000000 and l_hi < 1000000000 and r_lo > -1000000000 and r_lo < 1000000000 { l_hi -% r_lo } else { bc_inf() }
+                ibuf_set(ctx.p_scratch, out2_off, nlo); ibuf_set(ctx.p_scratch, out2_off + 1, nhi)
+            }
+            return
+        }
+        if op == op_mul() or op == op_wrap_mul() {
+            mut c_mul := 0
+            mut var_e := 0
+            if ast_kind(ctx.nodes, r) == nk_int() {
+                c_mul = ast_get(ctx.nodes, r, 1); var_e = l
+            } else if ast_kind(ctx.nodes, l) == nk_int() {
+                c_mul = ast_get(ctx.nodes, l, 1); var_e = r
+            } else if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, r) {
+                c_mul = eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, r); var_e = l
+            } else if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, l) {
+                c_mul = eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, l); var_e = r
+            }
+            if var_e > 0 and c_mul > 0 and c_mul < 1000000 {
+                bc_eval_interval(ctx, var_e, out2_off, depth + 1)
+                vlo := ibuf_get(ctx.p_scratch, out2_off); vhi := ibuf_get(ctx.p_scratch, out2_off + 1)
+                ibuf_set(ctx.p_scratch, out2_off, if vlo > -1000000000 and vlo < 1000000000 { vlo *% c_mul } else { bc_neg_inf() })
+                ibuf_set(ctx.p_scratch, out2_off + 1, if vhi > -1000000000 and vhi < 1000000000 { vhi *% c_mul } else { bc_inf() })
+                return
+            }
+        }
+        if op == op_shl() {
+            sh := if ast_kind(ctx.nodes, r) == nk_int() { ast_get(ctx.nodes, r, 1) } else if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, r) { eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, r) } else { -1 }
+            if sh >= 0 and sh <= 20 {
+                sc := 1 << sh
+                bc_eval_interval(ctx, l, out2_off, depth + 1)
+                vlo := ibuf_get(ctx.p_scratch, out2_off); vhi := ibuf_get(ctx.p_scratch, out2_off + 1)
+                ibuf_set(ctx.p_scratch, out2_off, if vlo > -1000000000 and vlo < 1000000000 { vlo *% sc } else { bc_neg_inf() })
+                ibuf_set(ctx.p_scratch, out2_off + 1, if vhi > -1000000000 and vhi < 1000000000 { vhi *% sc } else { bc_inf() })
+                return
+            }
+        }
+        if op == op_bit_and() {
+            mut mask := -1
+            mut var_e := 0
+            if ast_kind(ctx.nodes, r) == nk_int() {
+                mask = ast_get(ctx.nodes, r, 1); var_e = l
+            } else if ast_kind(ctx.nodes, l) == nk_int() {
+                mask = ast_get(ctx.nodes, l, 1); var_e = r
+            } else if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, r) {
+                mask = eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, r); var_e = l
+            } else if is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, l) {
+                mask = eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, l); var_e = r
+            }
+            if var_e > 0 and mask >= 0 and mask < 1000000000 {
+                bc_eval_interval(ctx, var_e, out2_off, depth + 1)
+                vlo := ibuf_get(ctx.p_scratch, out2_off); vhi := ibuf_get(ctx.p_scratch, out2_off + 1)
+                ibuf_set(ctx.p_scratch, out2_off, 0)
+                ibuf_set(ctx.p_scratch, out2_off + 1, if vlo >= 0 and vhi < mask { vhi } else { mask })
+                return
+            }
+        }
+    }
+    ibuf_set(ctx.p_scratch, out2_off, bc_neg_inf())
+    ibuf_set(ctx.p_scratch, out2_off + 1, bc_inf())
+}
+
+// Assume boolean condition `cond_nid` (or its negation) into `ctx.facts`
+fn bc_facts_assume_cond(ctx: BorrowCtx, cond_nid: i64, negated: bool, depth: i64) {
+    if cond_nid <= 0 or depth > 8 { return }
+    k := ast_kind(ctx.nodes, cond_nid)
+    if k == nk_unary() {
+        if ast_get(ctx.nodes, cond_nid, 1) == uop_not() {
+            bc_facts_assume_cond(ctx, ast_get(ctx.nodes, cond_nid, 2), not negated, depth + 1)
+        }
+        return
+    }
+    if k != nk_binary() { return }
+    op := ast_get(ctx.nodes, cond_nid, 1)
+    lhs := ast_get(ctx.nodes, cond_nid, 2)
+    rhs := ast_get(ctx.nodes, cond_nid, 3)
+    if op == op_and() and not negated {
+        bc_facts_assume_cond(ctx, lhs, false, depth + 1)
+        bc_facts_assume_cond(ctx, rhs, false, depth + 1)
+        return
+    }
+    if op == op_or() and negated {
+        bc_facts_assume_cond(ctx, lhs, true, depth + 1)
+        bc_facts_assume_cond(ctx, rhs, true, depth + 1)
+        return
+    }
+    // Map negated comparison operators
+    mut eff_op := op
+    if negated {
+        if op == op_eq() { eff_op = op_neq() }
+        else if op == op_neq() { eff_op = op_eq() }
+        else if op == op_lt() { eff_op = op_gte() }
+        else if op == op_lte() { eff_op = op_gt() }
+        else if op == op_gt() { eff_op = op_lte() }
+        else if op == op_gte() { eff_op = op_lt() }
+        else { return }
+    }
+    l_vid := if ast_kind(ctx.nodes, lhs) == nk_ident() { bc_env_find(ctx, ast_get(ctx.nodes, lhs, 1), ast_get(ctx.nodes, lhs, 2)) } else { -1 }
+    r_vid := if ast_kind(ctx.nodes, rhs) == nk_ident() { bc_env_find(ctx, ast_get(ctx.nodes, rhs, 1), ast_get(ctx.nodes, rhs, 2)) } else { -1 }
+    if l_vid < 0 and r_vid < 0 { return }
+
+    if l_vid >= 0 and r_vid >= 0 and l_vid != r_vid {
+        if eff_op == op_neq() { bc_facts_push_rel(ctx, bc_fact_neq(), l_vid, r_vid, 0) }
+        else if eff_op == op_lt() { bc_facts_push_rel(ctx, bc_fact_lt(), l_vid, r_vid, 0) }
+        else if eff_op == op_lte() { bc_facts_push_rel(ctx, bc_fact_lt(), l_vid, r_vid, 1) }
+        else if eff_op == op_gt() { bc_facts_push_rel(ctx, bc_fact_lt(), r_vid, l_vid, 0) }
+        else if eff_op == op_gte() { bc_facts_push_rel(ctx, bc_fact_lt(), r_vid, l_vid, 1) }
+    } else if l_vid >= 0 and is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, rhs) {
+        cv := eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, rhs)
+        if cv > bc_neg_inf() + 1000000000 and cv < bc_inf() - 1000000000 {
+            if eff_op == op_eq() { bc_facts_set_range(ctx, l_vid, cv, cv) }
+            else if eff_op == op_lt() { bc_facts_set_range(ctx, l_vid, bc_neg_inf(), cv - 1) }
+            else if eff_op == op_lte() { bc_facts_set_range(ctx, l_vid, bc_neg_inf(), cv) }
+            else if eff_op == op_gt() { bc_facts_set_range(ctx, l_vid, cv + 1, bc_inf()) }
+            else if eff_op == op_gte() { bc_facts_set_range(ctx, l_vid, cv, bc_inf()) }
+        }
+    } else if r_vid >= 0 and is_const_int_expr(ctx.pool, ctx.nodes, ctx.sym, lhs) {
+        cv := eval_const_int_val(ctx.pool, ctx.nodes, ctx.sym, lhs)
+        if cv > bc_neg_inf() + 1000000000 and cv < bc_inf() - 1000000000 {
+            if eff_op == op_eq() { bc_facts_set_range(ctx, r_vid, cv, cv) }
+            else if eff_op == op_lt() { bc_facts_set_range(ctx, r_vid, cv + 1, bc_inf()) }
+            else if eff_op == op_lte() { bc_facts_set_range(ctx, r_vid, cv, bc_inf()) }
+            else if eff_op == op_gt() { bc_facts_set_range(ctx, r_vid, bc_neg_inf(), cv - 1) }
+            else if eff_op == op_gte() { bc_facts_set_range(ctx, r_vid, bc_neg_inf(), cv) }
+        }
+    }
+}
+
+// Transitive Difference-Constraint SMT Solver (up to 3 hops): proves `a_vid < b_vid + max_c`!
+// Composition rule: `a < mid + c1` and `mid < b + c2` => `a < b + (c1 + c2 - 1)`!
+fn bc_facts_prove_lt_c(ctx: BorrowCtx, a_vid: i64, b_vid: i64, max_c: i64, depth: i64) -> bool {
+    if a_vid < 0 or b_vid < 0 or a_vid == b_vid { return false }
+    fn_n := ibuf_len(ctx.facts)
+    if fn_n == 0 { return false }
+    mut i := fn_n - 4
+    while i >= 0 {
+        if ibuf_get(ctx.facts, i) == bc_fact_lt() and ibuf_get(ctx.facts, i + 1) == a_vid {
+            if ibuf_get(ctx.facts, i + 2) == b_vid and ibuf_get(ctx.facts, i + 3) <= max_c { return true }
+        }
+        i -= 4
+    }
+    if depth >= 2 { return false }
+    i = fn_n - 4
+    while i >= 0 {
+        if ibuf_get(ctx.facts, i) == bc_fact_lt() and ibuf_get(ctx.facts, i + 1) == a_vid {
+            mid := ibuf_get(ctx.facts, i + 2)
+            fc := ibuf_get(ctx.facts, i + 3)
+            if mid != a_vid and mid != b_vid and fc > -1000000 and fc < 1000000 and max_c > -1000000 and max_c < 1000000 {
+                if bc_facts_prove_lt_c(ctx, mid, b_vid, max_c -% fc +% 1, depth + 1) { return true }
+            }
+        }
+        i -= 4
+    }
+    return false
+}
+
+@inline fn bc_facts_prove_lt(ctx: BorrowCtx, a_vid: i64, b_vid: i64) -> bool {
+    return bc_facts_prove_lt_c(ctx, a_vid, b_vid, 0, 0)
+}
+
+fn bc_facts_prove_neq_shifted(ctx: BorrowCtx, a_vid: i64, oa: i64, b_vid: i64, ob: i64) -> bool {
+    if a_vid < 0 or b_vid < 0 { return false }
+    if a_vid == b_vid { return oa != ob }
+    fn_n := ibuf_len(ctx.facts)
+    if fn_n == 0 { return false }
+    if oa == ob {
+        mut i := fn_n - 4
+        while i >= 0 {
+            if ibuf_get(ctx.facts, i) == bc_fact_neq() {
+                fa := ibuf_get(ctx.facts, i + 1); fb := ibuf_get(ctx.facts, i + 2)
+                if (fa == a_vid and fb == b_vid) or (fa == b_vid and fb == a_vid) { return true }
+            }
+            i -= 4
+        }
+    }
+    if oa > -1000000000 and oa < 1000000000 and ob > -1000000000 and ob < 1000000000 {
+        if bc_facts_prove_lt_c(ctx, a_vid, b_vid, ob -% oa, 0) { return true }
+        if bc_facts_prove_lt_c(ctx, b_vid, a_vid, oa -% ob, 0) { return true }
+    }
+    return false
+}
+
+fn bc_gcd(a0: i64, b0: i64) -> i64 {
+    mut a := if a0 < 0 { 0 -% a0 } else { a0 }
+    mut b := if b0 < 0 { 0 -% b0 } else { b0 }
+    while b != 0 {
+        t := a % b
+        a = b
+        b = t
+    }
+    return a
+}
+
+// --- Polonius NLL Future-Use Liveness Oracle (with First-Byte Prefilter + `defer` Awareness!) ---
+fn bc_expr_reads_var(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, vso: i64, vsl: i64, vb0: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 48 { return 0 }
+    k := ast_kind(nodes, enid)
+    if k == nk_int() or k == nk_float() or k == nk_str() or k == nk_bool() { return 0 }
+    if k == nk_ident() or k == nk_move_ident() {
+        if ast_get(nodes, enid, 2) == vsl {
+            eso := ast_get(nodes, enid, 1)
+            if buf_get(pool, eso) == vb0 and pool_str_eq2(pool, eso, vsl, vso) {
+                return ast_span(nodes, enid)
+            }
+        }
+        return 0
+    }
+    if k == nk_call() {
+        if ast_get(nodes, enid, 2) == vsl and (vsl == 0 or buf_get(pool, ast_get(nodes, enid, 1)) == vb0) and pool_str_eq2(pool, ast_get(nodes, enid, 1), vsl, vso) {
+            return ast_span(nodes, enid)
+        }
+        aoff := ast_get(nodes, enid, 3); acnt := ast_get(nodes, enid, 4)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            s := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, ca, 4), vso, vsl, vb0, depth + 1)
+            if s > 0 { return s }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_method_call() {
+        s0 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+        if s0 > 0 { return s0 }
+        aoff := ast_get(nodes, enid, 4); acnt := ast_get(nodes, enid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            s := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, ca, 4), vso, vsl, vb0, depth + 1)
+            if s > 0 { return s }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_binary() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 2), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 3), vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_unary() { return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 2), vso, vsl, vb0, depth + 1) }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_cast() or k == nk_await() {
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_index() or k == nk_or_return() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        s2 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 2), vso, vsl, vb0, depth + 1)
+        if s2 > 0 { return s2 }
+        if k == nk_or_return() and ast_get(nodes, enid, 4) > 0 {
+            s3 := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, enid, 4), 0, vso, vsl, vb0, depth + 1)
+            return if s3 > 0 { s3 } else { 0 }
+        }
+        return 0
+    }
+    if k == nk_tuple() or k == nk_fstr() or k == nk_list_lit() {
+        off := ast_get(nodes, enid, 1); cnt := ast_get(nodes, enid, 2)
+        mut i := 0
+        while i < cnt {
+            s := bc_expr_reads_var(pool, nodes, extra, ibuf_get(extra, off + i), vso, vsl, vb0, depth + 1)
+            if s > 0 { return s }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_list_comp() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 4), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        s2 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 5), vso, vsl, vb0, depth + 1)
+        if s2 > 0 { return s2 }
+        s3 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 6) & 0xFFFFFFFF, vso, vsl, vb0, depth + 1)
+        if s3 > 0 { return s3 }
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_lambda() {
+        lb := ast_get(nodes, enid, 4)
+        if ast_get(nodes, enid, 5) != 0 or ast_kind(nodes, lb) == nk_block() {
+            s := bc_block_reads_var(pool, nodes, extra, lb, 0, vso, vsl, vb0, depth + 1)
+            return if s > 0 { s } else { 0 }
+        }
+        return bc_expr_reads_var(pool, nodes, extra, lb, vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_if_expr() {
+        s0 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+        if s0 > 0 { return s0 }
+        s1 := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, enid, 2), 0, vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        eb := ast_get(nodes, enid, 3)
+        if eb > 0 {
+            if ast_kind(nodes, eb) == nk_block() {
+                s2 := bc_block_reads_var(pool, nodes, extra, eb, 0, vso, vsl, vb0, depth + 1)
+                if s2 > 0 { return s2 }
+            } else {
+                s2 := bc_expr_reads_var(pool, nodes, extra, eb, vso, vsl, vb0, depth + 1)
+                if s2 > 0 { return s2 }
+            }
+        }
+        return 0
+    }
+    if k == nk_match() {
+        s0 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), vso, vsl, vb0, depth + 1)
+        if s0 > 0 { return s0 }
+        aoff := ast_get(nodes, enid, 2); acnt := ast_get(nodes, enid, 3)
+        mut i := 0
+        while i < acnt {
+            arm := ibuf_get(extra, aoff + i)
+            sg := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, arm, 5), vso, vsl, vb0, depth + 1)
+            if sg > 0 { return sg }
+            sb := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, arm, 3), 0, vso, vsl, vb0, depth + 1)
+            if sb > 0 { return sb }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_unsafe_block() or k == nk_spawn() {
+        s := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, enid, 1), 0, vso, vsl, vb0, depth + 1)
+        return if s > 0 { s } else { 0 }
+    }
+    if k == nk_block() {
+        s := bc_block_reads_var(pool, nodes, extra, enid, 0, vso, vsl, vb0, depth + 1)
+        return if s > 0 { s } else { 0 }
+    }
+    if k == nk_in_range() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 2), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        s2 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 3), vso, vsl, vb0, depth + 1)
+        if s2 > 0 { return s2 }
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, enid, 4), vso, vsl, vb0, depth + 1)
+    }
+    return 0
+}
+
+// Returns >0 (read span), 0 (no read, keeps live), -1 (unconditionally overwritten/returned -> DEAD!),
+// -2 (shadowed by `nk_var_decl` in current block ONLY — never escapes child block!), -3 (`break`/`continue` early exit!)
+fn bc_stmt_liveness_var(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, snid: i64, vso: i64, vsl: i64, vb0: i64, depth: i64) -> i64 {
+    if snid <= 0 or depth > 48 { return 0 }
+    k := ast_kind(nodes, snid)
+    if k == nk_var_decl() {
+        s := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 5), vso, vsl, vb0, depth + 1)
+        if s > 0 { return s }
+        if ast_get(nodes, snid, 2) == vsl and buf_get(pool, ast_get(nodes, snid, 1)) == vb0 and pool_str_eq2(pool, ast_get(nodes, snid, 1), vsl, vso) {
+            return -2
+        }
+        return 0
+    }
+    if k == nk_assign() {
+        aop := ast_get(nodes, snid, 1)
+        tgt := ast_get(nodes, snid, 2)
+        rhs := ast_get(nodes, snid, 3)
+        sr := bc_expr_reads_var(pool, nodes, extra, rhs, vso, vsl, vb0, depth + 1)
+        if sr > 0 { return sr }
+        if aop == aop_eq() and ast_kind(nodes, tgt) == nk_ident() {
+            if ast_get(nodes, tgt, 2) == vsl and buf_get(pool, ast_get(nodes, tgt, 1)) == vb0 and pool_str_eq2(pool, ast_get(nodes, tgt, 1), vsl, vso) {
+                return -1
+            }
+            return 0
+        }
+        return bc_expr_reads_var(pool, nodes, extra, tgt, vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_return() {
+        s := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 1), vso, vsl, vb0, depth + 1)
+        return if s > 0 { s } else { -1 }
+    }
+    if k == nk_break() or k == nk_continue() {
+        return -3
+    }
+    if k == nk_expr_stmt() or k == nk_defer() {
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 1), vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_tuple_destruct() {
+        return bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 3), vso, vsl, vb0, depth + 1)
+    }
+    if k == nk_if() {
+        sc := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 1), vso, vsl, vb0, depth + 1)
+        if sc > 0 { return sc }
+        mut st := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, snid, 2), 0, vso, vsl, vb0, depth + 1)
+        if st > 0 { return st }
+        if st == -2 { st = 0 }
+        eb := ast_get(nodes, snid, 3)
+        if eb > 0 {
+            mut se := 0
+            if ast_kind(nodes, eb) == nk_if() { se = bc_stmt_liveness_var(pool, nodes, extra, eb, vso, vsl, vb0, depth + 1) }
+            else { se = bc_block_reads_var(pool, nodes, extra, eb, 0, vso, vsl, vb0, depth + 1) }
+            if se > 0 { return se }
+            if se == -2 { se = 0 }
+            if st == -1 and se == -1 { return -1 }
+            if st == -3 or se == -3 { return -3 }
+            return 0
+        }
+        return if st == -3 { -3 } else { 0 }
+    }
+    if k == nk_while() {
+        sc := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 1), vso, vsl, vb0, depth + 1)
+        if sc > 0 { return sc }
+        sb := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, snid, 2), 0, vso, vsl, vb0, depth + 1)
+        return if sb > 0 { sb } else { 0 }
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 3), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        s2 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 4), vso, vsl, vb0, depth + 1)
+        if s2 > 0 { return s2 }
+        sb := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, snid, 5), 0, vso, vsl, vb0, depth + 1)
+        return if sb > 0 { sb } else { 0 }
+    }
+    if k == nk_for_each() or k == nk_par_for_each() {
+        s1 := bc_expr_reads_var(pool, nodes, extra, ast_get(nodes, snid, 3), vso, vsl, vb0, depth + 1)
+        if s1 > 0 { return s1 }
+        sb := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, snid, 4), 0, vso, vsl, vb0, depth + 1)
+        return if sb > 0 { sb } else { 0 }
+    }
+    if k == nk_match() { return bc_expr_reads_var(pool, nodes, extra, snid, vso, vsl, vb0, depth + 1) }
+    if k == nk_unsafe_block() {
+        ru := bc_block_reads_var(pool, nodes, extra, ast_get(nodes, snid, 1), 0, vso, vsl, vb0, depth + 1)
+        return if ru == -2 { 0 } else { ru }
+    }
+    if k == nk_block() {
+        rb := bc_block_reads_var(pool, nodes, extra, snid, 0, vso, vsl, vb0, depth + 1)
+        return if rb == -2 { 0 } else { rb }
+    }
+    return 0
+}
+
+fn bc_block_reads_var(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, bnid: i64, start_i: i64, vso: i64, vsl: i64, vb0: i64, depth: i64) -> i64 {
+    if bnid <= 0 or depth > 48 { return 0 }
+    if ast_kind(nodes, bnid) != nk_block() {
+        return bc_stmt_liveness_var(pool, nodes, extra, bnid, vso, vsl, vb0, depth + 1)
+    }
+    off := ast_get(nodes, bnid, 1); cnt := ast_get(nodes, bnid, 2)
+    mut saw_exit := false
+    mut i := start_i
+    while i < cnt {
+        r := bc_stmt_liveness_var(pool, nodes, extra, ibuf_get(extra, off + i), vso, vsl, vb0, depth + 1)
+        if r > 0 { return r }
+        if r == -3 {
+            saw_exit = true
+        } else if r == -1 {
+            return if saw_exit { -3 } else { -1 }
+        } else if r == -2 {
+            return if saw_exit { -3 } else { -2 }
+        }
+        i += 1
+    }
+    tail := ast_get(nodes, bnid, 3)
+    if tail > 0 {
+        st := bc_expr_reads_var(pool, nodes, extra, tail, vso, vsl, vb0, depth + 1)
+        if st > 0 { return st }
+    }
+    return if saw_exit { -3 } else { 0 }
+}
+
+// Polonius NLL liveness across full continuation stack + loop backedges + active LIFO `defer_stk`!
+fn bc_var_is_live_after(ctx: BorrowCtx, holder_vid: i64) -> i64 {
+    if holder_vid < 0 or holder_vid >= bc_env_cnt(ctx) { return 0 }
+    hb := holder_vid << 4
+    vso := ibuf_get(ctx.env, hb)
+    vsl := ibuf_get(ctx.env, hb + 1)
+    if vsl <= 0 { return 0 }
+    vb0 := buf_get(ctx.pool, vso)
+    h_scope := ibuf_get(ctx.env, hb + 9)
+
+    // 1. Check active pending `defer` bodies that will execute before `holder_vid` goes out of scope!
+    mut dlim := ibuf_get(ctx.meta, 13)
+    if dlim < 0 { dlim = ibuf_len(ctx.defer_stk) }
+    mut di := dlim - 2
+    while di >= 0 {
+        dsc := ibuf_get(ctx.defer_stk, di)
+        if dsc >= h_scope {
+            ds := bc_expr_reads_var(ctx.pool, ctx.nodes, ctx.extra, ibuf_get(ctx.defer_stk, di + 1), vso, vsl, vb0, 0)
+            if ds > 0 { return ds }
+        }
+        di -= 2
+    }
+
+    // 2. Walk continuation stack (enclosing blocks + Polonius loop backedges)
+    fcnt := ibuf_len(ctx.cont_stk) >> 2
+    mut fi := fcnt - 1
+    while fi >= 0 {
+        fb := fi << 2
+        fkind := ibuf_get(ctx.cont_stk, fb)
+        fnid := ibuf_get(ctx.cont_stk, fb + 1)
+        fidx := ibuf_get(ctx.cont_stk, fb + 2)
+        fscope := ibuf_get(ctx.cont_stk, fb + 3)
+        if h_scope > fscope { break }
+        if fkind == 0 {
+            r := bc_block_reads_var(ctx.pool, ctx.nodes, ctx.extra, fnid, fidx, vso, vsl, vb0, 0)
+            if r > 0 { return r }
+            if r == -1 { return 0 }
+        } else if fkind == 1 {
+            if h_scope < fscope {
+                if ast_kind(ctx.nodes, fnid) == nk_while() {
+                    sc := bc_expr_reads_var(ctx.pool, ctx.nodes, ctx.extra, ast_get(ctx.nodes, fnid, 1), vso, vsl, vb0, 0)
+                    if sc > 0 { return sc }
+                }
+                sb := bc_block_reads_var(ctx.pool, ctx.nodes, ctx.extra, fidx, 0, vso, vsl, vb0, 0)
+                if sb > 0 { return sb }
+            }
+        }
+        fi -= 1
+    }
+    return 0
+}
+
+fn bc_find_field_alias_loan(ctx: BorrowCtx, holder_vid: i64, col: i64) -> i64 {
+    want_k := (((col + 1) & 255) << 8) | bc_loan_alias()
+    lcnt := ibuf_len(ctx.loans) / 6
+    mut i := lcnt - 1
+    while i >= 0 {
+        lb := i * 6
+        if ibuf_get(ctx.loans, lb + 4) == 1 and ibuf_get(ctx.loans, lb) == holder_vid and ibuf_get(ctx.loans, lb + 2) == want_k {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// --- Phase 2: Path-Projection, Scaled-Affine & Flow-Sensitive SMT Disjointness (`E0205`, ZERO-MALLOC!) ---
+// Decomposes `idx == stride * base_nid + offset` into `p_scratch[off..off+2]` = `[base_nid, stride, offset]`:
+//   - Constant C: `[0, 0, C]`
+//   - `x`: `[x, 1, 0]`
+//   - `x * S + C` / `(x << K) + C` / `(x << K) | C` (0 <= C < 1<<K): `[x, S, C]`
+fn bc_decompose_scaled_affine(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, enid: i64, out_off: i64, out_buf: IntBuf) {
+    if enid <= 0 {
+        ibuf_set(out_buf, out_off, -1); ibuf_set(out_buf, out_off + 1, 0); ibuf_set(out_buf, out_off + 2, 0)
+        return
+    }
+    if is_const_int_expr(pool, nodes, sym, enid) {
+        ibuf_set(out_buf, out_off, 0); ibuf_set(out_buf, out_off + 1, 0); ibuf_set(out_buf, out_off + 2, eval_const_int_val(pool, nodes, sym, enid))
+        return
+    }
+    if ast_kind(nodes, enid) == nk_binary() {
+        op := ast_get(nodes, enid, 1)
+        l := ast_get(nodes, enid, 2)
+        r := ast_get(nodes, enid, 3)
+        if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() {
+            if is_const_int_expr(pool, nodes, sym, r) {
+                cv := eval_const_int_val(pool, nodes, sym, r)
+                d := if op == op_sub() or op == op_wrap_sub() { 0 - cv } else { cv }
+                bc_decompose_scaled_affine(pool, nodes, sym, l, out_off, out_buf)
+                ibuf_set(out_buf, out_off + 2, ibuf_get(out_buf, out_off + 2) + d)
+                return
+            }
+            if (op == op_add() or op == op_wrap_add()) and is_const_int_expr(pool, nodes, sym, l) {
+                cv := eval_const_int_val(pool, nodes, sym, l)
+                bc_decompose_scaled_affine(pool, nodes, sym, r, out_off, out_buf)
+                ibuf_set(out_buf, out_off + 2, ibuf_get(out_buf, out_off + 2) + cv)
+                return
+            }
+        } else if op == op_mul() or op == op_wrap_mul() {
+            if is_const_int_expr(pool, nodes, sym, r) {
+                s := eval_const_int_val(pool, nodes, sym, r)
+                if s != 0 {
+                    ibuf_set(out_buf, out_off, l); ibuf_set(out_buf, out_off + 1, s); ibuf_set(out_buf, out_off + 2, 0)
+                    return
+                }
+            }
+            if is_const_int_expr(pool, nodes, sym, l) {
+                s := eval_const_int_val(pool, nodes, sym, l)
+                if s != 0 {
+                    ibuf_set(out_buf, out_off, r); ibuf_set(out_buf, out_off + 1, s); ibuf_set(out_buf, out_off + 2, 0)
+                    return
+                }
+            }
+        } else if op == op_shl() and is_const_int_expr(pool, nodes, sym, r) {
+            sh := eval_const_int_val(pool, nodes, sym, r)
+            if sh >= 0 and sh <= 30 {
+                ibuf_set(out_buf, out_off, l); ibuf_set(out_buf, out_off + 1, 1 << sh); ibuf_set(out_buf, out_off + 2, 0)
+                return
+            }
+        } else if op == op_bit_or() and is_const_int_expr(pool, nodes, sym, r) {
+            cv := eval_const_int_val(pool, nodes, sym, r)
+            bc_decompose_scaled_affine(pool, nodes, sym, l, out_off, out_buf)
+            st := ibuf_get(out_buf, out_off + 1)
+            if st >= 2 and (st & (st - 1)) == 0 and ibuf_get(out_buf, out_off + 2) == 0 and cv >= 0 and cv < st {
+                ibuf_set(out_buf, out_off + 2, cv)
+                return
+            }
+        }
+    }
+    ibuf_set(out_buf, out_off, enid); ibuf_set(out_buf, out_off + 1, 1); ibuf_set(out_buf, out_off + 2, 0)
+}
+
+fn bc_expr_structurally_eq(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, a: i64, b: i64, depth: i64) -> bool {
+    if a == b { return true }
+    if a <= 0 or b <= 0 or depth > 16 { return false }
+    if is_const_int_expr(pool, nodes, sym, a) and is_const_int_expr(pool, nodes, sym, b) {
+        return eval_const_int_val(pool, nodes, sym, a) == eval_const_int_val(pool, nodes, sym, b)
+    }
+    ka := ast_kind(nodes, a)
+    if ka != ast_kind(nodes, b) { return false }
+    if ka == nk_ident() {
+        return ast_get(nodes, a, 2) == ast_get(nodes, b, 2) and pool_str_eq2(pool, ast_get(nodes, a, 1), ast_get(nodes, a, 2), ast_get(nodes, b, 1))
+    }
+    if ka == nk_binary() {
+        return ast_get(nodes, a, 1) == ast_get(nodes, b, 1)
+            and bc_expr_structurally_eq(pool, nodes, sym, ast_get(nodes, a, 2), ast_get(nodes, b, 2), depth + 1)
+            and bc_expr_structurally_eq(pool, nodes, sym, ast_get(nodes, a, 3), ast_get(nodes, b, 3), depth + 1)
+    }
+    if ka == nk_field() {
+        return ast_get(nodes, a, 3) == ast_get(nodes, b, 3)
+            and pool_str_eq2(pool, ast_get(nodes, a, 2), ast_get(nodes, a, 3), ast_get(nodes, b, 2))
+            and bc_expr_structurally_eq(pool, nodes, sym, ast_get(nodes, a, 1), ast_get(nodes, b, 1), depth + 1)
+    }
+    return false
+}
+
+// SMT-Smarter Index Disjointness Oracle V3 (ZERO-MALLOC!):
+// Proves `idx1 != idx2` for: constants, `S*x + c1` vs `S*x + c2`, Modular Congruence (`S1*i + o1` vs `S2*j + o2`
+// for ALL unrelated `i, j` when `g = gcd(S1, S2) >= 2` and `o1 != o2 (mod g)`!), Strided Relational Disjointness
+// (`if i != j` -> `a[2*i+1]` vs `a[2*j+1]`), Transitive Relational SMT (`i < mid < j`, `i <= j => i != j+1`), and intervals!
+fn bc_indices_proven_disjoint(ctx: BorrowCtx, idx1: i64, idx2: i64) -> bool {
+    bc_decompose_scaled_affine(ctx.pool, ctx.nodes, ctx.sym, idx1, 0, ctx.p_scratch)
+    bc_decompose_scaled_affine(ctx.pool, ctx.nodes, ctx.sym, idx2, 3, ctx.p_scratch)
+    b1 := ibuf_get(ctx.p_scratch, 0); s1 := ibuf_get(ctx.p_scratch, 1); o1 := ibuf_get(ctx.p_scratch, 2)
+    b2 := ibuf_get(ctx.p_scratch, 3); s2 := ibuf_get(ctx.p_scratch, 4); o2 := ibuf_get(ctx.p_scratch, 5)
+    if b1 == 0 and b2 == 0 { return o1 != o2 }
+    if b1 > 0 and b2 > 0 and s1 == s2 and s1 != 0 and bc_expr_structurally_eq(ctx.pool, ctx.nodes, ctx.sym, b1, b2, 0) {
+        return o1 != o2
+    }
+    // Modular congruence disjointness: `S1*i + o1 != S2*j + o2` for ALL `i, j` if `g = gcd(S1, S2) >= 2` & `o1 != o2 (mod g)`!
+    as1 := if s1 < 0 { 0 -% s1 } else { s1 }
+    as2 := if s2 < 0 { 0 -% s2 } else { s2 }
+    if as1 < 1000000000 and as2 < 1000000000 and (as1 >= 2 or as2 >= 2) and o1 > -1000000000 and o1 < 1000000000 and o2 > -1000000000 and o2 < 1000000000 {
+        g := bc_gcd(as1, as2)
+        if g >= 2 {
+            r1 := ((o1 % g) + g) % g
+            r2 := ((o2 % g) + g) % g
+            if r1 != r2 { return true }
+        }
+    }
+    // Flow-sensitive transitive & strided relational SMT (`if i < mid and mid < j`, `if i != j` on `2*i+1` vs `2*j+1`)!
+    if b1 > 0 and b2 > 0 and s1 == s2 and s1 > 0 and s1 < 1000000000 and ast_kind(ctx.nodes, b1) == nk_ident() and ast_kind(ctx.nodes, b2) == nk_ident() {
+        v1 := bc_env_find(ctx, ast_get(ctx.nodes, b1, 1), ast_get(ctx.nodes, b1, 2))
+        v2 := bc_env_find(ctx, ast_get(ctx.nodes, b2, 1), ast_get(ctx.nodes, b2, 2))
+        if s1 == 1 {
+            if bc_facts_prove_neq_shifted(ctx, v1, o1, v2, o2) { return true }
+        } else if o1 > -1000000000 and o1 < 1000000000 and o2 > -1000000000 and o2 < 1000000000 {
+            diff := o2 -% o1
+            if (diff % s1) == 0 {
+                if bc_facts_prove_neq_shifted(ctx, v1, 0, v2, diff / s1) { return true }
+            }
+        }
+    }
+    // Disjoint interval ranges (`hi(idx1) < lo(idx2)` or `hi(idx2) < lo(idx1)`)!
+    bc_eval_interval(ctx, idx1, 6, 0)
+    bc_eval_interval(ctx, idx2, 8, 0)
+    lo1 := ibuf_get(ctx.p_scratch, 6); hi1 := ibuf_get(ctx.p_scratch, 7)
+    lo2 := ibuf_get(ctx.p_scratch, 8); hi2 := ibuf_get(ctx.p_scratch, 9)
+    if hi1 < lo2 or hi2 < lo1 { return true }
+    return false
+}
+
+// Collect projection chain into `p_scratch[dst_off .. dst_off + 32]` (returns pair count; ZERO-MALLOC!)
+fn bc_collect_proj_into(nodes: IntBuf, expr_nid: i64, p_buf: IntBuf, tmp_off: i64, dst_off: i64) -> i64 {
+    mut cur := expr_nid
+    mut cnt := 0
+    while cur > 0 and cnt < 16 {
+        k := ast_kind(nodes, cur)
+        if k == nk_field() {
+            ibuf_set(p_buf, tmp_off + (cnt << 1), 1)
+            ibuf_set(p_buf, tmp_off + (cnt << 1) + 1, cur)
+            cur = ast_get(nodes, cur, 1); cnt += 1
+        } else if k == nk_tuple_idx() {
+            ibuf_set(p_buf, tmp_off + (cnt << 1), 2)
+            ibuf_set(p_buf, tmp_off + (cnt << 1) + 1, ast_get(nodes, cur, 2))
+            cur = ast_get(nodes, cur, 1); cnt += 1
+        } else if k == nk_index() {
+            ibuf_set(p_buf, tmp_off + (cnt << 1), 3)
+            ibuf_set(p_buf, tmp_off + (cnt << 1) + 1, ast_get(nodes, cur, 2))
+            cur = ast_get(nodes, cur, 1); cnt += 1
+        } else {
+            break
+        }
+    }
+    mut i := 0
+    while i < cnt {
+        src := tmp_off + ((cnt - 1 - i) << 1)
+        ibuf_set(p_buf, dst_off + (i << 1), ibuf_get(p_buf, src))
+        ibuf_set(p_buf, dst_off + (i << 1) + 1, ibuf_get(p_buf, src + 1))
+        i += 1
+    }
+    return cnt
+}
+
+fn bc_paths_proven_disjoint(ctx: BorrowCtx, e1: i64, e2: i64) -> bool {
+    if e1 <= 0 or e2 <= 0 { return false }
+    // Layout in `p_scratch` (128 words): [0..9]=affine/interval, [16..47]=tmp, [48..79]=p1, [80..111]=p2
+    n1 := bc_collect_proj_into(ctx.nodes, e1, ctx.p_scratch, 16, 48)
+    n2 := bc_collect_proj_into(ctx.nodes, e2, ctx.p_scratch, 16, 80)
+    lim := if n1 < n2 { n1 } else { n2 }
+    mut i := 0
+    while i < lim {
+        k1 := ibuf_get(ctx.p_scratch, 48 + (i << 1)); d1 := ibuf_get(ctx.p_scratch, 48 + (i << 1) + 1)
+        k2 := ibuf_get(ctx.p_scratch, 80 + (i << 1)); d2 := ibuf_get(ctx.p_scratch, 80 + (i << 1) + 1)
+        if k1 == 1 and k2 == 1 {
+            s1 := ast_get(ctx.nodes, d1, 2); l1 := ast_get(ctx.nodes, d1, 3)
+            s2 := ast_get(ctx.nodes, d2, 2); l2 := ast_get(ctx.nodes, d2, 3)
+            if l1 != l2 or not pool_str_eq2(ctx.pool, s1, l1, s2) { return true }
+        } else if k1 == 2 and k2 == 2 {
+            if d1 != d2 { return true }
+        } else if k1 == 3 and k2 == 3 {
+            if bc_indices_proven_disjoint(ctx, d1, d2) { return true }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return false
+}

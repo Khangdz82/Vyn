@@ -15,6 +15,8 @@ module.exports = grammar({
 
   conflicts: $ => [
     [$.match_arm],
+    [$.tuple_pattern, $._expression],
+    [$.type_arguments, $.index_expression],
   ],
 
   rules: {
@@ -22,7 +24,6 @@ module.exports = grammar({
 
     _item: $ => choice(
       $.use_declaration,
-      $.attribute,
       $.function_declaration,
       $.struct_declaration,
       $.enum_declaration,
@@ -51,17 +52,19 @@ module.exports = grammar({
     module_path: $ => seq($.identifier, repeat(seq("::", $.identifier))),
 
     struct_declaration: $ => seq(
+      repeat($.attribute),
       optional($.visibility),
       "struct",
       field("name", $.identifier),
       optional($.generic_parameters),
+      optional($.where_clause),
       "{",
       repeat($.field_declaration),
       "}"
     ),
 
     field_declaration: $ => seq(
-      optional($.attribute),
+      repeat($.attribute),
       optional($.visibility),
       field("name", $.identifier),
       ":",
@@ -70,6 +73,7 @@ module.exports = grammar({
     ),
 
     enum_declaration: $ => seq(
+      repeat($.attribute),
       optional($.visibility),
       "enum",
       field("name", $.identifier),
@@ -93,6 +97,7 @@ module.exports = grammar({
     ),
 
     interface_declaration: $ => seq(
+      repeat($.attribute),
       optional($.visibility),
       "interface",
       field("name", $.identifier),
@@ -102,10 +107,13 @@ module.exports = grammar({
     ),
 
     impl_block: $ => seq(
+      repeat($.attribute),
       "impl",
       field("type", $.identifier),
+      optional($.generic_parameters),
+      optional($.where_clause),
       "{",
-      repeat(choice($.attribute, $.function_declaration)),
+      repeat($.function_declaration),
       "}"
     ),
 
@@ -122,10 +130,25 @@ module.exports = grammar({
       optional($.parameter_list),
       ")",
       optional(seq("->", field("return_type", $._type))),
+      optional($.where_clause),
       choice($.block, ";")
     ),
 
+    where_clause: $ => seq(
+      "where",
+      $.where_predicate,
+      repeat(seq(",", $.where_predicate)),
+      optional(",")
+    ),
+
+    where_predicate: $ => seq(
+      $._type,
+      ":",
+      $._type
+    ),
+
     comptime_declaration: $ => seq(
+      repeat($.attribute),
       "comptime",
       choice(
         $.block,
@@ -192,11 +215,8 @@ module.exports = grammar({
       $.short_var_decl,
       $.defer_statement,
       $.return_statement,
-      $.if_statement,
       $.while_statement,
       $.for_statement,
-      $.match_expression,
-      $.unsafe_block,
       $.break_statement,
       $.continue_statement,
       $.pass_statement,
@@ -204,9 +224,17 @@ module.exports = grammar({
       $.expression_statement,
     ),
 
+    tuple_pattern: $ => seq(
+      "(",
+      choice($.identifier, "_"),
+      repeat1(seq(",", choice($.identifier, "_"))),
+      optional(","),
+      ")"
+    ),
+
     let_statement: $ => seq(
       choice(seq("let", optional("mut")), "mut"),
-      field("name", $.identifier),
+      field("name", choice($.identifier, $.tuple_pattern)),
       optional(seq(":", $._type)),
       choice(":=", "="),
       $._expression,
@@ -214,7 +242,7 @@ module.exports = grammar({
     ),
 
     short_var_decl: $ => seq(
-      field("name", $.identifier),
+      field("name", choice($.identifier, $.tuple_pattern)),
       ":=",
       $._expression,
       optional(";")
@@ -230,12 +258,12 @@ module.exports = grammar({
     continue_statement: _ => seq("continue", optional(";")),
     pass_statement: _ => seq("pass", optional(";")),
 
-    if_statement: $ => seq(
+    if_expression: $ => seq(
       "if",
       $._expression,
       $.block,
       repeat(seq("elif", $._expression, $.block)),
-      optional(seq("else", choice($.if_statement, $.block)))
+      optional(seq("else", choice($.if_expression, $.block)))
     ),
 
     while_statement: $ => seq("while", $._expression, $.block),
@@ -286,7 +314,12 @@ module.exports = grammar({
     ),
 
     _expression: $ => choice(
+      $.if_expression,
       $.match_expression,
+      $.unsafe_block,
+      $.spawn_expression,
+      $.attribute_expression,
+      $.or_return_expression,
       $.binary_expression,
       $.unary_expression,
       $.call_expression,
@@ -297,6 +330,7 @@ module.exports = grammar({
       $.try_expression,
       $.cast_expression,
       $.move_expression,
+      $.tuple_expression,
       $.parenthesized_expression,
       $.fstring_literal,
       $.string_literal,
@@ -307,15 +341,38 @@ module.exports = grammar({
       $.identifier,
     ),
 
+    spawn_expression: $ => prec(11, seq("spawn", choice($.block, $._expression))),
+    attribute_expression: $ => prec(12, seq(
+      "@",
+      field("name", $.identifier),
+      "(",
+      optional($.argument_list),
+      ")"
+    )),
+    or_return_expression: $ => prec.right(2, seq(
+      $._expression,
+      "or",
+      "return",
+      optional($._expression)
+    )),
     enum_literal: $ => prec(12, seq($.identifier, "::", $.identifier)),
     move_expression: $ => prec(11, seq("move", $.identifier)),
     try_expression: $ => prec.left(11, seq($._expression, "?")),
     cast_expression: $ => prec.left(10, seq($._expression, "as", $._type)),
-    field_expression: $ => prec.left(12, seq($._expression, ".", $.identifier)),
+    field_expression: $ => prec.left(12, seq(field("value", $._expression), ".", field("field", $.identifier))),
     index_expression: $ => prec.left(12, seq($._expression, "[", $._expression, "]")),
+
+    type_arguments: $ => seq(
+      "[",
+      $._type,
+      repeat(seq(",", $._type)),
+      optional(","),
+      "]"
+    ),
 
     call_expression: $ => prec.left(12, seq(
       field("function", choice($.enum_literal, $.identifier)),
+      optional($.type_arguments),
       "(",
       optional($.argument_list),
       ")"
@@ -348,6 +405,14 @@ module.exports = grammar({
       prec.left(3, seq($._expression, "and", $._expression)),
       prec.left(2, seq($._expression, "or", $._expression)),
       prec.left(1, seq($._expression, "|>", $._expression)),
+    ),
+
+    tuple_expression: $ => seq(
+      "(",
+      $._expression,
+      repeat1(seq(",", $._expression)),
+      optional(","),
+      ")"
     ),
 
     parenthesized_expression: $ => seq("(", $._expression, ")"),
