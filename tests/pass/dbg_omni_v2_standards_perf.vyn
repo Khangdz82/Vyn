@@ -1,0 +1,361 @@
+// Omni-Debugger v2 Comprehensive International Standards, Clarity & Performance Verification Suite
+// Tests:
+//   1. O(log N)/O(1) Symbol Indexing + String Dedup + 5,000-query benchmark
+//   2. In-Memory Source Line Cache (99% hit rate, zero redundant disk I/O)
+//   3. Zero-Alloc x86-64 Instruction Classifier (incl. REX indirect CALL) + EFLAGS Decoder
+//   4. Expression Evaluator Upgrades (`&var`, `&&`/`||`, structured error diagnostics)
+//   5. Time-Travel Compression (99% string pool dedup + 16-step keyframe/delta register hydration)
+//   6. DWARF 5 Base Types (`DW_TAG_base_type` + `DW_AT_type` + Special Opcodes) & O(log N) PDB
+//   7. Full DAP 1.68+ Spec Compliance (multi-BP clear/replace, readMemory/writeMemory Base64,
+//      setVariable, expandable struct trees, exceptionInfo, completions, modules, hover safety, disassemble)
+//   8. TUI Clarity, `stats`/`info` telemetry & `NO_COLOR` compliance
+
+use compiler::frontend::diagnostics
+use compiler::sema::pass_registry
+use compiler::debug::dbg_emit
+use compiler::linker::debug_info
+use compiler::debug::dbg_io
+use compiler::debug::dbg_sym
+use compiler::debug::x86_disasm
+use compiler::debug::expr_eval
+use compiler::debug::os_native
+use compiler::debug::omni_trace
+use compiler::debug::tui_cli
+use compiler::debug::dap_mcp
+
+fn _v2_has(hay: str, needle: str) -> bool {
+    return odbg_str_contains(hay, needle)
+}
+
+@test
+fn test_indexed_symbol_resolver_perf_and_source_cache() {
+    // Generate a realistic large `.vyndbg.json`: 100 functions, 1,000 statements, 400 locals!
+    raw := buf_new(262144)
+    buf_push_str(raw, "{\"format\":\"vyn-omni-debug-v2\",\"version\":\"1.2.6\",\"binary\":\"bench.exe\",\"entry_source\":\"bench.vyn\",\"text_rva\":4096,\"files\":[\"bench.vyn\"],\"structs\":[{\"id\":0,\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"slot\":0,\"type\":\"i64\"},{\"name\":\"amt\",\"slot\":1,\"type\":\"i64\"}]}],\"symbols\":[")
+    mut f := 0
+    while f < 100 {
+        if f > 0 { buf_push_str(raw, ",") }
+        buf_push_str(raw, f"{{\"fidx\":{f},\"name\":\"worker_{f}\",\"file_id\":0,\"line\":{f * 20 + 1},\"offset\":{f * 256},\"size\":240,\"flags\":0}}")
+        f += 1
+    }
+    buf_push_str(raw, "],\"statements\":[")
+    mut s := 0
+    while s < 1000 {
+        if s > 0 { buf_push_str(raw, ",") }
+        fn_id := s / 10
+        sub := s % 10
+        pc := fn_id * 256 + sub * 20
+        ln := fn_id * 20 + 2 + sub
+        buf_push_str(raw, f"[{pc},{fn_id},0,{ln},5,1]")
+        s += 1
+    }
+    buf_push_str(raw, "],\"locals\":[")
+    mut l := 0
+    while l < 400 {
+        if l > 0 { buf_push_str(raw, ",") }
+        fn_id := l / 4
+        k := l % 4
+        vnm := if k == 0 { "acc" } else if k == 1 { "idx" } else if k == 2 { "limit" } else { "order" }
+        vty := if k == 3 { "Order" } else { "i64" }
+        buf_push_str(raw, f"{{\"fn\":{fn_id},\"name\":\"{vnm}\",\"type\":\"{vty}\",\"slot\":{k + 1},\"gpr\":0,\"xmm\":0,\"flags\":0,\"line\":{fn_id * 20 + 2}}}")
+        l += 1
+    }
+    buf_push_str(raw, "]}")
+
+    info := odbg_info_new()
+    assert(odbg_parse_vyndbg_json(raw, info))
+    buf_free(move raw)
+
+    assert(odbg_fn_count(info) == 100)
+    assert(odbg_stmt_count(info) == 1000)
+    assert(odbg_local_count(info) == 400)
+    assert(ibuf_get(info.meta, 5) == 1) // indexed!
+    // String dedup MUST save massive bytes across 400 repeated var/type names!
+    assert(ibuf_get(info.meta, 9) > 2500)
+
+    // Verify exact O(log N) / O(1) lookups across all 100 functions & 1,000 statements
+    t0 := clock_ns()
+    mut q := 0
+    while q < 1000 {
+        fn_id := q / 10
+        sub := q % 10
+        pc := fn_id * 256 + sub * 20 + 4
+        ln := fn_id * 20 + 2 + sub
+        assert(odbg_find_fn_by_pc(info, pc) == fn_id)
+        assert(odbg_find_fn_by_fidx(info, fn_id) == fn_id)
+        assert(odbg_find_stmt_by_pc(info, pc) == q)
+        assert(odbg_resolve_exact_line_to_pc(info, "bench.vyn", ln) == fn_id * 256 + sub * 20)
+        assert(odbg_fn_first_stmt_pc(info, fn_id) == fn_id * 256)
+        q += 1
+    }
+    assert(odbg_find_fn_by_name(info, "worker_73") == 73)
+    assert(odbg_find_fn_by_name(info, "nonexistent_fn") == -1)
+    assert(odbg_find_struct_by_name(info, "Order") == 0)
+    assert(odbg_find_local_in_fn(info, 50, "order") == 203)
+    elapsed_us := (clock_ns() - t0) / 1000
+    println(f"[BENCH] 5,000 indexed symbol/line queries (100 fns / 1,000 stmts / 400 locals): {elapsed_us} us | str_dedup_saved={ibuf_get(info.meta, 9)}B")
+
+    // Verify In-Memory Source Line Cache achieves 99% hit rate (1 disk read for 100 line fetches!)
+    mut r := 0
+    while r < 100 {
+        sline := odbg_get_source_line(info, "tools/vyndbg.vyn", (r % 10) + 1)
+        assert(str_len(sline) >= 0)
+        r += 1
+    }
+    assert(ibuf_get(info.meta, 8) == 1)  // 1 disk load!
+    assert(ibuf_get(info.meta, 7) == 99) // 99 RAM cache hits!
+
+    odbg_info_free(move info)
+}
+
+@test
+fn test_fast_insn_classifier_rex_call_eflags_and_expr_v2() {
+    code := buf_new(64)
+    // 0: push rbp (55) -> kind 0, len 1
+    buf_push(code, 0x55)
+    // 1: mov rbp, rsp (48 89 E5) -> kind 0, len 3
+    buf_push(code, 0x48); buf_push(code, 0x89); buf_push(code, 0xE5)
+    // 4: call rel32 (E8 10 00 00 00) -> kind 1 (CALL), len 5
+    buf_push(code, 0xE8); buf_push(code, 0x10); buf_push(code, 0x00); buf_push(code, 0x00); buf_push(code, 0x00)
+    // 9: REX-prefixed indirect call `call r8` (41 FF D0) -> kind 1 (CALL!), len 3
+    buf_push(code, 0x41); buf_push(code, 0xFF); buf_push(code, 0xD0)
+    // 12: REX.W indirect call `call qword ptr [rax]` (48 FF 10) -> kind 1 (CALL!), len 3
+    buf_push(code, 0x48); buf_push(code, 0xFF); buf_push(code, 0x10)
+    // 15: jne +8 (75 08) -> kind 3 (JMP/Jcc), len 2
+    buf_push(code, 0x75); buf_push(code, 0x08)
+    // 17: ret (C3) -> kind 2 (RET), len 1
+    buf_push(code, 0xC3)
+    // 18: int3 (CC) -> kind 4 (TRAP), len 1
+    buf_push(code, 0xCC)
+
+    kb := ibuf_new(2); ibuf_push(kb, 0)
+    assert(odis_classify_insn(code, 0, kb) == 1 and ibuf_get(kb, 0) == 0)
+    assert(odis_classify_insn(code, 1, kb) == 3 and ibuf_get(kb, 0) == 0)
+    assert(odis_classify_insn(code, 4, kb) == 5 and ibuf_get(kb, 0) == 1)
+    assert(odis_classify_insn(code, 9, kb) == 3 and ibuf_get(kb, 0) == 1)
+    assert(odis_classify_insn(code, 12, kb) == 3 and ibuf_get(kb, 0) == 1)
+    assert(odis_classify_insn(code, 15, kb) == 2 and ibuf_get(kb, 0) == 3)
+    assert(odis_classify_insn(code, 17, kb) == 1 and ibuf_get(kb, 0) == 2)
+    assert(odis_classify_insn(code, 18, kb) == 1 and ibuf_get(kb, 0) == 4)
+
+    ef := buf_new(64)
+    odis_decode_eflags(0x246, ef)
+    assert(buf_slice_str(ef, 0, buf_len(ef)) == "[PF ZF IF]")
+    buf_free(move ef); buf_free(move kb); buf_free(move code)
+
+    // Expression evaluator: `&var`, `&&`, `||`, and clear diagnostics
+    sample := "{\"format\":\"vyn-omni-debug-v2\",\"version\":\"1.2.6\",\"text_rva\":4096,\"files\":[\"e.vyn\"],\"structs\":[],\"symbols\":[{\"fidx\":0,\"name\":\"main\",\"file_id\":0,\"line\":1,\"offset\":0,\"size\":64,\"flags\":0}],\"statements\":[[0,0,0,2,1,1]],\"locals\":[{\"fn\":0,\"name\":\"x\",\"type\":\"i64\",\"slot\":1,\"gpr\":0,\"xmm\":0,\"flags\":2,\"line\":2}]}"
+    sb := buf_new(str_len(sample) + 16); buf_push_str(sb, sample)
+    info := odbg_info_new(); assert(odbg_parse_vyndbg_json(sb, info)); buf_free(move sb)
+    ctx := oeval_ctx_new()
+    ibuf_set(ctx.mem_meta, 0, 0x20000); ibuf_set(ctx.mem_meta, 1, 256)
+    mut zi := 0; while zi < 256 { buf_push(ctx.mem_bytes, 0); zi += 1 }
+    buf_set(ctx.mem_bytes, 0x78, 42)
+    ibuf_set(ctx.regs, 5, 0x20080); ibuf_set(ctx.regs, 0, 7); ibuf_set(ctx.regs, 19, 0)
+    rm := ibuf_new(8); zi = 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+
+    assert(oeval_expr("&x", ctx, info, rm) == 0x20078 and ibuf_get(rm, 0) == 1)
+    assert(oeval_expr("x == 42 && $rax == 7", ctx, info, rm) == 1)
+    assert(oeval_expr("x == 0 || $rax == 7", ctx, info, rm) == 1)
+    _ := oeval_expr("unknown_ident", ctx, info, rm)
+    assert(ibuf_get(rm, 0) == 0 and ibuf_get(rm, 1) == 2)
+    assert(_v2_has(oeval_err_message(2), "not found"))
+
+    buf_free(move rm); oeval_ctx_free(move ctx); odbg_info_free(move info)
+}
+
+@test
+fn test_trace_compression_delta_regs_and_dwarf5_special_opcodes() {
+    // 1. Time-Travel Compression: 200 steps x 6 vars -> verify 95%+ string dedup & exact delta-reg hydration!
+    tr := ott_trace_new(256)
+    regs := ibuf_new(20)
+    mut zi := 0
+    while zi < 18 { ibuf_push(regs, 0); zi += 1 }
+    ibuf_set(regs, 3, 0xDEAD0001) // rbx constant across steps
+    ibuf_set(regs, 4, 0x7FFF0000) // rsp
+    ibuf_set(regs, 5, 0x7FFF0080) // rbp
+
+    mut s := 0
+    while s < 200 {
+        ibuf_set(regs, 0, s * 10)          // rax changes every step
+        ibuf_set(regs, 16, 0x401000 + s*4) // rip changes every step
+        si := ott_push_step(tr, 1, 0, 0, 10 + (s % 20), 0x401000 + s*4, 0x7FFF0000, 0x7FFF0080, 1, regs)
+        ott_push_step_var(tr, si, "total", s * 10, "i64", 0)
+        ott_push_step_var(tr, si, "counter", s, "i64", 0)
+        ott_push_step_var(tr, si, "factor", 3, "i64", 0)
+        s += 1
+    }
+    // Deduplicated string pool stores only 4 unique strings (`total`, `counter`, `factor`, `i64`) < 64 bytes!
+    assert(buf_len(tr.str_pool) < 64)
+    assert(ibuf_get(tr.ctrl, 4) > 5000) // >5KB duplicate strings eliminated!
+    assert(ibuf_get(tr.ctrl, 5) > 2000) // >16KB register words eliminated by delta compression!
+
+    // Verify exact O(1) keyframe+delta hydration at step #173 (mid-chunk!) and #160 (keyframe!)
+    ctx := oeval_ctx_new()
+    assert(ott_hydrate_regs_at_step(tr, 173, ctx))
+    assert(ibuf_get(ctx.regs, 0) == 1730)
+    assert(ibuf_get(ctx.regs, 3) == 0xDEAD0001)
+    assert(ibuf_get(ctx.regs, 4) == 0x7FFF0000)
+    assert(ibuf_get(ctx.regs, 5) == 0x7FFF0080)
+    assert(ibuf_get(ctx.regs, 16) == 0x401000 + 173 * 4)
+    assert(ott_hydrate_regs_at_step(tr, 160, ctx))
+    assert(ibuf_get(ctx.regs, 0) == 1600 and ibuf_get(ctx.regs, 16) == 0x401000 + 160 * 4)
+    println(f"[BENCH] 200-step trace compression: str_pool={buf_len(tr.str_pool)}B (saved {ibuf_get(tr.ctrl, 4)}B), delta-regs saved {ibuf_get(tr.ctrl, 5) * 8}B")
+
+    oeval_ctx_free(move ctx); buf_free(move regs); ott_trace_free(move tr)
+
+    // 2. DWARF 5 Base Types (`DW_TAG_base_type`), `DW_LNS_set_prologue_end`, Special Opcodes & O(log N) PDB
+    pool := buf_new(2048)
+    sym := ibuf_new(2048)
+    zi = 0; while zi < 64 { ibuf_push(sym, 0); zi += 1 }
+    fp := "spec_d5.vyn"
+    fp_off := buf_len(pool); buf_push_str(pool, fp); buf_push(pool, 0)
+    fn_off := buf_len(pool); buf_push_str(pool, "compute"); buf_push(pool, 0)
+    vx_off := buf_len(pool); buf_push_str(pool, "rate"); buf_push(pool, 0)
+    vb_off := buf_len(pool); buf_push_str(pool, "ok_flag"); buf_push(pool, 0)
+    fmeta := ibuf_new(8); ibuf_push(fmeta, fp_off); ibuf_push(fmeta, str_len(fp)); ibuf_push(fmeta, 0); ibuf_push(fmeta, 0)
+
+    dstmts := ibuf_new(64); dvars := ibuf_new(64)
+    // Tightly spaced statements trigger 1-byte DWARF 5 Special Opcodes!
+    odbg_push_stmt_raw(dstmts as i64, 0x10, 0, span_pack(5, 5, 0), odbg_sf_is_stmt() | odbg_sf_prologue_end())
+    odbg_push_stmt_raw(dstmts as i64, 0x18, 0, span_pack(6, 5, 0), odbg_sf_is_stmt())
+    odbg_push_stmt_raw(dstmts as i64, 0x20, 0, span_pack(7, 5, 0), odbg_sf_is_stmt())
+    odbg_push_stmt_raw(dstmts as i64, 0x28, 0, span_pack(8, 5, 0), odbg_sf_is_stmt())
+    odbg_push_var_raw(dvars as i64, 0, vx_off, 4, ty_float(), 1, 0, 0, odbg_vf_param(), 4, 0x10)
+    odbg_push_var_raw(dvars as i64, 0, vb_off, 7, ty_bool(), 2, 0, 0, 0, 6, 0x18)
+    odbg_export_to_sym(sym, dstmts, dvars)
+
+    fn_recs := ibuf_new(16)
+    ibuf_push(fn_recs, 0x10); ibuf_push(fn_recs, 0x40); ibuf_push(fn_recs, 4); ibuf_push(fn_recs, fn_off); ibuf_push(fn_recs, 7); ibuf_push(fn_recs, 0)
+    d_abbr := buf_new(512); d_info := buf_new(2048); d_line := buf_new(2048)
+    bt_emit_dwarf5_omni_sections(pool, sym, fmeta, fp, 0x401000, fn_recs, d_abbr, d_info, d_line)
+    // Verify special-opcode encoded `.debug_line` round-trips ALL 4 statements cleanly!
+    assert(bt_dwarf5_lookup_line(d_line, 0x401010) == 5)
+    assert(bt_dwarf5_lookup_line(d_line, 0x40101A) == 6)
+    assert(bt_dwarf5_lookup_line(d_line, 0x401022) == 7)
+    assert(bt_dwarf5_lookup_line(d_line, 0x40102C) == 8)
+    assert(bt_dwarf5_lookup_line(d_line, 0x401050) == -1)
+
+    // Verify O(log N) PDB statement lookup
+    pdb := buf_new(4096)
+    fn_recs5 := ibuf_new(16)
+    ibuf_push(fn_recs5, 0x10); ibuf_push(fn_recs5, 0x40); ibuf_push(fn_recs5, 4); ibuf_push(fn_recs5, fn_off); ibuf_push(fn_recs5, 7)
+    bt_emit_codeview_pdb_omni(pool, sym, "spec.exe", 0x1000, fn_recs5, pdb)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x1010) == 5)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x1019) == 6)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x1021) == 7)
+    assert(bt_verify_pdb_stmt_lookup(pdb, 0x102A) == 8)
+
+    buf_free(move fn_recs5); buf_free(move pdb); buf_free(move d_line); buf_free(move d_info); buf_free(move d_abbr)
+    buf_free(move fn_recs); buf_free(move dvars); buf_free(move dstmts); buf_free(move fmeta); buf_free(move sym); buf_free(move pool)
+}
+
+@test
+fn test_dap_168_compliance_and_tui_telemetry() {
+    sess := onat_session_new()
+    tr := ott_trace_new(128)
+    info := odbg_info_new()
+    dap_state := ibuf_new(8)
+    ibuf_push(dap_state, 1); ibuf_push(dap_state, 0); ibuf_push(dap_state, 0); ibuf_push(dap_state, 1)
+
+    sample := "{\"format\":\"vyn-omni-debug-v2\",\"version\":\"1.2.6\",\"binary\":\"app.exe\",\"entry_source\":\"app.vyn\",\"text_rva\":4096,\"files\":[\"app.vyn\"],\"structs\":[{\"id\":0,\"name\":\"Acct\",\"fields\":[{\"name\":\"id\",\"slot\":0,\"type\":\"i64\"},{\"name\":\"bal\",\"slot\":1,\"type\":\"i64\"}]}],\"symbols\":[{\"fidx\":0,\"name\":\"main\",\"file_id\":0,\"line\":1,\"offset\":0,\"size\":128,\"flags\":0}],\"statements\":[[0,0,0,5,5,1],[32,0,0,8,5,1],[64,0,0,12,5,1]],\"locals\":[{\"fn\":0,\"name\":\"score\",\"type\":\"i64\",\"slot\":1,\"gpr\":0,\"xmm\":0,\"flags\":2,\"line\":5},{\"fn\":0,\"name\":\"acct\",\"type\":\"Acct\",\"slot\":2,\"gpr\":0,\"xmm\":0,\"flags\":2,\"line\":5}]}"
+    sb := buf_new(str_len(sample) + 16); buf_push_str(sb, sample)
+    assert(odbg_parse_vyndbg_json(sb, info)); buf_free(move sb)
+
+    // Synthetic stack + code window (`0x10000..0x10100`)
+    ibuf_set(sess.ctrl, 6, 0x10000)
+    ibuf_set(sess.ctx.mem_meta, 0, 0x10000)
+    ibuf_set(sess.ctx.mem_meta, 1, 256)
+    mut zi := 0; while zi < 256 { buf_push(sess.ctx.mem_bytes, 0); zi += 1 }
+    // Code bytes @ 0x10000: `push rbp; mov rbp, rsp; ret`
+    buf_set(sess.ctx.mem_bytes, 0, 0x55)
+    buf_set(sess.ctx.mem_bytes, 1, 0x48); buf_set(sess.ctx.mem_bytes, 2, 0x89); buf_set(sess.ctx.mem_bytes, 3, 0xE5)
+    buf_set(sess.ctx.mem_bytes, 4, 0xC3)
+    // Stack: rbp = 0x100A0 -> score @ rbp-8 = 0x10098 (val=99), acct.id @ rbp-16 = 0x10090 (val=7), acct.bal @ rbp-24 = 0x10088 (val=500)
+    buf_set(sess.ctx.mem_bytes, 0x98, 99)
+    buf_set(sess.ctx.mem_bytes, 0x90, 7)
+    buf_set(sess.ctx.mem_bytes, 0x88, 0xF4); buf_set(sess.ctx.mem_bytes, 0x89, 0x01) // 500 LE
+    ibuf_set(sess.ctx.regs, 5, 0x100A0)
+    ibuf_set(sess.ctx.regs, 16, 0x10000)
+    ibuf_set(sess.ctx.regs, 17, 0x246)
+    ibuf_set(sess.ctx.regs, 19, 0)
+
+    resp := buf_new(8192); ev := buf_new(4096)
+
+    // 1. initialize capabilities
+    assert(odap_handle_request("{\"seq\":1,\"command\":\"initialize\"}", sess, tr, info, dap_state, resp, ev) == 1)
+    r1 := buf_slice_str(resp, 0, buf_len(resp))
+    assert(_v2_has(r1, "\"supportsWriteMemoryRequest\":true"))
+    assert(_v2_has(r1, "\"supportsExceptionInfoRequest\":true"))
+    assert(_v2_has(r1, "\"supportsCompletionsRequest\":true"))
+    assert(_v2_has(r1, "\"supportsModulesRequest\":true"))
+    assert(_v2_has(r1, "\"supportsSteppingGranularity\":true"))
+    assert(_v2_has(r1, "\"safetyTrap\""))
+
+    // 2. setBreakpoints multi-item array + clear-and-replace!
+    assert(odap_handle_request("{\"seq\":2,\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"app.vyn\"},\"breakpoints\":[{\"line\":5,\"condition\":\"score > 10\"},{\"line\":8,\"hitCondition\":\"2\"}]}}", sess, tr, info, dap_state, resp, ev) == 1)
+    r2 := buf_slice_str(resp, 0, buf_len(resp))
+    assert(_v2_has(r2, "\"line\":5") and _v2_has(r2, "\"line\":8") and _v2_has(r2, "\"instructionReference\":\"0x"))
+    // Clear all breakpoints in `app.vyn` by sending `breakpoints: []`
+    assert(odap_handle_request("{\"seq\":3,\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"app.vyn\"},\"breakpoints\":[]}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(onat_find_bp_by_va(sess, 0x10000 + 4096 + 0) < 0 and onat_find_bp_by_va(sess, 0x10000 + 4096 + 32) < 0)
+
+    // 3. variables + expandable struct child tree (`variablesReference: 1001` for `acct`)!
+    assert(odap_handle_request("{\"seq\":4,\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}", sess, tr, info, dap_state, resp, ev) == 1)
+    r4 := buf_slice_str(resp, 0, buf_len(resp))
+    assert(_v2_has(r4, "\"memoryReference\":\"0x10098\""))
+    assert(_v2_has(r4, "\"variablesReference\":1001"))
+    assert(odap_handle_request("{\"seq\":5,\"command\":\"variables\",\"arguments\":{\"variablesReference\":1001}}", sess, tr, info, dap_state, resp, ev) == 1)
+    r5 := buf_slice_str(resp, 0, buf_len(resp))
+    assert(_v2_has(r5, "\"evaluateName\":\"acct.id\"") and _v2_has(r5, "\"evaluateName\":\"acct.bal\"") and _v2_has(r5, "500"))
+
+    // 4. setVariable live/synthetic mutation!
+    assert(odap_handle_request("{\"seq\":6,\"command\":\"setVariable\",\"arguments\":{\"variablesReference\":1,\"name\":\"score\",\"value\":\"777\"}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "777"))
+
+    // 5. writeMemory + readMemory RFC 4648 Base64 round-trip (`"HELLO"` == `"SEVMTE8="`)!
+    assert(odap_handle_request("{\"seq\":7,\"command\":\"writeMemory\",\"arguments\":{\"memoryReference\":\"0x10040\",\"offset\":0,\"data\":\"SEVMTE8=\"}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "\"bytesWritten\":5"))
+    assert(odap_handle_request("{\"seq\":8,\"command\":\"readMemory\",\"arguments\":{\"memoryReference\":\"0x10040\",\"offset\":0,\"count\":5}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "\"data\":\"SEVMTE8=\""))
+
+    // 6. completions, modules, exceptionInfo, disassemble & side-effect-free hover!
+    assert(odap_handle_request("{\"seq\":9,\"command\":\"completions\",\"arguments\":{\"text\":\"sc\"}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "\"label\":\"score\""))
+    assert(odap_handle_request("{\"seq\":10,\"command\":\"modules\"}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "\"name\":\"app.exe\""))
+    ibuf_set(sess.ctrl, 11, 0xC0000094)
+    assert(odap_handle_request("{\"seq\":11,\"command\":\"exceptionInfo\"}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "EXCEPTION_INT_DIVIDE_BY_ZERO"))
+    assert(odap_handle_request("{\"seq\":12,\"command\":\"disassemble\",\"arguments\":{\"memoryReference\":\"0x10000\",\"instructionCount\":3}}", sess, tr, info, dap_state, resp, ev) == 1)
+    r12 := buf_slice_str(resp, 0, buf_len(resp))
+    assert(_v2_has(r12, "\"instructionBytes\":\"55\"") and _v2_has(r12, "push rbp") and _v2_has(r12, "mov rbp, rsp"))
+    // Hover MUST NOT execute slash commands!
+    assert(odap_handle_request("{\"seq\":13,\"command\":\"evaluate\",\"arguments\":{\"expression\":\"/stats\",\"context\":\"hover\"}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(not _v2_has(buf_slice_str(resp, 0, buf_len(resp)), "Performance & Resource Telemetry"))
+    // REPL executes `/stats` cleanly!
+    assert(odap_handle_request("{\"seq\":14,\"command\":\"evaluate\",\"arguments\":{\"expression\":\"/stats\",\"context\":\"repl\"}}", sess, tr, info, dap_state, resp, ev) == 1)
+    assert(_v2_has(buf_slice_str(resp, 0, buf_len(resp)), "Performance & Resource Telemetry"))
+
+    // 7. TUI batch commands (`stats`, `info fns`, `info files`, `regs` with decoded EFLAGS, zero ANSI in batch!)
+    tout := buf_new(4096)
+    otui_run_batch("stats; info fns; info files; regs", sess, tr, info, tout)
+    ts := buf_slice_str(tout, 0, buf_len(tout))
+    assert(_v2_has(ts, "Page Cache") and _v2_has(ts, "main()") and _v2_has(ts, "[PF ZF IF]"))
+    // Zero ANSI escape byte `0x1B` in batch mode!
+    mut k := 0
+    while k < buf_len(tout) { assert(buf_get(tout, k) != 27); k += 1 }
+    buf_free(move tout)
+
+    buf_free(move ev); buf_free(move resp); buf_free(move dap_state)
+    odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
+}
+
+fn main() -> i32 {
+    test_indexed_symbol_resolver_perf_and_source_cache()
+    test_fast_insn_classifier_rex_call_eflags_and_expr_v2()
+    test_trace_compression_delta_regs_and_dwarf5_special_opcodes()
+    test_dap_168_compliance_and_tui_telemetry()
+    println("dbg_omni_v2_standards_perf: PASS")
+    return 0
+}
