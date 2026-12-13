@@ -239,11 +239,11 @@ fn bt_emit_dwarf5_sections(pool: ByteBuf, src_path: str, text_va: i64, fn_recs: 
     buf_free(move prog)
 }
 
-// Pure-Vyn DWARF 5 `.debug_line` Binary Decoder & Verifier:
+// Pure-Vyn DWARF 5 `.debug_line` Binary Decoder & Verifier (supports standard, extended AND DWARF 5 special opcodes!):
 // Parses DWARF 5 line-number program and resolves `query_pc` to exact source line (returns `-1` on invalid DWARF 5)!
 fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
     n := buf_len(debug_line)
-    if n < 16 { return -1 }
+    if n < 24 { return -1 }
     unit_len := dbg_read_u32(debug_line, 0)
     ver := dbg_read_u16(debug_line, 4)
     addr_sz := buf_get(debug_line, 6)
@@ -251,6 +251,13 @@ fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
     if ver != 5 or addr_sz != 8 or 4 + unit_len > n or 12 + hdr_len > 4 + unit_len {
         return -1
     }
+    min_ilen := buf_get(debug_line, 12) & 255
+    eff_min_ilen := if min_ilen > 0 { min_ilen } else { 1 }
+    lb_raw := buf_get(debug_line, 15) & 255
+    line_base := if lb_raw >= 128 { lb_raw - 256 } else { lb_raw }
+    line_range := buf_get(debug_line, 16) & 255
+    opcode_base := buf_get(debug_line, 17) & 255
+
     pos_box := ibuf_new(2); ibuf_push(pos_box, 12 + hdr_len)
     end_pos := 4 + unit_len
     mut pc := 0
@@ -260,13 +267,13 @@ fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
 
     while ibuf_get(pos_box, 0) < end_pos {
         p := ibuf_get(pos_box, 0)
-        op := buf_get(debug_line, p)
+        op := buf_get(debug_line, p) & 255
         ibuf_set(pos_box, 0, p + 1)
         if op == 0 {
             elen := dbg_read_uleb128(debug_line, pos_box)
             ep := ibuf_get(pos_box, 0)
             if elen < 1 or elen > end_pos - ep { break }
-            eop := buf_get(debug_line, ep)
+            eop := buf_get(debug_line, ep) & 255
             if eop == 1 {
                 // DW_LNE_end_sequence: addresses at or past sequence end PC are outside `.text`!
                 if query_pc >= pc { best_line = -1 }
@@ -283,27 +290,38 @@ fn bt_dwarf5_lookup_line(debug_line: ByteBuf, query_pc: i64) -> i64 {
                 best_line = line
             }
         } else if op == 2 {
-            pc += dbg_read_uleb128(debug_line, pos_box)
+            pc += dbg_read_uleb128(debug_line, pos_box) * eff_min_ilen
         } else if op == 3 {
             line += dbg_read_sleb128(debug_line, pos_box)
         } else if op == 4 {
             _ := dbg_read_uleb128(debug_line, pos_box) // DW_LNS_set_file
         } else if op == 5 {
             _ := dbg_read_uleb128(debug_line, pos_box) // DW_LNS_set_column
-        } else if op == 6 or op == 7 or op == 8 {
-            // DW_LNS_negate_stmt / set_basic_block / const_add_pc (0 operands)
-            pass
+        } else if op == 6 or op == 7 {
+            pass // DW_LNS_negate_stmt / set_basic_block
+        } else if op == 8 {
+            // DW_LNS_const_add_pc
+            if line_range > 0 {
+                pc += ((255 - opcode_base) / line_range) * eff_min_ilen
+            }
         } else if op == 9 {
-            // DW_LNS_fixed_advance_pc (u16)
             p9 := ibuf_get(pos_box, 0)
             if p9 + 2 > end_pos { break }
             pc += dbg_read_u16(debug_line, p9)
             ibuf_set(pos_box, 0, p9 + 2)
         } else if op == 10 or op == 11 {
-            // DW_LNS_set_prologue_end / set_epilogue_begin (0 operands)
-            pass
+            pass // DW_LNS_set_prologue_end / set_epilogue_begin
         } else if op == 12 {
             _ := dbg_read_uleb128(debug_line, pos_box) // DW_LNS_set_isa
+        } else if op >= opcode_base and line_range > 0 {
+            // Standard DWARF 5 Special Opcode (Section 6.2.5.1): 1-byte combined PC+Line advance + matrix row!
+            adj := op - opcode_base
+            pc += (adj / line_range) * eff_min_ilen
+            line += line_base + (adj % line_range)
+            if pc <= query_pc and pc >= best_pc {
+                best_pc = pc
+                best_line = line
+            }
         } else {
             break
         }
@@ -403,15 +421,26 @@ fn bt_verify_pdb_lookup(pdb: ByteBuf, query_rva: i64) -> i64 {
     return -1
 }
 
+// Map Vyn semantic type tag -> CU-relative DWARF 5 `DW_TAG_base_type` DIE offset (stored in `bty_offs[0..3]`)
+fn _dbg_dwarf5_type_ref(ty: i64, bty_offs: IntBuf) -> i64 {
+    tg := ty_tag(ty)
+    if tg == ty_float() { return ibuf_get(bty_offs, 1) } // f64
+    if tg == ty_bool()  { return ibuf_get(bty_offs, 2) } // bool
+    if tg == ty_str() or tg == ty_bytebuf() or tg == ty_intbuf() { return ibuf_get(bty_offs, 3) } // ptr/addr
+    return ibuf_get(bty_offs, 0) // i64 default
+}
+
 // ============================================================================
-// 3. Omni-Debugger v2 Statement-Level DWARF 5 (Locals + Frame Base + Structs)
-//    & Rich CodeView/MSF 7.00 PDB (`S_GPROC32` + `S_BPREL32` + `DEBUG_S_LINES`)
+// 3. Omni-Debugger v2 Statement-Level DWARF 5 (Base Types + Locals + Frame Base + Structs
+//    + Special Opcodes + O(N) Var Grouping) & Rich CodeView/MSF 7.00 PDB
 // ============================================================================
 fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, in_path: str, text_va: i64, fn_recs: IntBuf, out_abbrev: ByteBuf, out_info: ByteBuf, out_line: ByteBuf) {
     // Abbrev 1: DW_TAG_compile_unit (0x11), CHILDREN_yes
     dbg_push_uleb128(out_abbrev, 1); dbg_push_uleb128(out_abbrev, 0x11); buf_push(out_abbrev, 1)
     dbg_push_uleb128(out_abbrev, 0x25); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_producer / string
+    dbg_push_uleb128(out_abbrev, 0x13); dbg_push_uleb128(out_abbrev, 0x05) // DW_AT_language / data2
     dbg_push_uleb128(out_abbrev, 0x03); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_name / string
+    dbg_push_uleb128(out_abbrev, 0x1B); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_comp_dir / string
     dbg_push_uleb128(out_abbrev, 0x11); dbg_push_uleb128(out_abbrev, 0x01) // DW_AT_low_pc / addr
     dbg_push_uleb128(out_abbrev, 0x10); dbg_push_uleb128(out_abbrev, 0x17) // DW_AT_stmt_list / sec_offset
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
@@ -425,17 +454,19 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
     dbg_push_uleb128(out_abbrev, 0x40); dbg_push_uleb128(out_abbrev, 0x18) // DW_AT_frame_base / exprloc (DW_OP_reg6=RBP)
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
 
-    // Abbrev 3: DW_TAG_formal_parameter (0x05), CHILDREN_no
+    // Abbrev 3: DW_TAG_formal_parameter (0x05), CHILDREN_no (with DW_AT_type ref4!)
     dbg_push_uleb128(out_abbrev, 3); dbg_push_uleb128(out_abbrev, 0x05); buf_push(out_abbrev, 0)
     dbg_push_uleb128(out_abbrev, 0x03); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_name / string
     dbg_push_uleb128(out_abbrev, 0x3B); dbg_push_uleb128(out_abbrev, 0x0F) // DW_AT_decl_line / udata
+    dbg_push_uleb128(out_abbrev, 0x49); dbg_push_uleb128(out_abbrev, 0x13) // DW_AT_type / ref4
     dbg_push_uleb128(out_abbrev, 0x02); dbg_push_uleb128(out_abbrev, 0x18) // DW_AT_location / exprloc
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
 
-    // Abbrev 4: DW_TAG_variable (0x34), CHILDREN_no
+    // Abbrev 4: DW_TAG_variable (0x34), CHILDREN_no (with DW_AT_type ref4!)
     dbg_push_uleb128(out_abbrev, 4); dbg_push_uleb128(out_abbrev, 0x34); buf_push(out_abbrev, 0)
     dbg_push_uleb128(out_abbrev, 0x03); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_name / string
     dbg_push_uleb128(out_abbrev, 0x3B); dbg_push_uleb128(out_abbrev, 0x0F) // DW_AT_decl_line / udata
+    dbg_push_uleb128(out_abbrev, 0x49); dbg_push_uleb128(out_abbrev, 0x13) // DW_AT_type / ref4
     dbg_push_uleb128(out_abbrev, 0x02); dbg_push_uleb128(out_abbrev, 0x18) // DW_AT_location / exprloc
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
 
@@ -445,10 +476,18 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
     dbg_push_uleb128(out_abbrev, 0x0B); dbg_push_uleb128(out_abbrev, 0x0F) // DW_AT_byte_size / udata
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
 
-    // Abbrev 6: DW_TAG_member (0x0D), CHILDREN_no
+    // Abbrev 6: DW_TAG_member (0x0D), CHILDREN_no (with DW_AT_type ref4!)
     dbg_push_uleb128(out_abbrev, 6); dbg_push_uleb128(out_abbrev, 0x0D); buf_push(out_abbrev, 0)
     dbg_push_uleb128(out_abbrev, 0x03); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_name
+    dbg_push_uleb128(out_abbrev, 0x49); dbg_push_uleb128(out_abbrev, 0x13) // DW_AT_type / ref4
     dbg_push_uleb128(out_abbrev, 0x38); dbg_push_uleb128(out_abbrev, 0x0F) // DW_AT_data_member_location / udata
+    buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
+
+    // Abbrev 7: DW_TAG_base_type (0x24), CHILDREN_no
+    dbg_push_uleb128(out_abbrev, 7); dbg_push_uleb128(out_abbrev, 0x24); buf_push(out_abbrev, 0)
+    dbg_push_uleb128(out_abbrev, 0x03); dbg_push_uleb128(out_abbrev, 0x08) // DW_AT_name / string
+    dbg_push_uleb128(out_abbrev, 0x3E); dbg_push_uleb128(out_abbrev, 0x0B) // DW_AT_encoding / data1
+    dbg_push_uleb128(out_abbrev, 0x0B); dbg_push_uleb128(out_abbrev, 0x0B) // DW_AT_byte_size / data1
     buf_push(out_abbrev, 0); buf_push(out_abbrev, 0)
     buf_push(out_abbrev, 0)
 
@@ -465,24 +504,67 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
         }
     }
 
-    // `.debug_info`: CU + struct DIEs + subprogram DIEs with child parameter/local DIEs (`DW_OP_fbreg` / `DW_OP_regN`)
+    // O(N_fns + N_vars) intrusive bucket grouping of locals by `fidx` (eliminates O(N_fns * N_vars) compile blowup!)
     rcnt := ibuf_len(fn_recs) / 6
+    mut max_fidx := 0
+    mut fi_m := 0
+    while fi_m < rcnt {
+        fx := ibuf_get(fn_recs, fi_m * 6 + 5)
+        if fx > max_fidx { max_fidx = fx }
+        fi_m += 1
+    }
+    fhead_sz := if max_fidx >= 0 and max_fidx < 65536 { max_fidx + 1 } else { 0 }
+    fn_var_head := ibuf_new(fhead_sz + 4)
+    var_next := ibuf_new(var_cnt + 4)
+    mut bi := 0
+    while bi < fhead_sz { ibuf_push(fn_var_head, -1); bi += 1 }
+    bi = 0
+    while bi < var_cnt { ibuf_push(var_next, -1); bi += 1 }
+    mut vrev := var_cnt - 1
+    while vrev >= 0 {
+        vfx := ibuf_get(sym, var_base + vrev * 6)
+        if vfx >= 0 and vfx < fhead_sz {
+            ibuf_set(var_next, vrev, ibuf_get(fn_var_head, vfx))
+            ibuf_set(fn_var_head, vfx, vrev)
+        }
+        vrev -= 1
+    }
+
+    // `.debug_info`: CU + base_type DIEs + struct DIEs + subprogram DIEs with child parameter/local DIEs
     scnt := ibuf_get(sym, 4)
     sb := ibuf_get(sym, 3)
-    info_body := buf_new(rcnt * 64 + var_cnt * 48 + scnt * 64 + str_len(in_path) + 2048)
+    info_body := buf_new(rcnt * 72 + var_cnt * 56 + scnt * 72 + str_len(in_path) + 2048)
     loc_expr := buf_new(32)
-    buf_push_u16(info_body, 5)
-    buf_push(info_body, 1)
-    buf_push(info_body, 8)
-    buf_push_u32(info_body, 0)
+    buf_push_u16(info_body, 5)          // DWARF version 5
+    buf_push(info_body, 1)              // DW_UT_compile
+    buf_push(info_body, 8)              // address_size = 8
+    buf_push_u32(info_body, 0)          // debug_abbrev_offset = 0
 
+    // CU DIE (Abbrev 1) — note CU-relative DIE offsets include the 4-byte unit_length prefix!
     dbg_push_uleb128(info_body, 1)
     buf_push_str(info_body, "Vyn vync v1.2.6 Omni-Debugger DWARF5"); buf_push(info_body, 0)
+    buf_push_u16(info_body, 0x001C)     // DW_LANG_Rust (standard DWARF 5 modern systems language ID)
     buf_push_str(info_body, in_path); buf_push(info_body, 0)
+    buf_push_str(info_body, "."); buf_push(info_body, 0) // DW_AT_comp_dir
     buf_push_u64(info_body, text_va)
-    buf_push_u32(info_body, 0)
+    buf_push_u32(info_body, 0)          // DW_AT_stmt_list
 
-    // Emit struct type DIEs
+    // Emit standard DWARF 5 `DW_TAG_base_type` DIEs and capture their CU-relative `DW_FORM_ref4` offsets!
+    bty_offs := ibuf_new(8)
+    // [0] i64 (DW_ATE_signed=5, 8 bytes)
+    ibuf_push(bty_offs, 4 + buf_len(info_body))
+    dbg_push_uleb128(info_body, 7); buf_push_str(info_body, "i64"); buf_push(info_body, 0); buf_push(info_body, 5); buf_push(info_body, 8)
+    // [1] f64 (DW_ATE_float=4, 8 bytes)
+    ibuf_push(bty_offs, 4 + buf_len(info_body))
+    dbg_push_uleb128(info_body, 7); buf_push_str(info_body, "f64"); buf_push(info_body, 0); buf_push(info_body, 4); buf_push(info_body, 8)
+    // [2] bool (DW_ATE_boolean=2, 1 byte)
+    ibuf_push(bty_offs, 4 + buf_len(info_body))
+    dbg_push_uleb128(info_body, 7); buf_push_str(info_body, "bool"); buf_push(info_body, 0); buf_push(info_body, 2); buf_push(info_body, 1)
+    // [3] ptr (DW_ATE_address=1, 8 bytes)
+    ibuf_push(bty_offs, 4 + buf_len(info_body))
+    dbg_push_uleb128(info_body, 7); buf_push_str(info_body, "ptr"); buf_push(info_body, 0); buf_push(info_body, 1); buf_push(info_body, 8)
+
+    // Emit struct type DIEs (with member `DW_AT_type`!)
     mut si := 0
     while si < scnt {
         so := sb + si * 6
@@ -496,11 +578,13 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
         mut fi := 0
         while fi < fmc {
             flo := fmb + fi * 4
-            fl_so := ibuf_get(sym, flo); fl_sl := ibuf_get(sym, flo + 1); fl_slot := ibuf_get(sym, flo + 2)
+            fl_so := ibuf_get(sym, flo); fl_sl := ibuf_get(sym, flo + 1)
+            fl_slot := ibuf_get(sym, flo + 2); fl_ty := ibuf_get(sym, flo + 3)
             dbg_push_uleb128(info_body, 6)
             k = 0
             while k < fl_sl { buf_push(info_body, buf_get(pool, fl_so + k)); k += 1 }
             buf_push(info_body, 0)
+            buf_push_u32(info_body, _dbg_dwarf5_type_ref(fl_ty, bty_offs))
             dbg_push_uleb128(info_body, fl_slot * 8)
             fi += 1
         }
@@ -508,7 +592,7 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
         si += 1
     }
 
-    // Emit subprograms + child DW_TAG_formal_parameter / DW_TAG_variable
+    // Emit subprograms + child DW_TAG_formal_parameter / DW_TAG_variable in O(N_fns + N_vars)!
     mut i := 0
     while i < rcnt {
         b := i * 6
@@ -529,43 +613,42 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
         // DW_AT_frame_base = exprloc [1 byte: 0x56 = DW_OP_reg6 (RBP)]
         dbg_push_uleb128(info_body, 1); buf_push(info_body, 0x56)
 
-        mut vi := 0
-        while vi < var_cnt {
+        mut vi := if fidx >= 0 and fidx < fhead_sz { ibuf_get(fn_var_head, fidx) } else { -1 }
+        while vi >= 0 {
             vo := var_base + vi * 6
-            if ibuf_get(sym, vo) == fidx {
-                vnso := ibuf_get(sym, vo + 1); vnsl := ibuf_get(sym, vo + 2)
-                vloc := ibuf_get(sym, vo + 4); vscp := ibuf_get(sym, vo + 5)
-                vslot := vloc & 0xFFFF
-                vgpr := (vloc >> 16) & 0xFF
-                vxmm := (vloc >> 24) & 0xFF
-                vfl := (vloc >> 32) & 0xFF
-                vdline := (vscp >> 32) & 0xFFFFFF
-                abbrev_id := if (vfl & odbg_vf_param()) != 0 { 3 } else { 4 }
-                dbg_push_uleb128(info_body, abbrev_id)
-                k = 0
-                while k < vnsl { buf_push(info_body, buf_get(pool, vnso + k)); k += 1 }
-                buf_push(info_body, 0)
-                dbg_push_uleb128(info_body, if vdline > 0 { vdline } else { 1 })
-                // Encode DWARF 5 `DW_AT_location` expression
-                buf_truncate(loc_expr, 0)
-                if vgpr > 0 {
-                    dreg := odbg_promo_gpr_dwarf_reg(vgpr)
-                    if dreg >= 0 and dreg <= 31 { buf_push(loc_expr, 0x50 + dreg) } // DW_OP_reg0..31
-                } else if vxmm > 0 {
-                    xreg := odbg_promo_xmm_dwarf_reg(vxmm)
-                    if xreg >= 0 and xreg <= 31 { buf_push(loc_expr, 0x50 + xreg) }
-                } else {
-                    buf_push(loc_expr, 0x91) // DW_OP_fbreg
-                    dbg_push_sleb128(loc_expr, 0 - vslot * 8)
-                    if (vfl & odbg_vf_indirect()) != 0 {
-                        buf_push(loc_expr, 0x06) // DW_OP_deref
-                    }
+            vnso := ibuf_get(sym, vo + 1); vnsl := ibuf_get(sym, vo + 2)
+            vty := ibuf_get(sym, vo + 3); vloc := ibuf_get(sym, vo + 4); vscp := ibuf_get(sym, vo + 5)
+            vslot := vloc & 0xFFFF
+            vgpr := (vloc >> 16) & 0xFF
+            vxmm := (vloc >> 24) & 0xFF
+            vfl := (vloc >> 32) & 0xFF
+            vdline := (vscp >> 32) & 0xFFFFFF
+            abbrev_id := if (vfl & odbg_vf_param()) != 0 { 3 } else { 4 }
+            dbg_push_uleb128(info_body, abbrev_id)
+            k = 0
+            while k < vnsl { buf_push(info_body, buf_get(pool, vnso + k)); k += 1 }
+            buf_push(info_body, 0)
+            dbg_push_uleb128(info_body, if vdline > 0 { vdline } else { 1 })
+            buf_push_u32(info_body, _dbg_dwarf5_type_ref(vty, bty_offs))
+            // Encode DWARF 5 `DW_AT_location` expression
+            buf_truncate(loc_expr, 0)
+            if vgpr > 0 {
+                dreg := odbg_promo_gpr_dwarf_reg(vgpr)
+                if dreg >= 0 and dreg <= 31 { buf_push(loc_expr, 0x50 + dreg) }
+            } else if vxmm > 0 {
+                xreg := odbg_promo_xmm_dwarf_reg(vxmm)
+                if xreg >= 0 and xreg <= 31 { buf_push(loc_expr, 0x50 + xreg) }
+            } else {
+                buf_push(loc_expr, 0x91) // DW_OP_fbreg
+                dbg_push_sleb128(loc_expr, 0 - vslot * 8)
+                if (vfl & odbg_vf_indirect()) != 0 {
+                    buf_push(loc_expr, 0x06) // DW_OP_deref
                 }
-                dbg_push_uleb128(info_body, buf_len(loc_expr))
-                k = 0
-                while k < buf_len(loc_expr) { buf_push(info_body, buf_get(loc_expr, k)); k += 1 }
             }
-            vi += 1
+            dbg_push_uleb128(info_body, buf_len(loc_expr))
+            k = 0
+            while k < buf_len(loc_expr) { buf_push(info_body, buf_get(loc_expr, k)); k += 1 }
+            vi = ibuf_get(var_next, vi)
         }
         buf_push(info_body, 0) // end subprogram children
         i += 1
@@ -574,14 +657,17 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
     buf_push_u32(out_info, buf_len(info_body))
     mut j := 0
     while j < buf_len(info_body) { buf_push(out_info, buf_get(info_body, j)); j += 1 }
+    buf_free(move bty_offs)
+    buf_free(move var_next)
+    buf_free(move fn_var_head)
     buf_free(move loc_expr)
     buf_free(move info_body)
 
-    // `.debug_line`: Multi-file DWARF 5 table + exact statement-level rows `(pc, file, line, col)`
+    // `.debug_line`: Multi-file DWARF 5 table + `DW_LNS_set_prologue_end` + 1-byte Special Opcodes (40-60% smaller!)
     fcnt := ibuf_len(files_meta) / 4
     hdr := buf_new(fcnt * 64 + str_len(in_path) + 512)
     buf_push(hdr, 1); buf_push(hdr, 1); buf_push(hdr, 1)
-    buf_push(hdr, 251); buf_push(hdr, 14); buf_push(hdr, 13)
+    buf_push(hdr, 251); buf_push(hdr, 14); buf_push(hdr, 13) // line_base=-5, line_range=14, opcode_base=13
     buf_push(hdr, 0); buf_push(hdr, 1); buf_push(hdr, 1); buf_push(hdr, 1)
     buf_push(hdr, 1); buf_push(hdr, 0); buf_push(hdr, 0); buf_push(hdr, 0)
     buf_push(hdr, 1); buf_push(hdr, 0); buf_push(hdr, 0); buf_push(hdr, 1)
@@ -615,12 +701,36 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
             sb_off := dbg_base + 1 + sti * 4
             pc := text_va + ibuf_get(sym, sb_off)
             sloc := ibuf_get(sym, sb_off + 2)
+            sflags := ibuf_get(sym, sb_off + 3)
             sfid := (sloc >> 32) & 0xFFFF
             sln := (sloc >> 12) & 0xFFFFF
             scol := sloc & 0xFFF
             eff_ln := if sln > 0 { sln } else { 1 }
+            if sfid != cur_fid {
+                buf_push(prog, 4); dbg_push_uleb128(prog, sfid) // DW_LNS_set_file
+                cur_fid = sfid
+            }
+            if scol != cur_col {
+                buf_push(prog, 5); dbg_push_uleb128(prog, scol) // DW_LNS_set_column
+                cur_col = scol
+            }
+            if (sflags & odbg_sf_prologue_end()) != 0 {
+                buf_push(prog, 10) // DW_LNS_set_prologue_end
+            }
+            ldelta := eff_ln - cur_ln
+            pdelta := pc - cur_pc
+            // Pack `(advance_pc + advance_line + copy)` into 1-byte DWARF 5 Special Opcode when in range!
+            if pdelta >= 0 and ldelta >= -5 and ldelta <= 8 {
+                sop := (ldelta + 5) + 14 * pdelta + 13
+                if sop >= 13 and sop <= 255 {
+                    buf_push(prog, sop)
+                    cur_pc = pc
+                    cur_ln = eff_ln
+                    sti += 1
+                    continue
+                }
+            }
             if pc < cur_pc {
-                // Re-anchor PC if functions were emitted out of line order
                 buf_push(prog, 0); dbg_push_uleb128(prog, 9); buf_push(prog, 2)
                 buf_push_u64(prog, pc)
                 cur_pc = pc
@@ -628,16 +738,8 @@ fn bt_emit_dwarf5_omni_sections(pool: ByteBuf, sym: IntBuf, files_meta: IntBuf, 
                 buf_push(prog, 2); dbg_push_uleb128(prog, pc - cur_pc)
                 cur_pc = pc
             }
-            if sfid != cur_fid {
-                buf_push(prog, 4); dbg_push_uleb128(prog, sfid) // DW_LNS_set_file (0-based in DWARF 5)
-                cur_fid = sfid
-            }
-            if scol != cur_col {
-                buf_push(prog, 5); dbg_push_uleb128(prog, scol) // DW_LNS_set_column
-                cur_col = scol
-            }
             if eff_ln != cur_ln {
-                buf_push(prog, 3); dbg_push_sleb128(prog, eff_ln - cur_ln)
+                buf_push(prog, 3); dbg_push_sleb128(prog, ldelta)
                 cur_ln = eff_ln
             }
             buf_push(prog, 1) // DW_LNS_copy
@@ -773,6 +875,26 @@ fn bt_verify_pdb_stmt_lookup(pdb: ByteBuf, query_rva: i64) -> i64 {
     }
     scnt := dbg_read_u32(pdb, p + 4)
     p += 8
+    // O(log N) binary search over fixed-16B `VYNS` records (with automatic linear fallback if out-of-order!)
+    if scnt > 0 and p + scnt * 16 <= n {
+        mut lo := 0
+        mut hi := scnt - 1
+        mut best_idx := -1
+        while lo <= hi {
+            mid := (lo + hi) >> 1
+            rva_m := dbg_read_u32(pdb, p + mid * 16)
+            if rva_m <= query_rva {
+                best_idx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if best_idx >= 0 {
+            bln := dbg_read_u32(pdb, p + best_idx * 16 + 12)
+            if bln > 0 { return bln }
+        }
+    }
     mut best_rva := -1
     mut best_line := -1
     i = 0

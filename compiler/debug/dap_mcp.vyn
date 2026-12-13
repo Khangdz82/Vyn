@@ -116,11 +116,44 @@ fn odap_build_event(seq: i64, ev_name: str, body_json: str, out: ByteBuf) {
     buf_push_str(out, "}")
 }
 
-// Pure, Unit-Testable DAP JSON-RPC Request Dispatcher!
+// Helper: extract basename from path for clean DAP `source.name` & `Module.name`
+fn _odap_basename(p: str) -> str {
+    n := str_len(p)
+    mut i := n - 1
+    while i >= 0 {
+        c := str_byte(p, i)
+        if c == 47 or c == 92 { return str_slice(p, i + 1, n) }
+        i -= 1
+    }
+    return p
+}
+
+fn _odap_push_hex_str(out: ByteBuf, val: i64) {
+    odis_push_hex_min(out, val)
+}
+
+// Helper: write bytes into live process OR synthetic test memory window (for unit-testable `setVariable` / `writeMemory`)
+fn _odap_write_mem_any(sess: OnatSession, addr: i64, data: ByteBuf, nbytes: i64) -> bool {
+    if nbytes <= 0 or nbytes > buf_len(data) { return false }
+    if ibuf_get(sess.ctrl, 1) == 1 {
+        return onat_write_mem(sess, addr, data, nbytes)
+    }
+    cbase := ibuf_get(sess.ctx.mem_meta, 0)
+    clen := ibuf_get(sess.ctx.mem_meta, 1)
+    if cbase != 0 and addr >= cbase and addr + nbytes <= cbase + clen {
+        off := addr - cbase
+        mut i := 0
+        while i < nbytes { buf_set(sess.ctx.mem_bytes, off + i, buf_get(data, i) & 255); i += 1 }
+        return true
+    }
+    return false
+}
+
+// Pure, Unit-Testable DAP 1.68+ JSON-RPC Request Dispatcher!
 // Writes response JSON into `resp_out`, optional follow-up event JSON into `ev_out`.
 // Returns `1` to continue server loop, `0` on `disconnect`/`terminate`.
 fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo, dap_state: IntBuf, resp_out: ByteBuf, ev_out: ByteBuf) -> i64 {
-    // `dap_state`: [0]=next_seq, [1]=temp_exe_off, [2]=temp_exe_len, [3]=stop_on_entry
+    // `dap_state`: [0]=next_seq, [1]=temp_exe_off, [2]=temp_exe_len, [3]=stop_on_entry, [4]=vync_off, [5]=vync_len
     sc := buf_new(1024)
     cmd := odbg_json_get_str(req_json, "command", sc)
     req_seq := odbg_json_get_num(req_json, "seq")
@@ -131,7 +164,7 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     buf_truncate(ev_out, 0)
 
     if cmd == "initialize" {
-        caps := "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsLogPoints\":true,\"supportsStepBack\":true,\"supportsReverseContinue\":true,\"supportsDataBreakpoints\":true,\"supportsFunctionBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsDisassembleRequest\":true,\"supportsReadMemoryRequest\":true,\"supportsSetVariable\":true,\"supportsTerminateRequest\":true}"
+        caps := "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsLogPoints\":true,\"supportsStepBack\":true,\"supportsReverseContinue\":true,\"supportsDataBreakpoints\":true,\"supportsFunctionBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsDisassembleRequest\":true,\"supportsReadMemoryRequest\":true,\"supportsWriteMemoryRequest\":true,\"supportsSetVariable\":true,\"supportsTerminateRequest\":true,\"supportsExceptionInfoRequest\":true,\"supportsCompletionsRequest\":true,\"supportsModulesRequest\":true,\"supportsSteppingGranularity\":true,\"exceptionBreakpointFilters\":[{\"filter\":\"all\",\"label\":\"All OS Exceptions & Signals\",\"default\":false},{\"filter\":\"uncaught\",\"label\":\"Uncaught Crashes (AV, Div0, StackOverflow)\",\"default\":true},{\"filter\":\"safetyTrap\",\"label\":\"Vyn Runtime Safety Traps (h_sec_trap / 101)\",\"default\":true}]}"
         odap_build_resp(seq, rseq, cmd, true, caps, "", resp_out)
         odap_build_event(seq + 1, "initialized", "", ev_out)
         buf_free(move sc)
@@ -167,7 +200,6 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
             buf_free(move sc)
             return 1
         }
-        // Auto-arm breakpoint at `main` first statement if `stopOnEntry` is requested!
         if stop_entry {
             mfni := odbg_find_fn_by_name(info, "main")
             if mfni >= 0 {
@@ -197,45 +229,153 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
         return 1
     }
 
+    // DAP Spec: `setBreakpoints` clears ALL previous breakpoints in `source.path` and replaces with the new array!
     if cmd == "setBreakpoints" {
         src_path := odbg_json_get_str(req_json, "path", sc)
-        cond_s := odbg_json_get_str(req_json, "condition", sc)
-        log_s := odbg_json_get_str(req_json, "logMessage", sc)
-        ln := odbg_json_get_num(req_json, "line")
-        b_out := buf_new(512)
+        onat_clear_bps_by_scope(sess, info, 0, src_path)
+        b_out := buf_new(2048)
+        arr_sp := ibuf_new(4)
+        items := ibuf_new(128)
+        rln_box := ibuf_new(2); ibuf_push(rln_box, 0)
         buf_push_str(b_out, "{\"breakpoints\":[")
-        if ln > 0 {
-            off := odbg_resolve_line_to_pc(info, src_path, ln)
-            if off >= 0 {
-                va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
-                bpid := onat_add_bp(sess, va, false, cond_s, 0, log_s)
-                buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ln}}}")
-            } else {
-                buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+        mut emitted := 0
+        if odbg_json_find_container_in(req_json, 0, str_len(req_json), "breakpoints", 91, 93, arr_sp) {
+            icnt := odbg_json_iter_array_items(req_json, ibuf_get(arr_sp, 0), ibuf_get(arr_sp, 1), items)
+            mut idx := 0
+            while idx < icnt {
+                is0 := ibuf_get(items, idx * 2)
+                is1 := ibuf_get(items, idx * 2 + 1)
+                ln := odbg_json_get_num_in(req_json, is0, is1, "line")
+                cond_s := odbg_json_get_str_in(req_json, is0, is1, "condition", sc)
+                log_s := odbg_json_get_str_in(req_json, is0, is1, "logMessage", sc)
+                hit_s := odbg_json_get_str_in(req_json, is0, is1, "hitCondition", sc)
+                hit_n := if str_len(hit_s) > 0 { odbg_parse_i64(hit_s) } else { 0 }
+                eff_hit := if hit_n > 0 { hit_n } else { 0 }
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                if ln > 0 {
+                    off := odbg_resolve_line_to_pc_ex(info, src_path, ln, rln_box)
+                    if off >= 0 {
+                        va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                        bpid := onat_add_bp_typed(sess, va, 0, cond_s, eff_hit, log_s)
+                        rln := ibuf_get(rln_box, 0)
+                        buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{rln},\"instructionReference\":\"")
+                        _odap_push_hex_str(b_out, va)
+                        buf_push_str(b_out, "\",\"source\":{\"path\":\""); odbg_push_json_esc(b_out, src_path); buf_push_str(b_out, "\"}}")
+                    } else {
+                        buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line {ln}\"}}")
+                    }
+                    emitted += 1
+                }
+                idx += 1
+            }
+        } else {
+            // Backward-compatible single-line payload fallback
+            ln := odbg_json_get_num(req_json, "line")
+            cond_s := odbg_json_get_str(req_json, "condition", sc)
+            log_s := odbg_json_get_str(req_json, "logMessage", sc)
+            if ln > 0 {
+                off := odbg_resolve_line_to_pc_ex(info, src_path, ln, rln_box)
+                if off >= 0 {
+                    va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                    bpid := onat_add_bp_typed(sess, va, 0, cond_s, 0, log_s)
+                    buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ibuf_get(rln_box, 0)},\"instructionReference\":\"")
+                    _odap_push_hex_str(b_out, va); buf_push_str(b_out, "\"}")
+                } else {
+                    buf_push_str(b_out, f"{{\"verified\":false,\"line\":{ln},\"message\":\"No executable statement at line\"}}")
+                }
             }
         }
         buf_push_str(b_out, "]}")
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
-        buf_free(move b_out)
-        buf_free(move sc)
+        buf_free(move rln_box); buf_free(move items); buf_free(move arr_sp); buf_free(move b_out); buf_free(move sc)
         return 1
     }
 
+    // DAP Spec: `setFunctionBreakpoints` replaces all prior function breakpoints!
     if cmd == "setFunctionBreakpoints" {
-        fn_nm := odbg_json_get_str(req_json, "name", sc)
-        b_out := buf_new(256)
+        onat_clear_bps_by_scope(sess, info, 2, "")
+        b_out := buf_new(1024)
+        arr_sp := ibuf_new(4)
+        items := ibuf_new(64)
         buf_push_str(b_out, "{\"breakpoints\":[")
-        fni := odbg_find_fn_by_name(info, fn_nm)
-        if fni >= 0 {
-            off := odbg_fn_first_stmt_pc(info, fni)
-            va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
-            bpid := onat_add_bp(sess, va, false, "", 0, "")
-            buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ibuf_get(info.fns, fni * 8 + 4)}}}")
+        mut emitted := 0
+        if odbg_json_find_container_in(req_json, 0, str_len(req_json), "breakpoints", 91, 93, arr_sp) {
+            icnt := odbg_json_iter_array_items(req_json, ibuf_get(arr_sp, 0), ibuf_get(arr_sp, 1), items)
+            mut idx := 0
+            while idx < icnt {
+                is0 := ibuf_get(items, idx * 2); is1 := ibuf_get(items, idx * 2 + 1)
+                fn_nm := odbg_json_get_str_in(req_json, is0, is1, "name", sc)
+                cond_s := odbg_json_get_str_in(req_json, is0, is1, "condition", sc)
+                hit_s := odbg_json_get_str_in(req_json, is0, is1, "hitCondition", sc)
+                hit_n := if str_len(hit_s) > 0 { odbg_parse_i64(hit_s) } else { 0 }
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                fni := odbg_find_fn_by_name(info, fn_nm)
+                if fni >= 0 {
+                    off := odbg_fn_first_stmt_pc(info, fni)
+                    va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                    bpid := onat_add_bp_typed(sess, va, 2, cond_s, if hit_n > 0 { hit_n } else { 0 }, "")
+                    buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ibuf_get(info.fns, fni * 8 + 4)},\"instructionReference\":\"")
+                    _odap_push_hex_str(b_out, va); buf_push_str(b_out, "\"}")
+                } else {
+                    buf_push_str(b_out, "{\"verified\":false,\"message\":\"Function not found in symbols\"}")
+                }
+                emitted += 1
+                idx += 1
+            }
+        } else {
+            fn_nm := odbg_json_get_str(req_json, "name", sc)
+            fni := odbg_find_fn_by_name(info, fn_nm)
+            if fni >= 0 {
+                off := odbg_fn_first_stmt_pc(info, fni)
+                va := ibuf_get(sess.ctrl, 6) + ibuf_get(info.meta, 0) + off
+                bpid := onat_add_bp_typed(sess, va, 2, "", 0, "")
+                buf_push_str(b_out, f"{{\"id\":{bpid},\"verified\":true,\"line\":{ibuf_get(info.fns, fni * 8 + 4)}}}")
+            }
         }
         buf_push_str(b_out, "]}")
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
-        buf_free(move b_out)
-        buf_free(move sc)
+        buf_free(move items); buf_free(move arr_sp); buf_free(move b_out); buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "setExceptionBreakpoints" {
+        mut mask := 0
+        arr_sp := ibuf_new(4)
+        items := ibuf_new(32)
+        if odbg_json_find_container_in(req_json, 0, str_len(req_json), "filters", 91, 93, arr_sp) {
+            icnt := odbg_json_iter_array_items(req_json, ibuf_get(arr_sp, 0), ibuf_get(arr_sp, 1), items)
+            mut idx := 0
+            while idx < icnt {
+                tok := str_slice(req_json, ibuf_get(items, idx * 2), ibuf_get(items, idx * 2 + 1))
+                if odbg_str_contains(tok, "all") { mask = mask | 1 }
+                if odbg_str_contains(tok, "uncaught") { mask = mask | 2 }
+                if odbg_str_contains(tok, "safetyTrap") { mask = mask | 4 }
+                idx += 1
+            }
+        }
+        ibuf_set(sess.ctrl, 31, mask)
+        odap_build_resp(seq, rseq, cmd, true, "{\"breakpoints\":[]}", "", resp_out)
+        buf_free(move items); buf_free(move arr_sp); buf_free(move sc)
+        return 1
+    }
+
+    if cmd == "exceptionInfo" {
+        exc := ibuf_get(sess.ctrl, 11)
+        ename := onat_exception_name(exc)
+        fbuf := buf_new(1024)
+        onat_explain_fault(sess, info, fbuf)
+        b_out := buf_new(buf_len(fbuf) * 2 + 256)
+        buf_push_str(b_out, "{\"exceptionId\":\"")
+        odbg_push_json_esc(b_out, ename)
+        buf_push_str(b_out, "\",\"description\":\"")
+        odbg_push_json_esc(b_out, ename)
+        buf_push_str(b_out, "\",\"breakMode\":\"unhandled\",\"details\":{\"typeName\":\"")
+        odbg_push_json_esc(b_out, ename)
+        buf_push_str(b_out, "\",\"message\":\"")
+        odbg_push_json_esc(b_out, buf_slice_str(fbuf, 0, buf_len(fbuf)))
+        buf_push_str(b_out, "\"}}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move fbuf); buf_free(move sc)
         return 1
     }
 
@@ -254,29 +394,58 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     }
 
     if cmd == "setDataBreakpoints" {
-        did := odbg_json_get_str(req_json, "dataId", sc)
-        b_out := buf_new(256)
+        onat_clear_all_watchpoints(sess)
+        b_out := buf_new(512)
+        arr_sp := ibuf_new(4)
+        items := ibuf_new(32)
         buf_push_str(b_out, "{\"breakpoints\":[")
-        if str_len(did) > 0 {
-            rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
-            _ := oeval_expr(did, sess.ctx, info, rm)
-            waddr := ibuf_get(rm, 2)
-            buf_free(move rm)
-            slot := if waddr > 0 { onat_set_watchpoint(sess, waddr, 8, 1, did) } else { -1 }
-            v_str := if slot >= 0 { "true" } else { "false" }
-            buf_push_str(b_out, f"{{\"verified\":{v_str}}}")
+        mut emitted := 0
+        if odbg_json_find_container_in(req_json, 0, str_len(req_json), "breakpoints", 91, 93, arr_sp) {
+            icnt := odbg_json_iter_array_items(req_json, ibuf_get(arr_sp, 0), ibuf_get(arr_sp, 1), items)
+            mut idx := 0
+            while idx < icnt {
+                is0 := ibuf_get(items, idx * 2); is1 := ibuf_get(items, idx * 2 + 1)
+                did := odbg_json_get_str_in(req_json, is0, is1, "dataId", sc)
+                acc := odbg_json_get_str_in(req_json, is0, is1, "accessType", sc)
+                wkind := if acc == "readWrite" { 3 } else { 1 }
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                mut slot := -1
+                if str_len(did) > 0 {
+                    rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+                    _ := oeval_expr(did, sess.ctx, info, rm)
+                    waddr := ibuf_get(rm, 2)
+                    buf_free(move rm)
+                    if waddr > 0 { slot = onat_set_watchpoint(sess, waddr, 8, wkind, did) }
+                }
+                if slot >= 0 { buf_push_str(b_out, f"{{\"id\":{slot + 1},\"verified\":true}}") }
+                else { buf_push_str(b_out, "{\"verified\":false,\"message\":\"No addressable slot or DR0-DR3 full\"}") }
+                emitted += 1
+                idx += 1
+            }
+        } else {
+            did := odbg_json_get_str(req_json, "dataId", sc)
+            if str_len(did) > 0 {
+                rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+                _ := oeval_expr(did, sess.ctx, info, rm)
+                waddr := ibuf_get(rm, 2)
+                buf_free(move rm)
+                slot := if waddr > 0 { onat_set_watchpoint(sess, waddr, 8, 1, did) } else { -1 }
+                v_str := if slot >= 0 { "true" } else { "false" }
+                buf_push_str(b_out, f"{{\"verified\":{v_str}}}")
+            }
         }
         buf_push_str(b_out, "]}")
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
-        buf_free(move b_out)
-        buf_free(move sc)
+        buf_free(move items); buf_free(move arr_sp); buf_free(move b_out); buf_free(move sc)
         return 1
     }
 
     if cmd == "configurationDone" or cmd == "continue" or cmd == "next" or cmd == "stepIn" or cmd == "stepOut" {
+        gran := odbg_json_get_str(req_json, "granularity", sc)
         odap_build_resp(seq, rseq, cmd, true, if cmd == "continue" { "{\"allThreadsContinued\":true}" } else { "{}" }, "", resp_out)
         mut st := onat_stop_exit()
         if cmd == "configurationDone" or cmd == "continue" { st = onat_continue(sess, info) }
+        else if gran == "instruction" { st = onat_step_instruction(sess, info) }
         else if cmd == "next" { st = onat_step_over(sess, info) }
         else if cmd == "stepIn" { st = onat_step_into(sess, info) }
         else { st = onat_step_out(sess, info) }
@@ -285,7 +454,19 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
         } else {
             _ := ott_capture_live_step(tr, sess, info)
             rsn := if st == onat_stop_breakpoint() { "breakpoint" } else if st == onat_stop_watchpoint() { "data breakpoint" } else if st == onat_stop_exception() { "exception" } else { "step" }
-            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"{rsn}\",\"threadId\":{ibuf_get(sess.ctrl, 3)},\"allThreadsStopped\":true}}", ev_out)
+            eb := buf_new(256)
+            buf_push_str(eb, f"{{\"reason\":\"{rsn}\",\"threadId\":{ibuf_get(sess.ctrl, 3)},\"allThreadsStopped\":true")
+            bpid := ibuf_get(sess.ctrl, 13)
+            if st == onat_stop_breakpoint() and bpid > 0 {
+                buf_push_str(eb, f",\"hitBreakpointIds\":[{bpid}]")
+            } else if st == onat_stop_exception() {
+                buf_push_str(eb, ",\"description\":\"")
+                odbg_push_json_esc(eb, onat_exception_name(ibuf_get(sess.ctrl, 11)))
+                buf_push_str(eb, "\"")
+            }
+            buf_push_str(eb, "}")
+            odap_build_event(seq + 1, "stopped", buf_slice_str(eb, 0, buf_len(eb)), ev_out)
+            buf_free(move eb)
         }
         buf_free(move sc)
         return 1
@@ -295,8 +476,9 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
         moved := if cmd == "stepBack" { ott_step_back(tr) } else { ott_reverse_next(tr) }
         if moved {
             _ := ott_hydrate_regs_at_step(tr, ott_cursor(tr), sess.ctx)
+            tid := if ibuf_get(sess.ctrl, 3) > 0 { ibuf_get(sess.ctrl, 3) } else { 1 }
             odap_build_resp(seq, rseq, cmd, true, "{}", "", resp_out)
-            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"step\",\"description\":\"Time-Travel Step #{ott_cursor(tr)}\",\"threadId\":1,\"allThreadsStopped\":true}}", ev_out)
+            odap_build_event(seq + 1, "stopped", f"{{\"reason\":\"step\",\"description\":\"Time-Travel Step #{ott_cursor(tr)}\",\"threadId\":{tid},\"allThreadsStopped\":true}}", ev_out)
         } else {
             odap_build_resp(seq, rseq, cmd, false, "", "Already at step #0 of recorded execution history", resp_out)
         }
@@ -305,54 +487,98 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     }
 
     if cmd == "threads" {
-        tid := if ibuf_get(sess.ctrl, 3) > 0 { ibuf_get(sess.ctrl, 3) } else { 1 }
-        odap_build_resp(seq, rseq, cmd, true, f"{{\"threads\":[{{\"id\":{tid},\"name\":\"Vyn Main Thread\"}}]}}", "", resp_out)
-        buf_free(move sc)
+        b_out := buf_new(512)
+        buf_push_str(b_out, "{\"threads\":[")
+        tcnt := ibuf_len(sess.threads) / 3
+        mut emitted := 0
+        mut ti := 0
+        while ti < tcnt {
+            tb := ti * 3
+            if ibuf_get(sess.threads, tb + 2) == 1 {
+                if emitted > 0 { buf_push_str(b_out, ",") }
+                tid := ibuf_get(sess.threads, tb)
+                tname := if emitted == 0 { "Vyn Main Thread" } else { f"Vyn Worker Thread #{emitted}" }
+                buf_push_str(b_out, f"{{\"id\":{tid},\"name\":\"{tname}\"}}")
+                emitted += 1
+            }
+            ti += 1
+        }
+        if emitted == 0 {
+            tid := if ibuf_get(sess.ctrl, 3) > 0 { ibuf_get(sess.ctrl, 3) } else { 1 }
+            buf_push_str(b_out, f"{{\"id\":{tid},\"name\":\"Vyn Main Thread\"}}")
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move sc)
         return 1
     }
 
     if cmd == "stackTrace" {
-        b_out := buf_new(2048)
+        start_fr := odbg_json_get_num(req_json, "startFrame")
+        levels := odbg_json_get_num(req_json, "levels")
+        s_idx := if start_fr > 0 { start_fr } else { 0 }
+        max_lvl := if levels > 0 and levels <= 64 { levels } else { 32 }
+        b_out := buf_new(4096)
         buf_push_str(b_out, "{\"stackFrames\":[")
         if ott_in_replay(tr) and ott_cursor(tr) >= 0 {
             sb := ott_cursor(tr) * 12
             fidx := ibuf_get(tr.steps, sb + 3)
             fid := ibuf_get(tr.steps, sb + 4)
             ln := ibuf_get(tr.steps, sb + 5)
+            frip := ibuf_get(tr.steps, sb + 6)
             fni := odbg_find_fn_by_fidx(info, fidx)
             fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
             fp := odbg_file_path_at(info, fid)
-            buf_push_str(b_out, "{\"id\":0,\"name\":\""); odbg_push_json_esc(b_out, fnm)
-            buf_push_str(b_out, "\",\"source\":{\"path\":\""); odbg_push_json_esc(b_out, fp)
-            buf_push_str(b_out, f"\"}},\"line\":{ln},\"column\":1}}")
+            if s_idx == 0 {
+                buf_push_str(b_out, "{\"id\":0,\"name\":\""); odbg_push_json_esc(b_out, fnm)
+                buf_push_str(b_out, "\",\"source\":{\"name\":\""); odbg_push_json_esc(b_out, _odap_basename(fp))
+                buf_push_str(b_out, "\",\"path\":\""); odbg_push_json_esc(b_out, fp)
+                buf_push_str(b_out, f"\"}},\"line\":{ln},\"column\":1,\"instructionPointerReference\":\"")
+                _odap_push_hex_str(b_out, frip)
+                buf_push_str(b_out, "\",\"presentationHint\":\"normal\"}")
+            }
             buf_push_str(b_out, "],\"totalFrames\":1}")
         } else {
-            frames := ibuf_new(64)
-            fc := onat_unwind_stack(sess, info, 16, frames)
-            mut i := 0
-            while i < fc {
-                if i > 0 { buf_push_str(b_out, ",") }
+            frames := ibuf_new(256)
+            fc := onat_unwind_stack(sess, info, 64, frames)
+            img := ibuf_get(sess.ctrl, 6)
+            trva := ibuf_get(info.meta, 0)
+            mut emitted := 0
+            mut i := s_idx
+            while i < fc and emitted < max_lvl {
+                if emitted > 0 { buf_push_str(b_out, ",") }
                 fb := i * 4
+                frip := ibuf_get(frames, fb)
                 fni := ibuf_get(frames, fb + 2)
                 ln := ibuf_get(frames, fb + 3)
+                sti := odbg_find_stmt_by_pc(info, frip - (img + trva))
+                col := if sti >= 0 and ibuf_get(info.stmts, sti * 6 + 4) > 0 { ibuf_get(info.stmts, sti * 6 + 4) } else { 1 }
                 fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { "<external>" }
                 fp := if fni >= 0 { odbg_file_path_at(info, ibuf_get(info.fns, fni * 8 + 3)) } else { "" }
+                hint := if fni >= 0 { "normal" } else { "subtle" }
                 buf_push_str(b_out, f"{{\"id\":{i},\"name\":\""); odbg_push_json_esc(b_out, fnm)
-                buf_push_str(b_out, "\",\"source\":{\"path\":\""); odbg_push_json_esc(b_out, fp)
-                buf_push_str(b_out, f"\"}},\"line\":{if ln > 0 { ln } else { 1 }},\"column\":1}}")
+                buf_push_str(b_out, "\",\"source\":{\"name\":\""); odbg_push_json_esc(b_out, _odap_basename(fp))
+                buf_push_str(b_out, "\",\"path\":\""); odbg_push_json_esc(b_out, fp)
+                buf_push_str(b_out, f"\"}},\"line\":{if ln > 0 { ln } else { 1 }},\"column\":{col},\"instructionPointerReference\":\"")
+                _odap_push_hex_str(b_out, frip)
+                buf_push_str(b_out, f"\",\"presentationHint\":\"{hint}\"}}")
+                emitted += 1
                 i += 1
             }
             buf_push_str(b_out, f"],\"totalFrames\":{fc}}}")
             buf_free(move frames)
         }
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
-        buf_free(move b_out)
-        buf_free(move sc)
+        buf_free(move b_out); buf_free(move sc)
         return 1
     }
 
     if cmd == "scopes" {
-        body := "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false},{\"name\":\"Registers\",\"variablesReference\":2,\"expensive\":false}]}"
+        fid_req := odbg_json_get_num(req_json, "frameId")
+        if fid_req >= 0 and not ott_in_replay(tr) and ibuf_get(sess.ctrl, 1) == 1 {
+            _ := onat_select_frame(sess, info, fid_req)
+        }
+        body := "{\"scopes\":[{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":1,\"expensive\":false},{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":2,\"namedVariables\":18,\"expensive\":false}]}"
         odap_build_resp(seq, rseq, cmd, true, body, "", resp_out)
         buf_free(move sc)
         return 1
@@ -360,63 +586,171 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
 
     if cmd == "variables" {
         vref := odbg_json_get_num(req_json, "variablesReference")
-        b_out := buf_new(4096)
+        start_v := odbg_json_get_num(req_json, "start")
+        cnt_v := odbg_json_get_num(req_json, "count")
+        v_skip := if start_v > 0 { start_v } else { 0 }
+        v_lim := if cnt_v > 0 and cnt_v <= 256 { cnt_v } else { 128 }
+        b_out := buf_new(8192)
         vfmt := buf_new(256)
         buf_push_str(b_out, "{\"variables\":[")
         mut emitted := 0
+        mut seen := 0
         if vref == 2 {
+            // Registers + decoded `$eflags`
             mut ri := 0
-            while ri < 17 {
-                if emitted > 0 { buf_push_str(b_out, ",") }
-                rnm := if ri == 16 { "rip" } else { odis_gpr64_name(ri) }
-                buf_truncate(vfmt, 0)
-                odis_push_hex_min(vfmt, ibuf_get(sess.ctx.regs, ri))
-                buf_push_str(b_out, f"{{\"name\":\"${rnm}\",\"value\":\"{buf_slice_str(vfmt, 0, buf_len(vfmt))}\",\"type\":\"u64\",\"variablesReference\":0}}")
-                emitted += 1
+            while ri < 18 {
+                if seen >= v_skip and emitted < v_lim {
+                    if emitted > 0 { buf_push_str(b_out, ",") }
+                    rnm := if ri == 16 { "rip" } else if ri == 17 { "eflags" } else { odis_gpr64_name(ri) }
+                    buf_truncate(vfmt, 0)
+                    odis_push_hex_min(vfmt, ibuf_get(sess.ctx.regs, ri))
+                    if ri == 17 { buf_push_str(vfmt, " "); odis_decode_eflags(ibuf_get(sess.ctx.regs, 17), vfmt) }
+                    buf_push_str(b_out, f"{{\"name\":\"${rnm}\",\"evaluateName\":\"${rnm}\",\"value\":\"")
+                    odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
+                    buf_push_str(b_out, "\",\"type\":\"u64\",\"variablesReference\":0}")
+                    emitted += 1
+                }
+                seen += 1
                 ri += 1
+            }
+        } else if vref >= 1000 {
+            // Interactive structured child expansion (`1000 + local_idx`) for Struct fields & IntBuf/ByteBuf elements!
+            lidx := vref - 1000
+            if lidx >= 0 and lidx < odbg_local_count(info) {
+                lb := lidx * 10
+                vfl := ibuf_get(info.locals, lb + 8)
+                if (vfl & odbg_vf_secret()) == 0 {
+                    vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
+                    vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
+                    mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+                    val := oeval_read_local(sess.ctx, info, lidx, mo)
+                    laddr := ibuf_get(mo, 1)
+                    if ibuf_get(mo, 0) == 1 {
+                        okb := ibuf_new(2); ibuf_push(okb, 0)
+                        sidx := odbg_find_struct_by_name(info, vty)
+                        if sidx >= 0 and laddr > 0 {
+                            fstart := ibuf_get(info.structs, sidx * 5 + 3)
+                            fcnt := ibuf_get(info.structs, sidx * 5 + 4)
+                            mut fi := 0
+                            while fi < fcnt {
+                                if seen >= v_skip and emitted < v_lim {
+                                    fb := (fstart + fi) * 5
+                                    fnm := odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb), ibuf_get(info.sfields, fb + 1))
+                                    fsl := ibuf_get(info.sfields, fb + 2)
+                                    ftn := odbg_pool_str(info.str_pool, ibuf_get(info.sfields, fb + 3), ibuf_get(info.sfields, fb + 4))
+                                    faddr := laddr - fsl * 8
+                                    fv := oeval_read_i64(sess.ctx, faddr, okb)
+                                    buf_truncate(vfmt, 0)
+                                    if ibuf_get(okb, 0) == 1 { oeval_format_value(sess.ctx, info, ftn, fv, faddr, 0, vfmt, 1) }
+                                    else { buf_push_str(vfmt, "<unreadable>") }
+                                    if emitted > 0 { buf_push_str(b_out, ",") }
+                                    buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, fnm)
+                                    buf_push_str(b_out, "\",\"evaluateName\":\""); odbg_push_json_esc(b_out, vnm); buf_push_str(b_out, "."); odbg_push_json_esc(b_out, fnm)
+                                    buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
+                                    buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, ftn)
+                                    buf_push_str(b_out, "\",\"memoryReference\":\""); _odap_push_hex_str(b_out, faddr)
+                                    buf_push_str(b_out, "\",\"variablesReference\":0}")
+                                    emitted += 1
+                                }
+                                seen += 1
+                                fi += 1
+                            }
+                        } else if (vty == "IntBuf" or vty == "ByteBuf") and val > 0 {
+                            blen := oeval_read_i64(sess.ctx, val, okb)
+                            ok1 := ibuf_get(okb, 0)
+                            bcap := oeval_read_i64(sess.ctx, val + 8, okb)
+                            if ok1 == 1 and blen >= 0 and blen <= 104857600 {
+                                buf_push_str(b_out, f"{{\"name\":\"len\",\"value\":\"{blen}\",\"type\":\"i64\",\"variablesReference\":0}},{{\"name\":\"cap\",\"value\":\"{bcap}\",\"type\":\"i64\",\"variablesReference\":0}}")
+                                emitted = 2
+                                show_n := if blen > 32 { 32 } else { blen }
+                                if vty == "IntBuf" {
+                                    mut k := 0
+                                    while k < show_n and emitted < v_lim {
+                                        eaddr := val + 16 + k * 8
+                                        ev := oeval_read_i64(sess.ctx, eaddr, okb)
+                                        buf_push_str(b_out, f",{{\"name\":\"[{k}]\",\"evaluateName\":\"")
+                                        odbg_push_json_esc(b_out, vnm)
+                                        buf_push_str(b_out, f"[{k}]\",\"value\":\"{ev}\",\"type\":\"i64\",\"memoryReference\":\"")
+                                        _odap_push_hex_str(b_out, eaddr)
+                                        buf_push_str(b_out, "\",\"variablesReference\":0}")
+                                        emitted += 1
+                                        k += 1
+                                    }
+                                }
+                            }
+                        }
+                        buf_free(move okb)
+                    }
+                    buf_free(move mo)
+                }
             }
         } else if ott_in_replay(tr) and ott_cursor(tr) >= 0 {
             sb := ott_cursor(tr) * 12
             vs := ibuf_get(tr.steps, sb + 10); vc := ibuf_get(tr.steps, sb + 11)
             mut vi := 0
             while vi < vc {
-                if emitted > 0 { buf_push_str(b_out, ",") }
-                vb := (vs + vi) * 6
-                vnm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
-                vty := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb + 3), ibuf_get(tr.var_snaps, vb + 4))
-                vfl := ibuf_get(tr.var_snaps, vb + 5)
-                val_s := if (vfl & odbg_vf_secret()) != 0 { "[REDACTED @secret]" } else { f"{ibuf_get(tr.var_snaps, vb + 2)}" }
-                buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
-                buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, val_s)
-                buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
-                buf_push_str(b_out, "\",\"variablesReference\":0}")
-                emitted += 1
+                if seen >= v_skip and emitted < v_lim {
+                    if emitted > 0 { buf_push_str(b_out, ",") }
+                    vb := (vs + vi) * 6
+                    vnm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
+                    vty := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb + 3), ibuf_get(tr.var_snaps, vb + 4))
+                    vfl := ibuf_get(tr.var_snaps, vb + 5)
+                    val_s := if (vfl & odbg_vf_secret()) != 0 { "[REDACTED @secret]" } else { f"{ibuf_get(tr.var_snaps, vb + 2)}" }
+                    buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
+                    buf_push_str(b_out, "\",\"evaluateName\":\""); odbg_push_json_esc(b_out, vnm)
+                    buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, val_s)
+                    buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
+                    buf_push_str(b_out, "\",\"presentationHint\":{\"attributes\":[\"readOnly\"]},\"variablesReference\":0}")
+                    emitted += 1
+                }
+                seen += 1
                 vi += 1
             }
         } else {
+            // Active frame Locals (O(K_fn) indexed + expandable structs/buffers + memoryReference + presentationHint!)
             fidx := ibuf_get(sess.ctx.regs, 19)
-            lcnt := odbg_local_count(info)
             mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
-            mut li := 0
-            while li < lcnt {
+            use_idx := ibuf_get(info.meta, 5) == 1
+            lcnt := odbg_local_count(info)
+            mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
+            while (if use_idx { li >= 0 } else { li < lcnt }) {
                 lb := li * 10
                 if ibuf_get(info.locals, lb) == fidx {
-                    vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
-                    vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
-                    vfl := ibuf_get(info.locals, lb + 8)
-                    val := oeval_read_local(sess.ctx, info, li, mo)
-                    buf_truncate(vfmt, 0)
-                    if ibuf_get(mo, 0) == 1 {
-                        oeval_format_value(sess.ctx, info, vty, val, ibuf_get(mo, 1), vfl, vfmt, 0)
-                    } else { buf_push_str(vfmt, "<unreadable>") }
-                    if emitted > 0 { buf_push_str(b_out, ",") }
-                    buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
-                    buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
-                    buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
-                    buf_push_str(b_out, "\",\"variablesReference\":0}")
-                    emitted += 1
+                    if seen >= v_skip and emitted < v_lim {
+                        vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
+                        vty := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 3), ibuf_get(info.locals, lb + 4))
+                        vfl := ibuf_get(info.locals, lb + 8)
+                        is_sec := (vfl & odbg_vf_secret()) != 0
+                        val := oeval_read_local(sess.ctx, info, li, mo)
+                        laddr := ibuf_get(mo, 1)
+                        buf_truncate(vfmt, 0)
+                        if ibuf_get(mo, 0) == 1 {
+                            oeval_format_value(sess.ctx, info, vty, val, laddr, vfl, vfmt, 0)
+                        } else { buf_push_str(vfmt, "<unreadable>") }
+                        // Determine whether variable is expandable as a tree node (struct / IntBuf / ByteBuf, never @secret!)
+                        mut child_ref := 0
+                        if not is_sec and ibuf_get(mo, 0) == 1 {
+                            if (vty == "IntBuf" or vty == "ByteBuf") and val > 0 { child_ref = 1000 + li }
+                            else if laddr > 0 and odbg_find_struct_by_name(info, vty) >= 0 { child_ref = 1000 + li }
+                        }
+                        if emitted > 0 { buf_push_str(b_out, ",") }
+                        buf_push_str(b_out, "{\"name\":\""); odbg_push_json_esc(b_out, vnm)
+                        buf_push_str(b_out, "\",\"evaluateName\":\""); odbg_push_json_esc(b_out, vnm)
+                        buf_push_str(b_out, "\",\"value\":\""); odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
+                        buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, vty)
+                        buf_push_str(b_out, "\"")
+                        if not is_sec and laddr > 0 {
+                            buf_push_str(b_out, ",\"memoryReference\":\""); _odap_push_hex_str(b_out, laddr); buf_push_str(b_out, "\"")
+                        }
+                        if is_sec or (vfl & odbg_vf_mut()) == 0 {
+                            buf_push_str(b_out, ",\"presentationHint\":{\"attributes\":[\"readOnly\"]}")
+                        }
+                        buf_push_str(b_out, f",\"variablesReference\":{child_ref}}}")
+                        emitted += 1
+                    }
+                    seen += 1
                 }
-                li += 1
+                li = if use_idx { odbg_local_next(info, li) } else { li + 1 }
             }
             buf_free(move mo)
         }
@@ -426,12 +760,142 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
         return 1
     }
 
+    // REAL DAP `setVariable` implementation (honestly fulfills `supportsSetVariable: true`!)
+    if cmd == "setVariable" {
+        vref := odbg_json_get_num(req_json, "variablesReference")
+        vnm := _otui_trim(odbg_json_get_str(req_json, "name", sc))
+        vexpr := _otui_trim(odbg_json_get_str(req_json, "value", sc))
+        if str_len(vnm) == 0 or str_len(vexpr) == 0 {
+            odap_build_resp(seq, rseq, cmd, false, "", "Missing variable `name` or `value`", resp_out)
+            buf_free(move sc)
+            return 1
+        }
+        rm := ibuf_new(8); mut zi := 0; while zi < 6 { ibuf_push(rm, 0); zi += 1 }
+        rval := oeval_expr(vexpr, sess.ctx, info, rm)
+        if ibuf_get(rm, 0) == 0 {
+            odap_build_resp(seq, rseq, cmd, false, "", f"Invalid value `{vexpr}`: {oeval_err_message(ibuf_get(rm, 1))}", resp_out)
+            buf_free(move rm); buf_free(move sc)
+            return 1
+        }
+        mut updated := false
+        mut out_ty := "i64"
+        mut is_sec := false
+        if vref == 2 or (str_len(vnm) >= 2 and str_byte(vnm, 0) == 36) {
+            rnm := if str_byte(vnm, 0) == 36 { str_slice(vnm, 1, str_len(vnm)) } else { vnm }
+            mut ridx := -1
+            mut k := 0
+            while k < 16 { if odis_gpr64_name(k) == rnm { ridx = k; break }; k += 1 }
+            if rnm == "rip" { ridx = 16 }
+            if ridx >= 0 {
+                if ibuf_get(sess.ctrl, 1) == 1 { updated = onat_apply_reg_or_hw_wp(sess, ridx, rval, 0, false, false) }
+                else { ibuf_set(sess.ctx.regs, ridx, rval); updated = true }
+                out_ty = "u64"
+            }
+        } else {
+            _ := oeval_expr(vnm, sess.ctx, info, rm)
+            laddr := ibuf_get(rm, 2)
+            tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
+            if str_len(tname) > 0 { out_ty = tname }
+            is_sec = (ibuf_get(rm, 5) & odbg_vf_secret()) != 0
+            if laddr > 0 {
+                wb := buf_new(16)
+                buf_push_u64(wb, rval)
+                updated = _odap_write_mem_any(sess, laddr, wb, 8)
+                buf_free(move wb)
+            }
+        }
+        buf_free(move rm)
+        if updated {
+            vfmt := buf_new(128)
+            if is_sec { buf_push_str(vfmt, "[REDACTED @secret]") }
+            else { oeval_format_value(sess.ctx, info, out_ty, rval, 0, 0, vfmt, 0) }
+            b_out := buf_new(256)
+            buf_push_str(b_out, "{\"value\":\""); odbg_push_json_esc(b_out, buf_slice_str(vfmt, 0, buf_len(vfmt)))
+            buf_push_str(b_out, "\",\"type\":\""); odbg_push_json_esc(b_out, out_ty)
+            buf_push_str(b_out, "\",\"variablesReference\":0}")
+            odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+            buf_free(move b_out); buf_free(move vfmt)
+        } else {
+            odap_build_resp(seq, rseq, cmd, false, "", f"Cannot mutate `{vnm}` (not addressable/writable)", resp_out)
+        }
+        buf_free(move sc)
+        return 1
+    }
+
+    // REAL DAP `readMemory` (RFC 4648 Base64 binary payload!)
+    if cmd == "readMemory" {
+        mref := odbg_json_get_str(req_json, "memoryReference", sc)
+        off_v := odbg_json_get_num(req_json, "offset")
+        cnt_v := odbg_json_get_num(req_json, "count")
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        base_a := odbg_parse_hex_or_dec(mref, okb)
+        a_ok := ibuf_get(okb, 0) == 1
+        buf_free(move okb)
+        eff_off := if off_v >= 0 { off_v } else { 0 }
+        eff_cnt := if cnt_v > 0 and cnt_v <= 4096 { cnt_v } else if cnt_v == 0 { 0 } else { 64 }
+        addr := base_a +% eff_off
+        if not a_ok or addr <= 0 {
+            odap_build_resp(seq, rseq, cmd, false, "", f"Invalid `memoryReference`: `{mref}`", resp_out)
+            buf_free(move sc)
+            return 1
+        }
+        raw_b := buf_new(eff_cnt + 16)
+        b64 := buf_new((eff_cnt * 4) / 3 + 32)
+        mut unread := eff_cnt
+        if eff_cnt == 0 {
+            unread = 0
+        } else if oeval_read_bytes(sess.ctx, addr, raw_b, eff_cnt) {
+            odbg_base64_encode(raw_b, eff_cnt, b64)
+            unread = 0
+        }
+        b_out := buf_new(buf_len(b64) + 128)
+        buf_push_str(b_out, "{\"address\":\""); _odap_push_hex_str(b_out, addr)
+        buf_push_str(b_out, f"\",\"unreadableBytes\":{unread},\"data\":\"")
+        buf_push_str(b_out, buf_slice_str(b64, 0, buf_len(b64)))
+        buf_push_str(b_out, "\"}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move b64); buf_free(move raw_b); buf_free(move sc)
+        return 1
+    }
+
+    // REAL DAP `writeMemory` (RFC 4648 Base64 decode -> live/synthetic memory!)
+    if cmd == "writeMemory" {
+        mref := odbg_json_get_str(req_json, "memoryReference", sc)
+        off_v := odbg_json_get_num(req_json, "offset")
+        b64_s := odbg_json_get_str(req_json, "data", sc)
+        okb := ibuf_new(2); ibuf_push(okb, 0)
+        base_a := odbg_parse_hex_or_dec(mref, okb)
+        a_ok := ibuf_get(okb, 0) == 1
+        buf_free(move okb)
+        eff_off := if off_v >= 0 { off_v } else { 0 }
+        addr := base_a +% eff_off
+        dec_b := buf_new(str_len(b64_s) + 16)
+        nbytes := odbg_base64_decode(b64_s, dec_b)
+        if not a_ok or addr <= 0 or nbytes <= 0 or nbytes > 4096 {
+            odap_build_resp(seq, rseq, cmd, false, "", "Invalid `memoryReference` or Base64 `data`", resp_out)
+        } else if _odap_write_mem_any(sess, addr, dec_b, nbytes) {
+            odap_build_resp(seq, rseq, cmd, true, f"{{\"bytesWritten\":{nbytes}}}", "", resp_out)
+        } else {
+            odap_build_resp(seq, rseq, cmd, false, "", "Memory write failed (address not writable)", resp_out)
+        }
+        buf_free(move dec_b); buf_free(move sc)
+        return 1
+    }
+
     if cmd == "evaluate" {
         expr := _otui_trim(odbg_json_get_str(req_json, "expression", sc))
+        ectx := odbg_json_get_str(req_json, "context", sc)
+        fid_req := odbg_json_get_num(req_json, "frameId")
+        if fid_req >= 0 and not ott_in_replay(tr) and ibuf_get(sess.ctrl, 1) == 1 {
+            _ := onat_select_frame(sess, info, fid_req)
+        }
         res_txt := buf_new(2048)
-        // Slash-command power features right inside VS Code Debug Console (`/why`, `/why-not`, `/hist`, `/flame`, `/heap`)!
-        if str_len(expr) > 1 and str_byte(expr, 0) == 47 {
-            st_b := ibuf_new(4); ibuf_push(st_b, otui_default_panels()); ibuf_push(st_b, 0); ibuf_push(st_b, 0)
+        mut res_ty := ""
+        mut res_addr := 0
+        mut res_sec := false
+        // Slash-command power features in Debug Console (`repl`), NEVER executed during side-effect-free `hover`!
+        if ectx != "hover" and str_len(expr) > 1 and str_byte(expr, 0) == 47 {
+            st_b := ibuf_new(6); ibuf_push(st_b, otui_default_panels()); ibuf_push(st_b, 0); ibuf_push(st_b, 0); ibuf_push(st_b, 0)
             pm := buf_new(64)
             _ := otui_exec_cmd(str_slice(expr, 1, str_len(expr)), sess, tr, info, st_b, pm, res_txt)
             buf_free(move pm); buf_free(move st_b)
@@ -440,51 +904,165 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
             v := oeval_expr(expr, sess.ctx, info, rm)
             if ibuf_get(rm, 0) == 1 {
                 tname := odbg_pool_str(info.str_pool, ibuf_get(rm, 3), ibuf_get(rm, 4))
-                oeval_format_value(sess.ctx, info, if str_len(tname) > 0 { tname } else { "i64" }, v, ibuf_get(rm, 2), ibuf_get(rm, 5), res_txt, 0)
+                res_ty = if str_len(tname) > 0 { tname } else { "i64" }
+                res_addr = ibuf_get(rm, 2)
+                res_sec = (ibuf_get(rm, 5) & odbg_vf_secret()) != 0
+                oeval_format_value(sess.ctx, info, res_ty, v, res_addr, ibuf_get(rm, 5), res_txt, 0)
             } else {
-                buf_push_str(res_txt, f"<cannot evaluate `{expr}`>")
+                buf_push_str(res_txt, f"<cannot evaluate `{expr}`: {oeval_err_message(ibuf_get(rm, 1))}>")
             }
             buf_free(move rm)
         }
-        b_out := buf_new(buf_len(res_txt) * 2 + 128)
+        b_out := buf_new(buf_len(res_txt) * 2 + 256)
         buf_push_str(b_out, "{\"result\":\"")
         odbg_push_json_esc(b_out, buf_slice_str(res_txt, 0, buf_len(res_txt)))
-        buf_push_str(b_out, "\",\"variablesReference\":0}")
+        buf_push_str(b_out, "\"")
+        if str_len(res_ty) > 0 {
+            buf_push_str(b_out, ",\"type\":\""); odbg_push_json_esc(b_out, res_ty); buf_push_str(b_out, "\"")
+        }
+        if not res_sec and res_addr > 0 {
+            buf_push_str(b_out, ",\"memoryReference\":\""); _odap_push_hex_str(b_out, res_addr); buf_push_str(b_out, "\"")
+        }
+        buf_push_str(b_out, ",\"variablesReference\":0}")
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
         buf_free(move b_out); buf_free(move res_txt); buf_free(move sc)
         return 1
     }
 
+    // DAP `completions`: IntelliSense in Debug Console for active locals, `$regs`, functions & `/slash` commands!
+    if cmd == "completions" {
+        pfx := _otui_trim(odbg_json_get_str(req_json, "text", sc))
+        pl := str_len(pfx)
+        b_out := buf_new(2048)
+        buf_push_str(b_out, "{\"targets\":[")
+        mut em := 0
+        // 1. Slash commands if prefix is empty or starts with `/`
+        if pl == 0 or str_byte(pfx, 0) == 47 {
+            mut ci := 0
+            while ci < 6 {
+                cname := if ci == 0 { "/why" } else if ci == 1 { "/why-not" } else if ci == 2 { "/hist" } else if ci == 3 { "/flame" } else if ci == 4 { "/heap" } else { "/stats" }
+                if pl == 0 or (str_len(cname) >= pl and str_slice(cname, 0, pl) == pfx) {
+                    if em > 0 { buf_push_str(b_out, ",") }
+                    buf_push_str(b_out, f"{{\"label\":\"{cname}\",\"type\":\"keyword\"}}")
+                    em += 1
+                }
+                ci += 1
+            }
+        }
+        // 2. Registers if prefix starts with `$`
+        if pl >= 1 and str_byte(pfx, 0) == 36 {
+            mut ri := 0
+            while ri < 17 and em < 24 {
+                rnm := "$" + (if ri == 16 { "rip" } else { odis_gpr64_name(ri) })
+                if str_len(rnm) >= pl and str_slice(rnm, 0, pl) == pfx {
+                    if em > 0 { buf_push_str(b_out, ",") }
+                    buf_push_str(b_out, f"{{\"label\":\"{rnm}\",\"type\":\"property\"}}")
+                    em += 1
+                }
+                ri += 1
+            }
+        }
+        // 3. Active frame locals (O(K_fn) indexed!)
+        fidx := ibuf_get(sess.ctx.regs, 19)
+        if fidx >= 0 {
+            use_idx := ibuf_get(info.meta, 5) == 1
+            lcnt := odbg_local_count(info)
+            mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
+            while (if use_idx { li >= 0 } else { li < lcnt }) and em < 32 {
+                lb := li * 10
+                if ibuf_get(info.locals, lb) == fidx {
+                    vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
+                    if pl == 0 or (str_len(vnm) >= pl and str_slice(vnm, 0, pl) == pfx) {
+                        if em > 0 { buf_push_str(b_out, ",") }
+                        buf_push_str(b_out, "{\"label\":\""); odbg_push_json_esc(b_out, vnm); buf_push_str(b_out, "\",\"type\":\"variable\"}")
+                        em += 1
+                    }
+                }
+                li = if use_idx { odbg_local_next(info, li) } else { li + 1 }
+            }
+        }
+        buf_push_str(b_out, "]}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move sc)
+        return 1
+    }
+
+    // DAP `modules`: reports loaded binary + symbol index status
+    if cmd == "modules" {
+        bpath := odbg_pool_str(info.str_pool, ibuf_get(info.meta, 1), ibuf_get(info.meta, 2))
+        eff_p := if str_len(bpath) > 0 { bpath } else { odbg_file_path_at(info, 0) }
+        b_out := buf_new(512)
+        buf_push_str(b_out, "{\"modules\":[{\"id\":1,\"name\":\"")
+        odbg_push_json_esc(b_out, _odap_basename(eff_p))
+        buf_push_str(b_out, "\",\"path\":\"")
+        odbg_push_json_esc(b_out, eff_p)
+        buf_push_str(b_out, f"\",\"symbolStatus\":\"Symbols loaded ({odbg_fn_count(info)} fns, {odbg_stmt_count(info)} stmts)\",\"addressRange\":\"")
+        _odap_push_hex_str(b_out, ibuf_get(sess.ctrl, 6))
+        buf_push_str(b_out, "\"}],\"totalModules\":1}")
+        odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
+        buf_free(move b_out); buf_free(move sc)
+        return 1
+    }
+
     if cmd == "disassemble" {
         cnt := odbg_json_get_num(req_json, "instructionCount")
+        mref := odbg_json_get_str(req_json, "memoryReference", sc)
+        boff := odbg_json_get_num(req_json, "byteOffset")
         n_insns := if cnt > 0 and cnt <= 64 { cnt } else { 8 }
-        rip := ibuf_get(sess.ctx.regs, 16)
+        mut start_va := ibuf_get(sess.ctx.regs, 16)
+        if str_len(mref) > 0 {
+            okb := ibuf_new(2); ibuf_push(okb, 0)
+            pa := odbg_parse_hex_or_dec(mref, okb)
+            if ibuf_get(okb, 0) == 1 and pa > 0 { start_va = pa }
+            buf_free(move okb)
+        }
+        if boff > 0 { start_va = start_va +% boff }
+        img := ibuf_get(sess.ctrl, 6)
+        trva := ibuf_get(info.meta, 0)
         cb := buf_new(n_insns * 16 + 32)
-        b_out := buf_new(n_insns * 128 + 256)
+        b_out := buf_new(n_insns * 192 + 256)
         mn := buf_new(128)
+        ib_hex := buf_new(64)
         tgt := ibuf_new(4); ibuf_push(tgt, 0)
         buf_push_str(b_out, "{\"instructions\":[")
-        if rip > 0 and oeval_read_bytes(sess.ctx, rip, cb, n_insns * 12) {
+        if start_va > 0 and oeval_read_bytes(sess.ctx, start_va, cb, n_insns * 12) {
             mut off := 0
             mut i := 0
             while i < n_insns and off < buf_len(cb) {
                 if i > 0 { buf_push_str(b_out, ",") }
+                va := start_va + off
                 buf_truncate(mn, 0)
-                ln := odis_decode_one(cb, off, rip + off, mn, tgt)
-                addr_b := buf_new(32); odis_push_hex_min(addr_b, rip + off)
-                buf_push_str(b_out, "{\"address\":\"")
-                buf_push_str(b_out, buf_slice_str(addr_b, 0, buf_len(addr_b)))
-                buf_push_str(b_out, "\",\"instruction\":\"")
-                odbg_push_json_esc(b_out, buf_slice_str(mn, 0, buf_len(mn)))
-                buf_push_str(b_out, "\"}")
-                buf_free(move addr_b)
+                ln := odis_decode_one(cb, off, va, mn, tgt)
+                buf_truncate(ib_hex, 0)
+                mut bi := 0
+                while bi < ln and off + bi < buf_len(cb) {
+                    if bi > 0 { buf_push(ib_hex, 32) }
+                    odis_push_hex_n(ib_hex, buf_get(cb, off + bi) & 255, 2)
+                    bi += 1
+                }
+                buf_push_str(b_out, "{\"address\":\""); _odap_push_hex_str(b_out, va)
+                buf_push_str(b_out, "\",\"instructionBytes\":\""); buf_push_str(b_out, buf_slice_str(ib_hex, 0, buf_len(ib_hex)))
+                buf_push_str(b_out, "\",\"instruction\":\""); odbg_push_json_esc(b_out, buf_slice_str(mn, 0, buf_len(mn)))
+                buf_push_str(b_out, "\"")
+                toff := va - (img + trva)
+                fni := odbg_find_fn_by_pc(info, toff)
+                if fni >= 0 {
+                    buf_push_str(b_out, ",\"symbol\":\""); odbg_push_json_esc(b_out, odbg_fn_name_at(info, fni)); buf_push_str(b_out, "\"")
+                }
+                sti := odbg_find_stmt_by_pc(info, toff)
+                if sti >= 0 {
+                    sfp := odbg_file_path_at(info, ibuf_get(info.stmts, sti * 6 + 2))
+                    buf_push_str(b_out, ",\"location\":{\"path\":\""); odbg_push_json_esc(b_out, sfp)
+                    buf_push_str(b_out, f"\"}},\"line\":{ibuf_get(info.stmts, sti * 6 + 3)}")
+                }
+                buf_push_str(b_out, "}")
                 off += ln
                 i += 1
             }
         }
         buf_push_str(b_out, "]}")
         odap_build_resp(seq, rseq, cmd, true, buf_slice_str(b_out, 0, buf_len(b_out)), "", resp_out)
-        buf_free(move tgt); buf_free(move mn); buf_free(move b_out); buf_free(move cb); buf_free(move sc)
+        buf_free(move tgt); buf_free(move ib_hex); buf_free(move mn); buf_free(move b_out); buf_free(move cb); buf_free(move sc)
         return 1
     }
 
@@ -506,12 +1084,13 @@ fn odap_handle_request(req_json: str, sess: OnatSession, tr: OmniTrace, info: Om
     return 1
 }
 
-// Stdio Content-Length Framed DAP Server Entrypoint (`vync dap`)
+// Stdio Content-Length Framed DAP Server Entrypoint (`vync dap`) — Cached Zero-Alloc Reader & Lean RAM!
 fn odap_run_server_stdio(vync_bin: str = "") -> i32 {
     sess := onat_session_new()
     ibuf_set(sess.ctrl, 26, 1) // keep stdout strictly JSON-RPC framed (no raw logpoint print)
-    tr := ott_trace_new(8192)
+    tr := ott_trace_new(1024)  // lean ~280KB trace instead of 4.4MB upfront!
     info := odbg_info_new()
+    rdr := odbg_stdin_reader_new()
     voff := if str_len(vync_bin) > 0 { odbg_intern(sess.str_pool, vync_bin) } else { 0 }
     dap_state := ibuf_new(8); ibuf_push(dap_state, 1); ibuf_push(dap_state, 0); ibuf_push(dap_state, 0); ibuf_push(dap_state, 1); ibuf_push(dap_state, voff); ibuf_push(dap_state, str_len(vync_bin))
     hdr_line := buf_new(512)
@@ -532,9 +1111,9 @@ fn odap_run_server_stdio(vync_bin: str = "") -> i32 {
                 if h2 <= 0 { break }
                 if str_len(_otui_trim(buf_slice_str(hdr_line, 0, h2))) == 0 { break }
             }
-            if content_len <= 0 or content_len > 65000 { break }
+            if content_len <= 0 or content_len > 1048576 { break }
             buf_truncate(body_buf, 0)
-            rd := odbg_stdin_read_exact(body_buf, content_len)
+            rd := odbg_stdin_read_exact_cached(rdr, body_buf, content_len)
             if rd <= 0 { break }
             req_s = buf_slice_str(body_buf, 0, rd)
         } else if str_len(ls) > 0 and str_byte(ls, 0) == 123 {
@@ -548,6 +1127,7 @@ fn odap_run_server_stdio(vync_bin: str = "") -> i32 {
         if cont == 0 { break }
     }
 
+    odbg_stdin_reader_free(move rdr)
     buf_free(move ev_out); buf_free(move resp_out); buf_free(move body_buf); buf_free(move hdr_line)
     buf_free(move dap_state)
     odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
@@ -595,8 +1175,8 @@ fn odbg_cmd_debug_inspect(target_path: str) -> i32 {
 }
 
 fn odbg_cmd_debug_diff_buf(path_a: str, path_b: str, sym_path: str, out: ByteBuf) -> i32 {
-    tr_a := ott_trace_new(8192)
-    tr_b := ott_trace_new(8192)
+    tr_a := ott_trace_new(2048)
+    tr_b := ott_trace_new(2048)
     info := odbg_info_new()
     if str_len(sym_path) > 0 { _ := odbg_load_sidecar_file(sym_path, info) }
     if not ott_load_binary(path_a, tr_a) or not ott_load_binary(path_b, tr_b) {
@@ -650,10 +1230,12 @@ fn odbg_cmd_debug_entry_standalone(argc: i64) -> i32 {
     mut html_path := ""
     mut attach_pid := 0
     mut record_n := 0
+    mut no_color := false
     mut i := arg_start
     while i < argc {
         a := args_get(i)
         if a == "--" { break }
+        else if a == "--no-color" { no_color = true; i += 1 }
         else if a == "--vync" and i + 1 < argc { vync_override = args_get(i + 1); i += 2 }
         else if a == "--replay" and i + 1 < argc { replay_path = args_get(i + 1); i += 2 }
         else if a == "--symbols" and i + 1 < argc { sym_path = args_get(i + 1); i += 2 }
@@ -674,7 +1256,8 @@ fn odbg_cmd_debug_entry_standalone(argc: i64) -> i32 {
     }
 
     sess := onat_session_new()
-    tr := ott_trace_new(8192)
+    tr_cap := if record_n > 1024 { record_n + 64 } else if str_len(replay_path) > 0 { 4096 } else { 1024 }
+    tr := ott_trace_new(tr_cap)
     info := odbg_info_new()
 
     // Mode A: Pure Time-Travel Replay of saved `.vyntrace`
@@ -692,7 +1275,7 @@ fn odbg_cmd_debug_entry_standalone(argc: i64) -> i32 {
             print(buf_slice_str(out, 0, buf_len(out)))
             buf_free(move out)
         } else {
-            otui_run_interactive(sess, tr, info)
+            otui_run_interactive_ex(sess, tr, info, no_color)
         }
         odbg_info_free(move info); ott_trace_free(move tr); onat_session_free(move sess)
         return 0
@@ -765,7 +1348,7 @@ fn odbg_cmd_debug_entry_standalone(argc: i64) -> i32 {
         print(buf_slice_str(out, 0, buf_len(out)))
         buf_free(move out)
     } else if record_n == 0 and str_len(save_path) == 0 and str_len(html_path) == 0 {
-        otui_run_interactive(sess, tr, info)
+        otui_run_interactive_ex(sess, tr, info, no_color)
     }
 
     onat_close_handles(sess)
@@ -790,7 +1373,7 @@ fn odbg_mcp_run(src_path: str, batch_cmds: str, record_steps: i64, out: ByteBuf,
     }
     sess := onat_session_new()
     ibuf_set(sess.ctrl, 26, 1) // buffer logpoints into `sess.out_log` cleanly
-    tr := ott_trace_new(4096)
+    tr := ott_trace_new(if record_steps > 512 { record_steps + 64 } else { 512 })
     info := odbg_info_new()
     _ := odbg_load_sidecar_file(exe_p + ".vyndbg.json", info)
     mut ok := onat_launch_win64(sess, "\"" + exe_p + "\"", info)

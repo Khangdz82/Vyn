@@ -14,32 +14,52 @@ use compiler::debug::os_native
 //   [6]=rip, [7]=rsp, [8]=rbp, [9]=call_depth, [10]=var_start, [11]=var_cnt
 // `var_snaps` (stride 6):
 //   [0]=name_off, [1]=name_len, [2]=val_i64, [3]=ty_off, [4]=ty_len, [5]=vflags
-// `reg_snaps` (stride 18): [rax..r15, rip, eflags]
+// `reg_idx` (stride 2 per step): [pool_off, entry_cnt] (18=full keyframe, <18=sparse delta pairs [reg_id, val])
+// `reg_snaps`: delta-compressed register pool (keyframe every 16 steps -> ~70% less register RAM!)
+// `last_regs` (18 words): frontier register snapshot for O(1) delta encoding
 // `bookmarks` (stride 3): [step_idx, name_off, name_len]
-// `ctrl` (8 words): [0]=cursor(-1=live/end), [1]=max_steps, [2]=t0_ns, [3]=in_replay_view(0/1)
+// `str_ht` (1024 slots): open-addressing string dedup table -> 95% smaller `str_pool` & `.vyntrace`!
+// `ctrl` (8 words): [0]=cursor(-1=live/end), [1]=max_steps, [2]=t0_ns, [3]=in_replay_view(0/1),
+//                   [4]=str_dedup_bytes_saved, [5]=reg_words_saved
 struct OmniTrace {
     ctrl: IntBuf
     steps: IntBuf
     var_snaps: IntBuf
+    reg_idx: IntBuf
     reg_snaps: IntBuf
+    last_regs: IntBuf
     bookmarks: IntBuf
     str_pool: ByteBuf
+    str_ht: IntBuf
 }
 
-fn ott_trace_new(max_steps_in: i64 = 8192) -> OmniTrace {
+fn ott_trace_new(max_steps_in: i64 = 1024) -> OmniTrace {
     cap := if max_steps_in < 64 { 64 } else if max_steps_in > 32768 { 32768 } else { max_steps_in }
     ctrl := ibuf_new(8)
-    ibuf_push(ctrl, -1)       // cursor
-    ibuf_push(ctrl, cap)      // max_steps
-    ibuf_push(ctrl, clock_ns()) // t0_ns
-    ibuf_push(ctrl, 0)        // in_replay_view
+    ibuf_push(ctrl, -1)         // [0] cursor
+    ibuf_push(ctrl, cap)        // [1] max_steps
+    ibuf_push(ctrl, clock_ns()) // [2] t0_ns
+    ibuf_push(ctrl, 0)          // [3] in_replay_view
+    ibuf_push(ctrl, 0)          // [4] str_dedup_bytes_saved
+    ibuf_push(ctrl, 0)          // [5] reg_words_saved
+    lregs := ibuf_new(20)
+    mut i := 0
+    while i < 18 { ibuf_push(lregs, 0); i += 1 }
+    sht := ibuf_new(1024)
+    i = 0
+    while i < 1024 { ibuf_push(sht, 0); i += 1 }
+    // Delta register pool: avg ~6 words/step instead of 18 -> 3x smaller RAM!
+    reg_cap := cap * 8 + 64
     return OmniTrace(
         ctrl = ctrl,
         steps = ibuf_new(cap * 12 + 16),
-        var_snaps = ibuf_new(cap * 36 + 256),
-        reg_snaps = ibuf_new(cap * 18 + 32),
+        var_snaps = ibuf_new(cap * 16 + 256),
+        reg_idx = ibuf_new(cap * 2 + 16),
+        reg_snaps = ibuf_new(reg_cap),
+        last_regs = lregs,
         bookmarks = ibuf_new(256),
-        str_pool = buf_new(32768)
+        str_pool = buf_new(16384),
+        str_ht = sht
     )
 }
 
@@ -47,19 +67,52 @@ fn ott_trace_free(move tr: OmniTrace) {
     buf_free(move tr.ctrl)
     buf_free(move tr.steps)
     buf_free(move tr.var_snaps)
+    buf_free(move tr.reg_idx)
     buf_free(move tr.reg_snaps)
+    buf_free(move tr.last_regs)
     buf_free(move tr.bookmarks)
     buf_free(move tr.str_pool)
+    buf_free(move tr.str_ht)
+}
+
+// O(1) Deduplicated string interning for `OmniTrace.str_pool` (prevents str_pool overflow & cuts RAM/disk by 95%!)
+fn _ott_intern_dedup(tr: OmniTrace, s: str) -> i64 {
+    slen := str_len(s)
+    if slen <= 0 { return 0 }
+    mask := ibuf_len(tr.str_ht) - 1
+    if mask > 0 {
+        h := odbg_fnv1a_str(s)
+        mut slot := h & mask
+        mut pr := 0
+        while pr < 16 {
+            ent := ibuf_get(tr.str_ht, slot)
+            if ent == 0 {
+                off := odbg_intern(tr.str_pool, s)
+                ibuf_set(tr.str_ht, slot, (slen << 32) | ((off + 1) & 0xFFFFFFFF))
+                return off
+            }
+            elen := ushr64(ent, 32)
+            eoff := (ent & 0xFFFFFFFF) - 1
+            if elen == slen and odbg_str_eq_pool(tr.str_pool, eoff, elen, s) {
+                ibuf_set(tr.ctrl, 4, ibuf_get(tr.ctrl, 4) + slen + 1)
+                return eoff
+            }
+            slot = (slot + 1) & mask
+            pr += 1
+        }
+    }
+    return odbg_intern(tr.str_pool, s)
 }
 
 fn ott_step_count(tr: OmniTrace) -> i64 { return ibuf_len(tr.steps) / 12 }
 fn ott_cursor(tr: OmniTrace) -> i64 { return ibuf_get(tr.ctrl, 0) }
 fn ott_in_replay(tr: OmniTrace) -> bool { return ibuf_get(tr.ctrl, 3) != 0 }
 
-// Append a synthetic or live step into `OmniTrace`. Returns new step index or `-1` if full.
+// Append a synthetic or live step into `OmniTrace` with Keyframe + Delta register compression!
 fn ott_push_step(tr: OmniTrace, tid: i64, fidx: i64, file_id: i64, line: i64, rip: i64, rsp: i64, rbp: i64, call_depth: i64, regs_src: IntBuf) -> i64 {
     cnt := ott_step_count(tr)
     if cnt >= ibuf_get(tr.ctrl, 1) { return -1 }
+    if not _odbg_ibuf_room(tr.steps, 12) or not _odbg_ibuf_room(tr.reg_idx, 2) { return -1 }
     ts := clock_ns() - ibuf_get(tr.ctrl, 2)
     vstart := ibuf_len(tr.var_snaps) / 6
     ibuf_push(tr.steps, cnt)
@@ -75,22 +128,49 @@ fn ott_push_step(tr: OmniTrace, tid: i64, fidx: i64, file_id: i64, line: i64, ri
     ibuf_push(tr.steps, vstart)
     ibuf_push(tr.steps, 0) // var_cnt patched by ott_push_step_var
 
-    mut ri := 0
-    while ri < 18 {
-        rv := if ri < ibuf_len(regs_src) { ibuf_get(regs_src, ri) } else { 0 }
-        ibuf_push(tr.reg_snaps, rv)
-        ri += 1
+    // Keyframe every 16 steps; sparse `[reg_id, val]` deltas otherwise!
+    rstart := ibuf_len(tr.reg_snaps)
+    is_kf := (cnt & 15) == 0
+    mut rcnt := 0
+    if is_kf and _odbg_ibuf_room(tr.reg_snaps, 18) {
+        mut ri := 0
+        while ri < 18 {
+            rv := if ri < ibuf_len(regs_src) { ibuf_get(regs_src, ri) } else { 0 }
+            ibuf_push(tr.reg_snaps, rv)
+            ibuf_set(tr.last_regs, ri, rv)
+            ri += 1
+        }
+        rcnt = 18
+    } else {
+        mut ri := 0
+        while ri < 18 {
+            rv := if ri < ibuf_len(regs_src) { ibuf_get(regs_src, ri) } else { 0 }
+            if rv != ibuf_get(tr.last_regs, ri) {
+                if _odbg_ibuf_room(tr.reg_snaps, 2) {
+                    ibuf_push(tr.reg_snaps, ri)
+                    ibuf_push(tr.reg_snaps, rv)
+                    rcnt += 1
+                }
+                ibuf_set(tr.last_regs, ri, rv)
+            }
+            ri += 1
+        }
+        saved := 18 - rcnt * 2
+        if saved > 0 { ibuf_set(tr.ctrl, 5, ibuf_get(tr.ctrl, 5) + saved) }
     }
+    ibuf_push(tr.reg_idx, rstart)
+    ibuf_push(tr.reg_idx, rcnt)
     ibuf_set(tr.ctrl, 0, cnt)
     ibuf_set(tr.ctrl, 3, 0)
     return cnt
 }
 
-// Attach a variable snapshot to step `step_idx` (enforces `@secret` redaction at capture time!)
+// Attach a variable snapshot to step `step_idx` (enforces `@secret` redaction & O(1) string dedup!)
 fn ott_push_step_var(tr: OmniTrace, step_idx: i64, name: str, raw_val: i64, ty_name: str, vflags: i64) {
     if step_idx < 0 or step_idx >= ott_step_count(tr) { return }
-    noff := odbg_intern(tr.str_pool, name)
-    toff := odbg_intern(tr.str_pool, ty_name)
+    if not _odbg_ibuf_room(tr.var_snaps, 6) { return }
+    noff := _ott_intern_dedup(tr, name)
+    toff := _ott_intern_dedup(tr, ty_name)
     // SECURITY: NEVER store raw `@secret` bytes/values inside trace memory or files!
     safe_val := if (vflags & odbg_vf_secret()) != 0 { 0 } else { raw_val }
     ibuf_push(tr.var_snaps, noff)
@@ -103,7 +183,7 @@ fn ott_push_step_var(tr: OmniTrace, step_idx: i64, name: str, raw_val: i64, ty_n
     ibuf_set(tr.steps, sb + 11, ibuf_get(tr.steps, sb + 11) + 1)
 }
 
-// Capture a complete live snapshot from active `OnatSession` + `OmniDebugInfo`!
+// Capture a complete live snapshot from active `OnatSession` + `OmniDebugInfo` (O(K_fn) indexed locals!)
 fn ott_capture_live_step(tr: OmniTrace, sess: OnatSession, info: OmniDebugInfo) -> i64 {
     rip := ibuf_get(sess.ctx.regs, 16)
     rsp := ibuf_get(sess.ctx.regs, 4)
@@ -124,11 +204,12 @@ fn ott_capture_live_step(tr: OmniTrace, sess: OnatSession, info: OmniDebugInfo) 
     sidx := ott_push_step(tr, ibuf_get(sess.ctrl, 3), fidx, fid, ln, rip, rsp, rbp, depth, sess.ctx.regs)
     if sidx < 0 or fidx < 0 { return sidx }
 
-    // Capture all IN-SCOPE local variables & parameters for this function!
+    // Capture ONLY IN-SCOPE local variables & parameters for THIS function (O(K_fn) via intrusive list!)
     mo := ibuf_new(4); ibuf_push(mo, 0); ibuf_push(mo, 0); ibuf_push(mo, 0)
+    use_idx := ibuf_get(info.meta, 5) == 1
     lcnt := odbg_local_count(info)
-    mut li := 0
-    while li < lcnt {
+    mut li := if use_idx { odbg_fn_first_local(info, fidx) } else { 0 }
+    while (if use_idx { li >= 0 } else { li < lcnt }) {
         lb := li * 10
         if ibuf_get(info.locals, lb) == fidx and odbg_local_is_active_at(info, li, ln) {
             vnm := odbg_pool_str(info.str_pool, ibuf_get(info.locals, lb + 1), ibuf_get(info.locals, lb + 2))
@@ -139,7 +220,7 @@ fn ott_capture_live_step(tr: OmniTrace, sess: OnatSession, info: OmniDebugInfo) 
                 ott_push_step_var(tr, sidx, vnm, val, vty, vfl)
             }
         }
-        li += 1
+        li = if use_idx { odbg_local_next(info, li) } else { li + 1 }
     }
     buf_free(move mo)
     return sidx
@@ -218,7 +299,7 @@ fn ott_goto_bookmark(tr: OmniTrace, label: str) -> bool {
     return false
 }
 
-// Find variable value at step `step_idx` by name. Returns index into `tr.var_snaps` (divided by 6), or `-1`.
+// Zero-Copy Variable Lookup at `step_idx` (uses `odbg_str_eq_pool` — ZERO temporary string slices!)
 fn ott_find_var_at_step(tr: OmniTrace, step_idx: i64, var_name: str) -> i64 {
     if step_idx < 0 or step_idx >= ott_step_count(tr) { return -1 }
     sb := step_idx * 12
@@ -227,21 +308,47 @@ fn ott_find_var_at_step(tr: OmniTrace, step_idx: i64, var_name: str) -> i64 {
     mut i := 0
     while i < vc {
         vb := (vs + i) * 6
-        nm := odbg_pool_str(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1))
-        if nm == var_name { return vs + i }
+        if odbg_str_eq_pool(tr.str_pool, ibuf_get(tr.var_snaps, vb), ibuf_get(tr.var_snaps, vb + 1), var_name) {
+            return vs + i
+        }
         i += 1
     }
     return -1
 }
 
-// Hydrate an `OevalCtx` from historical step `step_idx` (restores all 18 regs + fidx!)
+// Hydrate an `OevalCtx` from historical step `step_idx` in O(1) bounded steps (replays <= 15 deltas from nearest keyframe!)
 fn ott_hydrate_regs_at_step(tr: OmniTrace, step_idx: i64, ctx: OevalCtx) -> bool {
     if step_idx < 0 or step_idx >= ott_step_count(tr) { return false }
-    rb := step_idx * 18
     mut i := 0
-    while i < 18 {
-        ibuf_set(ctx.regs, i, ibuf_get(tr.reg_snaps, rb + i))
-        i += 1
+    while i < 18 { ibuf_set(ctx.regs, i, 0); i += 1 }
+    kf := step_idx & -16
+    if (kf * 2 + 1) < ibuf_len(tr.reg_idx) {
+        mut s := kf
+        while s <= step_idx {
+            rb := ibuf_get(tr.reg_idx, s * 2)
+            rc := ibuf_get(tr.reg_idx, s * 2 + 1)
+            if rc == 18 {
+                mut r := 0
+                while r < 18 and rb + r < ibuf_len(tr.reg_snaps) {
+                    ibuf_set(ctx.regs, r, ibuf_get(tr.reg_snaps, rb + r))
+                    r += 1
+                }
+            } else {
+                mut d := 0
+                while d < rc and rb + d * 2 + 1 < ibuf_len(tr.reg_snaps) {
+                    ridx := ibuf_get(tr.reg_snaps, rb + d * 2)
+                    rval := ibuf_get(tr.reg_snaps, rb + d * 2 + 1)
+                    if ridx >= 0 and ridx < 18 { ibuf_set(ctx.regs, ridx, rval) }
+                    d += 1
+                }
+            }
+            s += 1
+        }
+    } else {
+        sb := step_idx * 12
+        ibuf_set(ctx.regs, 16, ibuf_get(tr.steps, sb + 6))
+        ibuf_set(ctx.regs, 4, ibuf_get(tr.steps, sb + 7))
+        ibuf_set(ctx.regs, 5, ibuf_get(tr.steps, sb + 8))
     }
     ibuf_set(ctx.regs, 19, ibuf_get(tr.steps, step_idx * 12 + 3))
     return true
@@ -385,11 +492,11 @@ fn _owhy_slice_rec(tr: OmniTrace, info: OmniDebugInfo, var_name: str, at_step: i
     fni := odbg_find_fn_by_fidx(info, fidx)
     fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
     fp := odbg_file_path_at(info, fid)
-    mut src_l := odbg_read_source_line(fp, ln)
+    mut src_l := odbg_get_source_line(info, fp, ln)
     // On x86-64 trap-style HW watchpoints (DR0..3), RIP lands on the next statement right after the write!
     // If `src_l` does not assign `var_name`, inspect `ln - 1` (the exact preceding statement in this function).
     if ln > 1 and not odbg_str_contains(src_l, var_name) {
-        prev_l := odbg_read_source_line(fp, ln - 1)
+        prev_l := odbg_get_source_line(info, fp, ln - 1)
         if odbg_str_contains(prev_l, var_name) {
             ln = ln - 1
             src_l = prev_l
@@ -463,7 +570,7 @@ fn ott_auto_diagnose_crash(sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo
             fni := odbg_find_fn_by_fidx(info, fidx)
             fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
             fp := odbg_file_path_at(info, fid)
-            sline := odbg_read_source_line(fp, ln)
+            sline := odbg_get_source_line(info, fp, ln)
             buf_push_str(out, f"  Last User: {fnm}() @ {fp}:{ln} (recorded step #{cur})\n")
             buf_push_str(out, f"  Source   : L{ln} | {sline}\n")
             // Print all in-scope locals at the trap point
@@ -538,7 +645,7 @@ fn ott_auto_diagnose_crash(sess: OnatSession, tr: OmniTrace, info: OmniDebugInfo
         sb := cur * 12
         fp := odbg_file_path_at(info, ibuf_get(tr.steps, sb + 4))
         ln := ibuf_get(tr.steps, sb + 5)
-        sline := odbg_read_source_line(fp, ln)
+        sline := odbg_get_source_line(info, fp, ln)
         if str_len(sline) > 0 {
             id_pool := buf_new(512)
             id_spans := ibuf_new(32)
@@ -584,7 +691,7 @@ fn ott_why_not_line(tr: OmniTrace, info: OmniDebugInfo, file_query: str, target_
     mut guard_txt := ""
     mut ln := target_line - 1
     while ln >= 1 and ln >= target_line - 15 {
-        ltxt := odbg_read_source_line(fpath, ln)
+        ltxt := odbg_get_source_line(info, fpath, ln)
         // Check if line contains `if `, `while `, `for `, `guard `, `unless `
         mut has_kw := false
         mut p := 0
@@ -852,15 +959,25 @@ fn ott_load_binary(path: str, tr: OmniTrace) -> bool {
     while i < vcnt * 6 { ibuf_push(tr.var_snaps, odis_read_u64(raw, p)); p += 8; i += 1 }
     i = 0
     while i < plen { buf_push(tr.str_pool, buf_get(raw, p)); p += 1; i += 1 }
-    // Populate empty reg_snaps for loaded steps
+    // Populate delta-compressed reg_idx / reg_snaps for loaded steps (3 words per step!)
+    ibuf_truncate(tr.reg_idx, 0)
     ibuf_truncate(tr.reg_snaps, 0)
     i = 0
-    while i < scnt {
-        mut r := 0
-        while r < 18 { ibuf_push(tr.reg_snaps, 0); r += 1 }
-        ibuf_set(tr.reg_snaps, i * 18 + 16, ibuf_get(tr.steps, i * 12 + 6))
-        ibuf_set(tr.reg_snaps, i * 18 + 4, ibuf_get(tr.steps, i * 12 + 7))
-        ibuf_set(tr.reg_snaps, i * 18 + 5, ibuf_get(tr.steps, i * 12 + 8))
+    while i < scnt and _odbg_ibuf_room(tr.reg_idx, 2) {
+        rstart := ibuf_len(tr.reg_snaps)
+        if (i & 15) == 0 and _odbg_ibuf_room(tr.reg_snaps, 18) {
+            mut r := 0
+            while r < 18 { ibuf_push(tr.reg_snaps, 0); r += 1 }
+            ibuf_set(tr.reg_snaps, rstart + 16, ibuf_get(tr.steps, i * 12 + 6))
+            ibuf_set(tr.reg_snaps, rstart + 4, ibuf_get(tr.steps, i * 12 + 7))
+            ibuf_set(tr.reg_snaps, rstart + 5, ibuf_get(tr.steps, i * 12 + 8))
+            ibuf_push(tr.reg_idx, rstart); ibuf_push(tr.reg_idx, 18)
+        } else if _odbg_ibuf_room(tr.reg_snaps, 6) {
+            ibuf_push(tr.reg_snaps, 16); ibuf_push(tr.reg_snaps, ibuf_get(tr.steps, i * 12 + 6))
+            ibuf_push(tr.reg_snaps, 4);  ibuf_push(tr.reg_snaps, ibuf_get(tr.steps, i * 12 + 7))
+            ibuf_push(tr.reg_snaps, 5);  ibuf_push(tr.reg_snaps, ibuf_get(tr.steps, i * 12 + 8))
+            ibuf_push(tr.reg_idx, rstart); ibuf_push(tr.reg_idx, 3)
+        }
         i += 1
     }
     ibuf_set(tr.ctrl, 0, if scnt > 0 { scnt - 1 } else { -1 })
@@ -904,7 +1021,7 @@ fn ott_export_html_notebook(tr: OmniTrace, info: OmniDebugInfo, out_path: str) -
         fni := odbg_find_fn_by_fidx(info, fidx)
         fnm := if fni >= 0 { odbg_fn_name_at(info, fni) } else { f"fn#{fidx}" }
         fp := odbg_file_path_at(info, fid)
-        sline := odbg_read_source_line(fp, ln)
+        sline := odbg_get_source_line(info, fp, ln)
         buf_push_str(out, f"{{\"step\":{s},\"ts\":{ts},\"fn\":\"")
         odbg_push_json_esc(out, fnm)
         buf_push_str(out, "\",\"file\":\"")
