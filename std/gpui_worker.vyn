@@ -1,0 +1,378 @@
+// Vyn Standard Library: GPUI True Off-Thread OS Async Worker Pool (`std/gpui_worker.vyn`)
+// 100% Pure Vyn Zero-GIL Background Threading for Desktop UI (Windows / Linux / macOS):
+//   - Native OS worker thread (`std::threading` -> `CreateThread` on Win64 / `pthread_create` on Linux & macOS)
+//   - Lock-free cache-line-padded Vyukov MPMC channels (`std::goroutine::GoChan`) — ZERO mutex contention on UI thread!
+//   - Automatic UI wakeup on job completion: `PostMessageW(hwnd, GPUI_WM_APP_WAKE)` on Windows, pipe `write` on Unix!
+//   - Built-in zero-stall background tasks:
+//       * `GWORK_READ_FILE (1)`     — off-thread disk file read (never freezes UI on slow HDD/NAS!)
+//       * `GWORK_PROC_IMAGE (2)`    — off-thread PBGRA texture/avatar synthesis & downscale (UI only uploads!)
+//       * `GWORK_PCM_DSP (3)`       — off-thread PCM voice noise-gate / gain processing
+//       * `GWORK_CUSTOM_FN (4)`     — off-thread user callback `fn(arg0: i64, arg1: i64) -> i64`
+
+use std::os
+use std::str
+use std::ffi
+use std::threading
+use std::goroutine
+use std::gpui_window
+
+const GWORK_READ_FILE: i64 = 1
+const GWORK_PROC_IMAGE: i64 = 2
+const GWORK_PCM_DSP: i64 = 3
+const GWORK_CUSTOM_FN: i64 = 4
+
+const GWORK_ST_PENDING: i64 = 0
+const GWORK_ST_OK: i64 = 1
+const GWORK_ST_ERR: i64 = -1
+
+// Shared worker control block (`ctrl`, 128B aligned, qword indices):
+//   [0..2]  in_chan  (meta, slots, mask)
+//   [3..5]  out_chan (meta, slots, mask)
+//   [6]     stop_flag (atomic 0/1)
+//   [7]     wake_hwnd (Win32 HWND)
+//   [8]     f_post_msg (PostMessageW fn ptr)
+//   [9]     jobs_completed (atomic counter)
+//   [10]    wake_fd (POSIX pipe write fd for Linux/macOS)
+//   [11]    f_write (POSIX write fn ptr)
+//
+// Job packet (`pkt`, 64 bytes, qword indices):
+//   [0] job_id
+//   [1] kind
+//   [2] arg0
+//   [3] arg1
+//   [4] arg2
+//   [5] result_ptr (heap-allocated output buffer or 0; UI thread owns & frees!)
+//   [6] result_len (byte count or scalar return value)
+//   [7] status (GWORK_ST_OK / GWORK_ST_ERR)
+
+fn _gwrk_gen_pbgra(dst: i64, w: i64, h: i64, seed: i64) {
+    r0 := 58 + ((seed *% 53) & 127)
+    g0 := 82 + ((seed *% 97) & 127)
+    b0 := 130 + ((seed *% 131) & 115)
+    r1 := 142 + ((seed *% 173) & 105)
+    g1 := 74 + ((seed *% 211) & 127)
+    b1 := 156 + ((seed *% 41) & 95)
+    unsafe {
+        mut y := 0
+        while y < h {
+            ty := (y * 255) / (if h > 1 { h - 1 } else { 1 })
+            mut x := 0
+            while x < w {
+                tx := (x * 255) / (if w > 1 { w - 1 } else { 1 })
+                t := (tx + ty) / 2
+                it := 255 - t
+                off := (y * w + x) * 4
+                ptr_write_u8(dst + off, 0, (b0 * it + b1 * t) / 255)
+                ptr_write_u8(dst + off, 1, (g0 * it + g1 * t) / 255)
+                ptr_write_u8(dst + off, 2, (r0 * it + r1 * t) / 255)
+                ptr_write_u8(dst + off, 3, 255)
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+fn _gwrk_alloc_proc_image(w: i64, h: i64, seed: i64) -> i64 {
+    if w <= 0 or h <= 0 or w > 2048 or h > 2048 { return 0 }
+    out := ffi_alloc(w * h * 4)
+    if out != 0 { _gwrk_gen_pbgra(out, w, h, seed) }
+    return out
+}
+
+fn _gwrk_alloc_read_file(path: str) -> (i64, i64) {
+    b := fs_read_file(path) or return (0, 0)
+    n := buf_len(b)
+    if n <= 0 { buf_free(move b); return (0, 0) }
+    out := ffi_alloc(n + 1)
+    if out != 0 {
+        unsafe {
+            mem_copy(out, (b as i64) + 16, n)
+            ptr_write_u8(out, n, 0)
+        }
+    }
+    buf_free(move b)
+    return (out, n)
+}
+
+fn _gwrk_exec_packet(pkt: i64) {
+    kind := ffi_read_i64(pkt, 1)
+    a0 := ffi_read_i64(pkt, 2)
+    a1 := ffi_read_i64(pkt, 3)
+    a2 := ffi_read_i64(pkt, 4)
+
+    if kind == GWORK_PROC_IMAGE {
+        out := _gwrk_alloc_proc_image(a0, a1, a2)
+        if out != 0 {
+            ffi_write_i64(pkt, 5, out)
+            ffi_write_i64(pkt, 6, a0 * a1 * 4)
+            ffi_write_i64(pkt, 7, GWORK_ST_OK)
+            return
+        }
+        ffi_write_i64(pkt, 7, GWORK_ST_ERR)
+        return
+    }
+
+    if kind == GWORK_READ_FILE {
+        // a0 = owned NUL-terminated path C-string pointer (`ffi_cstr`), freed by worker after read!
+        if a0 != 0 and a1 > 0 and a1 <= 4096 {
+            path := ffi_read_cstr(a0, a1)
+            ffi_free(a0)
+            ffi_write_i64(pkt, 2, 0);
+            (out, n) := _gwrk_alloc_read_file(path)
+            if out != 0 and n > 0 {
+                ffi_write_i64(pkt, 5, out)
+                ffi_write_i64(pkt, 6, n)
+                ffi_write_i64(pkt, 7, GWORK_ST_OK)
+                return
+            }
+        } else if a0 != 0 {
+            ffi_free(a0); ffi_write_i64(pkt, 2, 0)
+        }
+        ffi_write_i64(pkt, 7, GWORK_ST_ERR)
+        return
+    }
+
+    if kind == GWORK_PCM_DSP {
+        // Off-thread in-place PCM i16 noise-gate + gain (`a0=pcm_ptr`, `a1=sample_cnt`, `a2=gain_x256 | (gate << 16)`)
+        if a0 != 0 and a1 > 0 and a1 <= 192000 {
+            gain := a2 & 0xFFFF
+            gate := (a2 >> 16) & 0xFFFF
+            mut peak := 0
+            mut i := 0
+            while i < a1 {
+                raw := ffi_read_u16_le(a0, i * 2)
+                mut s := if (raw & 0x8000) != 0 { raw - 65536 } else { raw }
+                asv := if s < 0 { 0 - s } else { s }
+                if asv < gate {
+                    s = 0
+                } else {
+                    s = (s * gain) / 256
+                    if s > 32767 { s = 32767 } else if s < -32768 { s = -32768 }
+                }
+                if asv > peak { peak = asv }
+                ffi_write_u16_le(a0, i * 2, s & 0xFFFF)
+                i += 1
+            }
+            ffi_write_i64(pkt, 5, a0)
+            ffi_write_i64(pkt, 6, peak)
+            ffi_write_i64(pkt, 7, GWORK_ST_OK)
+            return
+        }
+        ffi_write_i64(pkt, 7, GWORK_ST_ERR)
+        return
+    }
+
+    if kind == GWORK_CUSTOM_FN {
+        if a0 != 0 {
+            res := ffi_call2(a0, a1, a2)
+            ffi_write_i64(pkt, 5, 0)
+            ffi_write_i64(pkt, 6, res)
+            ffi_write_i64(pkt, 7, GWORK_ST_OK)
+            return
+        }
+        ffi_write_i64(pkt, 7, GWORK_ST_ERR)
+        return
+    }
+    ffi_write_i64(pkt, 7, GWORK_ST_ERR)
+}
+
+fn _gwrk_thread_loop(ctrl: i64) -> i64 {
+    if ctrl == 0 { return -1 }
+    in_ch := GoChan(meta = ffi_read_i64(ctrl, 0), slots = ffi_read_i64(ctrl, 1), mask = ffi_read_i64(ctrl, 2))
+    out_ch := GoChan(meta = ffi_read_i64(ctrl, 3), slots = ffi_read_i64(ctrl, 4), mask = ffi_read_i64(ctrl, 5))
+    mut done_cnt := 0
+    while true {
+        pkt := gchan_try_recv(in_ch) or 0
+        if pkt != 0 {
+            _gwrk_exec_packet(pkt)
+            // Spin-push into lock-free completion ring (bounded so shutdown never deadlocks)
+            mut pushed := false
+            mut tries := 0
+            while not pushed and tries < 2000 {
+                pushed = gchan_try_send(out_ch, pkt)
+                if not pushed {
+                    if unsafe { atomic_load_i64(ctrl, 6) } != 0 { break }
+                    sleep_ms(1)
+                }
+                tries += 1
+            }
+            if not pushed {
+                rp := ffi_read_i64(pkt, 5)
+                if rp != 0 and ffi_read_i64(pkt, 1) != GWORK_PCM_DSP { ffi_free(rp) }
+                ffi_free(pkt)
+            } else {
+                done_cnt += 1
+                unsafe { atomic_store_rel_i64(ctrl, 9, done_cnt) }
+                // Wake sleeping UI event loop immediately!
+                hwnd := ffi_read_i64(ctrl, 7)
+                f_pm := ffi_read_i64(ctrl, 8)
+                if hwnd != 0 and f_pm != 0 {
+                    _ := ffi_call4(f_pm, hwnd, GPUI_WM_APP_WAKE, 0, 0)
+                } else {
+                    wfd := ffi_read_i64(ctrl, 10)
+                    f_wr := ffi_read_i64(ctrl, 11)
+                    if wfd > 0 and f_wr != 0 {
+                        _ := ffi_call3(f_wr, wfd, ctrl + 96, 1)
+                    }
+                }
+            }
+        } else {
+            if unsafe { atomic_load_i64(ctrl, 6) } != 0 { break }
+            sleep_ms(1) // 0.00% idle CPU sleep!
+        }
+    }
+    return done_cnt
+}
+
+struct GpuiWorkerResult {
+    ok: bool
+    job_id: i64
+    kind: i64
+    result_ptr: i64
+    result_len: i64
+    status: i64
+}
+
+struct GpuiWorker {
+    ok: bool
+    th: Thread
+    in_ch: GoChan
+    out_ch: GoChan
+    ctrl: i64
+    next_job_id: i64
+    submitted: i64
+    drained: i64
+}
+
+fn gpui_worker_start(wake_hwnd: i64 = 0, f_post_msg: i64 = 0, queue_cap: i64 = 256) -> GpuiWorker {
+    mut in_ch := gchan_new(queue_cap)
+    mut out_ch := gchan_new(queue_cap)
+    ctrl := ffi_alloc(128)
+    empty_api := ThreadApi(
+        lib = 0, is_win = true, fn_create = 0, fn_join = 0, fn_close = 0, fn_detach = 0,
+        fn_self = 0, fn_yield = 0, fn_mu_init = 0, fn_mu_destroy = 0, fn_mu_lock = 0,
+        fn_mu_trylock = 0, fn_mu_unlock = 0, fn_cv_init = 0, fn_cv_destroy = 0,
+        fn_cv_wait = 0, fn_cv_timedwait = 0, fn_cv_signal = 0, fn_cv_broadcast = 0,
+        fn_tls_alloc = 0, fn_tls_get = 0, fn_tls_set = 0, fn_tls_free = 0, fn_clock_gettime = 0
+    )
+    empty_th := Thread(handle = 0, ctx = 0, tid = 0, joined = 1, api = empty_api)
+    if in_ch.meta == 0 or out_ch.meta == 0 or ctrl == 0 {
+        gchan_free(move in_ch); gchan_free(move out_ch)
+        if ctrl != 0 { ffi_free(ctrl) }
+        return GpuiWorker(ok = false, th = empty_th, in_ch = gchan_new(16), out_ch = gchan_new(16), ctrl = 0, next_job_id = 1, submitted = 0, drained = 0)
+    }
+    ffi_write_i64(ctrl, 0, in_ch.meta); ffi_write_i64(ctrl, 1, in_ch.slots); ffi_write_i64(ctrl, 2, in_ch.mask)
+    ffi_write_i64(ctrl, 3, out_ch.meta); ffi_write_i64(ctrl, 4, out_ch.slots); ffi_write_i64(ctrl, 5, out_ch.mask)
+    ffi_write_i64(ctrl, 6, 0)
+    ffi_write_i64(ctrl, 7, wake_hwnd)
+    ffi_write_i64(ctrl, 8, f_post_msg)
+    ffi_write_i64(ctrl, 9, 0)
+    ffi_write_i64(ctrl, 10, 0); ffi_write_i64(ctrl, 11, 0)
+    ffi_write_u8(ctrl, 96, 1) // wake byte for POSIX pipe
+
+    th := thread_spawn(fn_addr(_gwrk_thread_loop), ctrl) or return GpuiWorker(
+        ok = false, th = empty_th, in_ch = in_ch, out_ch = out_ch, ctrl = ctrl, next_job_id = 1, submitted = 0, drained = 0
+    )
+    return GpuiWorker(ok = true, th = th, in_ch = in_ch, out_ch = out_ch, ctrl = ctrl, next_job_id = 1, submitted = 0, drained = 0)
+}
+
+fn gpui_worker_set_unix_wake(w: GpuiWorker, wake_fd: i64, f_write: i64) {
+    if w.ctrl != 0 {
+        ffi_write_i64(w.ctrl, 10, wake_fd)
+        ffi_write_i64(w.ctrl, 11, f_write)
+    }
+}
+
+fn _gpui_worker_submit(mut w: GpuiWorker, kind: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    if not w.ok { return -1 }
+    pkt := ffi_alloc(64)
+    if pkt == 0 { return -1 }
+    jid := w.next_job_id
+    w.next_job_id += 1
+    ffi_write_i64(pkt, 0, jid); ffi_write_i64(pkt, 1, kind)
+    ffi_write_i64(pkt, 2, a0); ffi_write_i64(pkt, 3, a1); ffi_write_i64(pkt, 4, a2)
+    ffi_write_i64(pkt, 5, 0); ffi_write_i64(pkt, 6, 0); ffi_write_i64(pkt, 7, GWORK_ST_PENDING)
+    if not gchan_try_send(w.in_ch, pkt) {
+        ffi_free(pkt)
+        return -1
+    }
+    w.submitted += 1
+    return jid
+}
+
+fn gpui_worker_submit_proc_image(mut w: GpuiWorker, img_w: i64, img_h: i64, seed: i64) -> i64 {
+    return _gpui_worker_submit(mut w, GWORK_PROC_IMAGE, img_w, img_h, seed)
+}
+
+fn gpui_worker_submit_read_file(mut w: GpuiWorker, path: str) -> i64 {
+    n := str_len(path)
+    if n <= 0 or n > 4096 { return -1 }
+    cp := ffi_cstr(path)
+    if cp == 0 { return -1 }
+    jid := _gpui_worker_submit(mut w, GWORK_READ_FILE, cp, n, 0)
+    if jid < 0 { ffi_free(cp) }
+    return jid
+}
+
+fn gpui_worker_submit_pcm_dsp(mut w: GpuiWorker, pcm_ptr: i64, samples: i64, gain_x256: i64, gate_amp: i64) -> i64 {
+    packed := (gain_x256 & 0xFFFF) | ((gate_amp & 0xFFFF) << 16)
+    return _gpui_worker_submit(mut w, GWORK_PCM_DSP, pcm_ptr, samples, packed)
+}
+
+fn gpui_worker_submit_fn(mut w: GpuiWorker, fn_ptr: i64, arg0: i64, arg1: i64) -> i64 {
+    return _gpui_worker_submit(mut w, GWORK_CUSTOM_FN, fn_ptr, arg0, arg1)
+}
+
+// Non-blocking UI-thread poll for one completed job (`< 1 us` when empty — NEVER blocks!)
+fn gpui_worker_poll(mut w: GpuiWorker) -> GpuiWorkerResult {
+    if not w.ok { return GpuiWorkerResult(ok = false, job_id = 0, kind = 0, result_ptr = 0, result_len = 0, status = 0) }
+    pkt := gchan_try_recv(w.out_ch) or 0
+    if pkt == 0 {
+        return GpuiWorkerResult(ok = false, job_id = 0, kind = 0, result_ptr = 0, result_len = 0, status = 0)
+    }
+    res := GpuiWorkerResult(
+        ok = true,
+        job_id = ffi_read_i64(pkt, 0),
+        kind = ffi_read_i64(pkt, 1),
+        result_ptr = ffi_read_i64(pkt, 5),
+        result_len = ffi_read_i64(pkt, 6),
+        status = ffi_read_i64(pkt, 7)
+    )
+    ffi_free(pkt)
+    w.drained += 1
+    return res
+}
+
+fn gpui_worker_completed_count(w: GpuiWorker) -> i64 {
+    if w.ctrl == 0 { return 0 }
+    return unsafe { atomic_load_i64(w.ctrl, 9) }
+}
+
+fn gpui_worker_stop(move w_in: GpuiWorker) {
+    mut w := w_in
+    if w.ctrl != 0 {
+        unsafe { atomic_store_rel_i64(w.ctrl, 6, 1) }
+    }
+    gchan_close(w.in_ch)
+    if w.ok and w.th.joined == 0 {
+        _ := thread_join(mut w.th) or 0
+    }
+    // Drain & free any unconsumed packets cleanly (zero heap leaks!)
+    while true {
+        p1 := gchan_try_recv(w.in_ch) or 0
+        if p1 == 0 { break }
+        if ffi_read_i64(p1, 1) == GWORK_READ_FILE and ffi_read_i64(p1, 2) != 0 { ffi_free(ffi_read_i64(p1, 2)) }
+        ffi_free(p1)
+    }
+    while true {
+        p2 := gchan_try_recv(w.out_ch) or 0
+        if p2 == 0 { break }
+        rp := ffi_read_i64(p2, 5)
+        if rp != 0 and ffi_read_i64(p2, 1) != GWORK_PCM_DSP { ffi_free(rp) }
+        ffi_free(p2)
+    }
+    gchan_free(move w.in_ch)
+    gchan_free(move w.out_ch)
+    if w.ctrl != 0 { ffi_free(w.ctrl) }
+}

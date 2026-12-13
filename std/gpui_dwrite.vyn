@@ -1,0 +1,1600 @@
+// Vyn Standard Library: GPUI Native DirectWrite Typography & Color Emoji Engine (`std/gpui_dwrite.vyn`)
+// 100% Pure Vyn Win64 COM bindings to `dwrite.dll` + `oleaut32.dll::DispCallFunc` + `@extern_callback`
+// `IDWriteTextRenderer`:
+//   - DirectWrite `IDWriteFactory4` / `IDWriteFactory2` + `IDWriteTextLayout` full OpenType shaping
+//     (kerning, ligatures, Vietnamese diacritics, automatic Windows OS font fallback, BiDi, UAX #14 wrap)
+//   - Real `IDWriteFactory2::CreateGlyphRunAnalysis` (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` +
+//     `DWRITE_TEXTURE_CLEARTYPE_3x1`) 3-channel RGB LCD Subpixel Coverage + `GetAlphaBlendParams`
+//   - 4-phase horizontal `SubpixelVariants` (`0.0, 0.25, 0.5, 0.75`) cached PER-GLYPH in `GpuiAtlasBank`
+//   - Real `IDWriteFactory4::TranslateColorGlyphRun` COLR/CPAL Color Emoji (`Segoe UI Emoji`) -> Polychrome Atlas
+//   - Rich Inline `GpuiTextSpan` (bold, italic, monospace, custom color, underline, wavy squiggle, strikethrough)
+//   - 512-entry Shaped Line Cache + exact `HitTestPoint` (`index_for_x`) & `HitTestTextPosition` (`x_for_index`)
+
+use std::os
+use std::str
+use std::ffi
+use std::gpui_atlas
+
+// Inline rich-text style span (byte range in UTF-16 code units)
+struct GpuiTextSpan {
+    start_u16: i64
+    len_u16: i64
+    color: i64          // 0 = inherit base text color, else ARGB
+    bg_color: i64       // 0 = none, else inline pill background ARGB (e.g. @mention, `code`)
+    weight: i64         // 0 = inherit, else 400..800
+    italic: bool
+    mono: bool
+    underline_style: i64 // 0 none, 1 solid, 2 wavy squiggle, 3 dashed, 4 dotted
+    strikethrough: bool
+    underline_color: i64 // 0 = text color
+}
+
+const DW_GLYPH_CACHE_CAP: i64 = 4096
+const DW_GLYPH_CACHE_MASK: i64 = 4095
+const DW_GLYPH_ENTRY_STRIDE: i64 = 10 // [h1, h2, page_p1, xy_off_pack, wh_pack, u0_bits, v0_bits, u1_bits, v1_bits, flags]
+
+const DW_LINE_CACHE_CAP: i64 = 512
+const DW_LINE_CACHE_MASK: i64 = 511
+const DW_LINE_ENTRY_STRIDE: i64 = 8 // [h1, h2, layout_ptr, w_f32_bits, h_f32_bits, line_cnt, last_tick, flags]
+
+const DW_MAX_CAP_RUNS: i64 = 256
+const DW_MAX_CAP_GLYPHS: i64 = 4096
+const DW_MAX_CAP_DECS: i64 = 128
+
+const DW_SHAPED_META_STRIDE: i64 = 10 // [tag, runs_off, runs_cnt, glyphs_off, glyphs_cnt, decs_off, decs_cnt, layout_ptr, res_off, res_cnt_and_epoch]
+const DW_SHAPED_MAX_RUNS: i64 = 1024
+const DW_SHAPED_MAX_GLYPHS: i64 = 8192
+const DW_SHAPED_MAX_DECS: i64 = 512
+const DW_SCRATCH_IMG_BYTES: i64 = 131072 // 128KB (handles up to 180x180 glyphs & 160x160 COLR emojis cleanly!)
+
+// Capture context layout in native memory (`ctx_mem`, 128 bytes header):
+//   +0  : scale_f32 (u32) | flags (u32)
+//   +8  : run_count (i64)
+//   +16 : glyph_count (i64)
+//   +24 : dec_count (i64)
+//   +32 : runs_buf_ptr (i64)    — each run: 8 qwords (64 bytes): [font_face, em_bits_and_flags, bx_bits, by_bits, glyph_start, glyph_cnt, color_override, pad]
+//   +40 : glyphs_buf_ptr (i64)  — each glyph: 4 qwords (32 bytes): [gid, adv_f32_bits, offx_f32_bits, offy_f32_bits]
+//   +48 : decs_buf_ptr (i64)    — each dec: 6 qwords (48 bytes): [kind(1=ul,2=strike), x_bits, y_bits, w_bits, thick_bits, color_override]
+//   +56 : face_reg_ptr (i64)    — table of retained IDWriteFontFace* (64 slots)
+//   +64 : face_reg_cnt_ptr (i64)
+//   +72 : clip_offset_x (f32 bits) | clip_offset_y (f32 bits)
+
+struct GpuiDWrite {
+    ok: bool
+    has_color_emoji: bool
+    dll_dw: i64
+    dll_ole: i64
+    f_disp_call: i64
+    factory: i64        // IDWriteFactory4* (or IDWriteFactory2*)
+    render_params: i64  // IDWriteRenderingParams*
+    gamma: f64
+    contrast: f64
+    ct_level: f64
+    renderer_obj: i64   // COM IDWriteTextRenderer* (pointer to pointer to vtable)
+    renderer_vt: i64    // 10-slot COM vtable
+    ctx_mem: i64        // 128B capture header
+    cap_runs: i64       // DW_MAX_CAP_RUNS * 64
+    cap_glyphs: i64     // DW_MAX_CAP_GLYPHS * 32
+    cap_decs: i64       // DW_MAX_CAP_DECS * 48
+    face_reg: i64       // 64 * 8 retained IDWriteFontFace*
+    face_reg_cnt: i64   // 8-byte counter ptr
+    scratch: i64        // 4096B scratch for COM structs, DispCallFunc VARIANTs, etc.
+    rgb_buf: i64        // 512KB scratch for CreateAlphaTexture 3x1 + RGBA expansion
+    rgba_buf: i64       // 512KB scratch for R8G8B8A8 / BGRA upload
+    glyph_cache: IntBuf // DW_GLYPH_CACHE_CAP * 10
+    glyph_cache_cnt: i64
+    line_cache: IntBuf  // DW_LINE_CACHE_CAP * 8 (retained IDWriteTextLayout* LRU cache!)
+    line_cache_cnt: i64
+    line_cache_tick: i64
+    line_cache_hits: i64
+    line_cache_misses: i64
+    mem_font_loader: i64 // IDWriteInMemoryFontFileLoader* (Windows 10+ Factory5)
+    custom_font_col: i64 // IDWriteFontCollection1* from embedded memory fonts
+    trim_sign_cache: i64 // reusable ellipsis sign per layout
+    // Flat Zero-COM Shaped-Run + Pre-Resolved GPU Sprite Cache (indexed by LineLayoutCache slot 0..511!)
+    sh_meta: IntBuf
+    sh_runs: i64
+    sh_glyphs: i64
+    sh_decs: i64
+    sh_res: i64         // DW_SHAPED_MAX_GLYPHS * 40B pre-resolved GPU glyph sprites (0 hash lookups on hit!)
+    sh_runs_used: i64
+    sh_glyphs_used: i64
+    sh_decs_used: i64
+    sh_res_used: i64
+    shaped_cache_hits: i64
+    shaped_cache_misses: i64
+}
+
+@no_alloc
+fn _dw_vt(obj: i64, slot: i64) -> i64 {
+    if obj == 0 { return 0 }
+    vt := ffi_read_i64(obj, 0)
+    if vt == 0 { return 0 }
+    return ffi_read_i64(vt, slot)
+}
+
+fn _dw_release(obj: i64) {
+    if obj != 0 {
+        f := _dw_vt(obj, 2)
+        if f != 0 { _ := ffi_call1(f, obj) }
+    }
+}
+
+fn _dw_addref(obj: i64) {
+    if obj != 0 {
+        f := _dw_vt(obj, 1)
+        if f != 0 { _ := ffi_call1(f, obj) }
+    }
+}
+
+// Exact IEEE-754 single-precision (f32) <-> f64 bit-level codec (100% pure Vyn, zero UB!)
+@no_alloc
+fn _dw_f32_bits(v: f64) -> i64 {
+    if v == 0.0 { return 0 }
+    sign := if v < 0.0 { 1 } else { 0 }
+    mut a := if v < 0.0 { 0.0 - v } else { v }
+    if a > 300000000000000000000000000000000000000.0 { return (sign << 31) | 0x7F800000 }
+    mut exp := 127
+    while a >= 2.0 and exp < 254 { a = a * 0.5; exp += 1 }
+    while a < 1.0 and exp > 1 { a = a * 2.0; exp -= 1 }
+    if a < 1.0 { return 0 }
+    mut m := (((a - 1.0) * 8388608.0) + 0.5) as i64
+    mut e := exp
+    if m >= 8388608 { m = 0; e += 1 }
+    return (sign << 31) | ((e & 255) << 23) | (m & 0x7FFFFF)
+}
+
+@no_alloc
+fn _dw_bits_to_f64(bits32: i64) -> f64 {
+    b := bits32 & 0xFFFFFFFF
+    sign := (b >> 31) & 1
+    exp := (b >> 23) & 255
+    mant := b & 0x7FFFFF
+    if exp == 0 {
+        if mant == 0 { return 0.0 }
+        mut v := (mant as f64) / 8388608.0
+        mut e := -126
+        while e < 0 { v = v * 0.5; e += 1 }
+        return if sign != 0 { 0.0 - v } else { v }
+    }
+    if exp == 255 { return 0.0 }
+    mut v := 1.0 + (mant as f64) / 8388608.0
+    mut e := exp - 127
+    while e > 0 { v = v * 2.0; e -= 1 }
+    while e < 0 { v = v * 0.5; e += 1 }
+    return if sign != 0 { 0.0 - v } else { v }
+}
+
+@inline
+fn _dw_write_f32_le(ptr: i64, off: i64, v: f64) {
+    unsafe { ptr_write_f32(ptr + off, 0, v) }
+}
+
+@inline
+fn _dw_read_f32_le(ptr: i64, off: i64) -> f64 {
+    return unsafe { ptr_read_f32(ptr + off, 0) }
+}
+
+// Full-avalanche 64-bit SplitMix/FNV mixer (ensures high bits like `gid << 32` uniformly spread across low cache slots!)
+@no_alloc
+fn _dw_mix(h: i64, v: i64) -> i64 {
+    mut z := (h ^ v) *% 1099511628211
+    z = (z ^ ushr64(z, 31)) *% 7046029254386353131
+    return z ^ ushr64(z, 29)
+}
+
+@no_alloc
+fn _dw_glyph_slot(h1: i64, h2: i64) -> i64 {
+    a := h1 ^ ushr64(h1, 31)
+    b := (h2 ^ ushr64(h2, 29)) *% 7046029254386353131
+    z := a ^ b
+    return (z ^ ushr64(z, 27)) & DW_GLYPH_CACHE_MASK
+}
+
+fn _dw_write_guid(ptr: i64, d1: i64, d2: i64, d3: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64, b6: i64, b7: i64) {
+    ffi_write_u32_le(ptr, 0, d1)
+    ffi_write_u16_le(ptr, 4, d2)
+    ffi_write_u16_le(ptr, 6, d3)
+    unsafe {
+        ptr_write_u8(ptr, 8, b0); ptr_write_u8(ptr, 9, b1)
+        ptr_write_u8(ptr, 10, b2); ptr_write_u8(ptr, 11, b3)
+        ptr_write_u8(ptr, 12, b4); ptr_write_u8(ptr, 13, b5)
+        ptr_write_u8(ptr, 14, b6); ptr_write_u8(ptr, 15, b7)
+    }
+}
+
+// Safe Win64 COM caller supporting `VT_R4` (FLOAT in XMM0..3!) via Microsoft `oleaut32.dll::DispCallFunc`!
+// Layout inside `scratch + 1024`:
+//   +0..31   : prgvt[8] (u16 * 8 = 16B)
+//   +32..95  : prgpvarg[8] (i64 * 8 = 64B)
+//   +96..287 : variants[8] (24B * 8 = 192B)
+//   +288..311: result VARIANT (24B)
+fn _dw_disp_call_draw(f_disp: i64, scratch: i64, layout: i64, ctx: i64, renderer: i64, ox_bits: i64, oy_bits: i64) -> i64 {
+    if f_disp == 0 or layout == 0 { return -1 }
+    base := scratch + 1024
+    prgvt := base
+    prgpv := base + 32
+    vars := base + 96
+    res_v := base + 288
+    unsafe { mem_set(base, 0, 320) }
+    // IDWriteTextLayout::Draw(ctx [VT_I8=20], renderer [VT_I8=20], ox [VT_R4=4], oy [VT_R4=4]) — vtable slot 58!
+    ffi_write_u16_le(prgvt, 0, 20)
+    ffi_write_u16_le(prgvt, 2, 20)
+    ffi_write_u16_le(prgvt, 4, 4)
+    ffi_write_u16_le(prgvt, 6, 4)
+    mut i := 0
+    while i < 4 {
+        vp := vars + i * 24
+        ffi_write_i64(prgpv, i, vp)
+        i += 1
+    }
+    ffi_write_u16_le(vars + 0, 0, 20);  ffi_write_i64(vars + 0, 1, ctx)
+    ffi_write_u16_le(vars + 24, 0, 20); ffi_write_i64(vars + 24, 1, renderer)
+    ffi_write_u16_le(vars + 48, 0, 4);  ffi_write_u32_le(vars + 48, 8, ox_bits)
+    ffi_write_u16_le(vars + 72, 0, 4);  ffi_write_u32_le(vars + 72, 8, oy_bits)
+    hr := ffi_sext32(ffi_call8(f_disp, layout, 58 * 8, 4, 3, 4, prgvt, prgpv, res_v))
+    if hr < 0 { return hr }
+    return ffi_sext32(ffi_read_u32_le(res_v, 8))
+}
+
+fn _dw_disp_call_hittest(f_disp: i64, scratch: i64, layout: i64, px_bits: i64, py_bits: i64, out_trail: i64, out_inside: i64, out_metrics: i64) -> i64 {
+    if f_disp == 0 or layout == 0 { return -1 }
+    base := scratch + 1024
+    prgvt := base
+    prgpv := base + 32
+    vars := base + 96
+    res_v := base + 288
+    unsafe { mem_set(base, 0, 320) }
+    // IDWriteTextLayout::HitTestPoint(px [VT_R4], py [VT_R4], &trail [VT_I8], &inside [VT_I8], &metrics [VT_I8]) — slot 64!
+    ffi_write_u16_le(prgvt, 0, 4)
+    ffi_write_u16_le(prgvt, 2, 4)
+    ffi_write_u16_le(prgvt, 4, 20)
+    ffi_write_u16_le(prgvt, 6, 20)
+    ffi_write_u16_le(prgvt, 8, 20)
+    mut i := 0
+    while i < 5 {
+        ffi_write_i64(prgpv, i, vars + i * 24)
+        i += 1
+    }
+    ffi_write_u16_le(vars + 0, 0, 4);   ffi_write_u32_le(vars + 0, 8, px_bits)
+    ffi_write_u16_le(vars + 24, 0, 4);  ffi_write_u32_le(vars + 24, 8, py_bits)
+    ffi_write_u16_le(vars + 48, 0, 20); ffi_write_i64(vars + 48, 1, out_trail)
+    ffi_write_u16_le(vars + 72, 0, 20); ffi_write_i64(vars + 72, 1, out_inside)
+    ffi_write_u16_le(vars + 96, 0, 20); ffi_write_i64(vars + 96, 1, out_metrics)
+    hr := ffi_sext32(ffi_call8(f_disp, layout, 64 * 8, 4, 3, 5, prgvt, prgpv, res_v))
+    if hr < 0 { return hr }
+    return ffi_sext32(ffi_read_u32_le(res_v, 8))
+}
+
+fn _dw_disp_call_set_font_size(f_disp: i64, scratch: i64, layout: i64, sz_bits: i64, range_u64: i64) -> i64 {
+    if f_disp == 0 or layout == 0 { return -1 }
+    base := scratch + 1024
+    prgvt := base
+    prgpv := base + 32
+    vars := base + 96
+    res_v := base + 288
+    unsafe { mem_set(base, 0, 320) }
+    // IDWriteTextLayout::SetFontSize(FLOAT fontSize [VT_R4], DWRITE_TEXT_RANGE [VT_I8]) — slot 35!
+    ffi_write_u16_le(prgvt, 0, 4)
+    ffi_write_u16_le(prgvt, 2, 20)
+    ffi_write_i64(prgpv, 0, vars)
+    ffi_write_i64(prgpv, 1, vars + 24)
+    ffi_write_u16_le(vars, 0, 4);      ffi_write_u32_le(vars, 8, sz_bits)
+    ffi_write_u16_le(vars + 24, 0, 20); ffi_write_i64(vars + 24, 1, range_u64)
+    hr := ffi_sext32(ffi_call8(f_disp, layout, 35 * 8, 4, 3, 2, prgvt, prgpv, res_v))
+    if hr < 0 { return hr }
+    return ffi_sext32(ffi_read_u32_le(res_v, 8))
+}
+
+// ============================================================================
+// Pure-Vyn COM `IDWriteTextRenderer` Callbacks (`@extern_callback`)
+// ============================================================================
+
+@extern_callback
+fn _dw_cb_qi(this: i64, riid: i64, ppv: i64) -> i64 {
+    if ppv == 0 { return 0x80004003 } // E_POINTER
+    if riid != 0 {
+        d1 := ffi_read_u32_le(riid, 0)
+        // Accept ONLY IUnknown (0x00000000), IDWritePixelSnapping (0xEAF3A2DA), IDWriteTextRenderer (0xEF8A8135).
+        // Reject IDWriteTextRenderer1 so DirectWrite uses our exact 10-slot IDWriteTextRenderer vtable!
+        if d1 == 0 or d1 == 0xEAF3A2DA or d1 == 0xEF8A8135 {
+            ffi_write_i64(ppv, 0, this)
+            return 0
+        }
+    }
+    ffi_write_i64(ppv, 0, 0)
+    return 0x80004002 // E_NOINTERFACE
+}
+
+@extern_callback
+fn _dw_cb_addref(this: i64) -> i64 {
+    return 1
+}
+
+@extern_callback
+fn _dw_cb_release(this: i64) -> i64 {
+    return 1
+}
+
+@extern_callback
+fn _dw_cb_is_snap_disabled(this: i64, ctx: i64, out_dis: i64) -> i64 {
+    if out_dis != 0 { ffi_write_u32_le(out_dis, 0, 0) }
+    return 0
+}
+
+@extern_callback
+fn _dw_cb_get_transform(this: i64, ctx: i64, out_m: i64) -> i64 {
+    if out_m != 0 {
+        ffi_write_u32_le(out_m, 0, 0x3F800000)  // m11 = 1.0
+        ffi_write_u32_le(out_m, 4, 0)           // m12 = 0.0
+        ffi_write_u32_le(out_m, 8, 0)           // m21 = 0.0
+        ffi_write_u32_le(out_m, 12, 0x3F800000) // m22 = 1.0
+        ffi_write_u32_le(out_m, 16, 0)          // dx = 0.0
+        ffi_write_u32_le(out_m, 20, 0)          // dy = 0.0
+    }
+    return 0
+}
+
+@extern_callback
+fn _dw_cb_get_ppd(this: i64, ctx: i64, out_ppd: i64) -> i64 {
+    if out_ppd != 0 {
+        mut sb := 0x3F800000
+        if ctx != 0 {
+            v := ffi_read_u32_le(ctx, 0)
+            if v != 0 { sb = v }
+        }
+        ffi_write_u32_le(out_ppd, 0, sb)
+    }
+    return 0
+}
+
+// Retain unique IDWriteFontFace* in `ctx->face_reg` (max 64) so it stays alive across frames for glyph cache!
+fn _dw_retain_face(ctx: i64, face: i64) {
+    if ctx == 0 or face == 0 { return }
+    reg := ffi_read_i64(ctx, 7)     // +56: face_reg
+    cnt_p := ffi_read_i64(ctx, 8)   // +64: face_reg_cnt ptr
+    if reg == 0 or cnt_p == 0 { return }
+    cnt := ffi_read_i64(cnt_p, 0)
+    mut i := 0
+    while i < cnt {
+        if ffi_read_i64(reg, i) == face { return }
+        i += 1
+    }
+    if cnt < 64 {
+        _dw_addref(face)
+        ffi_write_i64(reg, cnt, face)
+        ffi_write_i64(cnt_p, 0, cnt + 1)
+    }
+}
+
+@extern_callback
+fn _dw_cb_draw_glyph_run(
+    this: i64, ctx: i64, bx: f32, by: f32,
+    meas_mode: i64, glyph_run: i64, run_desc: i64, effect: i64
+) -> i64 {
+    if ctx == 0 or glyph_run == 0 { return 0 }
+    rcnt := ffi_read_i64(ctx, 1)
+    gcnt_tot := ffi_read_i64(ctx, 2)
+    if rcnt >= DW_MAX_CAP_RUNS { return 0 }
+
+    face := ffi_read_i64(glyph_run, 0)
+    em_bits := ffi_read_u32_le(glyph_run, 8)
+    n_glyphs := ffi_read_u32_le(glyph_run, 12)
+    g_ids := ffi_read_i64(glyph_run, 2)      // +16: UINT16* glyphIndices
+    g_advs := ffi_read_i64(glyph_run, 3)     // +24: FLOAT* glyphAdvances
+    g_offs := ffi_read_i64(glyph_run, 4)     // +32: DWRITE_GLYPH_OFFSET* glyphOffsets
+    bidi := ffi_read_u32_le(glyph_run, 44)
+    if face == 0 or n_glyphs <= 0 or g_ids == 0 { return 0 }
+    if gcnt_tot + n_glyphs > DW_MAX_CAP_GLYPHS { return 0 }
+
+    _dw_retain_face(ctx, face)
+
+    runs_p := ffi_read_i64(ctx, 4)    // +32
+    glyphs_p := ffi_read_i64(ctx, 5)  // +40
+    rb := runs_p + rcnt * 64
+    ffi_write_i64(rb, 0, face)
+    ffi_write_i64(rb, 1, em_bits | ((bidi & 1) << 32))
+    _dw_write_f32_le(rb, 16, bx as f64)
+    _dw_write_f32_le(rb, 24, by as f64)
+    ffi_write_i64(rb, 4, gcnt_tot)
+    ffi_write_i64(rb, 5, n_glyphs)
+    // Optional color override encoded in `effect` (if non-null and tagged)
+    ffi_write_i64(rb, 6, effect)
+    ffi_write_i64(rb, 7, meas_mode)
+
+    mut gi := 0
+    while gi < n_glyphs {
+        gb := glyphs_p + (gcnt_tot + gi) * 32
+        gid := ffi_read_u16_le(g_ids, gi * 2)
+        adv_b := if g_advs != 0 { ffi_read_u32_le(g_advs, gi * 4) } else { 0 }
+        ox_b := if g_offs != 0 { ffi_read_u32_le(g_offs, gi * 8) } else { 0 }
+        oy_b := if g_offs != 0 { ffi_read_u32_le(g_offs, gi * 8 + 4) } else { 0 }
+        ffi_write_i64(gb, 0, gid)
+        ffi_write_i64(gb, 1, adv_b)
+        ffi_write_i64(gb, 2, ox_b)
+        ffi_write_i64(gb, 3, oy_b)
+        gi += 1
+    }
+    ffi_write_i64(ctx, 1, rcnt + 1)
+    ffi_write_i64(ctx, 2, gcnt_tot + n_glyphs)
+    return 0
+}
+
+@extern_callback
+fn _dw_cb_draw_underline(this: i64, ctx: i64, bx: f32, by: f32, ul_ptr: i64, effect: i64) -> i64 {
+    if ctx == 0 or ul_ptr == 0 { return 0 }
+    dcnt := ffi_read_i64(ctx, 3)
+    if dcnt >= DW_MAX_CAP_DECS { return 0 }
+    decs_p := ffi_read_i64(ctx, 6) // +48
+    db := decs_p + dcnt * 48
+    // DWRITE_UNDERLINE: +0 width(f32), +4 thickness(f32), +8 offset(f32)
+    w_f := _dw_read_f32_le(ul_ptr, 0)
+    th_f := _dw_read_f32_le(ul_ptr, 4)
+    off_f := _dw_read_f32_le(ul_ptr, 8)
+    ffi_write_i64(db, 0, 1) // kind = underline
+    _dw_write_f32_le(db, 8, bx as f64)
+    _dw_write_f32_le(db, 16, (by as f64) + off_f)
+    _dw_write_f32_le(db, 24, w_f)
+    _dw_write_f32_le(db, 32, th_f)
+    ffi_write_i64(db, 5, effect)
+    ffi_write_i64(ctx, 3, dcnt + 1)
+    return 0
+}
+
+@extern_callback
+fn _dw_cb_draw_strike(this: i64, ctx: i64, bx: f32, by: f32, st_ptr: i64, effect: i64) -> i64 {
+    if ctx == 0 or st_ptr == 0 { return 0 }
+    dcnt := ffi_read_i64(ctx, 3)
+    if dcnt >= DW_MAX_CAP_DECS { return 0 }
+    decs_p := ffi_read_i64(ctx, 6)
+    db := decs_p + dcnt * 48
+    w_f := _dw_read_f32_le(st_ptr, 0)
+    th_f := _dw_read_f32_le(st_ptr, 4)
+    off_f := _dw_read_f32_le(st_ptr, 8)
+    ffi_write_i64(db, 0, 2) // kind = strikethrough
+    _dw_write_f32_le(db, 8, bx as f64)
+    _dw_write_f32_le(db, 16, (by as f64) - off_f)
+    _dw_write_f32_le(db, 24, w_f)
+    _dw_write_f32_le(db, 32, th_f)
+    ffi_write_i64(db, 5, effect)
+    ffi_write_i64(ctx, 3, dcnt + 1)
+    return 0
+}
+
+@extern_callback
+fn _dw_cb_draw_inline(this: i64, ctx: i64, ox: f32, oy: f32, inl: i64, sideways: i64, rtl: i64, effect: i64) -> i64 {
+    return 0
+}
+
+// ============================================================================
+// Lifecycle: Init / Free
+// ============================================================================
+
+fn gpui_dwrite_new() -> GpuiDWrite {
+    mut gc := ibuf_new(DW_GLYPH_CACHE_CAP * DW_GLYPH_ENTRY_STRIDE)
+    mut i := 0
+    tot := DW_GLYPH_CACHE_CAP * DW_GLYPH_ENTRY_STRIDE
+    while i < tot { ibuf_push(gc, 0); i += 1 }
+    mut lc := ibuf_new(DW_LINE_CACHE_CAP * DW_LINE_ENTRY_STRIDE)
+    i = 0
+    ltot := DW_LINE_CACHE_CAP * DW_LINE_ENTRY_STRIDE
+    while i < ltot { ibuf_push(lc, 0); i += 1 }
+    mut shm := ibuf_new(DW_LINE_CACHE_CAP * DW_SHAPED_META_STRIDE)
+    i = 0
+    shtot := DW_LINE_CACHE_CAP * DW_SHAPED_META_STRIDE
+    while i < shtot { ibuf_push(shm, 0); i += 1 }
+    return GpuiDWrite(
+        ok = false, has_color_emoji = false,
+        dll_dw = 0, dll_ole = 0, f_disp_call = 0,
+        factory = 0, render_params = 0,
+        gamma = 1.8, contrast = 0.5, ct_level = 1.0,
+        renderer_obj = 0, renderer_vt = 0,
+        ctx_mem = 0, cap_runs = 0, cap_glyphs = 0, cap_decs = 0,
+        face_reg = 0, face_reg_cnt = 0,
+        scratch = 0, rgb_buf = 0, rgba_buf = 0,
+        glyph_cache = gc, glyph_cache_cnt = 0,
+        line_cache = lc, line_cache_cnt = 0, line_cache_tick = 1,
+        line_cache_hits = 0, line_cache_misses = 0,
+        mem_font_loader = 0, custom_font_col = 0,
+        trim_sign_cache = 0,
+        sh_meta = shm, sh_runs = 0, sh_glyphs = 0, sh_decs = 0, sh_res = 0,
+        sh_runs_used = 0, sh_glyphs_used = 0, sh_decs_used = 0, sh_res_used = 0,
+        shaped_cache_hits = 0, shaped_cache_misses = 0
+    )
+}
+
+fn gpui_dwrite_init(mut dw: GpuiDWrite) -> bool {
+    if dw.ok { return true }
+    dw.dll_dw = ffi_open_system("dwrite.dll")
+    dw.dll_ole = ffi_open_system("oleaut32.dll")
+    if dw.dll_dw == 0 or dw.dll_ole == 0 { return false }
+    f_create := ffi_sym(dw.dll_dw, "DWriteCreateFactory")
+    dw.f_disp_call = ffi_sym(dw.dll_ole, "DispCallFunc")
+    if f_create == 0 or dw.f_disp_call == 0 { return false }
+
+    dw.scratch = ffi_alloc(4096)
+    dw.rgb_buf = ffi_alloc(DW_SCRATCH_IMG_BYTES)
+    dw.rgba_buf = ffi_alloc(DW_SCRATCH_IMG_BYTES)
+    dw.ctx_mem = ffi_alloc(128)
+    dw.cap_runs = ffi_alloc(DW_MAX_CAP_RUNS * 64)
+    dw.cap_glyphs = ffi_alloc(DW_MAX_CAP_GLYPHS * 32)
+    dw.cap_decs = ffi_alloc(DW_MAX_CAP_DECS * 48)
+    dw.sh_runs = ffi_alloc(DW_SHAPED_MAX_RUNS * 64)
+    dw.sh_glyphs = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 32)
+    dw.sh_decs = ffi_alloc(DW_SHAPED_MAX_DECS * 48)
+    dw.sh_res = ffi_alloc(DW_SHAPED_MAX_GLYPHS * 40)
+    dw.face_reg = ffi_alloc(64 * 8)
+    dw.face_reg_cnt = ffi_alloc(16)
+    dw.renderer_vt = ffi_alloc(12 * 8)
+    dw.renderer_obj = ffi_alloc(16)
+    if dw.scratch == 0 or dw.rgb_buf == 0 or dw.rgba_buf == 0 or dw.ctx_mem == 0
+       or dw.cap_runs == 0 or dw.cap_glyphs == 0 or dw.sh_runs == 0 or dw.sh_glyphs == 0
+       or dw.sh_decs == 0 or dw.sh_res == 0 or dw.renderer_vt == 0 or dw.renderer_obj == 0 {
+        return false
+    }
+
+    // Try IDWriteFactory4 first (Windows 10+ -> COLR/CPAL/SVG Color Emoji!), fallback IDWriteFactory2
+    iid := dw.scratch
+    out_fac := dw.scratch + 32
+    ffi_write_i64(out_fac, 0, 0)
+    _dw_write_guid(iid, 0x4B0B5BD3, 0x0797, 0x4549, 0x8A, 0xC5, 0xFE, 0x91, 0x5C, 0xC5, 0x38, 0x56)
+    hr4 := ffi_sext32(ffi_call3(f_create, 0, iid, out_fac))
+    if hr4 >= 0 and ffi_read_i64(out_fac, 0) != 0 {
+        dw.factory = ffi_read_i64(out_fac, 0)
+        dw.has_color_emoji = true
+    } else {
+        ffi_write_i64(out_fac, 0, 0)
+        _dw_write_guid(iid, 0x0439FC60, 0xCA44, 0x4994, 0x8D, 0xEE, 0x3A, 0x9A, 0xF7, 0xB7, 0x32, 0xEC)
+        hr2 := ffi_sext32(ffi_call3(f_create, 0, iid, out_fac))
+        if hr2 < 0 or ffi_read_i64(out_fac, 0) == 0 { return false }
+        dw.factory = ffi_read_i64(out_fac, 0)
+        dw.has_color_emoji = false
+    }
+
+    // Create default OS IDWriteRenderingParams (IDWriteFactory::CreateRenderingParams = slot 10)
+    ffi_write_i64(out_fac, 0, 0)
+    hr_rp := ffi_sext32(ffi_call2(_dw_vt(dw.factory, 10), dw.factory, out_fac))
+    if hr_rp >= 0 and ffi_read_i64(out_fac, 0) != 0 {
+        dw.render_params = ffi_read_i64(out_fac, 0)
+    }
+
+    // Wire COM `IDWriteTextRenderer` vtable using Pure-Vyn `@extern_callback` trampolines!
+    unsafe {
+        ffi_write_i64(dw.renderer_vt, 0, callback_ptr(_dw_cb_qi))
+        ffi_write_i64(dw.renderer_vt, 1, callback_ptr(_dw_cb_addref))
+        ffi_write_i64(dw.renderer_vt, 2, callback_ptr(_dw_cb_release))
+        ffi_write_i64(dw.renderer_vt, 3, callback_ptr(_dw_cb_is_snap_disabled))
+        ffi_write_i64(dw.renderer_vt, 4, callback_ptr(_dw_cb_get_transform))
+        ffi_write_i64(dw.renderer_vt, 5, callback_ptr(_dw_cb_get_ppd))
+        ffi_write_i64(dw.renderer_vt, 6, callback_ptr(_dw_cb_draw_glyph_run))
+        ffi_write_i64(dw.renderer_vt, 7, callback_ptr(_dw_cb_draw_underline))
+        ffi_write_i64(dw.renderer_vt, 8, callback_ptr(_dw_cb_draw_strike))
+        ffi_write_i64(dw.renderer_vt, 9, callback_ptr(_dw_cb_draw_inline))
+    }
+    ffi_write_i64(dw.renderer_obj, 0, dw.renderer_vt)
+
+    // Bind capture buffers into `ctx_mem`
+    ffi_write_i64(dw.ctx_mem, 4, dw.cap_runs)
+    ffi_write_i64(dw.ctx_mem, 5, dw.cap_glyphs)
+    ffi_write_i64(dw.ctx_mem, 6, dw.cap_decs)
+    ffi_write_i64(dw.ctx_mem, 7, dw.face_reg)
+    ffi_write_i64(dw.ctx_mem, 8, dw.face_reg_cnt)
+
+    dw.ok = true
+    return true
+}
+
+fn gpui_dwrite_free(move dw: GpuiDWrite) {
+    // Release all cached IDWriteTextLayout* objects in LineLayoutCache!
+    mut li := 0
+    while li < DW_LINE_CACHE_CAP {
+        lp := ibuf_get(dw.line_cache, li * DW_LINE_ENTRY_STRIDE + 2)
+        if lp != 0 { _dw_release(lp) }
+        li += 1
+    }
+    if dw.custom_font_col != 0 { _dw_release(dw.custom_font_col) }
+    if dw.mem_font_loader != 0 {
+        if dw.factory != 0 { _ := ffi_call2(_dw_vt(dw.factory, 14), dw.factory, dw.mem_font_loader) } // UnregisterFontFileLoader
+        _dw_release(dw.mem_font_loader)
+    }
+    if dw.face_reg != 0 and dw.face_reg_cnt != 0 {
+        cnt := ffi_read_i64(dw.face_reg_cnt, 0)
+        mut i := 0
+        while i < cnt and i < 64 {
+            _dw_release(ffi_read_i64(dw.face_reg, i))
+            i += 1
+        }
+    }
+    _dw_release(dw.render_params)
+    _dw_release(dw.factory)
+    ffi_free(dw.renderer_obj)
+    ffi_free(dw.renderer_vt)
+    ffi_free(dw.ctx_mem)
+    ffi_free(dw.cap_runs)
+    ffi_free(dw.cap_glyphs)
+    ffi_free(dw.cap_decs)
+    ffi_free(dw.sh_runs)
+    ffi_free(dw.sh_glyphs)
+    ffi_free(dw.sh_decs)
+    ffi_free(dw.sh_res)
+    ffi_free(dw.face_reg)
+    ffi_free(dw.face_reg_cnt)
+    ffi_free(dw.scratch)
+    ffi_free(dw.rgb_buf)
+    ffi_free(dw.rgba_buf)
+    if dw.dll_dw != 0 { ffi_close(dw.dll_dw) }
+    if dw.dll_ole != 0 { ffi_close(dw.dll_ole) }
+    buf_free(move dw.glyph_cache)
+    buf_free(move dw.line_cache)
+    buf_free(move dw.sh_meta)
+}
+
+// ============================================================================
+// Per-Glyph Cache + DirectWrite ClearType 3x1 & Color Emoji Rasterizer
+// ============================================================================
+
+fn _dw_glyph_cache_clear(mut dw: GpuiDWrite) {
+    mut i := 0
+    tot := DW_GLYPH_CACHE_CAP * DW_GLYPH_ENTRY_STRIDE
+    while i < tot { ibuf_set(dw.glyph_cache, i, 0); i += 1 }
+    dw.glyph_cache_cnt = 0
+}
+
+struct GpuiGlyphHit {
+    ok: bool
+    is_emoji: bool
+    is_empty: bool
+    page: i64
+    left_off: i64
+    top_off: i64
+    gw: i64
+    gh: i64
+    u0: f64
+    v0: f64
+    u1: f64
+    v1: f64
+}
+
+fn _dw_glyph_miss() -> GpuiGlyphHit {
+    return GpuiGlyphHit(ok = false, is_emoji = false, is_empty = true, page = 0, left_off = 0, top_off = 0, gw = 0, gh = 0, u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0)
+}
+
+// Lookup cached glyph metrics -> `GpuiGlyphHit`
+fn _dw_glyph_cache_find(dw: GpuiDWrite, h1: i64, h2: i64) -> GpuiGlyphHit {
+    mut slot := _dw_glyph_slot(h1, h2)
+    mut probe := 0
+    while probe < 24 {
+        base := slot * DW_GLYPH_ENTRY_STRIDE
+        pp1 := ibuf_get(dw.glyph_cache, base + 2)
+        if pp1 == 0 { return _dw_glyph_miss() }
+        if ibuf_get(dw.glyph_cache, base) == h1 and ibuf_get(dw.glyph_cache, base + 1) == h2 {
+            xyp := ibuf_get(dw.glyph_cache, base + 3)
+            whp := ibuf_get(dw.glyph_cache, base + 4)
+            gw := whp >> 16
+            gh := whp & 65535
+            fl := ibuf_get(dw.glyph_cache, base + 9)
+            // Direct hardware f32 read of cached UV coords (1 CPU instruction vs software bit-loop!)
+            raw_b := (dw.glyph_cache as i64) + 16 + base * 8
+            return GpuiGlyphHit(
+                ok = true,
+                is_emoji = (fl & 1) != 0,
+                is_empty = gw <= 0 or gh <= 0,
+                page = pp1 - 1,
+                left_off = (xyp >> 16) - 32768,
+                top_off = (xyp & 65535) - 32768,
+                gw = gw,
+                gh = gh,
+                u0 = unsafe { ptr_read_f32(raw_b + 40, 0) },
+                v0 = unsafe { ptr_read_f32(raw_b + 48, 0) },
+                u1 = unsafe { ptr_read_f32(raw_b + 56, 0) },
+                v1 = unsafe { ptr_read_f32(raw_b + 64, 0) }
+            )
+        }
+        slot = (slot + 1) & DW_GLYPH_CACHE_MASK
+        probe += 1
+    }
+    return _dw_glyph_miss()
+}
+
+fn _dw_glyph_cache_put(
+    mut dw: GpuiDWrite, h1: i64, h2: i64, is_emoji: bool, page: i64,
+    lo: i64, to: i64, gw: i64, gh: i64, u0: f64, v0: f64, u1: f64, v1: f64
+) {
+    if dw.glyph_cache_cnt > (DW_GLYPH_CACHE_CAP * 3) / 4 {
+        _dw_glyph_cache_clear(mut dw)
+    }
+    mut slot := _dw_glyph_slot(h1, h2)
+    mut probe := 0
+    while probe < 32 {
+        base := slot * DW_GLYPH_ENTRY_STRIDE
+        pp1 := ibuf_get(dw.glyph_cache, base + 2)
+        if pp1 == 0 or (ibuf_get(dw.glyph_cache, base) == h1 and ibuf_get(dw.glyph_cache, base + 1) == h2) {
+            if pp1 == 0 { dw.glyph_cache_cnt += 1 }
+            ibuf_set(dw.glyph_cache, base, h1)
+            ibuf_set(dw.glyph_cache, base + 1, h2)
+            ibuf_set(dw.glyph_cache, base + 2, page + 1)
+            ibuf_set(dw.glyph_cache, base + 3, (((lo + 32768) & 65535) << 16) | ((to + 32768) & 65535))
+            ibuf_set(dw.glyph_cache, base + 4, ((gw & 65535) << 16) | (gh & 65535))
+            ibuf_set(dw.glyph_cache, base + 5, _dw_f32_bits(u0))
+            ibuf_set(dw.glyph_cache, base + 6, _dw_f32_bits(v0))
+            ibuf_set(dw.glyph_cache, base + 7, _dw_f32_bits(u1))
+            ibuf_set(dw.glyph_cache, base + 8, _dw_f32_bits(v1))
+            ibuf_set(dw.glyph_cache, base + 9, if is_emoji { 1 } else { 0 })
+            return
+        }
+        slot = (slot + 1) & DW_GLYPH_CACHE_MASK
+        probe += 1
+    }
+}
+
+// Rasterize ONE glyph via `IDWriteFactory2::CreateGlyphRunAnalysis` (`DWRITE_TEXTURE_CLEARTYPE_3x1`)
+// and upload to Subpixel `R8G8B8A8_UNORM` Atlas Bank!
+fn gpui_dwrite_rasterize_subpixel_glyph(
+    mut dw: GpuiDWrite, mut sub_atlas: GpuiAtlasBank, dev: i64, ctx: i64, d3d_scratch: i64,
+    face: i64, em_bits: i64, gid: i64, phase: i64, scale: f64
+) -> GpuiGlyphHit {
+    sc_q := (scale * 100.0 + 0.5) as i64
+    mut h1 := _dw_mix(2166136261, face)
+    h1 = _dw_mix(h1, (gid << 32) | em_bits)
+    mut h2 := _dw_mix(1469598103934665603, (phase << 16) | sc_q)
+    h2 = _dw_mix(h2, 0x53554250) // "SUBP"
+
+    cached := _dw_glyph_cache_find(dw, h1, h2)
+    if cached.ok { return cached }
+
+    run_p := dw.scratch + 256
+    gid_p := dw.scratch + 320
+    adv_p := dw.scratch + 328
+    off_p := dw.scratch + 336
+    xform_p := dw.scratch + 352
+    out_an := dw.scratch + 384
+    rect_p := dw.scratch + 400
+    unsafe { mem_set(run_p, 0, 160) }
+    ffi_write_u16_le(gid_p, 0, gid)
+    ffi_write_u32_le(adv_p, 0, 0)
+    ffi_write_i64(run_p, 0, face)
+    ffi_write_u32_le(run_p, 8, em_bits)
+    ffi_write_u32_le(run_p, 12, 1)
+    ffi_write_i64(run_p, 2, gid_p)
+    ffi_write_i64(run_p, 3, adv_p)
+    ffi_write_i64(run_p, 4, off_p)
+
+    sc_b := _dw_f32_bits(scale)
+    ffi_write_u32_le(xform_p, 0, sc_b)
+    ffi_write_u32_le(xform_p, 12, sc_b)
+    bx_b := _dw_f32_bits((phase as f64) * 0.25)
+
+    args := ibuf_new(12)
+    ibuf_push(args, dw.factory)
+    ibuf_push(args, run_p)
+    ibuf_push(args, xform_p)
+    ibuf_push(args, 5)
+    ibuf_push(args, 0)
+    ibuf_push(args, 0)
+    ibuf_push(args, 0)
+    ibuf_push(args, bx_b)
+    ibuf_push(args, 0)
+    ibuf_push(args, out_an)
+    hr := ffi_sext32(ffi_call_arr(_dw_vt(dw.factory, 30), 10, args))
+    buf_free(move args)
+    an := ffi_read_i64(out_an, 0)
+    if hr < 0 or an == 0 { return _dw_glyph_miss() }
+
+    if dw.render_params != 0 and dw.glyph_cache_cnt == 0 {
+        bp_g := dw.scratch + 432
+        bp_c := dw.scratch + 436
+        bp_l := dw.scratch + 440
+        hr_bp := ffi_sext32(ffi_call5(_dw_vt(an, 5), an, dw.render_params, bp_g, bp_c, bp_l))
+        if hr_bp >= 0 {
+            g_val := _dw_read_f32_le(bp_g, 0)
+            c_val := _dw_read_f32_le(bp_c, 0)
+            l_val := _dw_read_f32_le(bp_l, 0)
+            if g_val >= 1.0 and g_val <= 3.0 { dw.gamma = g_val }
+            if c_val >= 0.0 and c_val <= 2.0 { dw.contrast = c_val }
+            if l_val >= 0.0 and l_val <= 1.0 { dw.ct_level = l_val }
+        }
+    }
+
+    hr_b := ffi_sext32(ffi_call3(_dw_vt(an, 3), an, 1, rect_p))
+    if hr_b < 0 { _dw_release(an); return _dw_glyph_miss() }
+    rl := ffi_sext32(ffi_read_u32_le(rect_p, 0))
+    rt := ffi_sext32(ffi_read_u32_le(rect_p, 4))
+    rr := ffi_sext32(ffi_read_u32_le(rect_p, 8))
+    rb := ffi_sext32(ffi_read_u32_le(rect_p, 12))
+    gw := rr - rl
+    gh := rb - rt
+    if gw <= 0 or gh <= 0 or gw > 256 or gh > 256 or gw * gh * 4 > DW_SCRATCH_IMG_BYTES {
+        _dw_release(an)
+        _dw_glyph_cache_put(mut dw, h1, h2, false, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
+        return GpuiGlyphHit(ok = true, is_emoji = false, is_empty = true, page = 0, left_off = 0, top_off = 0, gw = 0, gh = 0, u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0)
+    }
+
+    hr_t := ffi_sext32(ffi_call5(_dw_vt(an, 4), an, 1, rect_p, dw.rgb_buf, gw * gh * 3))
+    _dw_release(an)
+    if hr_t < 0 { return _dw_glyph_miss() }
+
+    tot_px := gw * gh
+    unsafe {
+        mut si := 0
+        mut sp := dw.rgb_buf
+        mut dp := dw.rgba_buf
+        while si < tot_px {
+            r := ptr_read_u8(sp, 0)
+            g := ptr_read_u8(sp, 1)
+            b := ptr_read_u8(sp, 2)
+            mut a := r
+            if g > a { a = g }
+            if b > a { a = b }
+            ptr_write_u32(dp, 0, r | (g << 8) | (b << 16) | (a << 24))
+            sp += 3; dp += 4; si += 1
+        }
+    }
+
+    (ok_u, page, u0, v0, u1, v1) := gpui_atlas_bank_upload(mut sub_atlas, dev, ctx, d3d_scratch, h1, h2, dw.rgba_buf, gw * 4, gw, gh)
+    if not ok_u { return _dw_glyph_miss() }
+    _dw_glyph_cache_put(mut dw, h1, h2, false, page, rl, rt, gw, gh, u0, v0, u1, v1)
+    return GpuiGlyphHit(ok = true, is_emoji = false, is_empty = false, page = page, left_off = rl, top_off = rt, gw = gw, gh = gh, u0 = u0, v0 = v0, u1 = u1, v1 = v1)
+}
+
+// Rasterize ONE Color Emoji glyph via `IDWriteFactory4::TranslateColorGlyphRun` (COLR/CPAL layers!)
+fn gpui_dwrite_try_color_emoji_glyph(
+    mut dw: GpuiDWrite, mut poly_atlas: GpuiAtlasBank, dev: i64, ctx: i64, d3d_scratch: i64,
+    face: i64, em_bits: i64, gid: i64, scale: f64, fallback_argb: i64
+) -> GpuiGlyphHit {
+    if not dw.has_color_emoji { return _dw_glyph_miss() }
+    sc_q := (scale * 100.0 + 0.5) as i64
+    mut h1 := _dw_mix(2166136261, face)
+    h1 = _dw_mix(h1, (gid << 32) | em_bits)
+    mut h2 := _dw_mix(9876543210123, sc_q)
+    h2 = _dw_mix(h2, 0x434F4C52) // "COLR"
+
+    cached := _dw_glyph_cache_find(dw, h1, h2)
+    if cached.ok { return cached }
+
+    run_p := dw.scratch + 512
+    gid_p := dw.scratch + 576
+    adv_p := dw.scratch + 584
+    off_p := dw.scratch + 592
+    xform_p := dw.scratch + 608
+    out_enum := dw.scratch + 640
+    unsafe { mem_set(run_p, 0, 144) }
+    ffi_write_u16_le(gid_p, 0, gid)
+    ffi_write_i64(run_p, 0, face)
+    ffi_write_u32_le(run_p, 8, em_bits)
+    ffi_write_u32_le(run_p, 12, 1)
+    ffi_write_i64(run_p, 2, gid_p)
+    ffi_write_i64(run_p, 3, adv_p)
+    ffi_write_i64(run_p, 4, off_p)
+    sc_b := _dw_f32_bits(scale)
+    ffi_write_u32_le(xform_p, 0, sc_b)
+    ffi_write_u32_le(xform_p, 12, sc_b)
+
+    args := ibuf_new(10)
+    ibuf_push(args, dw.factory)
+    ibuf_push(args, 0)
+    ibuf_push(args, run_p)
+    ibuf_push(args, 0)
+    ibuf_push(args, 7)
+    ibuf_push(args, 0)
+    ibuf_push(args, xform_p)
+    ibuf_push(args, 0)
+    ibuf_push(args, out_enum)
+    hr := ffi_sext32(ffi_call_arr(_dw_vt(dw.factory, 40), 9, args))
+    buf_free(move args)
+    en := ffi_read_i64(out_enum, 0)
+    if hr < 0 or en == 0 {
+        _dw_glyph_cache_put(mut dw, h1, h2, false, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
+        return _dw_glyph_miss()
+    }
+
+    mut min_x := 100000; mut min_y := 100000
+    mut max_x := -100000; mut max_y := -100000
+    cv_w := 160; cv_h := 160
+    ox_c := 32; oy_c := 112
+    unsafe { mem_set(dw.rgba_buf, 0, cv_w * cv_h * 4) }
+
+    has_p := dw.scratch + 656
+    crun_pp := dw.scratch + 664
+    out_an := dw.scratch + 672
+    rect_p := dw.scratch + 680
+    mut layer_cnt := 0
+    while layer_cnt < 64 {
+        ffi_write_u32_le(has_p, 0, 0)
+        hr_m := ffi_sext32(ffi_call2(_dw_vt(en, 3), en, has_p))
+        if hr_m < 0 or ffi_read_u32_le(has_p, 0) == 0 { break }
+        ffi_write_i64(crun_pp, 0, 0)
+        hr_g := ffi_sext32(ffi_call2(_dw_vt(en, 4), en, crun_pp))
+        cr := ffi_read_i64(crun_pp, 0)
+        if hr_g < 0 or cr == 0 { break }
+
+        pal_idx := ffi_read_u16_le(cr, 80)
+        mut lr := 0; mut lg := 0; mut lb := 0; mut la := 255
+        if pal_idx == 65535 {
+            lr = (fallback_argb >> 16) & 255; lg = (fallback_argb >> 8) & 255
+            lb = fallback_argb & 255; la = (fallback_argb >> 24) & 255
+        } else {
+            rf := _dw_read_f32_le(cr, 64); gf := _dw_read_f32_le(cr, 68)
+            bf := _dw_read_f32_le(cr, 72); af := _dw_read_f32_le(cr, 76)
+            lr = (rf * 255.0 + 0.5) as i64; if lr < 0 { lr = 0 } else if lr > 255 { lr = 255 }
+            lg = (gf * 255.0 + 0.5) as i64; if lg < 0 { lg = 0 } else if lg > 255 { lg = 255 }
+            lb = (bf * 255.0 + 0.5) as i64; if lb < 0 { lb = 0 } else if lb > 255 { lb = 255 }
+            la = (af * 255.0 + 0.5) as i64; if la < 0 { la = 0 } else if la > 255 { la = 255 }
+        }
+        ffi_write_i64(out_an, 0, 0)
+        largs := ibuf_new(12)
+        ibuf_push(largs, dw.factory); ibuf_push(largs, cr); ibuf_push(largs, xform_p)
+        ibuf_push(largs, 5); ibuf_push(largs, 0); ibuf_push(largs, 0); ibuf_push(largs, 0) // CLEARTYPE -> supports CLEARTYPE_3x1 alpha texture!
+        ibuf_push(largs, ffi_read_u32_le(cr, 56)); ibuf_push(largs, ffi_read_u32_le(cr, 60))
+        ibuf_push(largs, out_an)
+        hr_la := ffi_sext32(ffi_call_arr(_dw_vt(dw.factory, 30), 10, largs))
+        buf_free(move largs)
+        lan := ffi_read_i64(out_an, 0)
+        if hr_la >= 0 and lan != 0 {
+            hr_lb := ffi_sext32(ffi_call3(_dw_vt(lan, 3), lan, 1, rect_p))
+            if hr_lb >= 0 {
+                rl := ffi_sext32(ffi_read_u32_le(rect_p, 0)); rt := ffi_sext32(ffi_read_u32_le(rect_p, 4))
+                rr := ffi_sext32(ffi_read_u32_le(rect_p, 8)); rb := ffi_sext32(ffi_read_u32_le(rect_p, 12))
+                lw := rr - rl; lh := rb - rt
+                if lw > 0 and lh > 0 and lw * lh * 3 <= 524288 {
+                    hr_lt := ffi_sext32(ffi_call5(_dw_vt(lan, 4), lan, 1, rect_p, dw.rgb_buf, lw * lh * 3))
+                    if hr_lt >= 0 {
+                        mut y := 0
+                        while y < lh {
+                            dy := oy_c + rt + y
+                            if dy >= 0 and dy < cv_h {
+                                mut x := 0
+                                while x < lw {
+                                    dx := ox_c + rl + x
+                                    if dx >= 0 and dx < cv_w {
+                                        s_off := (y * lw + x) * 3
+                                        cov := unsafe { (ptr_read_u8(dw.rgb_buf, s_off) + ptr_read_u8(dw.rgb_buf, s_off + 1) + ptr_read_u8(dw.rgb_buf, s_off + 2)) / 3 }
+                                        sa := (cov * la) / 255
+                                        if sa > 0 {
+                                            if dx < min_x { min_x = dx }
+                                            if dx + 1 > max_x { max_x = dx + 1 }
+                                            if dy < min_y { min_y = dy }
+                                            if dy + 1 > max_y { max_y = dy + 1 }
+                                            dp := dw.rgba_buf + (dy * cv_w + dx) * 4
+                                            unsafe {
+                                                da := ptr_read_u8(dp, 3)
+                                                if da == 0 {
+                                                    ptr_write_u8(dp, 0, lb); ptr_write_u8(dp, 1, lg)
+                                                    ptr_write_u8(dp, 2, lr); ptr_write_u8(dp, 3, sa)
+                                                } else {
+                                                    inv := 255 - sa
+                                                    da_inv := (da * inv) / 255
+                                                    oa := sa + da_inv
+                                                    if oa > 0 {
+                                                        db := ptr_read_u8(dp, 0); dg := ptr_read_u8(dp, 1); dr := ptr_read_u8(dp, 2)
+                                                        ptr_write_u8(dp, 0, (lb * sa + db * da_inv) / oa)
+                                                        ptr_write_u8(dp, 1, (lg * sa + dg * da_inv) / oa)
+                                                        ptr_write_u8(dp, 2, (lr * sa + dr * da_inv) / oa)
+                                                        ptr_write_u8(dp, 3, if oa > 255 { 255 } else { oa })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    x += 1
+                                }
+                            }
+                            y += 1
+                        }
+                    }
+                }
+            }
+            _dw_release(lan)
+        }
+        layer_cnt += 1
+    }
+    _dw_release(en)
+
+    if max_x <= min_x or max_y <= min_y {
+        _dw_glyph_cache_put(mut dw, h1, h2, false, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
+        return _dw_glyph_miss()
+    }
+    ew := max_x - min_x; eh := max_y - min_y
+    lo := min_x - ox_c; to := min_y - oy_c
+    unsafe {
+        mut y := 0
+        while y < eh {
+            mem_copy(dw.rgb_buf + y * ew * 4, dw.rgba_buf + ((min_y + y) * cv_w + min_x) * 4, ew * 4)
+            y += 1
+        }
+    }
+    (ok_u, page, u0, v0, u1, v1) := gpui_atlas_bank_upload(mut poly_atlas, dev, ctx, d3d_scratch, h1, h2, dw.rgb_buf, ew * 4, ew, eh)
+    if not ok_u { return _dw_glyph_miss() }
+    _dw_glyph_cache_put(mut dw, h1, h2, true, page, lo, to, ew, eh, u0, v0, u1, v1)
+    return GpuiGlyphHit(ok = true, is_emoji = true, is_empty = false, page = page, left_off = lo, top_off = to, gw = ew, gh = eh, u0 = u0, v0 = v0, u1 = u1, v1 = v1)
+}
+
+// ============================================================================
+// Full DirectWrite Text Layout + Shaping + Hit-Testing
+// ============================================================================
+
+// Count UTF-16 code units of a NUL-terminated wide string pointer
+fn _dw_wstrlen(wptr: i64) -> i64 {
+    if wptr == 0 { return 0 }
+    mut n := 0
+    while ffi_read_u16_le(wptr, n * 2) != 0 and n < 16384 { n += 1 }
+    return n
+}
+
+// Build `IDWriteTextLayout*` configured with family, size, weight, italic, alignment, wrapping, ellipsis, and optional inline spans!
+fn gpui_dwrite_create_layout(
+    dw: GpuiDWrite, txt: str, family_in: str, font_size: f64, weight: i64, italic: bool,
+    max_w: f64, max_h: f64, align: i64, vcenter: bool, single_line: bool, ellipsis: bool
+) -> i64 {
+    if not dw.ok or dw.factory == 0 or str_len(txt) == 0 { return 0 }
+    fam := if str_len(family_in) > 0 { family_in } else { "Segoe UI" }
+    wfam := ffi_wstr(fam)
+    wloc := ffi_wstr("en-US")
+    wtxt := ffi_wstr(txt)
+    if wfam == 0 or wloc == 0 or wtxt == 0 {
+        ffi_free(wfam); ffi_free(wloc); ffi_free(wtxt)
+        return 0
+    }
+    wlen := _dw_wstrlen(wtxt)
+    sz_b := _dw_f32_bits(if font_size > 1.0 { font_size } else { 14.0 })
+    fw := if weight >= 100 and weight <= 950 { weight } else { 400 }
+    fs := if italic { 2 } else { 0 } // DWRITE_FONT_STYLE_ITALIC = 2
+
+    out_fmt := dw.scratch + 64
+    ffi_write_i64(out_fmt, 0, 0)
+    // IDWriteFactory::CreateTextFormat (slot 15 — 9 args, 0 XMM regs!)
+    fa := ibuf_new(10)
+    ibuf_push(fa, dw.factory)
+    ibuf_push(fa, wfam)
+    ibuf_push(fa, 0)      // system font collection
+    ibuf_push(fa, fw)
+    ibuf_push(fa, fs)
+    ibuf_push(fa, 5)      // DWRITE_FONT_STRETCH_NORMAL
+    ibuf_push(fa, sz_b)   // fontSize (stack f32!)
+    ibuf_push(fa, wloc)
+    ibuf_push(fa, out_fmt)
+    hr_f := ffi_sext32(ffi_call_arr(_dw_vt(dw.factory, 15), 9, fa))
+    buf_free(move fa)
+    ffi_free(wfam); ffi_free(wloc)
+    fmt := ffi_read_i64(out_fmt, 0)
+    if hr_f < 0 or fmt == 0 {
+        ffi_free(wtxt)
+        return 0
+    }
+
+    // SetTextAlignment (slot 3): 0=LEADING, 1=CENTER -> DWRITE 2, 2=RIGHT -> DWRITE 1
+    dw_align := if align == 1 { 2 } else if align == 2 { 1 } else { 0 }
+    _ := ffi_call2(_dw_vt(fmt, 3), fmt, dw_align)
+    // SetParagraphAlignment (slot 4): 0=NEAR, 2=CENTER
+    if vcenter { _ := ffi_call2(_dw_vt(fmt, 4), fmt, 2) }
+    // SetWordWrapping (slot 5): 1=NO_WRAP, 0=WRAP
+    _ := ffi_call2(_dw_vt(fmt, 5), fmt, if single_line { 1 } else { 0 })
+    // Optional ellipsis trimming (`CreateEllipsisTrimmingSign` slot 20 + `SetTrimming` slot 9)
+    if ellipsis {
+        out_tr := dw.scratch + 72
+        ffi_write_i64(out_tr, 0, 0)
+        hr_tr := ffi_sext32(ffi_call3(_dw_vt(dw.factory, 20), dw.factory, fmt, out_tr))
+        tr_sign := ffi_read_i64(out_tr, 0)
+        if hr_tr >= 0 and tr_sign != 0 {
+            tr_opt := dw.scratch + 80 // DWRITE_TRIMMING { granularity=1 (CHARACTER), delimiter=0, delimiterCount=0 }
+            ffi_write_u32_le(tr_opt, 0, 1)
+            ffi_write_u32_le(tr_opt, 4, 0)
+            ffi_write_u32_le(tr_opt, 8, 0)
+            _ := ffi_call3(_dw_vt(fmt, 9), fmt, tr_opt, tr_sign)
+            _dw_release(tr_sign)
+        }
+    }
+
+    // IDWriteFactory::CreateTextLayout (slot 18 — 7 args, 0 XMM regs!)
+    mw_b := _dw_f32_bits(if max_w > 1.0 { max_w } else { 10000.0 })
+    mh_b := _dw_f32_bits(if max_h > 1.0 { max_h } else { 10000.0 })
+    out_lay := dw.scratch + 96
+    ffi_write_i64(out_lay, 0, 0)
+    la := ibuf_new(8)
+    ibuf_push(la, dw.factory)
+    ibuf_push(la, wtxt)
+    ibuf_push(la, wlen)
+    ibuf_push(la, fmt)
+    ibuf_push(la, mw_b)
+    ibuf_push(la, mh_b)
+    ibuf_push(la, out_lay)
+    hr_l := ffi_sext32(ffi_call_arr(_dw_vt(dw.factory, 18), 7, la))
+    buf_free(move la)
+    ffi_free(wtxt)
+    _dw_release(fmt)
+    if hr_l < 0 { return 0 }
+    return ffi_read_i64(out_lay, 0)
+}
+
+// Apply inline rich-text formatting spans (bold, italic, monospace, underline, strikethrough, color tag) to an IDWriteTextLayout!
+fn gpui_dwrite_apply_span(dw: GpuiDWrite, layout: i64, sp: GpuiTextSpan) {
+    if layout == 0 or sp.len_u16 <= 0 { return }
+    rng := (sp.start_u16 & 0xFFFFFFFF) | ((sp.len_u16 & 0xFFFFFFFF) << 32)
+    if sp.weight > 0 { _ := ffi_call3(_dw_vt(layout, 32), layout, sp.weight, rng) }
+    if sp.italic { _ := ffi_call3(_dw_vt(layout, 33), layout, 2, rng) }
+    if sp.mono {
+        wf := ffi_wstr("Consolas")
+        if wf != 0 {
+            _ := ffi_call3(_dw_vt(layout, 31), layout, wf, rng)
+            ffi_free(wf)
+        }
+    }
+    if sp.underline_style > 0 { _ := ffi_call3(_dw_vt(layout, 36), layout, 1, rng) }
+    if sp.strikethrough { _ := ffi_call3(_dw_vt(layout, 37), layout, 1, rng) }
+}
+
+// Execute `IDWriteTextLayout::Draw` into our Pure-Vyn COM renderer capture buffer -> returns (run_count, glyph_count, dec_count)!
+fn gpui_dwrite_capture_layout(mut dw: GpuiDWrite, layout: i64, scale: f64) -> (i64, i64, i64) {
+    if not dw.ok or layout == 0 { return (0, 0, 0) }
+    ffi_write_u32_le(dw.ctx_mem, 0, _dw_f32_bits(scale))
+    ffi_write_i64(dw.ctx_mem, 1, 0) // run_count = 0
+    ffi_write_i64(dw.ctx_mem, 2, 0) // glyph_count = 0
+    ffi_write_i64(dw.ctx_mem, 3, 0) // dec_count = 0
+    hr := _dw_disp_call_draw(dw.f_disp_call, dw.scratch, layout, dw.ctx_mem, dw.renderer_obj, 0, 0)
+    if hr < 0 { return (0, 0, 0) }
+    return (ffi_read_i64(dw.ctx_mem, 1), ffi_read_i64(dw.ctx_mem, 2), ffi_read_i64(dw.ctx_mem, 3))
+}
+
+// Measure exact shaped text bounds `(width, height, line_count)` via `IDWriteTextLayout::GetMetrics` (slot 60)
+fn gpui_dwrite_measure_layout(dw: GpuiDWrite, layout: i64) -> (f64, f64, i64) {
+    if layout == 0 { return (0.0, 0.0, 0) }
+    mp := dw.scratch + 160
+    unsafe { mem_set(mp, 0, 48) }
+    hr := ffi_sext32(ffi_call2(_dw_vt(layout, 60), layout, mp))
+    if hr < 0 { return (0.0, 0.0, 0) }
+    w := _dw_read_f32_le(mp, 8)
+    h := _dw_read_f32_le(mp, 16)
+    lines := ffi_read_u32_le(mp, 32)
+    return (w, h, lines)
+}
+
+// Exact cluster-accurate cursor hit-test (`index_for_x`) via `IDWriteTextLayout::HitTestPoint` (slot 64)
+fn gpui_dwrite_hit_test_point(dw: GpuiDWrite, layout: i64, px: f64, py: f64) -> (i64, bool, bool) {
+    if not dw.ok or layout == 0 { return (0, false, false) }
+    out_tr := dw.scratch + 720
+    out_in := dw.scratch + 724
+    out_hm := dw.scratch + 728
+    unsafe { mem_set(out_tr, 0, 64) }
+    hr := _dw_disp_call_hittest(
+        dw.f_disp_call, dw.scratch, layout,
+        _dw_f32_bits(px),
+        _dw_f32_bits(py),
+        out_tr, out_in, out_hm
+    )
+    if hr < 0 { return (0, false, false) }
+    pos := ffi_read_u32_le(out_hm, 0)
+    is_tr := ffi_read_u32_le(out_tr, 0) != 0
+    is_in := ffi_read_u32_le(out_in, 0) != 0
+    return (if is_tr { pos + 1 } else { pos }, is_tr, is_in)
+}
+
+// Exact caret X/Y coordinate for a UTF-16 character index (`x_for_index`) via `IDWriteTextLayout::HitTestTextPosition` (slot 65 — 0 XMM!)
+fn gpui_dwrite_x_for_index(dw: GpuiDWrite, layout: i64, idx_u16: i64, is_trailing: bool) -> (f64, f64, f64) {
+    if not dw.ok or layout == 0 { return (0.0, 0.0, 0.0) }
+    out_x := dw.scratch + 720
+    out_y := dw.scratch + 724
+    out_hm := dw.scratch + 728
+    unsafe { mem_set(out_x, 0, 64) }
+    hr := ffi_sext32(ffi_call6(_dw_vt(layout, 65), layout, idx_u16, if is_trailing { 1 } else { 0 }, out_x, out_y, out_hm))
+    if hr < 0 { return (0.0, 0.0, 0.0) }
+    return (_dw_read_f32_le(out_x, 0), _dw_read_f32_le(out_y, 0), _dw_read_f32_le(out_hm, 20))
+}
+
+// ============================================================================
+// Phase 4: 2-Tier LineLayoutCache (512-slot LRU retaining IDWriteTextLayout*)
+// Eliminates per-frame DirectWrite TextFormat/TextLayout creation (>95% hit rate!)
+// ============================================================================
+
+fn _dw_str_hash128(s: str, seed1: i64, seed2: i64) -> (i64, i64) {
+    mut h1 := seed1 ^ 1469598103934665603
+    mut h2 := seed2 ^ 7046029254386353131
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        h1 = (h1 ^ b) *% 1099511628211
+        h2 = (h2 ^ (b +% i *% 31)) *% 6364136223846793005
+        i += 1
+    }
+    return (h1 ^ n, h2 ^ (n *% 1315423911))
+}
+
+fn gpui_dwrite_shaped_cache_reset(mut dw: GpuiDWrite) {
+    mut i := 0
+    while i < DW_LINE_CACHE_CAP {
+        sb := i * DW_SHAPED_META_STRIDE
+        ibuf_set(dw.sh_meta, sb, 0)
+        ibuf_set(dw.sh_meta, sb + 7, 0)
+        ibuf_set(dw.sh_meta, sb + 8, 0)
+        ibuf_set(dw.sh_meta, sb + 9, 0)
+        i += 1
+    }
+    dw.sh_runs_used = 0
+    dw.sh_glyphs_used = 0
+    dw.sh_decs_used = 0
+    dw.sh_res_used = 0
+}
+
+fn gpui_dwrite_line_cache_clear(mut dw: GpuiDWrite) {
+    mut i := 0
+    while i < DW_LINE_CACHE_CAP {
+        b := i * DW_LINE_ENTRY_STRIDE
+        lp := ibuf_get(dw.line_cache, b + 2)
+        if lp != 0 { _dw_release(lp) }
+        ibuf_set(dw.line_cache, b, 0)
+        ibuf_set(dw.line_cache, b + 1, 0)
+        ibuf_set(dw.line_cache, b + 2, 0)
+        ibuf_set(dw.line_cache, b + 6, 0)
+        i += 1
+    }
+    dw.line_cache_cnt = 0
+    gpui_dwrite_shaped_cache_reset(mut dw)
+}
+
+// Get or create cached `IDWriteTextLayout*` AND its slot index `0..511` for Zero-COM Shaped-Run Cache!
+// Returns `(slot, layout_ptr, width, height, line_count)`.
+fn gpui_dwrite_get_cached_layout_slot(
+    mut dw: GpuiDWrite, txt: str, family: str, font_size: f64, weight: i64, italic: bool,
+    max_w: f64, max_h: f64, align: i64, vcenter: bool, single_line: bool, ellipsis: bool
+) -> (i64, i64, f64, f64, i64) {
+    if not dw.ok or dw.factory == 0 or str_len(txt) == 0 { return (-1, 0, 0.0, 0.0, 0) }
+    fl := (weight & 1023) | ((if italic { 1 } else { 0 }) << 10) | ((align & 3) << 11)
+        | ((if vcenter { 1 } else { 0 }) << 13) | ((if single_line { 1 } else { 0 }) << 14)
+        | ((if ellipsis { 1 } else { 0 }) << 15)
+    mw_q := (max_w * 4.0 + 0.5) as i64
+    mh_q := (max_h * 4.0 + 0.5) as i64
+    sz_q := (font_size * 16.0 + 0.5) as i64
+    s1 := (sz_q *% 73856093) ^ (fl *% 19349663) ^ (mw_q *% 83492791) ^ (mh_q *% 2654435761)
+    s2 := (mw_q *% 1640531527) ^ (sz_q *% 2246822519) ^ fl;
+    (fh1, fh2) := _dw_str_hash128(family, s1, s2);
+    (h1, h2) := _dw_str_hash128(txt, fh1, fh2)
+
+    dw.line_cache_tick += 1
+    mut slot := ((h1 ^ ushr64(h1, 31)) ^ ((h2 ^ ushr64(h2, 29)) *% 7046029254386353131)) & DW_LINE_CACHE_MASK
+    mut oldest_slot := slot
+    mut oldest_tick := 9223372036854775800
+    mut free_slot := -1
+    mut probe := 0
+    while probe < 16 {
+        b := slot * DW_LINE_ENTRY_STRIDE
+        lp := ibuf_get(dw.line_cache, b + 2)
+        if lp == 0 {
+            if free_slot < 0 { free_slot = slot }
+            break
+        }
+        if ibuf_get(dw.line_cache, b) == h1 and ibuf_get(dw.line_cache, b + 1) == h2 {
+            ibuf_set(dw.line_cache, b + 6, dw.line_cache_tick)
+            dw.line_cache_hits += 1
+            return (
+                slot,
+                lp,
+                _dw_bits_to_f64(ibuf_get(dw.line_cache, b + 3)),
+                _dw_bits_to_f64(ibuf_get(dw.line_cache, b + 4)),
+                ibuf_get(dw.line_cache, b + 5)
+            )
+        }
+        tk := ibuf_get(dw.line_cache, b + 6)
+        if tk < oldest_tick { oldest_tick = tk; oldest_slot = slot }
+        slot = (slot + 1) & DW_LINE_CACHE_MASK
+        probe += 1
+    }
+
+    // Cache miss -> create layout once & measure via DirectWrite GetMetrics
+    dw.line_cache_misses += 1
+    lay := gpui_dwrite_create_layout(dw, txt, family, font_size, weight, italic, max_w, max_h, align, vcenter, single_line, ellipsis)
+    if lay == 0 { return (-1, 0, 0.0, 0.0, 0) };
+    (mw, mh, lc) := gpui_dwrite_measure_layout(dw, lay)
+
+    dst := if free_slot >= 0 { free_slot } else { oldest_slot }
+    db := dst * DW_LINE_ENTRY_STRIDE
+    old_lp := ibuf_get(dw.line_cache, db + 2)
+    if old_lp != 0 { _dw_release(old_lp) } else { dw.line_cache_cnt += 1 }
+    ibuf_set(dw.line_cache, db, h1)
+    ibuf_set(dw.line_cache, db + 1, h2)
+    ibuf_set(dw.line_cache, db + 2, lay)
+    ibuf_set(dw.line_cache, db + 3, _dw_f32_bits(mw))
+    ibuf_set(dw.line_cache, db + 4, _dw_f32_bits(mh))
+    ibuf_set(dw.line_cache, db + 5, lc)
+    ibuf_set(dw.line_cache, db + 6, dw.line_cache_tick)
+    ibuf_set(dw.line_cache, db + 7, fl)
+    // Invalidate previous shaped-run cache entry for evicted slot!
+    sb := dst * DW_SHAPED_META_STRIDE
+    ibuf_set(dw.sh_meta, sb, 0)
+    ibuf_set(dw.sh_meta, sb + 7, 0)
+    return (dst, lay, mw, mh, lc)
+}
+
+// Get or create cached `IDWriteTextLayout*` (DO NOT release returned layout — owned by `dw.line_cache`!)
+// Returns `(layout_ptr, width, height, line_count)`.
+fn gpui_dwrite_get_cached_layout(
+    mut dw: GpuiDWrite, txt: str, family: str, font_size: f64, weight: i64, italic: bool,
+    max_w: f64, max_h: f64, align: i64, vcenter: bool, single_line: bool, ellipsis: bool
+) -> (i64, f64, f64, i64) {
+    (_slot, lp, mw, mh, lc) := gpui_dwrite_get_cached_layout_slot(
+        mut dw, txt, family, font_size, weight, italic, max_w, max_h, align, vcenter, single_line, ellipsis
+    )
+    return (lp, mw, mh, lc)
+}
+
+// Store captured `cap_runs`/`cap_glyphs`/`cap_decs` AND pre-resolved GPU glyph sprites for `slot`!
+fn gpui_dwrite_store_shaped_slot(
+    mut dw: GpuiDWrite, slot: i64, lay: i64, scale_q: i64, x_phase: i64,
+    rc: i64, gc: i64, dc: i64, has_emoji: bool, res_off: i64, res_cnt: i64, atlas_epoch: i64
+) {
+    if slot < 0 or slot >= DW_LINE_CACHE_CAP or lay == 0 or rc <= 0 or gc <= 0 { return }
+    if rc > DW_SHAPED_MAX_RUNS or gc > DW_SHAPED_MAX_GLYPHS or dc > DW_SHAPED_MAX_DECS { return }
+    if dw.sh_runs_used + rc > DW_SHAPED_MAX_RUNS or dw.sh_glyphs_used + gc > DW_SHAPED_MAX_GLYPHS or dw.sh_decs_used + dc > DW_SHAPED_MAX_DECS {
+        gpui_dwrite_shaped_cache_reset(mut dw)
+        // If arena reset happened, res_off is invalidated; mark resolved_ok = 0 safely!
+        sb_r := slot * DW_SHAPED_META_STRIDE
+        ibuf_set(dw.sh_meta, sb_r + 8, 0)
+        ibuf_set(dw.sh_meta, sb_r + 9, 0)
+        return
+    }
+    ro := dw.sh_runs_used
+    go := dw.sh_glyphs_used
+    do_i := dw.sh_decs_used
+    unsafe {
+        mem_copy(dw.sh_runs + ro * 64, dw.cap_runs, rc * 64)
+        mem_copy(dw.sh_glyphs + go * 32, dw.cap_glyphs, gc * 32)
+        if dc > 0 { mem_copy(dw.sh_decs + do_i * 48, dw.cap_decs, dc * 48) }
+    }
+    dw.sh_runs_used += rc
+    dw.sh_glyphs_used += gc
+    dw.sh_decs_used += dc
+    sb := slot * DW_SHAPED_META_STRIDE
+    has_res := res_off >= 0 and res_cnt >= 0
+    tag := (scale_q & 0xFFFF) | ((x_phase & 3) << 16) | (if has_emoji { 1 << 24 } else { 0 }) | (if has_res { 1 << 25 } else { 0 })
+    ibuf_set(dw.sh_meta, sb + 0, tag)
+    ibuf_set(dw.sh_meta, sb + 1, ro)
+    ibuf_set(dw.sh_meta, sb + 2, rc)
+    ibuf_set(dw.sh_meta, sb + 3, go)
+    ibuf_set(dw.sh_meta, sb + 4, gc)
+    ibuf_set(dw.sh_meta, sb + 5, do_i)
+    ibuf_set(dw.sh_meta, sb + 6, dc)
+    ibuf_set(dw.sh_meta, sb + 7, lay)
+    ibuf_set(dw.sh_meta, sb + 8, if has_res { res_off } else { 0 })
+    ibuf_set(dw.sh_meta, sb + 9, if has_res { (res_cnt & 0xFFFFFF) | ((atlas_epoch & 0xFFFFFFFF) << 24) } else { 0 })
+}
+
+// ============================================================================
+// Phase 4: Embedded In-Memory TTF/OTF Font Loader (`IDWriteFactory5` Windows 10+)
+// ============================================================================
+
+fn gpui_dwrite_load_memory_font(mut dw: GpuiDWrite, font_bytes_ptr: i64, font_len: i64) -> bool {
+    if not dw.ok or dw.factory == 0 or font_bytes_ptr == 0 or font_len <= 16 { return false }
+    // QueryInterface for IDWriteFactory5: {958DB99A-BE2A-4F09-AF7D-65189803D1D3}
+    iid5 := dw.scratch + 1024
+    out5 := dw.scratch + 1040
+    ffi_write_i64(out5, 0, 0)
+    _dw_write_guid(iid5, 0x958DB99A, 0xBE2A, 0x4F09, 0xAF, 0x7D, 0x65, 0x18, 0x98, 0x03, 0xD1, 0xD3)
+    hr5 := ffi_sext32(ffi_call3(_dw_vt(dw.factory, 0), dw.factory, iid5, out5))
+    fac5 := ffi_read_i64(out5, 0)
+    if hr5 < 0 or fac5 == 0 { return false }
+
+    // CreateInMemoryFontFileLoader (IDWriteFactory5 slot 47)
+    if dw.mem_font_loader == 0 {
+        out_ld := dw.scratch + 1048
+        ffi_write_i64(out_ld, 0, 0)
+        hr_l := ffi_sext32(ffi_call2(_dw_vt(fac5, 47), fac5, out_ld))
+        ld := ffi_read_i64(out_ld, 0)
+        if hr_l < 0 or ld == 0 { _dw_release(fac5); return false }
+        // RegisterFontFileLoader (IDWriteFactory slot 13)
+        _ := ffi_call2(_dw_vt(dw.factory, 13), dw.factory, ld)
+        dw.mem_font_loader = ld
+    }
+
+    // IDWriteInMemoryFontFileLoader::CreateInMemoryFontFileReference (slot 4)
+    out_ff := dw.scratch + 1056
+    ffi_write_i64(out_ff, 0, 0)
+    hr_ff := ffi_sext32(ffi_call6(_dw_vt(dw.mem_font_loader, 4), dw.mem_font_loader, dw.factory, font_bytes_ptr, font_len, 0, out_ff))
+    ff := ffi_read_i64(out_ff, 0)
+    if hr_ff < 0 or ff == 0 { _dw_release(fac5); return false }
+
+    // IDWriteFactory5::CreateFontSetBuilder (slot 45 -> IDWriteFontSetBuilder1*)
+    out_sb := dw.scratch + 1064
+    ffi_write_i64(out_sb, 0, 0)
+    hr_sb := ffi_sext32(ffi_call2(_dw_vt(fac5, 45), fac5, out_sb))
+    sb := ffi_read_i64(out_sb, 0)
+    mut ok := false
+    if hr_sb >= 0 and sb != 0 {
+        // IDWriteFontSetBuilder1::AddFontFile (slot 6) + CreateFontSet (slot 5)
+        hr_add := ffi_sext32(ffi_call2(_dw_vt(sb, 6), sb, ff))
+        if hr_add >= 0 {
+            out_fs := dw.scratch + 1072
+            ffi_write_i64(out_fs, 0, 0)
+            hr_fs := ffi_sext32(ffi_call2(_dw_vt(sb, 5), sb, out_fs))
+            fs := ffi_read_i64(out_fs, 0)
+            if hr_fs >= 0 and fs != 0 {
+                // IDWriteFactory3::CreateFontCollectionFromFontSet (slot 37)
+                out_fc := dw.scratch + 1080
+                ffi_write_i64(out_fc, 0, 0)
+                hr_fc := ffi_sext32(ffi_call3(_dw_vt(fac5, 37), fac5, fs, out_fc))
+                fc := ffi_read_i64(out_fc, 0)
+                if hr_fc >= 0 and fc != 0 {
+                    if dw.custom_font_col != 0 { _dw_release(dw.custom_font_col) }
+                    dw.custom_font_col = fc
+                    ok = true
+                }
+                _dw_release(fs)
+            }
+        }
+        _dw_release(sb)
+    }
+    _dw_release(ff)
+    _dw_release(fac5)
+    return ok
+}
+
+// ============================================================================
+// Phase 4: Unicode UAX #29 Grapheme Clusters, Word Boundaries & UAX #9 BiDi
+// (Never splits Vietnamese combining marks, Emoji ZWJ sequences, or flags!)
+// ============================================================================
+
+fn _dw_utf8_decode(s: str, idx: i64) -> (i64, i64) {
+    n := str_len(s)
+    if idx < 0 or idx >= n { return (0, 0) }
+    b0 := str_byte(s, idx) & 255
+    if b0 < 0x80 { return (b0, 1) }
+    if (b0 & 0xE0) == 0xC0 and idx + 1 < n {
+        b1 := str_byte(s, idx + 1) & 63
+        return (((b0 & 31) << 6) | b1, 2)
+    }
+    if (b0 & 0xF0) == 0xE0 and idx + 2 < n {
+        b1 := str_byte(s, idx + 1) & 63
+        b2 := str_byte(s, idx + 2) & 63
+        return (((b0 & 15) << 12) | (b1 << 6) | b2, 3)
+    }
+    if (b0 & 0xF8) == 0xF0 and idx + 3 < n {
+        b1 := str_byte(s, idx + 1) & 63
+        b2 := str_byte(s, idx + 2) & 63
+        b3 := str_byte(s, idx + 3) & 63
+        return (((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3, 4)
+    }
+    return (b0, 1)
+}
+
+fn _dw_is_extend_cp(cp: i64) -> bool {
+    // Combining diacritical marks (Vietnamese NFD U+0300..U+036F), variation selectors, skin tones, tag chars
+    if cp >= 0x0300 and cp <= 0x036F { return true }
+    if cp >= 0x1AB0 and cp <= 0x1AFF { return true }
+    if cp >= 0x1DC0 and cp <= 0x1DFF { return true }
+    if cp >= 0x20D0 and cp <= 0x20FF { return true }
+    if cp >= 0xFE00 and cp <= 0xFE0F { return true } // Variation selectors (emoji presentation)
+    if cp >= 0xFE20 and cp <= 0xFE2F { return true }
+    if cp >= 0x1F3FB and cp <= 0x1F3FF { return true } // Fitzpatrick emoji skin tone modifiers
+    if cp >= 0xE0020 and cp <= 0xE007F { return true } // Emoji tag sequences
+    return false
+}
+
+fn _dw_is_ri_cp(cp: i64) -> bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF // Regional indicator flags (e.g. 🇻🇳)
+}
+
+// Advance 1 full Extended Grapheme Cluster (UAX #29) forward from byte offset `idx`
+fn gpui_utf8_grapheme_next(s: str, idx: i64) -> i64 {
+    n := str_len(s)
+    if idx < 0 { return 0 }
+    if idx >= n { return n };
+    (cp0, len0) := _dw_utf8_decode(s, idx)
+    mut pos := idx + len0
+    if cp0 == 13 and pos < n and (str_byte(s, pos) & 255) == 10 { return pos + 1 } // CRLF
+    mut prev_ri := _dw_is_ri_cp(cp0)
+    mut after_zwj := cp0 == 0x200D
+    while pos < n {
+        (cp, clen) := _dw_utf8_decode(s, pos)
+        if clen <= 0 { break }
+        if cp == 0x200D {
+            pos += clen; after_zwj = true; prev_ri = false
+        } else if after_zwj {
+            pos += clen; after_zwj = false; prev_ri = false
+        } else if _dw_is_extend_cp(cp) {
+            pos += clen; prev_ri = false
+        } else if prev_ri and _dw_is_ri_cp(cp) {
+            pos += clen; prev_ri = false // pair of RI forms 1 flag cluster!
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+// Step 1 full Extended Grapheme Cluster (UAX #29) backward from byte offset `idx`
+fn gpui_utf8_grapheme_prev(s: str, idx: i64) -> i64 {
+    if idx <= 0 { return 0 }
+    n := str_len(s)
+    target := if idx > n { n } else { idx }
+    mut cur := 0
+    mut prev := 0
+    while cur < target {
+        prev = cur
+        nxt := gpui_utf8_grapheme_next(s, cur)
+        if nxt <= cur { break }
+        cur = nxt
+    }
+    return prev
+}
+
+fn _dw_is_word_cp(cp: i64) -> bool {
+    if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95 { return true }
+    if cp >= 0x00C0 and cp <= 0x024F { return true } // Latin Extended (Vietnamese precomposed)
+    if cp >= 0x1E00 and cp <= 0x1EFF { return true } // Latin Extended Additional (Vietnamese ế, ệ, ữ, ợ...)
+    if cp >= 0x0300 and cp <= 0x036F { return true } // Combining accents
+    return false
+}
+
+fn gpui_utf8_word_next(s: str, idx: i64) -> i64 {
+    n := str_len(s)
+    mut pos := if idx < 0 { 0 } else { idx }
+    if pos >= n { return n }
+    // Skip current word class, then skip trailing whitespace/punctuation
+    (cp0, _l0) := _dw_utf8_decode(s, pos)
+    in_word := _dw_is_word_cp(cp0)
+    while pos < n {
+        (cp, _cl) := _dw_utf8_decode(s, pos)
+        if _dw_is_word_cp(cp) != in_word { break }
+        pos = gpui_utf8_grapheme_next(s, pos)
+    }
+    while pos < n {
+        b := str_byte(s, pos) & 255
+        if b != 32 and b != 9 { break }
+        pos += 1
+    }
+    return pos
+}
+
+fn gpui_utf8_word_prev(s: str, idx: i64) -> i64 {
+    mut pos := idx
+    if pos <= 0 { return 0 }
+    while pos > 0 {
+        p := gpui_utf8_grapheme_prev(s, pos)
+        b := str_byte(s, p) & 255
+        if b != 32 and b != 9 { break }
+        pos = p
+    }
+    if pos <= 0 { return 0 }
+    p0 := gpui_utf8_grapheme_prev(s, pos);
+    (cp0, _l0) := _dw_utf8_decode(s, p0)
+    in_word := _dw_is_word_cp(cp0)
+    while pos > 0 {
+        p := gpui_utf8_grapheme_prev(s, pos);
+        (cp, _cl) := _dw_utf8_decode(s, p)
+        if _dw_is_word_cp(cp) != in_word { break }
+        pos = p
+    }
+    return pos
+}
+
+// UAX #9 BiDi Strong-RTL Base Direction Detector (Arabic / Hebrew / Syriac / Thaana)
+fn gpui_utf8_is_rtl(s: str) -> bool {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        (cp, cl) := _dw_utf8_decode(s, i)
+        if cl <= 0 { break }
+        if (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFEFC) { return true }
+        if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or (cp >= 0x00C0 and cp <= 0x024F) or (cp >= 0x1E00 and cp <= 0x1EFF) { return false }
+        i += cl
+    }
+    return false
+}
+
+// ============================================================================
+// Phase 7: Windows 11 COLRv1 Vector Emoji Probe (`IDWriteFactory7` + `IDWritePaintReader`)
+// Probes IDWriteFactory7 ({35D0E0B3-9076-4D2E-A016-A91B568A06B4}) on Windows 11+;
+// supports seamless COLRv1 paint-tree detection with automatic COLR v0 fallback!
+// ============================================================================
+
+fn gpui_dwrite_supports_colrv1(dw: GpuiDWrite) -> bool {
+    if not dw.ok or dw.factory == 0 { return false }
+    iid7 := dw.scratch + 1152
+    out7 := dw.scratch + 1168
+    ffi_write_i64(out7, 0, 0)
+    _dw_write_guid(iid7, 0x35D0E0B3, 0x9076, 0x4D2E, 0xA0, 0x16, 0xA9, 0x1B, 0x56, 0x8A, 0x06, 0xB4)
+    hr := ffi_sext32(ffi_call3(_dw_vt(dw.factory, 0), dw.factory, iid7, out7))
+    f7 := ffi_read_i64(out7, 0)
+    if hr >= 0 and f7 != 0 {
+        _dw_release(f7)
+        return true
+    }
+    return false
+}

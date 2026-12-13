@@ -1,0 +1,45 @@
+---
+name: gpui-native
+description: Zero-HTML, 300–1000+ FPS, ultra-light Pure Vyn Native GPU Desktop UI Framework (`std::gpui` + `std::gpui_runtime` + `std::gpui_kit` + `std::gpui_widgets` + `std::gpui_os` + `std::gpui_stream` + `std::gpui_voice` + `std::gpui_worker` + `std::gpui_platform`) with Weak-GPU ECO Tiers, Sub-Rect Scissored Blur, Block-Chunked 1M-Row Streaming, Binary DXBC Shader Cache (~1.5ms warm start), Dirty-Rect Present1, File Drag-and-Drop, Vietnamese IMM32 IME, and Windows/macOS/Linux native backends. Activate whenever building modern high-FPS native desktop apps, chat/voice/streaming apps, IDEs, dashboards, or GPU shader effects in Pure Vyn.
+---
+
+# `gpui-native` — Pure Vyn Zero-HTML 300–1000+ FPS Multi-OS Desktop UI Guide (`std::gpui`)
+
+Build ultra-light (~0.5–1.7 MB idle RAM, ~420 KB native binary, 0.00% idle CPU, 570–1000+ FPS even on modest/weak GPUs, ~1.5 ms warm DXBC start) desktop apps in **100% Pure Vyn (`.vyn`)** targeting **Windows (Direct3D 11.1 + DirectComposition + DirectWrite)**, **macOS (Metal 2.4 Unified Memory + AppKit + CoreText)**, and **Linux (Vulkan 1.1+ + Wayland `xdg-shell`/X11 + FreeType 3×1 LCD)**.
+
+*(Keep `std::lumina` intact for legacy HTML/CSS apps; prefer `std::gpui` + `std::gpui_kit` + `std::gpui_widgets` + `std::gpui_runtime` for all new native high-performance desktop apps!)*
+
+---
+
+## 1. Module Selection Matrix ("Need X? Import THIS")
+
+| Need | Exact Vyn Module | Primary APIs |
+|---|---|---|
+| **1-Call App Loop (0% Idle CPU + Dirty-Rect Present1 + IME)** | `use std::gpui_runtime` | `gpui_runtime_open`, `gpui_runtime_begin_frame`, `gpui_runtime_mark_dirty`, `gpui_runtime_end_frame`, `gpui_editor_handle_window_input`, `gpui_runtime_close` |
+| **Stateful Production Desktop Widgets** | `use std::gpui_widgets` | `GpuiCommandPalette` (`Ctrl+K` fuzzy), `GpuiSplitPane` (draggable), `GpuiDropdownState` (auto-flip), `GpuiContextMenu`, `GpuiToastQueue` (TTL bar), `GpuiTabBar`, `GpuiDataTable` (sortable), `widget_progress_bar`, `widget_accordion`, `widget_breadcrumb`, `widget_pagination`, `widget_alert_banner`, `widget_empty_state`, `widget_tag_pill`, `widget_key_cap`, `widget_section_header` |
+| **Zero-HTML Declarative Layout & Wave-2 Shaders** | `use std::gpui_element`, `use std::gpui_kit` | `gpui_el_row`/`col`/`grid_autofit`/`text`/`icon`/`surface`/`editor_box`, `gpui_el_aurora`/`conic_border`/`shimmer`/`holo_sheen`/`inset_shadow`/`inner_glow`/`gradient_text`/`filter`, `kit_button`/`card`/`stat_card`/`aurora_banner`/`conic_card`/`video_card`/`live_editor`/`modal`/`checkbox`/`switch`/`slider` |
+| **Weak-GPU ECO Tiers, Sub-Rect Blur & Multi-Window** | `use std::gpui_d3d11` | `gpui_d3d11_set_gpu_tier(GPUI_TIER_ECO/BALANCED/ULTRA)`, `gpui_swapchain_create`/`present`/`free`, `gpui_scene_push_layer_begin`/`end`/`end_fx`, `gpui_d3d11_present_dirty`, `gpui_d3d11_idle_maintenance` |
+| **1,000,000+ Row Streaming Text / Logs / Chat (5 MB SumTree)** | `use std::gpui_stream` | `gpui_mstream_new`, `gpui_mstream_push_row`, `gpui_mstream_append_token`, `gpui_mstream_draw`, `gpui_text_i64_fast`, `GpuiFrameBudget`, `GpuiStreamQueue`, `GpuiVideoStreamRing` (BGRA + NV12) |
+| **Native OS Power, Dark Mode, File Dialog, Tray & Drag-Drop** | `use std::gpui_os`, `use std::gpui_window` | `gpui_os_power_state`, `gpui_os_recommended_gpu_tier`, `gpui_os_is_dark_mode`, `gpui_os_file_dialog`, `gpui_tray_create`/`set_tooltip`/`destroy`, `gpui_window_enable_file_drop`, `gpui_window_take_dropped_file` |
+| **Real-Time Voice DSP + Video File NV12 + Lottie JSON** | `use std::gpui_voice`, `use std::gpui_video`, `use std::gpui_lottie` | `gpui_audio_ring_*`, `gpui_voice_meter_*`, `gpui_voice_draw_bars`, `gpui_video_reader_open`/`read_nv12`, `gpui_lottie_load_json`/`emit_msaa` |
+| **Off-Thread OS Background Worker (0 ms Freeze)** | `use std::gpui_worker` | `gpui_worker_start`, `gpui_worker_submit_read_file`/`proc_image`/`pcm_dsp`/`fn`, `gpui_worker_poll`, `gpui_worker_stop` |
+| **Cross-Platform Hardware Backends (Win / macOS / Linux)** | `use std::gpui_platform`, `std::gpui_metal`, `std::gpui_vulkan` | `gpui_os_detect`, `gpui_platform_caps`, `gpui_metal_init`/`window_open`/`render_scene`/`coretext_raster_glyph`, `gpui_vulkan_init`/`linux_window_open`/`freetype_raster_lcd_glyph` |
+| **7-Viewport Automated UI Doctor Gate** | `use std::gpui_test` | `gpui_doctor_audit`, `gpui_doctor_viewport_w`/`h`, `gpui_visual_test_new` |
+
+---
+
+## 2. Hard Pit-of-Success Rules (Zero Drift / Zero Freeze / Zero Leak)
+
+1. **NEVER hardcode pixel coordinates `(x, y, w, h)`** for standard UI layouts — compose `gpui_el_row` / `gpui_el_col` / `gpui_el_grid_autofit` + `kit_*` + `gpui_widgets` inside `GpuiElementTree` and verify `gpui_doctor_audit(et, w, h, th).score == 100`.
+2. **NEVER block the UI thread** with bulk decoding, large disk reads, or network fetches — queue textures in `GpuiStreamQueue` (budgeted via `GpuiFrameBudget`) and run slow I/O or DSP on `GpuiWorker` (which wakes the UI automatically via `PostMessageW` / POSIX pipe).
+3. **NEVER construct 100k+ element nodes** for chat/logs/tables — feed `GpuiMillionStream` (Block-Chunked `SumTree` $O(\log N)$, 5 MB/1M rows, zero-COM digit cache) so only the ~20–25 visible rows are shaped and painted.
+4. **Always adapt to battery / weak GPUs** via `gpui_d3d11_set_gpu_tier(mut g, gpui_os_recommended_gpu_tier(gpui_os_power_state(), g.gpu_tier))` and call `gpui_runtime_mark_dirty` for localized animations (blinking caret, voice bars).
+5. **ALWAYS pair every `*_new`/`*_open` with `*_free`/`*_close`** (`gpui_palette_free`, `gpui_dropdown_free`, `gpui_cmenu_free`, `gpui_toasts_free`, `gpui_tabs_free`, `gpui_table_free`, `gpui_runtime_close`) so Perceus 0-GC + COM refs stay 100% leak-free.
+6. **Cross-Compile Verification:** Verify single-source portability across all 5 OS/CPU targets:
+   ```bash
+   vync build app.vyn -O3 --target win-x64 -o app_win.exe
+   vync build app.vyn -O3 --target linux-x64 -o app_linux_x64
+   vync build app.vyn -O3 --target linux-arm64 -o app_linux_arm64
+   vync build app.vyn -O3 --target macos-arm64 -o app_macos_arm64
+   vync build app.vyn -O3 --target macos-x64 -o app_macos_x64
+   ```

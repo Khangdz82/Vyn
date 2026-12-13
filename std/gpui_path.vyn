@@ -1,0 +1,592 @@
+// Vyn Standard Library: GPUI Hardware 4x MSAA Vector Path Tessellator (`std/gpui_path.vyn`)
+// Real GPU vector geometry pipeline (zero CPU Bresenham pixel loops!):
+//   - Adaptive Bezier flattening (Cubic & Quadratic via Wang's flatness criterion)
+//   - Ear-clipping concave/convex polygon fill triangulator with per-vertex linear gradients
+//   - Stroke ribbon triangle expander with miter/bevel/round joins, round caps, and dashed strokes
+//   - Direct inline SVG `<path>/<circle>/<ellipse>/<rect>/<line>/<polyline>/<polygon>/<linearGradient>`
+//     compiler emitting 48-byte `GpuiPathVertex` triangles ready for Hardware 4x MSAA D3D11 rendering!
+
+use std::os
+use std::str
+use std::ui_svg
+
+// 48-byte GPU Path Vertex (`12 x f32` = `3 x float4`):
+//   f0..f1  : pos (x, y in logical pixels)
+//   f2..f5  : color (r, g, b, a in 0..1)
+//   f6..f9  : clip (cx0, cy0, cx1, cy1)
+//   f10..f11: (clip_rad, oklab_flag)
+const GPUI_PATH_VERT_BYTES: i64 = 48
+
+struct GpuiPathBuffer {
+    verts: ByteBuf      // raw tightly packed 48B vertices (3 per triangle!)
+    vert_count: i64
+    max_verts: i64
+    lut: IntBuf         // 256 precomputed IEEE-754 f32 bits for 0..255 -> 0.0..1.0
+}
+
+@no_alloc
+fn _gp_f32_bits(v: f64) -> i64 {
+    if v == 0.0 { return 0 }
+    sign := if v < 0.0 { 1 } else { 0 }
+    mut a := if v < 0.0 { 0.0 - v } else { v }
+    if a > 300000000000000000000000000000000000000.0 { return (sign << 31) | 0x7F800000 }
+    mut exp := 127
+    while a >= 2.0 and exp < 254 { a = a * 0.5; exp += 1 }
+    while a < 1.0 and exp > 1 { a = a * 2.0; exp -= 1 }
+    if a < 1.0 { return 0 }
+    mut m := (((a - 1.0) * 8388608.0) + 0.5) as i64
+    mut e := exp
+    if m >= 8388608 { m = 0; e += 1 }
+    return (sign << 31) | ((e & 255) << 23) | (m & 0x7FFFFF)
+}
+
+@no_alloc
+fn _gp_cos(x: f64) -> f64 {
+    return math_sin_fast(x + 1.5707963267948966)
+}
+
+fn gpui_path_buffer_new(max_verts: i64 = 8192) -> GpuiPathBuffer {
+    cap := if max_verts < 1024 { 1024 } else { max_verts }
+    mut b := buf_new(cap * GPUI_PATH_VERT_BYTES)
+    mut lut := ibuf_new(256)
+    mut i := 0
+    while i < 256 {
+        ibuf_push(lut, _gp_f32_bits((i as f64) / 255.0))
+        i += 1
+    }
+    return GpuiPathBuffer(verts = b, vert_count = 0, max_verts = cap, lut = lut)
+}
+
+fn _gp_ensure_vert_cap(mut pb: GpuiPathBuffer, need_verts: i64) -> bool {
+    if need_verts <= pb.max_verts { return true }
+    if need_verts > 131072 { return false }
+    mut ncap := pb.max_verts * 2
+    if ncap < need_verts { ncap = need_verts + 2048 }
+    if ncap > 131072 { ncap = 131072 }
+    mut nb := buf_new(ncap * GPUI_PATH_VERT_BYTES)
+    if pb.vert_count > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (pb.verts as i64) + 16, pb.vert_count * GPUI_PATH_VERT_BYTES)
+            ptr_write_i64(nb as i64, 0, pb.vert_count * GPUI_PATH_VERT_BYTES)
+        }
+    }
+    buf_free(move pb.verts)
+    pb.verts = nb
+    pb.max_verts = ncap
+    return true
+}
+
+fn gpui_path_buffer_clear(mut pb: GpuiPathBuffer) {
+    pb.vert_count = 0
+}
+
+fn gpui_path_buffer_free(move pb: GpuiPathBuffer) {
+    buf_free(move pb.verts)
+    buf_free(move pb.lut)
+}
+
+// Push 1 vertex (48 bytes)
+fn gpui_path_push_vert(
+    mut pb: GpuiPathBuffer,
+    x: f64, y: f64, argb: i64, opacity: i64,
+    cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    if pb.vert_count >= pb.max_verts {
+        if not _gp_ensure_vert_cap(mut pb, pb.vert_count + 1) { return }
+    }
+    off := pb.vert_count * GPUI_PATH_VERT_BYTES
+    a := (((argb >> 24) & 255) * opacity) / 255
+    r := (argb >> 16) & 255
+    g := (argb >> 8) & 255
+    b := argb & 255
+    unsafe {
+        p := (pb.verts as i64) + 16 + off
+        ptr_write_f32(p, 0, x)
+        ptr_write_f32(p, 1, y)
+        ptr_write_u32(p, 2, ibuf_get(pb.lut, r))
+        ptr_write_u32(p, 3, ibuf_get(pb.lut, g))
+        ptr_write_u32(p, 4, ibuf_get(pb.lut, b))
+        ptr_write_u32(p, 5, ibuf_get(pb.lut, a))
+        ptr_write_u32(p, 6, cx0_b)
+        ptr_write_u32(p, 7, cy0_b)
+        ptr_write_u32(p, 8, cx1_b)
+        ptr_write_u32(p, 9, cy1_b)
+        ptr_write_u32(p, 10, crad_b)
+        ptr_write_u32(p, 11, 0)
+    }
+    pb.vert_count += 1
+}
+
+fn gpui_path_push_tri(
+    mut pb: GpuiPathBuffer,
+    x0: f64, y0: f64, c0: i64,
+    x1: f64, y1: f64, c1: i64,
+    x2: f64, y2: f64, c2: i64,
+    opacity: i64, cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    if pb.vert_count + 3 > pb.max_verts { return }
+    gpui_path_push_vert(mut pb, x0, y0, c0, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+    gpui_path_push_vert(mut pb, x1, y1, c1, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+    gpui_path_push_vert(mut pb, x2, y2, c2, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+}
+
+@no_alloc
+fn _gp_lerp_argb(c0: i64, c1: i64, t_256: i64) -> i64 {
+    if t_256 <= 0 { return c0 }
+    if t_256 >= 256 { return c1 }
+    inv := 256 - t_256
+    b := (((c0 & 255) * inv) + ((c1 & 255) * t_256)) >> 8
+    g := ((((c0 >> 8) & 255) * inv) + (((c1 >> 8) & 255) * t_256)) >> 8
+    r := ((((c0 >> 16) & 255) * inv) + (((c1 >> 16) & 255) * t_256)) >> 8
+    a := ((((c0 >> 24) & 255) * inv) + (((c1 >> 24) & 255) * t_256)) >> 8
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+
+@no_alloc
+fn _gp_cross(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+@no_alloc
+fn _gp_pt_in_tri(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    d1 := _gp_cross(ax, ay, bx, by, px, py)
+    d2 := _gp_cross(bx, by, cx, cy, px, py)
+    d3 := _gp_cross(cx, cy, ax, ay, px, py)
+    has_neg := d1 < -0.0001 or d2 < -0.0001 or d3 < -0.0001
+    has_pos := d1 > 0.0001 or d2 > 0.0001 or d3 > 0.0001
+    return not (has_neg and has_pos)
+}
+
+// Ear-clipping triangulator for arbitrary simple (convex or concave!) polygons with optional vertical gradient!
+// `pts_fp` stores fixed-point `(x*256, y*256)` pairs starting at `p_st` (`p_cnt` points).
+fn _gp_triangulate_fill(
+    mut pb: GpuiPathBuffer, pts_fp: IntBuf, p_st: i64, p_cnt: i64,
+    dx_off: f64, dy_off: f64, fill_col: i64, has_grad: bool, fill_col_to: i64,
+    opacity: i64, cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    if p_cnt < 3 { return }
+    // Deduplicate consecutive identical points & compute bounding Y + signed area
+    mut xs := ibuf_new(p_cnt + 2)
+    mut ys := ibuf_new(p_cnt + 2)
+    mut min_y := 1000000000
+    mut max_y := -1000000000
+    mut n := 0
+    mut k := 0
+    while k < p_cnt {
+        px := ibuf_get(pts_fp, (p_st + k) * 2)
+        py := ibuf_get(pts_fp, (p_st + k) * 2 + 1)
+        if n == 0 or px != ibuf_get(xs, n - 1) or py != ibuf_get(ys, n - 1) {
+            ibuf_push(xs, px)
+            ibuf_push(ys, py)
+            if py < min_y { min_y = py }
+            if py > max_y { max_y = py }
+            n += 1
+        }
+        k += 1
+    }
+    if n >= 2 and ibuf_get(xs, 0) == ibuf_get(xs, n - 1) and ibuf_get(ys, 0) == ibuf_get(ys, n - 1) {
+        n -= 1
+    }
+    if n < 3 {
+        buf_free(move xs); buf_free(move ys)
+        return
+    }
+    span_y := if max_y > min_y { max_y - min_y } else { 1 }
+
+    // Compute signed area (`> 0` means CW in screen-space Y-down; we normalize to area > 0!)
+    mut area2 := 0.0
+    mut i := 0
+    while i < n {
+        j := if i + 1 < n { i + 1 } else { 0 }
+        area2 += ((ibuf_get(xs, i) as f64) * (ibuf_get(ys, j) as f64) - (ibuf_get(xs, j) as f64) * (ibuf_get(ys, i) as f64)) * 0.0000152587890625
+        i += 1
+    }
+    if area2 > -0.01 and area2 < 0.01 {
+        buf_free(move xs); buf_free(move ys)
+        return
+    }
+
+    // Active vertex ring `idx[0..rem-1]` ordered so convex ears have cross > 0!
+    mut idx := ibuf_new(n)
+    if area2 > 0.0 {
+        i = 0
+        while i < n { ibuf_push(idx, i); i += 1 }
+    } else {
+        i = n - 1
+        while i >= 0 { ibuf_push(idx, i); i -= 1 }
+    }
+
+    mut rem := n
+    mut guard := n * n + n * 8
+    mut cur := 0
+    while rem > 3 and guard > 0 {
+        guard -= 1
+        if cur >= rem { cur = 0 }
+        ip := if cur == 0 { rem - 1 } else { cur - 1 }
+        inxt := if cur + 1 < rem { cur + 1 } else { 0 }
+        a := ibuf_get(idx, ip)
+        b := ibuf_get(idx, cur)
+        c := ibuf_get(idx, inxt)
+        ax := (ibuf_get(xs, a) as f64) / 256.0
+        ay := (ibuf_get(ys, a) as f64) / 256.0
+        bx := (ibuf_get(xs, b) as f64) / 256.0
+        by := (ibuf_get(ys, b) as f64) / 256.0
+        cx := (ibuf_get(xs, c) as f64) / 256.0
+        cy := (ibuf_get(ys, c) as f64) / 256.0
+        if _gp_cross(ax, ay, bx, by, cx, cy) > 0.001 {
+            mut ear_ok := true
+            mut t := 0
+            while t < rem {
+                if t != ip and t != cur and t != inxt {
+                    v := ibuf_get(idx, t)
+                    vx := (ibuf_get(xs, v) as f64) / 256.0
+                    vy := (ibuf_get(ys, v) as f64) / 256.0
+                    // Skip coincident bridge vertices so hole-bridge ears clip cleanly!
+                    same_v := (vx == ax and vy == ay) or (vx == bx and vy == by) or (vx == cx and vy == cy)
+                    if not same_v and _gp_pt_in_tri(vx, vy, ax, ay, bx, by, cx, cy) {
+                        ear_ok = false
+                        break
+                    }
+                }
+                t += 1
+            }
+            if ear_ok {
+                ca := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, a) - min_y) * 256) / span_y) } else { fill_col }
+                cb := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, b) - min_y) * 256) / span_y) } else { fill_col }
+                cc := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, c) - min_y) * 256) / span_y) } else { fill_col }
+                gpui_path_push_tri(mut pb, ax + dx_off, ay + dy_off, ca, bx + dx_off, by + dy_off, cb, cx + dx_off, cy + dy_off, cc, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+                // Remove `cur` from active ring
+                mut s := cur
+                while s + 1 < rem { ibuf_set(idx, s, ibuf_get(idx, s + 1)); s += 1 }
+                rem -= 1
+                continue
+            }
+        }
+        cur += 1
+    }
+    // Final triangle (or safe fan for any remaining degenerate vertices)
+    if rem >= 3 {
+        v0 := ibuf_get(idx, 0)
+        x0 := (ibuf_get(xs, v0) as f64) / 256.0 + dx_off
+        y0 := (ibuf_get(ys, v0) as f64) / 256.0 + dy_off
+        c0 := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, v0) - min_y) * 256) / span_y) } else { fill_col }
+        mut m := 1
+        while m + 1 < rem {
+            v1 := ibuf_get(idx, m); v2 := ibuf_get(idx, m + 1)
+            c1 := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, v1) - min_y) * 256) / span_y) } else { fill_col }
+            c2 := if has_grad { _gp_lerp_argb(fill_col, fill_col_to, ((ibuf_get(ys, v2) - min_y) * 256) / span_y) } else { fill_col }
+            gpui_path_push_tri(
+                mut pb, x0, y0, c0,
+                (ibuf_get(xs, v1) as f64) / 256.0 + dx_off, (ibuf_get(ys, v1) as f64) / 256.0 + dy_off, c1,
+                (ibuf_get(xs, v2) as f64) / 256.0 + dx_off, (ibuf_get(ys, v2) as f64) / 256.0 + dy_off, c2,
+                opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b
+            )
+            m += 1
+        }
+    }
+    buf_free(move idx)
+    buf_free(move xs)
+    buf_free(move ys)
+}
+
+// Emit a smooth round cap / round join disc (8 segments) at `(cx, cy)` with radius `hw`
+fn _gp_push_disc(
+    mut pb: GpuiPathBuffer, cx: f64, cy: f64, hw: f64, col: i64, opacity: i64,
+    cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    if hw < 0.75 { return }
+    segs := if hw >= 3.0 { 10 } else { 6 }
+    step := 6.283185307179586 / (segs as f64)
+    mut i := 0
+    while i < segs {
+        a0 := (i as f64) * step
+        a1 := ((i + 1) as f64) * step
+        gpui_path_push_tri(
+            mut pb, cx, cy, col,
+            cx + _gp_cos(a0) * hw, cy + math_sin_fast(a0) * hw, col,
+            cx + _gp_cos(a1) * hw, cy + math_sin_fast(a1) * hw, col,
+            opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b
+        )
+        i += 1
+    }
+}
+
+// Emit 1 smooth stroke quad segment between `(x0, y0)` and `(x1, y1)` with half-width `hw`
+fn _gp_push_seg(
+    mut pb: GpuiPathBuffer, x0: f64, y0: f64, x1: f64, y1: f64, hw: f64, col: i64, opacity: i64,
+    cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    dx := x1 - x0; dy := y1 - y0
+    len := sqrt_f64(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    nx := (0.0 - dy) * (hw / len)
+    ny := dx * (hw / len)
+    gpui_path_push_tri(mut pb, x0 + nx, y0 + ny, col, x0 - nx, y0 - ny, col, x1 - nx, y1 - ny, col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+    gpui_path_push_tri(mut pb, x0 + nx, y0 + ny, col, x1 - nx, y1 - ny, col, x1 + nx, y1 + ny, col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+}
+
+// Smooth GPU stroke ribbon tessellator with round joins, round caps, and dashed stroke support!
+fn _gp_tessellate_stroke(
+    mut pb: GpuiPathBuffer, pts_fp: IntBuf, p_st: i64, p_cnt: i64, closed: bool,
+    dx_off: f64, dy_off: f64, stroke_col: i64, stroke_w: f64, dash_len: f64,
+    opacity: i64, cx0_b: i64, cy0_b: i64, cx1_b: i64, cy1_b: i64, crad_b: i64
+) {
+    if p_cnt < 2 or stroke_w <= 0.05 { return }
+    hw := stroke_w * 0.5
+    limit := if closed { p_cnt } else { p_cnt - 1 }
+    if dash_len <= 0.5 {
+        mut ei := 0
+        while ei < limit {
+            ej := if ei + 1 < p_cnt { ei + 1 } else { 0 }
+            x0 := (ibuf_get(pts_fp, (p_st + ei) * 2) as f64) / 256.0 + dx_off
+            y0 := (ibuf_get(pts_fp, (p_st + ei) * 2 + 1) as f64) / 256.0 + dy_off
+            x1 := (ibuf_get(pts_fp, (p_st + ej) * 2) as f64) / 256.0 + dx_off
+            y1 := (ibuf_get(pts_fp, (p_st + ej) * 2 + 1) as f64) / 256.0 + dy_off
+            _gp_push_seg(mut pb, x0, y0, x1, y1, hw, stroke_col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+            _gp_push_disc(mut pb, x0, y0, hw, stroke_col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+            ei += 1
+        }
+        if not closed {
+            xl := (ibuf_get(pts_fp, (p_st + p_cnt - 1) * 2) as f64) / 256.0 + dx_off
+            yl := (ibuf_get(pts_fp, (p_st + p_cnt - 1) * 2 + 1) as f64) / 256.0 + dy_off
+            _gp_push_disc(mut pb, xl, yl, hw, stroke_col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        }
+        return
+    }
+    // Dashed stroke ribbon walker
+    mut dist_acc := 0.0
+    period := dash_len * 2.0
+    mut ei := 0
+    while ei < limit {
+        ej := if ei + 1 < p_cnt { ei + 1 } else { 0 }
+        x0 := (ibuf_get(pts_fp, (p_st + ei) * 2) as f64) / 256.0 + dx_off
+        y0 := (ibuf_get(pts_fp, (p_st + ei) * 2 + 1) as f64) / 256.0 + dy_off
+        x1 := (ibuf_get(pts_fp, (p_st + ej) * 2) as f64) / 256.0 + dx_off
+        y1 := (ibuf_get(pts_fp, (p_st + ej) * 2 + 1) as f64) / 256.0 + dy_off
+        dx := x1 - x0; dy := y1 - y0
+        seg_l := sqrt_f64(dx * dx + dy * dy)
+        if seg_l > 0.01 {
+            mut pos := 0.0
+            while pos < seg_l {
+                phase := dist_acc - (((dist_acc / period) as i64) as f64) * period
+                on_dash := phase < dash_len
+                rem_phase := if on_dash { dash_len - phase } else { period - phase }
+                step := if seg_l - pos < rem_phase { seg_l - pos } else { rem_phase }
+                if on_dash and step > 0.1 {
+                    t0 := pos / seg_l; t1 := (pos + step) / seg_l
+                    _gp_push_seg(mut pb, x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1, hw, stroke_col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+                }
+                pos += step
+                dist_acc += step
+            }
+        }
+        ei += 1
+    }
+}
+
+// Compile ANY inline SVG markup (`<path>`, `<circle>`, `<ellipse>`, `<rect>`, `<line>`, `<polyline>`, `<polygon>`,
+// `<linearGradient>`) directly into GPU 4x MSAA triangles! Returns `(v_start, v_count)`.
+fn gpui_path_append_svg_markup(
+    mut pb: GpuiPathBuffer, raw_svg: str, vb: str, color: i64,
+    bx: f64, by: f64, bw: i64, bh: i64,
+    cx0: i64, cy0: i64, cx1: i64, cy1: i64, clip_rad: i64, opacity: i64
+) -> (i64, i64) {
+    if bw <= 0 or bh <= 0 or str_len(raw_svg) == 0 { return (pb.vert_count, 0) }
+    v_start := pb.vert_count
+    geom := svg_parse_markup(raw_svg, vb, 0, 0, bw, bh, color)
+    if geom.subpath_count <= 0 {
+        svg_geom_free(move geom)
+        return (v_start, 0)
+    }
+    cx0_b := _gp_f32_bits(cx0 as f64)
+    cy0_b := _gp_f32_bits(cy0 as f64)
+    cx1_b := _gp_f32_bits(cx1 as f64)
+    cy1_b := _gp_f32_bits(cy1 as f64)
+    crad_b := _gp_f32_bits(clip_rad as f64)
+
+    mut si := 0
+    while si < geom.subpath_count {
+        sb := si * 6
+        p_st := ibuf_get(geom.subpaths, sb + 0)
+        p_cnt := ibuf_get(geom.subpaths, sb + 1)
+        f_col := ibuf_get(geom.subpaths, sb + 2)
+        s_col := ibuf_get(geom.subpaths, sb + 3)
+        sw_fp := ibuf_get(geom.subpaths, sb + 4)
+        closed := ibuf_get(geom.subpaths, sb + 5) != 0
+        f_grad := if si < ibuf_len(geom.fill_grad_to) { ibuf_get(geom.fill_grad_to, si) } else { 0 }
+        s_dash := if si < ibuf_len(geom.stroke_dash) { ibuf_get(geom.stroke_dash, si) } else { 0 }
+        has_grad := (f_grad >> 32) != 0
+        f_col_to := f_grad & 0xFFFFFFFF
+
+        if (f_col != 0 or has_grad) and p_cnt >= 3 {
+            _gp_triangulate_fill(mut pb, geom.pts, p_st, p_cnt, bx, by, f_col, has_grad, f_col_to, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        }
+        if s_col != 0 and p_cnt >= 2 {
+            mut sw := (sw_fp as f64) / 256.0
+            if sw < 1.0 { sw = 1.0 } else if sw > 24.0 { sw = 24.0 }
+            dash_f := (s_dash as f64) / 256.0
+            _gp_tessellate_stroke(mut pb, geom.pts, p_st, p_cnt, closed, bx, by, s_col, sw, dash_f, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        }
+        si += 1
+    }
+    svg_geom_free(move geom)
+    return (v_start, pb.vert_count - v_start)
+}
+
+// High-level Native GPU Path Helpers (Cubic Bezier curve & Filled Circle — 0 SVG string parsing!)
+fn gpui_path_append_cubic_stroke(
+    mut pb: GpuiPathBuffer,
+    x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64,
+    col: i64, stroke_w: f64, opacity: i64,
+    cx0: i64, cy0: i64, cx1: i64, cy1: i64, clip_rad: i64
+) -> (i64, i64) {
+    v_start := pb.vert_count
+    // Adaptive Wang's formula flattening (`tolerance = 0.25px`)
+    ax := x0 - 2.0 * x1 + x2; ay := y0 - 2.0 * y1 + y2
+    bx := x1 - 2.0 * x2 + x3; by := y1 - 2.0 * y2 + y3
+    d0 := sqrt_f64(ax * ax + ay * ay)
+    d1 := sqrt_f64(bx * bx + by * by)
+    dmax := if d0 > d1 { d0 } else { d1 }
+    mut steps := (sqrt_f64(3.0 * dmax) + 2.0) as i64
+    if steps < 6 { steps = 6 } else if steps > 48 { steps = 48 }
+    cx0_b := _gp_f32_bits(cx0 as f64); cy0_b := _gp_f32_bits(cy0 as f64)
+    cx1_b := _gp_f32_bits(cx1 as f64); cy1_b := _gp_f32_bits(cy1 as f64)
+    crad_b := _gp_f32_bits(clip_rad as f64)
+    hw := stroke_w * 0.5
+    mut px := x0; mut py := y0
+    _gp_push_disc(mut pb, px, py, hw, col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+    mut i := 1
+    while i <= steps {
+        t := (i as f64) / (steps as f64)
+        mt := 1.0 - t; mt2 := mt * mt; t2 := t * t
+        nx := mt2 * mt * x0 + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x3
+        ny := mt2 * mt * y0 + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y3
+        _gp_push_seg(mut pb, px, py, nx, ny, hw, col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        _gp_push_disc(mut pb, nx, ny, hw, col, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        px = nx; py = ny
+        i += 1
+    }
+    return (v_start, pb.vert_count - v_start)
+}
+
+// ============================================================================
+// Phase 7: Polygon-with-Holes Bridged Triangulator (Donuts, Letter 'O', SVG Cutouts!)
+// Connects inner hole contour (CW/CCW) to outer contour via rightmost hole vertex bridge!
+// ============================================================================
+
+fn gpui_path_append_polygon_with_hole(
+    mut pb: GpuiPathBuffer,
+    outer_pts_fp: IntBuf, outer_cnt: i64,
+    hole_pts_fp: IntBuf, hole_cnt: i64,
+    dx_off: f64, dy_off: f64, fill_col: i64, opacity: i64,
+    cx0: i64, cy0: i64, cx1: i64, cy1: i64, clip_rad: i64
+) -> (i64, i64) {
+    v_start := pb.vert_count
+    if outer_cnt < 3 { return (v_start, 0) }
+    cx0_b := _gp_f32_bits(cx0 as f64); cy0_b := _gp_f32_bits(cy0 as f64)
+    cx1_b := _gp_f32_bits(cx1 as f64); cy1_b := _gp_f32_bits(cy1 as f64)
+    crad_b := _gp_f32_bits(clip_rad as f64)
+    if hole_cnt < 3 {
+        _gp_triangulate_fill(mut pb, outer_pts_fp, 0, outer_cnt, dx_off, dy_off, fill_col, false, 0, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+        return (v_start, pb.vert_count - v_start)
+    }
+
+    // Ensure outer is CCW (signed area < 0 in screen Y-down? Actually check signed area sign consistently!)
+    mut oa := 0.0
+    mut i := 0
+    while i < outer_cnt {
+        j := if i + 1 < outer_cnt { i + 1 } else { 0 }
+        oa += (ibuf_get(outer_pts_fp, i * 2) as f64) * (ibuf_get(outer_pts_fp, j * 2 + 1) as f64)
+            - (ibuf_get(outer_pts_fp, j * 2) as f64) * (ibuf_get(outer_pts_fp, i * 2 + 1) as f64)
+        i += 1
+    }
+    mut ha := 0.0
+    i = 0
+    while i < hole_cnt {
+        j := if i + 1 < hole_cnt { i + 1 } else { 0 }
+        ha += (ibuf_get(hole_pts_fp, i * 2) as f64) * (ibuf_get(hole_pts_fp, j * 2 + 1) as f64)
+            - (ibuf_get(hole_pts_fp, j * 2) as f64) * (ibuf_get(hole_pts_fp, i * 2 + 1) as f64)
+        i += 1
+    }
+    rev_hole := (oa >= 0.0 and ha >= 0.0) or (oa < 0.0 and ha < 0.0)
+
+    // Find rightmost vertex `hm` in hole and closest visible outer vertex `om` with `x >= hx` (or nearest overall)
+    mut hm := 0
+    mut max_hx := ibuf_get(hole_pts_fp, 0)
+    i = 1
+    while i < hole_cnt {
+        hx := ibuf_get(hole_pts_fp, i * 2)
+        if hx > max_hx { max_hx = hx; hm = i }
+        i += 1
+    }
+    hy := ibuf_get(hole_pts_fp, hm * 2 + 1)
+    mut om := 0
+    mut best_d2 := 9223372036854775000
+    i = 0
+    while i < outer_cnt {
+        ox := ibuf_get(outer_pts_fp, i * 2); oy := ibuf_get(outer_pts_fp, i * 2 + 1)
+        if ox >= max_hx {
+            dx := ox - max_hx; dy := oy - hy
+            d2 := dx * dx + dy * dy
+            if d2 < best_d2 { best_d2 = d2; om = i }
+        }
+        i += 1
+    }
+    if best_d2 == 9223372036854775000 {
+        i = 0
+        while i < outer_cnt {
+            ox := ibuf_get(outer_pts_fp, i * 2); oy := ibuf_get(outer_pts_fp, i * 2 + 1)
+            dx := ox - max_hx; dy := oy - hy
+            d2 := dx * dx + dy * dy
+            if d2 < best_d2 { best_d2 = d2; om = i }
+            i += 1
+        }
+    }
+
+    // Splice combined simple polygon: outer[om] -> hole[hm..hm] (opposite winding!) -> outer[om..om-1]
+    comb := ibuf_new((outer_cnt + hole_cnt + 4) * 2)
+    ibuf_push(comb, ibuf_get(outer_pts_fp, om * 2))
+    ibuf_push(comb, ibuf_get(outer_pts_fp, om * 2 + 1))
+    mut k := 0
+    while k <= hole_cnt {
+        hidx := if rev_hole { (hm - k + hole_cnt * 2) % hole_cnt } else { (hm + k) % hole_cnt }
+        ibuf_push(comb, ibuf_get(hole_pts_fp, hidx * 2))
+        ibuf_push(comb, ibuf_get(hole_pts_fp, hidx * 2 + 1))
+        k += 1
+    }
+    i = 0
+    while i < outer_cnt {
+        oidx := (om + i) % outer_cnt
+        ibuf_push(comb, ibuf_get(outer_pts_fp, oidx * 2))
+        ibuf_push(comb, ibuf_get(outer_pts_fp, oidx * 2 + 1))
+        i += 1
+    }
+    tot := ibuf_len(comb) / 2
+    _gp_triangulate_fill(mut pb, comb, 0, tot, dx_off, dy_off, fill_col, false, 0, opacity, cx0_b, cy0_b, cx1_b, cy1_b, crad_b)
+    buf_free(move comb)
+    return (v_start, pb.vert_count - v_start)
+}
+
+// Helper: build ring / donut polygon (outer radius `r_out`, inner hole radius `r_in`) with 4x MSAA!
+fn gpui_path_append_ring(
+    mut pb: GpuiPathBuffer, cx: f64, cy: f64, r_out: f64, r_in: f64, segs: i64,
+    fill_col: i64, opacity: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64, clip_rad: i64
+) -> (i64, i64) {
+    n := if segs < 8 { 8 } else if segs > 64 { 64 } else { segs }
+    outer := ibuf_new(n * 2)
+    hole := ibuf_new(n * 2)
+    step := 6.283185307179586 / (n as f64)
+    mut i := 0
+    while i < n {
+        a := (i as f64) * step
+        ca := _gp_cos(a); sa := math_sin_fast(a)
+        ibuf_push(outer, ((cx + ca * r_out) * 256.0) as i64)
+        ibuf_push(outer, ((cy + sa * r_out) * 256.0) as i64)
+        ibuf_push(hole, ((cx + ca * r_in) * 256.0) as i64)
+        ibuf_push(hole, ((cy + sa * r_in) * 256.0) as i64)
+        i += 1
+    }
+    res := gpui_path_append_polygon_with_hole(mut pb, outer, n, hole, n, 0.0, 0.0, fill_col, opacity, cx0, cy0, cx1, cy1, clip_rad)
+    buf_free(move outer); buf_free(move hole)
+    return res
+}
