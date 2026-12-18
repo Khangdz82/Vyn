@@ -16,7 +16,7 @@ use compiler::sema::pass_registry
 use compiler::middle::mir
 
 // Virtual heap allocator region:
-//   Each allocation `aid` (1..256) gets deterministic base VA `0x10000000 + aid * 0x100000` (1 MB stride).
+//   Each allocation `aid` (1..2048) gets deterministic base VA `0x10000000 + aid * 0x100000` (1 MB stride).
 //   `allocs` (6 words per entry): [0]=base_va, [1]=byte_len, [2]=is_freed, [3]=shadow_off, [4]=alloc_span, [5]=kind (0=raw,1=ByteBuf,2=IntBuf)
 
 fn miri_find_alloc_by_va(allocs: IntBuf, va: i64) -> i64 {
@@ -34,7 +34,7 @@ fn miri_find_alloc_by_va(allocs: IntBuf, va: i64) -> i64 {
 // Returns base VA (`>= 0x10100000`), or `-1` when Miri-Lite shadow-heap capacity/limits are exceeded (inconclusive `status = 2`).
 fn miri_alloc_mem(allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, byte_len: i64, kind: i64, zero_init: bool, sp: i64) -> i64 {
     aid := ibuf_len(allocs) / 6
-    if aid >= 256 or byte_len < 0 or byte_len > 65536 { return -1 }
+    if aid >= 2048 or byte_len < 0 or byte_len > 262144 { return -1 }
     base_va := 0x10000000 + (aid + 1) * 0x100000
     sh_off := buf_len(shadow)
     hdr := if kind != 0 { 16 } else { 0 }
@@ -106,17 +106,28 @@ fn miri_check_init(init_map: ByteBuf, sym: IntBuf, sh_off: i64, width: i64, sp: 
     return true
 }
 
-// Validate raw pointer access `(base_va + byte_off, width, align)` against Shadow Heap, Provenance & Init Bitmap!
+// Validate raw pointer access `(base_va + byte_off, width, align)` against Shadow Heap, Strict Provenance & Init Bitmap!
+// `p_prov`: `aid + 1` if value carries strict provenance from allocation `aid`, or `0` if exposed integer address.
 // Returns shadow byte offset `>= 0` if valid, or `-1` (having recorded `E0820`/`E0822`/`E0823`/`E0824` into `sym`).
-fn miri_check_ptr_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va: i64, byte_off: i64, width: i64, align: i64, is_read: bool, sp: i64) -> i64 {
+fn miri_check_ptr_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va: i64, p_prov: i64, byte_off: i64, width: i64, align: i64, is_read: bool, sp: i64) -> i64 {
     if base_va == 0 {
         bt_record_err_ex(sym, sp, 823, 0)
         return -1
     }
-    aid := miri_find_alloc_by_va(allocs, base_va)
-    if aid < 0 {
-        bt_record_err_ex(sym, sp, 823, 0)
-        return -1
+    acnt := ibuf_len(allocs) / 6
+    mut aid := -1
+    if p_prov > 0 {
+        aid = p_prov - 1
+        if aid < 0 or aid >= acnt {
+            bt_record_err_ex(sym, sp, 823, 0)
+            return -1
+        }
+    } else {
+        aid = miri_find_alloc_by_va(allocs, base_va)
+        if aid < 0 {
+            bt_record_err_ex(sym, sp, 823, 0)
+            return -1
+        }
     }
     ab := aid * 6
     a_base := ibuf_get(allocs, ab)
@@ -127,6 +138,11 @@ fn miri_check_ptr_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va
 
     if a_freed != 0 {
         bt_record_err_ex(sym, sp, 820, a_sp)
+        return -1
+    }
+    // Strict Provenance check: pointer arithmetic derived from `a_base` cannot cross into another allocation!
+    if base_va < a_base or base_va > a_base + a_len {
+        bt_record_err_ex(sym, sp, 822, a_sp)
         return -1
     }
     if byte_off < -0x100000 or byte_off > a_len {
@@ -149,15 +165,15 @@ fn miri_check_ptr_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va
     return sh_pos
 }
 
-// Overflow-safe scaled pointer access (`bias + idx * scale`) so huge `idx` never wraps past `E0822`
-fn miri_check_scaled_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va: i64, bias: i64, idx: i64, scale: i64, width: i64, align: i64, is_read: bool, sp: i64) -> i64 {
+// Overflow-safe scaled pointer access (`bias + idx * scale`) with Strict Provenance checking
+fn miri_check_scaled_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base_va: i64, p_prov: i64, bias: i64, idx: i64, scale: i64, width: i64, align: i64, is_read: bool, sp: i64) -> i64 {
     if idx < -1048576 or idx > 1048576 {
         if base_va == 0 {
             bt_record_err_ex(sym, sp, 823, 0)
             return -1
         }
-        aid := miri_find_alloc_by_va(allocs, base_va)
-        if aid < 0 {
+        aid := if p_prov > 0 { p_prov - 1 } else { miri_find_alloc_by_va(allocs, base_va) }
+        if aid < 0 or aid >= ibuf_len(allocs) / 6 {
             bt_record_err_ex(sym, sp, 823, 0)
             return -1
         }
@@ -169,12 +185,12 @@ fn miri_check_scaled_access(allocs: IntBuf, init_map: ByteBuf, sym: IntBuf, base
         bt_record_err_ex(sym, sp, 822, ibuf_get(allocs, ab + 4))
         return -1
     }
-    return miri_check_ptr_access(allocs, init_map, sym, base_va, bias + idx * scale, width, align, is_read, sp)
+    return miri_check_ptr_access(allocs, init_map, sym, base_va, p_prov, bias + idx * scale, width, align, is_read, sp)
 }
 
-// Interpret a single MIR function (`fidx`) with `arg_vals[0..arg_cnt-1]`.
-// Returns `1` on clean completion (result in `ret_box[0]`), `0` if UB detected, `2` if unsupported op / step limit reached.
-fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: i64, arg_vals: IntBuf, arg_cnt: i64, allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, steps: IntBuf, ret_box: IntBuf, depth: i64) -> i64 {
+// Interpret a single MIR function (`fidx`) with `arg_vals[0..arg_cnt-1]` and `arg_provs[0..arg_cnt-1]`.
+// Returns `1` on clean completion (result in `ret_box[0]`, provenance in `ret_box[1]`), `0` if UB detected, `2` if inconclusive.
+fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: i64, arg_vals: IntBuf, arg_provs: IntBuf, arg_cnt: i64, allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, steps: IntBuf, ret_box: IntBuf, depth: i64) -> i64 {
     if depth > 24 { return 2 }
     fo_chk := ibuf_get(sym, 7) + fidx * 10
     fn_fl_chk := ibuf_get(sym, fo_chk + 9)
@@ -242,11 +258,13 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
     }
 
     vals := ibuf_new(icnt + 4)
+    provs := ibuf_new(icnt + 4)
     zi = 0
-    while zi <= icnt { ibuf_push(vals, 0); zi += 1 }
+    while zi <= icnt { ibuf_push(vals, 0); ibuf_push(provs, 0); zi += 1 }
     loc_mem := ibuf_new(max_lid + 8)
+    loc_prov := ibuf_new(max_lid + 8)
     zi = 0
-    while zi <= max_lid + 2 { ibuf_push(loc_mem, 0); zi += 1 }
+    while zi <= max_lid + 2 { ibuf_push(loc_mem, 0); ibuf_push(loc_prov, 0); zi += 1 }
     min_i64 := -9223372036854775807 -% 1
 
     mut cur_b := 0
@@ -274,24 +292,33 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                 pass
             } else if op == mop_const_i64() or op == mop_const_bool() {
                 ibuf_set(vals, v, a)
+                ibuf_set(provs, v, 0)
             } else if op == mop_const_f64() {
                 status = 2
             } else if op == mop_param() {
-                if a >= 0 and a < arg_cnt { ibuf_set(vals, v, ibuf_get(arg_vals, a)) }
-                else { status = 2 }
+                if a >= 0 and a < arg_cnt {
+                    ibuf_set(vals, v, ibuf_get(arg_vals, a))
+                    ibuf_set(provs, v, ibuf_get(arg_provs, a))
+                } else { status = 2 }
             } else if op == mop_copy() {
                 ibuf_set(vals, v, ibuf_get(vals, a))
+                ibuf_set(provs, v, ibuf_get(provs, a))
             } else if op == mop_load_local() {
-                if a >= 0 and a <= max_lid { ibuf_set(vals, v, ibuf_get(loc_mem, a)) }
-                else { status = 2 }
+                if a >= 0 and a <= max_lid {
+                    ibuf_set(vals, v, ibuf_get(loc_mem, a))
+                    ibuf_set(provs, v, ibuf_get(loc_prov, a))
+                } else { status = 2 }
             } else if op == mop_store_local() {
-                if a >= 0 and a <= max_lid { ibuf_set(loc_mem, a, ibuf_get(vals, b)) }
-                else { status = 2 }
+                if a >= 0 and a <= max_lid {
+                    ibuf_set(loc_mem, a, ibuf_get(vals, b))
+                    ibuf_set(loc_prov, a, ibuf_get(provs, b))
+                } else { status = 2 }
             } else if op == mop_unop() {
                 if ty == ty_float() or (a > 0 and ibuf_get(insts, a * 8 + 1) == ty_float()) {
                     status = 2
                 } else {
                     uv := ibuf_get(vals, a)
+                    ibuf_set(provs, v, 0)
                     if b == uop_neg() {
                         if uv == min_i64 {
                             bt_record_err_ex(sym, sp, 826, 0)
@@ -310,15 +337,31 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                     status = 2
                 } else {
                     ibuf_set(vals, v, ibuf_get(vals, a))
+                    ibuf_set(provs, v, ibuf_get(provs, a))
                 }
             } else if op == mop_select() {
-                ibuf_set(vals, v, if ibuf_get(vals, a) != 0 { ibuf_get(vals, b) } else { ibuf_get(vals, c) })
+                if ibuf_get(vals, a) != 0 {
+                    ibuf_set(vals, v, ibuf_get(vals, b))
+                    ibuf_set(provs, v, ibuf_get(provs, b))
+                } else {
+                    ibuf_set(vals, v, ibuf_get(vals, c))
+                    ibuf_set(provs, v, ibuf_get(provs, c))
+                }
             } else if op == mop_binop() {
                 if ty == ty_float() or (a > 0 and ibuf_get(insts, a * 8 + 1) == ty_float()) or (b > 0 and ibuf_get(insts, b * 8 + 1) == ty_float()) {
                     status = 2
                 } else {
                     lv := ibuf_get(vals, a)
                     rv := ibuf_get(vals, b)
+                    lp := ibuf_get(provs, a)
+                    rp := ibuf_get(provs, b)
+                    mut out_p := 0
+                    if c == op_add() or c == op_wrap_add() {
+                        out_p = if lp != 0 { lp } else { rp }
+                    } else if c == op_sub() or c == op_wrap_sub() {
+                        out_p = if lp != 0 and rp == 0 { lp } else { 0 }
+                    }
+                    ibuf_set(provs, v, out_p)
                     if c == op_wrap_add() { ibuf_set(vals, v, lv +% rv) }
                     else if c == op_wrap_sub() { ibuf_set(vals, v, lv -% rv) }
                     else if c == op_wrap_mul() { ibuf_set(vals, v, lv *% rv) }
@@ -368,12 +411,15 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                 cap_v := ibuf_get(vals, a)
                 if cap_v < 0 {
                     bt_record_err_ex(sym, sp, 822, 0); status = 0
-                } else if (b != 0 and cap_v > 8192) or (b == 0 and cap_v > 65536) {
+                } else if (b != 0 and cap_v > 32768) or (b == 0 and cap_v > 262144) {
                     status = 2
                 } else {
                     bl := if b != 0 { cap_v * 8 } else { cap_v }
                     va := miri_alloc_mem(allocs, shadow, init_map, bl, if b != 0 { 2 } else { 1 }, true, sp)
-                    if va < 0 { status = 2 } else { ibuf_set(vals, v, va) }
+                    if va < 0 { status = 2 } else {
+                        ibuf_set(vals, v, va)
+                        ibuf_set(provs, v, ibuf_len(allocs) / 6)
+                    }
                 }
             } else if op == mop_intrinsic() {
                 aoff := c >> 16
@@ -383,17 +429,22 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                     // `b == 0` is `mem_alloc_aligned` (zero-initialized); `b == 1` is `mem_alloc_raw` (UNINITIALIZED -> E0824 on unread!)
                     if sz < 0 {
                         bt_record_err_ex(sym, sp, 822, 0); status = 0
-                    } else if sz > 65536 {
+                    } else if sz > 262144 {
                         status = 2
                     } else {
                         va := miri_alloc_mem(allocs, shadow, init_map, sz, 0, b == 0, sp)
-                        if va < 0 { status = 2 } else { ibuf_set(vals, v, va) }
+                        if va < 0 { status = 2 } else {
+                            ibuf_set(vals, v, va)
+                            ibuf_set(provs, v, ibuf_len(allocs) / 6)
+                        }
                     }
                 } else if (a == mintr_mem_free() or a == mintr_buf_free()) and acnt >= 1 {
-                    va := ibuf_get(vals, ibuf_get(margs, aoff))
+                    fv_id := ibuf_get(margs, aoff)
+                    va := ibuf_get(vals, fv_id)
+                    fp := ibuf_get(provs, fv_id)
                     if va != 0 {
-                        aid := miri_find_alloc_by_va(allocs, va)
-                        if aid < 0 or ibuf_get(allocs, aid * 6) != va {
+                        aid := if fp > 0 { fp - 1 } else { miri_find_alloc_by_va(allocs, va) }
+                        if aid < 0 or aid >= ibuf_len(allocs) / 6 or ibuf_get(allocs, aid * 6) != va {
                             bt_record_err_ex(sym, sp, 823, 0); status = 0
                         } else if ibuf_get(allocs, aid * 6 + 2) != 0 {
                             bt_record_err_ex(sym, sp, 821, ibuf_get(allocs, aid * 6 + 4)); status = 0
@@ -408,93 +459,116 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                     cap_v := ibuf_get(vals, ibuf_get(margs, aoff))
                     if cap_v < 0 {
                         bt_record_err_ex(sym, sp, 822, 0); status = 0
-                    } else if (b != 0 and cap_v > 8192) or (b == 0 and cap_v > 65536) {
+                    } else if (b != 0 and cap_v > 32768) or (b == 0 and cap_v > 262144) {
                         status = 2
                     } else {
                         bl := if b != 0 { cap_v * 8 } else { cap_v }
                         va := miri_alloc_mem(allocs, shadow, init_map, bl, if b != 0 { 2 } else { 1 }, true, sp)
-                        if va < 0 { status = 2 } else { ibuf_set(vals, v, va) }
+                        if va < 0 { status = 2 } else {
+                            ibuf_set(vals, v, va)
+                            ibuf_set(provs, v, ibuf_len(allocs) / 6)
+                        }
                     }
                 } else if (a == mintr_ptr_read_i64() or a == mintr_ptr_read_f64()) and acnt >= 2 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, true, sp)
-                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)) }
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, true, sp)
+                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)); ibuf_set(provs, v, 0) }
                 } else if (a == mintr_ptr_write_i64() or a == mintr_ptr_write_f64()) and acnt >= 3 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, false, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, false, sp)
                     if sho < 0 { status = 0 } else { miri_sh_write_u64(shadow, init_map, sho, wv) }
                 } else if a == mintr_ptr_read_u8() and acnt >= 2 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 1, 1, 1, true, sp)
-                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, buf_get(shadow, sho)) }
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 1, 1, 1, true, sp)
+                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, buf_get(shadow, sho)); ibuf_set(provs, v, 0) }
                 } else if a == mintr_ptr_write_u8() and acnt >= 3 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 1, 1, 1, false, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 1, 1, 1, false, sp)
                     if sho < 0 { status = 0 } else { buf_set(shadow, sho, wv & 0xFF); buf_set(init_map, sho, 1) }
                 } else if a == mintr_ptr_read_u32() and acnt >= 2 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 4, 4, 4, true, sp)
-                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u32(shadow, sho)) }
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 4, 4, 4, true, sp)
+                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u32(shadow, sho)); ibuf_set(provs, v, 0) }
                 } else if a == mintr_ptr_write_u32() and acnt >= 3 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 4, 4, 4, false, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 4, 4, 4, false, sp)
                     if sho < 0 { status = 0 } else { miri_sh_write_u32(shadow, init_map, sho, wv) }
                 } else if a == mintr_ibuf_push() and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
-                        sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, cur_l, 8, 8, 8, false, sp)
+                        sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, cur_l, 8, 8, 8, false, sp)
                         if sho < 0 { status = 0 } else {
                             miri_sh_write_u64(shadow, init_map, sho, wv)
                             miri_sh_write_u64(shadow, init_map, sho0, cur_l + 1)
                         }
                     }
                 } else if a == mintr_ibuf_get() and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         if idx < 0 or idx >= cur_l {
                             bt_record_err_ex(sym, sp, 822, 0); status = 0
                         } else {
-                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, idx, 8, 8, 8, true, sp)
-                            if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)) }
+                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, idx, 8, 8, 8, true, sp)
+                            if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)); ibuf_set(provs, v, 0) }
                         }
                     }
                 } else if a == mintr_ibuf_set() and acnt >= 3 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         if idx < 0 or idx >= cur_l {
                             bt_record_err_ex(sym, sp, 822, 0); status = 0
                         } else {
-                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, idx, 8, 8, 8, false, sp)
+                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, idx, 8, 8, 8, false, sp)
                             if sho < 0 { status = 0 } else { miri_sh_write_u64(shadow, init_map, sho, wv) }
                         }
                     }
                 } else if a == mintr_buf_push() and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         w_b := if b > 0 { b } else { 1 }
-                        sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, cur_l, 1, w_b, 1, false, sp)
+                        sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, cur_l, 1, w_b, 1, false, sp)
                         if sho < 0 { status = 0 } else {
                             mut bi2 := 0
                             while bi2 < w_b {
@@ -506,53 +580,61 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                         }
                     }
                 } else if a == mintr_buf_get() and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         if idx < 0 or idx >= cur_l {
                             bt_record_err_ex(sym, sp, 822, 0); status = 0
                         } else {
-                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, idx, 1, 1, 1, true, sp)
-                            if sho < 0 { status = 0 } else { ibuf_set(vals, v, buf_get(shadow, sho)) }
+                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, idx, 1, 1, 1, true, sp)
+                            if sho < 0 { status = 0 } else { ibuf_set(vals, v, buf_get(shadow, sho)); ibuf_set(provs, v, 0) }
                         }
                     }
                 } else if a == mintr_buf_set() and acnt >= 3 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         if idx < 0 or idx >= cur_l {
                             bt_record_err_ex(sym, sp, 822, 0); status = 0
                         } else {
-                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, idx, 1, 1, 1, false, sp)
+                            sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, idx, 1, 1, 1, false, sp)
                             if sho < 0 { status = 0 } else { buf_set(shadow, sho, wv & 0xFF); buf_set(init_map, sho, 1) }
                         }
                     }
                 } else if a == mintr_buf_trunc() and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     nl := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                    sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                     if sho0 < 0 { status = 0 } else {
                         cur_l := miri_sh_read_u64(shadow, sho0)
                         if nl < 0 or nl > cur_l { bt_record_err_ex(sym, sp, 822, 0); status = 0 }
                         else { miri_sh_write_u64(shadow, init_map, sho0, nl) }
                     }
                 } else if a == mintr_buf_len() and acnt >= 1 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     if b != 0 and bva == 0 {
-                        ibuf_set(vals, v, 0)
+                        ibuf_set(vals, v, 0); ibuf_set(provs, v, 0)
                     } else {
-                        sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 8, 8, true, sp)
-                        if sho0 < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho0)) }
+                        sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 8, 8, true, sp)
+                        if sho0 < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho0)); ibuf_set(provs, v, 0) }
                     }
                 } else if a == mintr_ushr64() and acnt >= 2 {
                     sh := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     if sh < 0 or sh >= 64 { bt_record_err_ex(sym, sp, 826, 0); status = 0 }
-                    else { ibuf_set(vals, v, ushr64(ibuf_get(vals, ibuf_get(margs, aoff)), sh)) }
+                    else { ibuf_set(vals, v, ushr64(ibuf_get(vals, ibuf_get(margs, aoff)), sh)); ibuf_set(provs, v, 0) }
                 } else {
                     status = 2
                 }
@@ -561,39 +643,51 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                 acnt := c & 0xFFFF
                 // Intercept atomic memory intrinsics (`std::safe_sync` verification!)
                 if pool_str_eq_lit(pool, a, b, "atomic_load_i64") and acnt >= 2 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, true, sp)
-                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)) }
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, true, sp)
+                    if sho < 0 { status = 0 } else { ibuf_set(vals, v, miri_sh_read_u64(shadow, sho)); ibuf_set(provs, v, 0) }
                 } else if (pool_str_eq_lit(pool, a, b, "atomic_store_i64") or pool_str_eq_lit(pool, a, b, "atomic_store_rel_i64")) and acnt >= 3 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     wv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, false, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, false, sp)
                     if sho < 0 { status = 0 } else { miri_sh_write_u64(shadow, init_map, sho, wv) }
                 } else if pool_str_eq_lit(pool, a, b, "atomic_add_i64") and acnt >= 3 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     dv := ibuf_get(vals, ibuf_get(margs, aoff + 2))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, true, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, true, sp)
                     if sho < 0 { status = 0 } else {
                         old_v := miri_sh_read_u64(shadow, sho)
                         miri_sh_write_u64(shadow, init_map, sho, old_v +% dv)
                         ibuf_set(vals, v, old_v)
+                        ibuf_set(provs, v, 0)
                     }
                 } else if pool_str_eq_lit(pool, a, b, "atomic_cas_i64") and acnt >= 4 {
-                    pva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    pid := ibuf_get(margs, aoff)
+                    pva := ibuf_get(vals, pid)
+                    pp := ibuf_get(provs, pid)
                     idx := ibuf_get(vals, ibuf_get(margs, aoff + 1))
                     exp_v := ibuf_get(vals, ibuf_get(margs, aoff + 2))
                     des_v := ibuf_get(vals, ibuf_get(margs, aoff + 3))
-                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, 0, idx, 8, 8, 8, true, sp)
+                    sho := miri_check_scaled_access(allocs, init_map, sym, pva, pp, 0, idx, 8, 8, 8, true, sp)
                     if sho < 0 { status = 0 } else {
                         old_v := miri_sh_read_u64(shadow, sho)
                         if old_v == exp_v { miri_sh_write_u64(shadow, init_map, sho, des_v) }
                         ibuf_set(vals, v, old_v)
+                        ibuf_set(provs, v, 0)
                     }
                 } else if pool_str_eq_lit(pool, a, b, "buf_push_str") and acnt >= 2 {
-                    bva := ibuf_get(vals, ibuf_get(margs, aoff))
+                    bid0 := ibuf_get(margs, aoff)
+                    bva := ibuf_get(vals, bid0)
+                    bp := ibuf_get(provs, bid0)
                     mut handled_s := false
                     if anid > 0 and ast_kind(nodes, anid) == nk_call() and ast_get(nodes, anid, 4) >= 2 {
                         s_arg := ast_get(nodes, ibuf_get(extra, ast_get(nodes, anid, 3) + 1), 4)
@@ -601,14 +695,14 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                             handled_s = true
                             s_off := ast_get(nodes, s_arg, 1)
                             s_len := ast_get(nodes, s_arg, 2)
-                            sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, 0, 16, 8, true, sp)
+                            sho0 := miri_check_ptr_access(allocs, init_map, sym, bva, bp, 0, 16, 8, true, sp)
                             if sho0 < 0 { status = 0 } else {
                                 cur_l := miri_sh_read_u64(shadow, sho0)
                                 cur_c := miri_sh_read_u64(shadow, sho0 + 8)
                                 if cur_l < 0 or cur_c < 0 or s_len < 0 or s_len > cur_c or cur_l > cur_c - s_len {
                                     bt_record_err_ex(sym, sp, 822, 0); status = 0
                                 } else {
-                                    sho := miri_check_scaled_access(allocs, init_map, sym, bva, 16, cur_l, 1, s_len, 1, false, sp)
+                                    sho := miri_check_scaled_access(allocs, init_map, sym, bva, bp, 16, cur_l, 1, s_len, 1, false, sp)
                                     if sho < 0 { status = 0 } else {
                                         mut bi_s := 0
                                         while bi_s < s_len {
@@ -629,12 +723,20 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                     cfidx := find_fn_idx(pool, sym, a, b)
                     if cfidx >= 0 {
                         cargs := ibuf_new(acnt + 2)
+                        cprovs := ibuf_new(acnt + 2)
                         mut ai := 0
-                        while ai < acnt { ibuf_push(cargs, ibuf_get(vals, ibuf_get(margs, aoff + ai))); ai += 1 }
-                        cret := ibuf_new(2); ibuf_push(cret, 0)
-                        cst := miri_exec_fn(pool, nodes, extra, sym, cfidx, cargs, acnt, allocs, shadow, init_map, steps, cret, depth + 1)
+                        while ai < acnt {
+                            aid_m := ibuf_get(margs, aoff + ai)
+                            ibuf_push(cargs, ibuf_get(vals, aid_m))
+                            ibuf_push(cprovs, ibuf_get(provs, aid_m))
+                            ai += 1
+                        }
+                        cret := ibuf_new(4); ibuf_push(cret, 0); ibuf_push(cret, 0)
+                        cst := miri_exec_fn(pool, nodes, extra, sym, cfidx, cargs, cprovs, acnt, allocs, shadow, init_map, steps, cret, depth + 1)
                         ibuf_set(vals, v, ibuf_get(cret, 0))
+                        ibuf_set(provs, v, ibuf_get(cret, 1))
                         buf_free(move cret)
+                        buf_free(move cprovs)
                         buf_free(move cargs)
                         if cst == 0 { status = 0 }
                         else if cst == 2 { status = 2 }
@@ -647,9 +749,10 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                 // Perceus auto-drop of scoped `ByteBuf`/`IntBuf` local slot `a`!
                 if a >= 0 and a <= max_lid {
                     va := ibuf_get(loc_mem, a)
+                    lp := ibuf_get(loc_prov, a)
                     if va != 0 {
-                        aid := miri_find_alloc_by_va(allocs, va)
-                        if aid < 0 or ibuf_get(allocs, aid * 6) != va or ibuf_get(allocs, aid * 6 + 5) == 0 {
+                        aid := if lp > 0 { lp - 1 } else { miri_find_alloc_by_va(allocs, va) }
+                        if aid < 0 or aid >= ibuf_len(allocs) / 6 or ibuf_get(allocs, aid * 6) != va or ibuf_get(allocs, aid * 6 + 5) == 0 {
                             bt_record_err_ex(sym, sp, 823, 0); status = 0
                         } else if ibuf_get(allocs, aid * 6 + 2) != 0 {
                             bt_record_err_ex(sym, sp, 821, ibuf_get(allocs, aid * 6 + 4)); status = 0
@@ -657,6 +760,7 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
                             ibuf_set(allocs, aid * 6 + 2, 1)
                             ibuf_set(allocs, aid * 6 + 4, sp)
                             ibuf_set(loc_mem, a, 0)
+                            ibuf_set(loc_prov, a, 0)
                         }
                     }
                 }
@@ -678,6 +782,7 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
         } else if top == mterm_ret() {
             rv := ibuf_get(blks, bo + 3)
             ibuf_set(ret_box, 0, if rv > 0 { ibuf_get(vals, rv) } else { 0 })
+            ibuf_set(ret_box, 1, if rv > 0 { ibuf_get(provs, rv) } else { 0 })
             break
         } else {
             status = 2
@@ -685,7 +790,9 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
         }
     }
 
+    buf_free(move loc_prov)
     buf_free(move loc_mem)
+    buf_free(move provs)
     buf_free(move vals)
     buf_free(move blk_cnt)
     buf_free(move blk_off)
@@ -715,14 +822,15 @@ fn fusion_miri_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: I
     }
     if main_idx < 0 { return true }
 
-    allocs := ibuf_new(256 * 6 + 8)
-    shadow := buf_new(524288)
-    init_map := buf_new(524288)
+    allocs := ibuf_new(2048 * 6 + 8)
+    shadow := buf_new(2097152)
+    init_map := buf_new(2097152)
     steps := ibuf_new(2); ibuf_push(steps, 0)
-    ret_box := ibuf_new(2); ibuf_push(ret_box, 0)
+    ret_box := ibuf_new(4); ibuf_push(ret_box, 0); ibuf_push(ret_box, 0)
     empty_args := ibuf_new(2)
+    empty_provs := ibuf_new(2)
 
-    st := miri_exec_fn(pool, nodes, extra, sym, main_idx, empty_args, 0, allocs, shadow, init_map, steps, ret_box, 0)
+    st := miri_exec_fn(pool, nodes, extra, sym, main_idx, empty_args, empty_provs, 0, allocs, shadow, init_map, steps, ret_box, 0)
     mut ok_res := st != 0
 
     // Check for leaked heap allocations at exit (`E0825`)
@@ -740,6 +848,7 @@ fn fusion_miri_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: I
     }
 
     bt_ext_set(sym, btext_miri_status(), ibuf_get(steps, 0))
+    buf_free(move empty_provs)
     buf_free(move empty_args)
     buf_free(move ret_box)
     buf_free(move steps)

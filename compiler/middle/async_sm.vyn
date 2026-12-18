@@ -1,10 +1,11 @@
 // Vyn Breakthrough-05b: Zero-Alloc Stackless Async Coroutine State-Machine Lowerer (`compiler/middle/async_sm.vyn`)
 // 100% Pure Vyn, Zero Heap Frames, `@no_alloc` Poll Path!
-// Transforms `async fn foo(a: i64, ...)` containing `await` suspension points into:
-//   1. Fixed-size stack state machine struct `AxFrame_foo { __state: i64, __result: i64, ... }`
-//   2. Zero-alloc constructor `ax_sm_new_foo(a: i64, ...) -> AxFrame_foo`
-//   3. Zero-alloc `@no_alloc` step driver `ax_sm_poll_foo(mut f: AxFrame_foo) -> i64` (`0 = Pending`, `1 = Ready`)
-//   4. Structured concurrency cancellation helper `ax_sm_cancel_foo(mut f: AxFrame_foo)` (transitions state -> -1!)
+// Transforms `async fn foo(...)` containing `await` suspension points (including `if`/`else`, `while` loops,
+// `break`/`continue`, and typed `i64`/`i32`/`u64`/`u32`/`f64`/`bool`/`str` locals & returns) into:
+//   1. Fixed-size stack state machine struct `AxFrame_foo { __state: i64, __result: <RetTy>, ... }`
+//   2. Zero-alloc constructor `ax_sm_new_foo(...) -> AxFrame_foo`
+//   3. Zero-alloc `@no_alloc` step driver `ax_sm_poll_foo(mut f: AxFrame_foo) -> i64` (`0 = Pending`, `1 = Ready`, `-1 = Cancelled`)
+//   4. Structured concurrency cancellation helper `ax_sm_cancel_foo(mut f: AxFrame_foo)` (transitions state -> -1)
 
 use compiler::frontend::ast
 use compiler::frontend::lexer
@@ -27,35 +28,162 @@ fn asm_node_has_await(nodes: IntBuf, extra: IntBuf, nid: i64, depth: i64) -> boo
     if k == nk_var_decl() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 5), depth + 1) }
     if k == nk_assign() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 3), depth + 1) }
     if k == nk_return() or k == nk_expr_stmt() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 1), depth + 1) }
-    if k == nk_if() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 2), depth + 1) or asm_node_has_await(nodes, extra, ast_get(nodes, nid, 3), depth + 1) }
+    if k == nk_if() {
+        return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 1), depth + 1)
+            or asm_node_has_await(nodes, extra, ast_get(nodes, nid, 2), depth + 1)
+            or asm_node_has_await(nodes, extra, ast_get(nodes, nid, 3), depth + 1)
+    }
+    if k == nk_while() {
+        return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 1), depth + 1)
+            or asm_node_has_await(nodes, extra, ast_get(nodes, nid, 2), depth + 1)
+    }
     if k == nk_binary() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 2), depth + 1) or asm_node_has_await(nodes, extra, ast_get(nodes, nid, 3), depth + 1) }
+    if k == nk_unary() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 2), depth + 1) }
+    if k == nk_cast() { return asm_node_has_await(nodes, extra, ast_get(nodes, nid, 1), depth + 1) }
     return false
 }
 
-// Render simple integer expression from AST back to source replacing local names with `f.<name>`
+// Type tag codes for stackless frame fields:
+//   0=i64, 1=f64, 2=bool, 3=str, 4=i32, 5=u64, 6=u32, -1=unsupported
+fn asm_type_code(pool: ByteBuf, nodes: IntBuf, tn: i64) -> i64 {
+    if tn <= 0 or ast_kind(nodes, tn) != nk_ty_named() or ast_get(nodes, tn, 4) != 0 { return -1 }
+    so := ast_get(nodes, tn, 1)
+    sl := ast_get(nodes, tn, 2)
+    if pool_str_eq_lit(pool, so, sl, "i64") or pool_str_eq_lit(pool, so, sl, "int") { return 0 }
+    if pool_str_eq_lit(pool, so, sl, "f64") or pool_str_eq_lit(pool, so, sl, "float") { return 1 }
+    if pool_str_eq_lit(pool, so, sl, "bool") { return 2 }
+    if pool_str_eq_lit(pool, so, sl, "str") or pool_str_eq_lit(pool, so, sl, "string") { return 3 }
+    if pool_str_eq_lit(pool, so, sl, "i32") { return 4 }
+    if pool_str_eq_lit(pool, so, sl, "u64") { return 5 }
+    if pool_str_eq_lit(pool, so, sl, "u32") { return 6 }
+    return -1
+}
+
+fn asm_type_name(tc: i64) -> str {
+    if tc == 1 { return "f64" }
+    if tc == 2 { return "bool" }
+    if tc == 3 { return "str" }
+    if tc == 4 { return "i32" }
+    if tc == 5 { return "u64" }
+    if tc == 6 { return "u32" }
+    return "i64"
+}
+
+fn asm_type_zero(tc: i64) -> str {
+    if tc == 1 { return "0.0" }
+    if tc == 2 { return "false" }
+    if tc == 3 { return "\"\"" }
+    return "0"
+}
+
+fn asm_fvars_find_ty(pool: ByteBuf, fvars: IntBuf, soff: i64, slen: i64) -> i64 {
+    vcnt := ibuf_len(fvars) / 3
+    mut i := 0
+    while i < vcnt {
+        b := i * 3
+        if ibuf_get(fvars, b + 1) == slen and pool_str_eq2(pool, ibuf_get(fvars, b), slen, soff) {
+            return ibuf_get(fvars, b + 2)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn asm_fvars_has(pool: ByteBuf, fvars: IntBuf, soff: i64, slen: i64) -> bool {
+    return asm_fvars_find_ty(pool, fvars, soff, slen) >= 0
+}
+
+fn asm_infer_expr_ty(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fvars: IntBuf, enid: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 32 { return 0 }
+    k := ast_kind(nodes, enid)
+    if k == nk_int() { return 0 }
+    if k == nk_float() { return 1 }
+    if k == nk_bool() { return 2 }
+    if k == nk_str() { return 3 }
+    if k == nk_await() { return asm_infer_expr_ty(pool, nodes, extra, fvars, ast_get(nodes, enid, 1), depth + 1) }
+    if k == nk_ident() {
+        ft := asm_fvars_find_ty(pool, fvars, ast_get(nodes, enid, 1), ast_get(nodes, enid, 2))
+        if ft >= 0 { return ft }
+        return 0
+    }
+    if k == nk_unary() {
+        if ast_get(nodes, enid, 1) == uop_not() { return 2 }
+        return asm_infer_expr_ty(pool, nodes, extra, fvars, ast_get(nodes, enid, 2), depth + 1)
+    }
+    if k == nk_cast() {
+        ct := asm_type_code(pool, nodes, ast_get(nodes, enid, 2))
+        if ct >= 0 { return ct }
+        return 0
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, enid, 1)
+        if op == op_eq() or op == op_neq() or op == op_lt() or op == op_lte() or op == op_gt() or op == op_gte() or op == op_and() or op == op_or() {
+            return 2
+        }
+        lt := asm_infer_expr_ty(pool, nodes, extra, fvars, ast_get(nodes, enid, 2), depth + 1)
+        if lt == 1 { return 1 }
+        rt := asm_infer_expr_ty(pool, nodes, extra, fvars, ast_get(nodes, enid, 3), depth + 1)
+        if rt == 1 { return 1 }
+        return lt
+    }
+    return 0
+}
+
+fn asm_emit_escaped_str(out: ByteBuf, pool: ByteBuf, soff: i64, slen: i64) {
+    buf_push(out, 34)
+    mut i := 0
+    while i < slen {
+        b := buf_get(pool, soff + i)
+        if b == 34 { buf_push(out, 92); buf_push(out, 34) }
+        else if b == 92 { buf_push(out, 92); buf_push(out, 92) }
+        else if b == 10 { buf_push(out, 92); buf_push(out, 110) }
+        else if b == 13 { buf_push(out, 92); buf_push(out, 114) }
+        else if b == 9 { buf_push(out, 92); buf_push(out, 116) }
+        else { buf_push(out, b) }
+        i += 1
+    }
+    buf_push(out, 34)
+}
+
+// Render expression from AST back to Vyn source replacing frame local names with `f.<name>`
 fn asm_emit_expr(out: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fvars: IntBuf, enid: i64, depth: i64) {
     if enid <= 0 or depth > 32 { buf_push_str(out, "0"); return }
     k := ast_kind(nodes, enid)
     if k == nk_int() { buf_push_str(out, f"{ast_get(nodes, enid, 1)}"); return }
+    if k == nk_float() {
+        buf_push_str(out, f"f64_from_bits({ast_get(nodes, enid, 1)})")
+        return
+    }
+    if k == nk_bool() {
+        if ast_get(nodes, enid, 1) != 0 { buf_push_str(out, "true") } else { buf_push_str(out, "false") }
+        return
+    }
+    if k == nk_str() {
+        asm_emit_escaped_str(out, pool, ast_get(nodes, enid, 1), ast_get(nodes, enid, 2))
+        return
+    }
     if k == nk_await() { asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 1), depth + 1); return }
     if k == nk_ident() {
         iso := ast_get(nodes, enid, 1); isl := ast_get(nodes, enid, 2)
-        // Check if identifier is stored inside state-machine frame `f.<name>`
-        fcnt := ibuf_len(fvars) / 2
-        mut fi := 0
-        mut in_f := false
-        while fi < fcnt {
-            if ibuf_get(fvars, fi * 2 + 1) == isl and pool_str_eq2(pool, ibuf_get(fvars, fi * 2), isl, iso) {
-                in_f = true; break
-            }
-            fi += 1
-        }
-        if in_f { buf_push_str(out, "f.") }
+        if asm_fvars_has(pool, fvars, iso, isl) { buf_push_str(out, "f.") }
         ast_push_pool_slice(out, pool, iso, isl)
         return
     }
-    if k == nk_unary() and ast_get(nodes, enid, 1) == uop_neg() {
-        buf_push_str(out, "(-("); asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 2), depth + 1); buf_push_str(out, "))")
+    if k == nk_unary() {
+        uop := ast_get(nodes, enid, 1)
+        if uop == uop_not() {
+            buf_push_str(out, "(not ("); asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 2), depth + 1); buf_push_str(out, "))")
+        } else {
+            buf_push_str(out, "(-("); asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 2), depth + 1); buf_push_str(out, "))")
+        }
+        return
+    }
+    if k == nk_cast() {
+        buf_push_str(out, "(")
+        asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 1), depth + 1)
+        buf_push_str(out, " as ")
+        buf_push_str(out, asm_type_name(asm_type_code(pool, nodes, ast_get(nodes, enid, 2))))
+        buf_push_str(out, ")")
         return
     }
     if k == nk_binary() {
@@ -75,6 +203,14 @@ fn asm_emit_expr(out: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fvar
         else if op == op_wrap_add() { buf_push_str(out, " +% ") }
         else if op == op_wrap_sub() { buf_push_str(out, " -% ") }
         else if op == op_wrap_mul() { buf_push_str(out, " *% ") }
+        else if op == op_eq() { buf_push_str(out, " == ") }
+        else if op == op_neq() { buf_push_str(out, " != ") }
+        else if op == op_lt() { buf_push_str(out, " < ") }
+        else if op == op_lte() { buf_push_str(out, " <= ") }
+        else if op == op_gt() { buf_push_str(out, " > ") }
+        else if op == op_gte() { buf_push_str(out, " >= ") }
+        else if op == op_and() { buf_push_str(out, " and ") }
+        else if op == op_or() { buf_push_str(out, " or ") }
         else { buf_push_str(out, " + ") }
         asm_emit_expr(out, pool, nodes, extra, fvars, ast_get(nodes, enid, 3), depth + 1)
         buf_push_str(out, ")")
@@ -96,24 +232,31 @@ fn asm_emit_expr(out: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fvar
     buf_push_str(out, "0")
 }
 
-// Pre-validate that `enid` uses ONLY pure scalar `i64` expressions supported by stackless lowering (never breaks valid async fns!)
+// Pre-validate that `enid` uses supported expressions for zero-alloc stackless lowering
 fn asm_expr_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, depth: i64) -> bool {
     if enid <= 0 or depth > 32 { return false }
     k := ast_kind(nodes, enid)
-    if k == nk_int() or k == nk_ident() { return true }
+    if k == nk_int() or k == nk_float() or k == nk_bool() or k == nk_str() or k == nk_ident() { return true }
     if k == nk_await() { return asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 1), depth + 1) }
-    if k == nk_unary() { return ast_get(nodes, enid, 1) == uop_neg() and asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 2), depth + 1) }
+    if k == nk_unary() {
+        uop := ast_get(nodes, enid, 1)
+        return (uop == uop_neg() or uop == uop_not()) and asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 2), depth + 1)
+    }
+    if k == nk_cast() {
+        return asm_type_code(pool, nodes, ast_get(nodes, enid, 2)) >= 0 and asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 1), depth + 1)
+    }
     if k == nk_binary() {
         op := ast_get(nodes, enid, 1)
         ok_op := op == op_add() or op == op_sub() or op == op_mul() or op == op_div() or op == op_mod()
               or op == op_bit_and() or op == op_bit_or() or op == op_bit_xor() or op == op_shl() or op == op_shr()
               or op == op_wrap_add() or op == op_wrap_sub() or op == op_wrap_mul()
+              or op == op_eq() or op == op_neq() or op == op_lt() or op == op_lte() or op == op_gt() or op == op_gte()
+              or op == op_and() or op == op_or()
         return ok_op and asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 2), depth + 1)
                      and asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, enid, 3), depth + 1)
     }
     if k == nk_call() {
         cs := ast_get(nodes, enid, 1); cl := ast_get(nodes, enid, 2)
-        // Skip calls that obviously allocate or return non-i64 values
         if pool_str_eq_lit(pool, cs, cl, "buf_new") or pool_str_eq_lit(pool, cs, cl, "ibuf_new") or pool_str_eq_lit(pool, cs, cl, "println") or pool_str_eq_lit(pool, cs, cl, "print") or pool_str_eq_lit(pool, cs, cl, "fs_read_file") or pool_str_eq_lit(pool, cs, cl, "fs_write_file") {
             return false
         }
@@ -134,7 +277,7 @@ fn asm_expr_has_call(nodes: IntBuf, extra: IntBuf, enid: i64, depth: i64) -> boo
     if enid <= 0 or depth > 32 { return false }
     k := ast_kind(nodes, enid)
     if k == nk_call() { return true }
-    if k == nk_await() { return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 1), depth + 1) }
+    if k == nk_await() or k == nk_cast() { return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 1), depth + 1) }
     if k == nk_unary() { return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 2), depth + 1) }
     if k == nk_binary() {
         return asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 2), depth + 1) or asm_expr_has_call(nodes, extra, ast_get(nodes, enid, 3), depth + 1)
@@ -142,19 +285,9 @@ fn asm_expr_has_call(nodes: IntBuf, extra: IntBuf, enid: i64, depth: i64) -> boo
     return false
 }
 
-fn asm_fvars_has(pool: ByteBuf, fvars: IntBuf, soff: i64, slen: i64) -> bool {
-    vcnt := ibuf_len(fvars) / 2
-    mut i := 0
-    while i < vcnt {
-        if ibuf_get(fvars, i * 2 + 1) == slen and pool_str_eq2(pool, ibuf_get(fvars, i * 2), slen, soff) { return true }
-        i += 1
-    }
-    return false
-}
-
-fn asm_body_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64) -> bool {
-    if body <= 0 or ast_kind(nodes, body) != nk_block() { return false }
-    if ast_get(nodes, body, 3) > 0 { return false } // block tail expr not lowered
+fn asm_block_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64, in_loop: bool, depth: i64) -> bool {
+    if body <= 0 or ast_kind(nodes, body) != nk_block() or depth > 16 { return false }
+    if ast_get(nodes, body, 3) > 0 { return false }
     boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
     mut si := 0
     while si < bcnt {
@@ -165,10 +298,7 @@ fn asm_body_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64)
             if pool_str_eq_lit(pool, vs, vl, "__state") or pool_str_eq_lit(pool, vs, vl, "__result") { return false }
             tn := ast_get(nodes, st, 4)
             ie := ast_get(nodes, st, 5)
-            if tn > 0 and (ast_kind(nodes, tn) != nk_ty_named() or not (pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "i64") or pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "int"))) {
-                return false
-            }
-            // Untyped `var_decl` with a call could return non-i64 -> require explicit `: i64` annotation
+            if tn > 0 and asm_type_code(pool, nodes, tn) < 0 { return false }
             if tn == 0 and asm_expr_has_call(nodes, extra, ie, 0) { return false }
             if not asm_expr_is_supported(pool, nodes, extra, ie, 0) { return false }
         } else if sk == nk_assign() {
@@ -176,14 +306,172 @@ fn asm_body_is_supported(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64)
             if aop != aop_eq() and aop != aop_add() and aop != aop_sub() and aop != aop_mul() and aop != aop_div() { return false }
             if ast_kind(nodes, ast_get(nodes, st, 2)) != nk_ident() { return false }
             if not asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, st, 3), 0) { return false }
-        } else if sk == nk_return() {
+        } else if sk == nk_return() or sk == nk_expr_stmt() {
             if not asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, st, 1), 0) { return false }
+        } else if sk == nk_if() {
+            if asm_node_has_await(nodes, extra, ast_get(nodes, st, 1), 0) { return false }
+            if not asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, st, 1), 0) { return false }
+            if not asm_block_is_supported(pool, nodes, extra, ast_get(nodes, st, 2), in_loop, depth + 1) { return false }
+            eb := ast_get(nodes, st, 3)
+            if eb > 0 and not asm_block_is_supported(pool, nodes, extra, eb, in_loop, depth + 1) { return false }
+        } else if sk == nk_while() {
+            if asm_node_has_await(nodes, extra, ast_get(nodes, st, 1), 0) { return false }
+            if not asm_expr_is_supported(pool, nodes, extra, ast_get(nodes, st, 1), 0) { return false }
+            if not asm_block_is_supported(pool, nodes, extra, ast_get(nodes, st, 2), true, depth + 1) { return false }
+        } else if sk == nk_break() or sk == nk_continue() {
+            if not in_loop { return false }
         } else {
             return false
         }
         si += 1
     }
     return true
+}
+
+// Collect all locals across nested blocks into `fvars` (`[soff, slen, ty_code]*`), rejecting shadowed duplicates
+// Also sets `meta[0] = 1` if any user call exists, `meta[1] = 1` if any `if`/`while` control flow exists
+fn asm_collect_block_vars(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, body: i64, fvars: IntBuf, meta: IntBuf, depth: i64) -> bool {
+    if body <= 0 or depth > 16 { return true }
+    boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
+    mut si := 0
+    while si < bcnt {
+        st := ibuf_get(extra, boff + si)
+        sk := ast_kind(nodes, st)
+        if sk == nk_var_decl() {
+            vs := ast_get(nodes, st, 1); vl := ast_get(nodes, st, 2)
+            if asm_fvars_has(pool, fvars, vs, vl) { return false }
+            tn := ast_get(nodes, st, 4)
+            ie := ast_get(nodes, st, 5)
+            vtc := if tn > 0 { asm_type_code(pool, nodes, tn) } else { asm_infer_expr_ty(pool, nodes, extra, fvars, ie, 0) }
+            if vtc < 0 { return false }
+            ibuf_push(fvars, vs); ibuf_push(fvars, vl); ibuf_push(fvars, vtc)
+            if asm_expr_has_call(nodes, extra, ie, 0) { ibuf_set(meta, 0, 1) }
+        } else if sk == nk_assign() {
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 3), 0) { ibuf_set(meta, 0, 1) }
+        } else if sk == nk_return() or sk == nk_expr_stmt() {
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 1), 0) { ibuf_set(meta, 0, 1) }
+        } else if sk == nk_if() {
+            ibuf_set(meta, 1, 1)
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 1), 0) { ibuf_set(meta, 0, 1) }
+            if not asm_collect_block_vars(pool, nodes, extra, ast_get(nodes, st, 2), fvars, meta, depth + 1) { return false }
+            eb := ast_get(nodes, st, 3)
+            if eb > 0 and not asm_collect_block_vars(pool, nodes, extra, eb, fvars, meta, depth + 1) { return false }
+        } else if sk == nk_while() {
+            ibuf_set(meta, 1, 1)
+            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 1), 0) { ibuf_set(meta, 0, 1) }
+            if not asm_collect_block_vars(pool, nodes, extra, ast_get(nodes, st, 2), fvars, meta, depth + 1) { return false }
+        }
+        si += 1
+    }
+    return true
+}
+
+// Emit control-flow state machine blocks inside `while true { ... }`
+// `st_box`: [0] = next_state_id
+fn asm_emit_cf_block(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fvars: IntBuf, st_box: IntBuf, body: i64, loop_head: i64, loop_exit: i64) {
+    boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
+    mut si := 0
+    while si < bcnt {
+        st := ibuf_get(extra, boff + si)
+        sk := ast_kind(nodes, st)
+        if sk == nk_var_decl() {
+            init_e := ast_get(nodes, st, 5)
+            has_aw := asm_node_has_await(nodes, extra, init_e, 0)
+            buf_push_str(src, "            f.")
+            ast_push_pool_slice(src, pool, ast_get(nodes, st, 1), ast_get(nodes, st, 2))
+            buf_push_str(src, " = ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, init_e, 0)
+            buf_push_str(src, "\n")
+            if has_aw {
+                nxt := ibuf_get(st_box, 0)
+                ibuf_set(st_box, 0, nxt + 1)
+                buf_push_str(src, f"            f.__state = {nxt}\n            return 0\n        }} else if f.__state == {nxt} {{\n")
+            }
+        } else if sk == nk_assign() {
+            aop := ast_get(nodes, st, 1)
+            lhs := ast_get(nodes, st, 2)
+            rhs := ast_get(nodes, st, 3)
+            has_aw := asm_node_has_await(nodes, extra, rhs, 0)
+            buf_push_str(src, "            ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, lhs, 0)
+            if aop == aop_add() { buf_push_str(src, " += ") }
+            else if aop == aop_sub() { buf_push_str(src, " -= ") }
+            else if aop == aop_mul() { buf_push_str(src, " *= ") }
+            else if aop == aop_div() { buf_push_str(src, " /= ") }
+            else { buf_push_str(src, " = ") }
+            asm_emit_expr(src, pool, nodes, extra, fvars, rhs, 0)
+            buf_push_str(src, "\n")
+            if has_aw {
+                nxt := ibuf_get(st_box, 0)
+                ibuf_set(st_box, 0, nxt + 1)
+                buf_push_str(src, f"            f.__state = {nxt}\n            return 0\n        }} else if f.__state == {nxt} {{\n")
+            }
+        } else if sk == nk_expr_stmt() {
+            ee := ast_get(nodes, st, 1)
+            has_aw := asm_node_has_await(nodes, extra, ee, 0)
+            buf_push_str(src, "            _ := ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, ee, 0)
+            buf_push_str(src, "\n")
+            if has_aw {
+                nxt := ibuf_get(st_box, 0)
+                ibuf_set(st_box, 0, nxt + 1)
+                buf_push_str(src, f"            f.__state = {nxt}\n            return 0\n        }} else if f.__state == {nxt} {{\n")
+            }
+        } else if sk == nk_return() {
+            ret_e := ast_get(nodes, st, 1)
+            has_aw_r := asm_node_has_await(nodes, extra, ret_e, 0)
+            buf_push_str(src, "            f.__result = ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, ret_e, 0)
+            if has_aw_r {
+                nxt := ibuf_get(st_box, 0)
+                ibuf_set(st_box, 0, nxt + 1)
+                buf_push_str(src, f"\n            f.__state = {nxt}\n            return 0\n        }} else if f.__state == {nxt} {{\n            f.__state = 999999\n            return 1\n")
+            } else {
+                buf_push_str(src, "\n            f.__state = 999999\n            return 1\n")
+            }
+        } else if sk == nk_break() {
+            buf_push_str(src, f"            f.__state = {loop_exit}\n            continue\n")
+        } else if sk == nk_continue() {
+            buf_push_str(src, f"            f.__state = {loop_head}\n            continue\n")
+        } else if sk == nk_if() {
+            cond_e := ast_get(nodes, st, 1)
+            then_b := ast_get(nodes, st, 2)
+            else_b := ast_get(nodes, st, 3)
+            s_then := ibuf_get(st_box, 0)
+            s_join := s_then + 1
+            mut s_else := s_join
+            if else_b > 0 {
+                s_else = s_then + 2
+                ibuf_set(st_box, 0, s_then + 3)
+            } else {
+                ibuf_set(st_box, 0, s_then + 2)
+            }
+            buf_push_str(src, "            if ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, cond_e, 0)
+            buf_push_str(src, f" {{ f.__state = {s_then}; continue }}\n            f.__state = {s_else}\n            continue\n        }} else if f.__state == {s_then} {{\n")
+            asm_emit_cf_block(src, pool, nodes, extra, fvars, st_box, then_b, loop_head, loop_exit)
+            buf_push_str(src, f"            f.__state = {s_join}\n            continue\n")
+            if else_b > 0 {
+                buf_push_str(src, f"        }} else if f.__state == {s_else} {{\n")
+                asm_emit_cf_block(src, pool, nodes, extra, fvars, st_box, else_b, loop_head, loop_exit)
+                buf_push_str(src, f"            f.__state = {s_join}\n            continue\n")
+            }
+            buf_push_str(src, f"        }} else if f.__state == {s_join} {{\n")
+        } else if sk == nk_while() {
+            cond_e := ast_get(nodes, st, 1)
+            wbody := ast_get(nodes, st, 2)
+            s_head := ibuf_get(st_box, 0)
+            s_body := s_head + 1
+            s_exit := s_head + 2
+            ibuf_set(st_box, 0, s_head + 3)
+            buf_push_str(src, f"            f.__state = {s_head}\n            continue\n        }} else if f.__state == {s_head} {{\n            if ")
+            asm_emit_expr(src, pool, nodes, extra, fvars, cond_e, 0)
+            buf_push_str(src, f" {{ f.__state = {s_body}; continue }}\n            f.__state = {s_exit}\n            continue\n        }} else if f.__state == {s_body} {{\n")
+            asm_emit_cf_block(src, pool, nodes, extra, fvars, st_box, wbody, s_head, s_exit)
+            buf_push_str(src, f"            f.__state = {s_head}\n            continue\n        }} else if f.__state == {s_exit} {{\n")
+        }
+        si += 1
+    }
 }
 
 // Synthesize zero-alloc stackless state machine (`AxFrame_<fn>`, `ax_sm_new_<fn>`, `ax_sm_poll_<fn>`, `ax_sm_cancel_<fn>`)
@@ -194,63 +482,50 @@ fn asm_synthesize_fn(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, 
     body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
     if body <= 0 or ast_kind(nodes, body) != nk_block() { return false }
 
-    // Only synthesize for straight-line scalar integer `async fn` bodies (never breaks general async fns!)
+    // Validate parameter and return types
     mut pi := 0
     while pi < p_cnt {
         pn := ibuf_get(extra, p_off + pi)
-        tn := ast_get(nodes, pn, 4)
-        if tn <= 0 or ast_kind(nodes, tn) != nk_ty_named() or not (pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "i64") or pool_str_eq_lit(pool, ast_get(nodes, tn, 1), ast_get(nodes, tn, 2), "int")) {
-            return false
-        }
+        if asm_type_code(pool, nodes, ast_get(nodes, pn, 4)) < 0 { return false }
         pi += 1
     }
-    ret_tn := ast_get(nodes, fnid, 5)
-    if ret_tn <= 0 or ast_kind(nodes, ret_tn) != nk_ty_named() or not (pool_str_eq_lit(pool, ast_get(nodes, ret_tn, 1), ast_get(nodes, ret_tn, 2), "i64") or pool_str_eq_lit(pool, ast_get(nodes, ret_tn, 1), ast_get(nodes, ret_tn, 2), "int")) {
-        return false
-    }
-    if not asm_body_is_supported(pool, nodes, extra, body) { return false }
+    ret_tc := asm_type_code(pool, nodes, ast_get(nodes, fnid, 5))
+    if ret_tc < 0 { return false }
+    if not asm_block_is_supported(pool, nodes, extra, body, false, 0) { return false }
 
-    // Collect all frame variables (params + top-level local `var_decl`s inside `body`), rejecting duplicates / reserved names!
-    boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
-    fvars := ibuf_new((p_cnt + bcnt) * 2 + 16)
-    mut has_user_call := false
+    // Collect all frame variables (params + locals across nested blocks) with exact types
+    fvars := ibuf_new(p_cnt * 3 + 192)
+    meta := ibuf_new(4)
+    ibuf_push(meta, 0) // [0] = has_user_call
+    ibuf_push(meta, 0) // [1] = has_control_flow
     pi = 0
     while pi < p_cnt {
         pn := ibuf_get(extra, p_off + pi)
         ps := ast_get(nodes, pn, 1); pl := ast_get(nodes, pn, 2)
+        ptc := asm_type_code(pool, nodes, ast_get(nodes, pn, 4))
         if pool_str_eq_lit(pool, ps, pl, "__state") or pool_str_eq_lit(pool, ps, pl, "__result") or asm_fvars_has(pool, fvars, ps, pl) {
-            buf_free(move fvars); return false
+            buf_free(move meta); buf_free(move fvars); return false
         }
-        ibuf_push(fvars, ps); ibuf_push(fvars, pl)
+        ibuf_push(fvars, ps); ibuf_push(fvars, pl); ibuf_push(fvars, ptc)
         pi += 1
     }
-    mut si := 0
-    while si < bcnt {
-        st := ibuf_get(extra, boff + si)
-        sk_v := ast_kind(nodes, st)
-        if sk_v == nk_var_decl() {
-            vs := ast_get(nodes, st, 1); vl := ast_get(nodes, st, 2)
-            if asm_fvars_has(pool, fvars, vs, vl) { buf_free(move fvars); return false }
-            ibuf_push(fvars, vs); ibuf_push(fvars, vl)
-            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 5), 0) { has_user_call = true }
-        } else if sk_v == nk_assign() {
-            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 3), 0) { has_user_call = true }
-        } else if sk_v == nk_return() {
-            if asm_expr_has_call(nodes, extra, ast_get(nodes, st, 1), 0) { has_user_call = true }
-        }
-        si += 1
+    if not asm_collect_block_vars(pool, nodes, extra, body, fvars, meta, 0) {
+        buf_free(move meta); buf_free(move fvars); return false
     }
-    vcnt := ibuf_len(fvars) / 2
+    has_user_call := ibuf_get(meta, 0) != 0
+    has_cf := ibuf_get(meta, 1) != 0
+    buf_free(move meta)
+    vcnt := ibuf_len(fvars) / 3
 
     // 1. Emit fixed-size frame struct `AxFrame_<fn>` (0 heap allocations!)
     buf_push_str(src, "\nstruct AxFrame_")
     ast_push_pool_slice(src, pool, fso, fsl)
-    buf_push_str(src, " {\n    __state: i64\n    __result: i64\n")
+    buf_push_str(src, f" {{\n    __state: i64\n    __result: {asm_type_name(ret_tc)}\n")
     mut vi := 0
     while vi < vcnt {
         buf_push_str(src, "    ")
-        ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 2), ibuf_get(fvars, vi * 2 + 1))
-        buf_push_str(src, ": i64\n")
+        ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 3), ibuf_get(fvars, vi * 3 + 1))
+        buf_push_str(src, f": {asm_type_name(ibuf_get(fvars, vi * 3 + 2))}\n")
         vi += 1
     }
     buf_push_str(src, "}\n")
@@ -264,87 +539,108 @@ fn asm_synthesize_fn(src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, 
         if pi > 0 { buf_push_str(src, ", ") }
         pn := ibuf_get(extra, p_off + pi)
         ast_push_pool_slice(src, pool, ast_get(nodes, pn, 1), ast_get(nodes, pn, 2))
-        buf_push_str(src, ": i64")
+        buf_push_str(src, f": {asm_type_name(ibuf_get(fvars, pi * 3 + 2))}")
         pi += 1
     }
     buf_push_str(src, ") -> AxFrame_")
     ast_push_pool_slice(src, pool, fso, fsl)
     buf_push_str(src, " {\n    return AxFrame_")
     ast_push_pool_slice(src, pool, fso, fsl)
-    buf_push_str(src, "(__state = 0, __result = 0")
+    buf_push_str(src, f"(__state = 0, __result = {asm_type_zero(ret_tc)}")
     vi = 0
     while vi < vcnt {
         buf_push_str(src, ", ")
-        ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 2), ibuf_get(fvars, vi * 2 + 1))
+        ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 3), ibuf_get(fvars, vi * 3 + 1))
         if vi < p_cnt {
             buf_push_str(src, " = ")
-            ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 2), ibuf_get(fvars, vi * 2 + 1))
+            ast_push_pool_slice(src, pool, ibuf_get(fvars, vi * 3), ibuf_get(fvars, vi * 3 + 1))
         } else {
-            buf_push_str(src, " = 0")
+            buf_push_str(src, f" = {asm_type_zero(ibuf_get(fvars, vi * 3 + 2))}")
         }
         vi += 1
     }
     buf_push_str(src, ")\n}\n")
 
-    // 3. Emit `fn ax_sm_poll_<fn>(mut f: AxFrame_<fn>) -> i64` (`@no_alloc` whenever body contains no arbitrary user calls!)
+    // 3. Emit `fn ax_sm_poll_<fn>(mut f: AxFrame_<fn>) -> i64`
     if not has_user_call { buf_push_str(src, "@no_alloc\n") }
     buf_push_str(src, "fn ax_sm_poll_")
     ast_push_pool_slice(src, pool, fso, fsl)
     buf_push_str(src, "(mut f: AxFrame_")
     ast_push_pool_slice(src, pool, fso, fsl)
     buf_push_str(src, ") -> i64 {\n    if f.__state < 0 { return -1 }\n")
-    // Split statement sequence across suspension points (`nk_await`) into explicit integer states `0, 1, 2, ...`
-    mut cur_st := 0
-    buf_push_str(src, "    if f.__state == 0 {\n")
-    si = 0
-    while si < bcnt {
-        st := ibuf_get(extra, boff + si)
-        sk := ast_kind(nodes, st)
-        if sk == nk_var_decl() {
-            init_e := ast_get(nodes, st, 5)
-            has_aw := asm_node_has_await(nodes, extra, init_e, 0)
-            buf_push_str(src, "        f.")
-            ast_push_pool_slice(src, pool, ast_get(nodes, st, 1), ast_get(nodes, st, 2))
-            buf_push_str(src, " = ")
-            asm_emit_expr(src, pool, nodes, extra, fvars, init_e, 0)
-            buf_push_str(src, "\n")
-            if has_aw {
-                cur_st += 1
-                buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
+
+    if has_cf {
+        st_box := ibuf_new(4)
+        ibuf_push(st_box, 1) // next state id after 0
+        buf_push_str(src, "    while true {\n        if f.__state == 0 {\n")
+        asm_emit_cf_block(src, pool, nodes, extra, fvars, st_box, body, 0, 0)
+        buf_push_str(src, "            f.__state = 999999\n            return 1\n        } else {\n            return 1\n        }\n    }\n    return 1\n}\n")
+        buf_free(move st_box)
+    } else {
+        // Straight-line fast path preserving deterministic sequential states `0, 1, 2, ...`
+        boff := ast_get(nodes, body, 1); bcnt := ast_get(nodes, body, 2)
+        mut cur_st := 0
+        buf_push_str(src, "    if f.__state == 0 {\n")
+        mut si := 0
+        while si < bcnt {
+            st := ibuf_get(extra, boff + si)
+            sk := ast_kind(nodes, st)
+            if sk == nk_var_decl() {
+                init_e := ast_get(nodes, st, 5)
+                has_aw := asm_node_has_await(nodes, extra, init_e, 0)
+                buf_push_str(src, "        f.")
+                ast_push_pool_slice(src, pool, ast_get(nodes, st, 1), ast_get(nodes, st, 2))
+                buf_push_str(src, " = ")
+                asm_emit_expr(src, pool, nodes, extra, fvars, init_e, 0)
+                buf_push_str(src, "\n")
+                if has_aw {
+                    cur_st += 1
+                    buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
+                }
+            } else if sk == nk_assign() {
+                aop := ast_get(nodes, st, 1)
+                lhs := ast_get(nodes, st, 2)
+                rhs := ast_get(nodes, st, 3)
+                has_aw := asm_node_has_await(nodes, extra, rhs, 0)
+                buf_push_str(src, "        ")
+                asm_emit_expr(src, pool, nodes, extra, fvars, lhs, 0)
+                if aop == aop_add() { buf_push_str(src, " += ") }
+                else if aop == aop_sub() { buf_push_str(src, " -= ") }
+                else if aop == aop_mul() { buf_push_str(src, " *= ") }
+                else if aop == aop_div() { buf_push_str(src, " /= ") }
+                else { buf_push_str(src, " = ") }
+                asm_emit_expr(src, pool, nodes, extra, fvars, rhs, 0)
+                buf_push_str(src, "\n")
+                if has_aw {
+                    cur_st += 1
+                    buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
+                }
+            } else if sk == nk_expr_stmt() {
+                ee := ast_get(nodes, st, 1)
+                has_aw := asm_node_has_await(nodes, extra, ee, 0)
+                buf_push_str(src, "        _ := ")
+                asm_emit_expr(src, pool, nodes, extra, fvars, ee, 0)
+                buf_push_str(src, "\n")
+                if has_aw {
+                    cur_st += 1
+                    buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
+                }
+            } else if sk == nk_return() {
+                ret_e := ast_get(nodes, st, 1)
+                has_aw_r := asm_node_has_await(nodes, extra, ret_e, 0)
+                buf_push_str(src, "        f.__result = ")
+                asm_emit_expr(src, pool, nodes, extra, fvars, ret_e, 0)
+                if has_aw_r {
+                    cur_st += 1
+                    buf_push_str(src, f"\n        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n        f.__state = {cur_st + 100}\n        return 1\n")
+                } else {
+                    buf_push_str(src, f"\n        f.__state = {cur_st + 100}\n        return 1\n")
+                }
             }
-        } else if sk == nk_assign() {
-            aop := ast_get(nodes, st, 1)
-            lhs := ast_get(nodes, st, 2)
-            rhs := ast_get(nodes, st, 3)
-            has_aw := asm_node_has_await(nodes, extra, rhs, 0)
-            buf_push_str(src, "        ")
-            asm_emit_expr(src, pool, nodes, extra, fvars, lhs, 0)
-            if aop == aop_add() { buf_push_str(src, " += ") }
-            else if aop == aop_sub() { buf_push_str(src, " -= ") }
-            else if aop == aop_mul() { buf_push_str(src, " *= ") }
-            else if aop == aop_div() { buf_push_str(src, " /= ") }
-            else { buf_push_str(src, " = ") }
-            asm_emit_expr(src, pool, nodes, extra, fvars, rhs, 0)
-            buf_push_str(src, "\n")
-            if has_aw {
-                cur_st += 1
-                buf_push_str(src, f"        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n")
-            }
-        } else if sk == nk_return() {
-            ret_e := ast_get(nodes, st, 1)
-            has_aw_r := asm_node_has_await(nodes, extra, ret_e, 0)
-            buf_push_str(src, "        f.__result = ")
-            asm_emit_expr(src, pool, nodes, extra, fvars, ret_e, 0)
-            if has_aw_r {
-                cur_st += 1
-                buf_push_str(src, f"\n        f.__state = {cur_st}\n        return 0\n    }}\n    if f.__state == {cur_st} {{\n        f.__state = {cur_st + 100}\n        return 1\n")
-            } else {
-                buf_push_str(src, f"\n        f.__state = {cur_st + 100}\n        return 1\n")
-            }
+            si += 1
         }
-        si += 1
+        buf_push_str(src, "    }\n    return 1\n}\n")
     }
-    buf_push_str(src, "    }\n    return 1\n}\n")
 
     // 4. Emit structured cancellation helper `@no_alloc fn ax_sm_cancel_<fn>`
     buf_push_str(src, "@no_alloc\nfn ax_sm_cancel_")
@@ -367,7 +663,7 @@ fn bt_async_sm_prepare(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs:
         ci += 1
     }
     if async_cand == 0 { return }
-    src := buf_new(async_cand * 8192 + 32768)
+    src := buf_new(async_cand * 16384 + 65536)
     mut syn_cnt := 0
     mut i := 0
     while i < fcnt {
@@ -388,7 +684,7 @@ fn bt_async_sm_prepare(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs:
         return
     }
 
-    toks := ibuf_new(buf_len(src) * 2 + 32768)
+    toks := ibuf_new(buf_len(src) * 2 + 65536)
     _ := tokenize_source_file(src, toks, pool, 0)
     buf_free(move src)
 
