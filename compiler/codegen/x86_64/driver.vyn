@@ -1228,6 +1228,234 @@ fn emit_extern_callback_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
     return w_start
 }
 
+// Emit `dyn Trait` vtable thunk helper: loads `[RAX + disp]` into Vyn fast-ABI arg register `ridx` (`0..11`).
+fn emit_dyn_load_argreg_from_rax(c: ByteBuf, ridx: i64, disp: i64) {
+    if ridx == 0      { mc_load_reg_from_base_disp(c, 1, 0, 0, 0, disp) } // RCX
+    else if ridx == 1 { mc_load_reg_from_base_disp(c, 2, 0, 0, 0, disp) } // RDX
+    else if ridx == 2 { mc_load_reg_from_base_disp(c, 0, 1, 0, 0, disp) } // R8
+    else if ridx == 3 { mc_load_reg_from_base_disp(c, 1, 1, 0, 0, disp) } // R9
+    else if ridx == 4 { mc_load_reg_from_base_disp(c, 2, 1, 0, 0, disp) } // R10
+    else if ridx == 5 { mc_load_reg_from_base_disp(c, 3, 1, 0, 0, disp) } // R11
+    else {
+        xk := (ridx - 6) & 7
+        mc_b3(c, 0xF2, 0x0F, 0x10) // MOVSD XMMk, [RAX + disp]
+        if disp == 0 {
+            mc_b1(c, xk << 3)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b2(c, 0x40 | (xk << 3), disp & 255)
+        } else {
+            mc_b1(c, 0x80 | (xk << 3))
+            mc_u32(c, disp)
+        }
+    }
+}
+
+// Emits a canonical CET (`ENDBR64`) + SEH-valid (`PUSH RBP; MOV RBP, RSP; SUB RSP, frame`) `dyn Trait` vtable thunk.
+// Uniform thunk ABI: `RCX = dyn_arg_buf ([0]=data_ptr, [1..]=args ascending)`, `RDX = dyn_ret_buf (ascending)`.
+// Adapts seamlessly to BOTH `fast_abi == 1` and `fast_abi == 0`, BOTH `pmode_indir`/`pmode_mut_indir` and `pmode_val`/`pmode_mut`!
+fn emit_dyn_thunk_x64(cg: CodegenCtx, sidx: i64, fidx: i64) -> i64 {
+    c := cg.code
+    mc_align16(c)
+    t_start := buf_len(c)
+    f_off := ibuf_get(cg.sym, 7) + fidx * 10
+    p_base := ibuf_get(cg.sym, f_off + 3)
+    p_cnt := ibuf_get(cg.sym, f_off + 4)
+    rslots := ibuf_get(cg.sym, f_off + 6)
+    tot_arg_slots := ibuf_get(cg.sym, f_off + 7)
+    fast_abi := ibuf_get(cg.sym, f_off + 8)
+    s_slots := type_slots(cg.sym, ty_make(10, sidx))
+    pm0 := if p_cnt >= 1 { ibuf_get(cg.sym, p_base + 2) } else { pmode_val() }
+
+    // Pre-assign local descending stack slots for any extra `pi >= 1` `pmode_indir`/`pmode_mut_indir` parameters
+    indir_slots := ibuf_new(p_cnt + 4)
+    mut next_slot := 3
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        pm := ibuf_get(cg.sym, po + 2)
+        pty := ibuf_get(cg.sym, po + 3)
+        if pi >= 1 and (pm == pmode_indir() or pm == pmode_mut_indir()) {
+            ps := type_slots(cg.sym, pty)
+            ibuf_push(indir_slots, next_slot)
+            next_slot += ps
+        } else {
+            ibuf_push(indir_slots, 0)
+        }
+        pi += 1
+    }
+
+    shadow := if cg_is_win64(cg) { 32 } else { 0 }
+    ab_cnt := if fast_abi == 0 { if tot_arg_slots > 1 { tot_arg_slots } else { 1 } } else { 0 }
+    mut frame_bytes := align_up(shadow + ab_cnt * 8 + (next_slot + 2) * 8, 16)
+    if frame_bytes < 64 { frame_bytes = 64 }
+
+    // Canonical Win64 SEH + CET prologue (0 S1 violations, auto-registered in CFG GFIDS!)
+    mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA) // ENDBR64
+    mc_b4(c, 0x55, 0x48, 0x89, 0xE5) // PUSH RBP; MOV RBP, RSP
+    if frame_bytes <= 127 {
+        mc_b4(c, 0x48, 0x83, 0xEC, frame_bytes)
+    } else {
+        mc_b3(c, 0x48, 0x81, 0xEC); mc_u32(c, frame_bytes)
+    }
+    mc_b4(c, 0x48, 0x89, 0x4D, 0xF8) // MOV [RBP - 8], RCX  (dyn_arg_buf)
+    mc_b4(c, 0x48, 0x89, 0x55, 0xF0) // MOV [RBP - 16], RDX (dyn_ret_buf)
+
+    // Materialize any extra `pi >= 1` indirect-struct params into descending local slots `[RBP - (base + k)*8]`
+    mut in_off := 1
+    pi = 1
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+        isl := ibuf_get(indir_slots, pi)
+        if isl > 0 {
+            mc_b4(c, 0x4C, 0x8B, 0x55, 0xF8) // MOV R10, [RBP - 8] (dyn_arg_buf)
+            mut k := 0
+            while k < ps {
+                mc_load_reg_from_base_disp(c, 0, 0, 2, 1, (in_off + k) * 8) // MOV RAX, [R10 + (in_off+k)*8]
+                mc_store_rax(c, isl, k)                                     // MOV [RBP - (isl+k)*8], RAX
+                k += 1
+            }
+        }
+        in_off += ps
+        pi += 1
+    }
+
+    if fast_abi == 1 {
+        // Load extra params `pi = 1..p_cnt-1` FIRST into `arg_off..` using `RAX = dyn_arg_buf` (zero clobber!)
+        in_off = 1
+        pi = 1
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            arg_off := ibuf_get(cg.sym, po + 4)
+            ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+            isl := ibuf_get(indir_slots, pi)
+            if isl > 0 {
+                mc_lea_argreg(c, arg_off, isl)
+            } else {
+                mc_b4(c, 0x48, 0x8B, 0x45, 0xF8) // MOV RAX, [RBP - 8]
+                mut k := 0
+                while k < ps {
+                    emit_dyn_load_argreg_from_rax(c, arg_off + k, (in_off + k) * 8)
+                    k += 1
+                }
+            }
+            in_off += ps
+            pi += 1
+        }
+        // Load param 0 (`self`) LAST into `RCX..`
+        mc_b4(c, 0x48, 0x8B, 0x45, 0xF8) // MOV RAX, [RBP - 8]
+        mc_b3(c, 0x48, 0x8B, 0x00)       // MOV RAX, [RAX + 0] (data_ptr)
+        if pm0 == pmode_indir() or pm0 == pmode_mut_indir() {
+            mc_b3(c, 0x48, 0x89, 0xC1)   // MOV RCX, RAX
+        } else {
+            mut k := 0
+            while k < s_slots {
+                emit_dyn_load_argreg_from_rax(c, k, 0 - k * 8)
+                k += 1
+            }
+        }
+        cg_call_fn(cg, fidx)
+        mc_b4(c, 0x4C, 0x8B, 0x55, 0xF0) // MOV R10, [RBP - 16] (dyn_ret_buf)
+        if rslots >= 1 { mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0) }
+        if rslots >= 2 { mc_store_reg_to_base_disp(c, 2, 0, 2, 1, 8) }
+        if rslots >= 3 { mc_store_reg_to_base_disp(c, 0, 1, 2, 1, 16) }
+        if rslots >= 4 { mc_store_reg_to_base_disp(c, 1, 1, 2, 1, 24) }
+    } else {
+        // `fast_abi == 0`: stage args ascending at `[RSP + shadow]` (`R8`), return directly into `dyn_ret_buf` (`RDX`)
+        mc_lea_rsp_off(c, 1, 0, shadow)  // LEA R8, [RSP + shadow] (call_ab)
+        mc_b4(c, 0x4C, 0x8B, 0x4D, 0xF8) // MOV R9, [RBP - 8] (dyn_arg_buf)
+        mc_load_reg_from_base_disp(c, 2, 1, 1, 1, 0) // MOV R10, [R9 + 0] (data_ptr)
+        mut out_off := 0
+        if pm0 == pmode_indir() or pm0 == pmode_mut_indir() {
+            mc_store_reg_to_base_disp(c, 2, 1, 0, 1, 0) // MOV [R8 + 0], R10
+            out_off = 1
+        } else {
+            mut k := 0
+            while k < s_slots {
+                mc_load_reg_from_base_disp(c, 0, 0, 2, 1, 0 - k * 8) // MOV RAX, [R10 - k*8]
+                mc_store_reg_to_base_disp(c, 0, 0, 0, 1, k * 8)      // MOV [R8 + k*8], RAX
+                k += 1
+            }
+            out_off = s_slots
+        }
+        in_off = 1
+        pi = 1
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+            isl := ibuf_get(indir_slots, pi)
+            if isl > 0 {
+                mc_lea_rax(c, isl, 0)
+                mc_store_reg_to_base_disp(c, 0, 0, 0, 1, out_off * 8)
+                out_off += 1
+            } else {
+                mut k := 0
+                while k < ps {
+                    mc_load_reg_from_base_disp(c, 0, 0, 1, 1, (in_off + k) * 8) // MOV RAX, [R9 + (in_off+k)*8]
+                    mc_store_reg_to_base_disp(c, 0, 0, 0, 1, (out_off + k) * 8) // MOV [R8 + (out_off+k)*8], RAX
+                    k += 1
+                }
+                out_off += ps
+            }
+            in_off += ps
+            pi += 1
+        }
+        mc_b3(c, 0x4C, 0x89, 0xC1)       // MOV RCX, R8 (call_ab)
+        mc_b4(c, 0x48, 0x8B, 0x55, 0xF0) // MOV RDX, [RBP - 16] (dyn_ret_buf)
+        cg_call_fn(cg, fidx)
+        if rslots == 1 {
+            mc_b4(c, 0x4C, 0x8B, 0x55, 0xF0) // MOV R10, [RBP - 16]
+            mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0)
+        }
+        if pm0 == pmode_mut() {
+            // Write mutated small `mut self` slots from `call_ab[0..s_slots-1]` back in-place to `[data_ptr - k*8]`!
+            mc_lea_rsp_off(c, 1, 0, shadow)  // LEA R8, [RSP + shadow]
+            mc_b4(c, 0x4C, 0x8B, 0x4D, 0xF8) // MOV R9, [RBP - 8]
+            mc_load_reg_from_base_disp(c, 2, 1, 1, 1, 0) // MOV R10, [R9 + 0] (data_ptr)
+            mut k := 0
+            while k < s_slots {
+                mc_load_reg_from_base_disp(c, 0, 0, 0, 1, k * 8)      // MOV RAX, [R8 + k*8]
+                mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0 - k * 8)   // MOV [R10 - k*8], RAX
+                k += 1
+            }
+        }
+    }
+
+    mc_b2(c, 0xC9, 0xC3) // LEAVE; RET
+    ibuf_push(cg.fn_ranges, t_start)
+    ibuf_push(cg.fn_ranges, buf_len(c))
+    buf_free(move indir_slots)
+    return t_start
+}
+
+fn emit_all_dyn_vtable_thunks_x64(cg: CodegenCtx, live: IntBuf, dyn_patches: IntBuf, start_vi: i64) -> i64 {
+    vcnt := ibuf_len(cg.dyn_vtables) / 4
+    mut vi := start_vi
+    while vi < vcnt {
+        vb := vi * 4
+        sidx := ibuf_get(cg.dyn_vtables, vb)
+        iidx := ibuf_get(cg.dyn_vtables, vb + 1)
+        vt_off := ibuf_get(cg.dyn_vtables, vb + 2)
+        im_cnt := ibuf_get(cg.dyn_vtables, vb + 3)
+        inid := ibuf_get(cg.sym, ibuf_get(cg.sym, 5) + iidx * 4 + 3)
+        im_off := ast_get(cg.nodes, inid, 3)
+        mut mi := 0
+        while mi < im_cnt {
+            mnid := ibuf_get(cg.extra, im_off + mi)
+            fidx := find_mangled_method_fn(cg, sidx, ast_get(cg.nodes, mnid, 1), ast_get(cg.nodes, mnid, 2))
+            if fidx >= 0 and ibuf_get(live, fidx) >= 1 {
+                thunk_off := emit_dyn_thunk_x64(cg, sidx, fidx)
+                ibuf_push(dyn_patches, vt_off)
+                ibuf_push(dyn_patches, vt_off + (4 + mi) * 8)
+                ibuf_push(dyn_patches, thunk_off)
+            }
+            mi += 1
+        }
+        vi += 1
+    }
+    return vcnt
+}
+
 // Emits native `@test` runner entry point at `.text + 0` when `vync test` is invoked!
 fn emit_test_runner_entry(cg: CodegenCtx) {
     c := cg.code
@@ -1876,7 +2104,8 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     if test_mode { ibuf_set(state, 19, 1) }
     if is_gui { ibuf_set(state, 240, 1) }
 
-    cg := CodegenCtx(pool, nodes, extra, sym, code, rdata, fixups, fn_ranges, interns, state, str_ht)
+    dyn_vtables := ibuf_new(64)
+    cg := CodegenCtx(pool, nodes, extra, sym, code, rdata, fixups, fn_ranges, interns, state, str_ht, dyn_vtables)
 
     if test_mode {
         emit_test_runner_entry(cg)
@@ -2137,17 +2366,22 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     buf_free(move mc_hashes); buf_free(move mc_fix); buf_free(move mc_code); buf_free(move mc_idx)
     buf_free(move bolt_order)
 
-    // Fixed-point worklist: emit any deferred `@inline` function referenced by a non-inlined `CALL` OR an outlined call thunk!
+    // Fixed-point worklist: emit `dyn Trait` vtable thunks AND any deferred `@inline` function referenced by `CALL` or outlined thunk!
+    dyn_patches := ibuf_new(ibuf_len(cg.dyn_vtables) * 4 + 64)
+    mut dyn_vi_done := emit_all_dyn_vtable_thunks_x64(cg, live, dyn_patches, 0)
     mut fx_scan := 0
     mut ol_scan := 0
-    while fx_scan < ibuf_len(cg.fixups) or (do_outline and ol_scan < ibuf_len(ol_meta)) {
+    while fx_scan < ibuf_len(cg.fixups) or (do_outline and ol_scan < ibuf_len(ol_meta)) or dyn_vi_done < ibuf_len(cg.dyn_vtables) / 4 {
+        if dyn_vi_done < ibuf_len(cg.dyn_vtables) / 4 {
+            dyn_vi_done = emit_all_dyn_vtable_thunks_x64(cg, live, dyn_patches, dyn_vi_done)
+        }
         mut tgt_f := -1
         if fx_scan < ibuf_len(cg.fixups) {
             if ibuf_get(cg.fixups, fx_scan + 2) == fx_fn() {
                 tgt_f = ibuf_get(cg.fixups, fx_scan + 3)
             }
             fx_scan += 4
-        } else {
+        } else if do_outline and ol_scan < ibuf_len(ol_meta) {
             if ibuf_get(ol_meta, ol_scan + 4) < 0 {
                 tgt_f = ibuf_get(ol_meta, ol_scan + 1)
             }
@@ -2518,6 +2752,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         prepare_pe_rdata_v7(pool, rdata_rva, cg.fixups, ext_imports, exports, rdata_full, pe_info)
 
         user_rdata_rva := ibuf_get(pe_info, 4)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, pe_text_rva(), user_rdata_rva)
         rlen := buf_len(cg.rdata)
         if rlen > 0 {
             pe_append_buf(rdata_full, cg.rdata, rlen)
@@ -2617,6 +2852,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         lay := ibuf_new(8)
         elf64_compute_layout_aligned(buf_len(cg.code), buf_len(cg.rdata), 0x1000, lay)
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         if bt_flag_has(sym, btflag_emit_obj()) {
             obj_syms := ibuf_new(f_cnt * 3 + 16)
@@ -2657,6 +2893,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         lay := ibuf_new(8)
         macho64_compute_layout(buf_len(cg.code), buf_len(cg.rdata), lay)
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         build_macho64_executable(cg.code, cg.rdata, data_sec, false, out_buf)
     } else {
@@ -2668,6 +2905,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
             freestanding_compute_layout(buf_len(cg.code), buf_len(cg.rdata), lay)
         }
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         if target_id == tgt_unikernel_x64() {
             build_unikernel_multiboot2(cg.code, cg.rdata, data_sec, out_buf)
@@ -2677,6 +2915,8 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     }
 
     ibuf_set(sym, 40, (clock_ns() - t_link0) / 1000)
+    buf_free(move dyn_patches)
+    buf_free(move dyn_vtables)
     buf_free(move data_sec)
     buf_free(move exports)
     buf_free(move live)
