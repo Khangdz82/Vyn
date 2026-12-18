@@ -1,0 +1,863 @@
+// Vyn GPUI Extreme Demo #3: Barnes-Hut O(N log N) Galaxy Collision + Custom HLSL 5.0 Raymarched Black Hole
+// (`examples/gpui_extreme_nbody_blackhole_sim.vyn`)
+// 100% Pure Vyn Zero-HTML Direct3D 11.1 + Custom HLSL 5.0 Pixel Shader + Symplectic Velocity-Verlet Physics:
+//   - Real Pure-Vyn Barnes-Hut Quadtree (theta=0.65, iterative multipole traversal) simulating 320 colliding stars
+//   - Symplectic Velocity-Verlet (Kick-Drift-Kick) integrator with real-time Total Energy (K + U) conservation telemetry
+//   - Live Quadtree spatial-partition bounding-box overlay, velocity-colored stars, glowing cores & orbital trails
+//   - Custom HLSL 5.0 72-step Curved Null-Geodesic Raymarched Gargantua Black Hole (`gpui_fx3d_compile_custom_ps`)
+//     with Einstein photon ring, swirling volumetric accretion disk, relativistic Doppler beaming & lensed starfield!
+//   - Real-time 16-band kinetic velocity spectrum analyzer + interactive click-to-spawn Supermassive Black Holes
+//
+// Usage:
+//   vync run examples/gpui_extreme_nbody_blackhole_sim.vyn                       # Interactive 120Hz GPU window
+//   vync run examples/gpui_extreme_nbody_blackhole_sim.vyn -- --bench            # Barnes-Hut vs O(N^2) + Energy oracle
+//   vync run examples/gpui_extreme_nbody_blackhole_sim.vyn -- --headless out.bmp # Real D3D11 1440x900 GPU snapshot
+
+use std::os
+use std::str
+use std::ds
+use std::math
+use std::linalg
+use std::gpui_scene
+use std::gpui_d3d11
+use std::gpui_window
+use std::gpui_kit
+use std::gpui_fx3d
+use std::gpui
+
+const MAX_BODIES: i64 = 384
+const TRAIL_LEN: i64 = 6
+const MAX_QT: i64 = 4096
+const BH_G: f64 = 2.8
+const BH_EPS2: f64 = 18.0
+const BH_THETA: f64 = 0.65
+
+// Body cols in `MatF64` (MAX_BODIES x 8): 0=x, 1=y, 2=vx, 3=vy, 4=ax, 5=ay, 6=mass, 7=gal_id
+// QT float cols (MAX_QT x 6): 0=cx, 1=cy, 2=half, 3=mass, 4=com_x, 5=com_y
+// QT int stride 6 in `DynIntVec`: 0=c0, 1=c1, 2=c2, 3=c3, 4=body_idx (-1 empty, >=0 leaf, -2 internal), 5=count
+
+struct NBodySim {
+    b: MatF64
+    trails: MatF64      // MAX_BODIES x (TRAIL_LEN * 2)
+    trail_head: i64
+    count: i64
+    qt_f: MatF64
+    qt_i: DynIntVec
+    qt_count: i64
+    stack: DynIntVec
+    bins: DynIntVec     // 16 velocity spectrum bins
+    force_evals: i64
+    ke: f64
+    pe: f64
+    e0: f64
+    e0_set: bool
+    sim_steps: i64
+    rng_state: i64
+}
+
+fn _rng_next_u32(mut sim: NBodySim) -> i64 {
+    mut x := sim.rng_state
+    x = x ^ (x << 13)
+    x = x ^ ushr64(x, 7)
+    x = x ^ (x << 17)
+    sim.rng_state = x
+    return x & 0x7FFFFFFF
+}
+
+fn _rng_f01(mut sim: NBodySim) -> f64 {
+    return (_rng_next_u32(mut sim) as f64) / 2147483647.0
+}
+
+fn _cos_f64(rad: f64) -> f64 {
+    return math_sin_fast(rad + 1.5707963267948966)
+}
+
+fn _nbody_new() -> NBodySim {
+    mut qt_i := dvec_new(MAX_QT * 6)
+    mut i := 0
+    while i < MAX_QT * 6 { dvec_push(mut qt_i, -1); i += 1 }
+    mut bins := dvec_new(16)
+    mut bi := 0
+    while bi < 16 { dvec_push(mut bins, 0); bi += 1 }
+    return NBodySim(
+        b = mat_zeros(MAX_BODIES, 8),
+        trails = mat_zeros(MAX_BODIES, TRAIL_LEN * 2),
+        trail_head = 0,
+        count = 0,
+        qt_f = mat_zeros(MAX_QT, 6),
+        qt_i = qt_i,
+        qt_count = 0,
+        stack = dvec_new(256),
+        bins = bins,
+        force_evals = 0,
+        ke = 0.0, pe = 0.0, e0 = 0.0, e0_set = false,
+        sim_steps = 0,
+        rng_state = 0x5EED12349ABCDEF1
+    )
+}
+
+fn _nbody_free(move sim: NBodySim) {
+    mat_free(move sim.b)
+    mat_free(move sim.trails)
+    mat_free(move sim.qt_f)
+    dvec_free(move sim.qt_i)
+    dvec_free(move sim.stack)
+    dvec_free(move sim.bins)
+}
+
+fn _nbody_add(mut sim: NBodySim, x: f64, y: f64, vx: f64, vy: f64, mass: f64, gal: f64) {
+    if sim.count >= MAX_BODIES { return }
+    idx := sim.count
+    mat_set(sim.b, idx, 0, x)
+    mat_set(sim.b, idx, 1, y)
+    mat_set(sim.b, idx, 2, vx)
+    mat_set(sim.b, idx, 3, vy)
+    mat_set(sim.b, idx, 4, 0.0)
+    mat_set(sim.b, idx, 5, 0.0)
+    mat_set(sim.b, idx, 6, mass)
+    mat_set(sim.b, idx, 7, gal)
+    mut t := 0
+    while t < TRAIL_LEN {
+        mat_set(sim.trails, idx, t * 2, x)
+        mat_set(sim.trails, idx, t * 2 + 1, y)
+        t += 1
+    }
+    sim.count += 1
+}
+
+fn _nbody_seed_galaxy(mut sim: NBodySim, cx: f64, cy: f64, vx0: f64, vy0: f64, core_mass: f64, stars: i64, radius: f64, spin_dir: f64, gal_id: f64) {
+    // Supermassive Galactic Core
+    _nbody_add(mut sim, cx, cy, vx0, vy0, core_mass, gal_id + 10.0)
+    mut i := 0
+    while i < stars {
+        u := _rng_f01(mut sim)
+        r := 14.0 + (u * u * 0.72 + u * 0.28) * radius
+        // 2-arm logarithmic spiral density bias
+        arm := (i % 2) as f64
+        ang := arm * 3.14159265 + r * 0.045 * spin_dir + (_rng_f01(mut sim) - 0.5) * 1.15
+        px := cx + _cos_f64(ang) * r
+        py := cy + math_sin_fast(ang) * r
+        // Circular Keplerian orbital speed v = sqrt_f64(G * M_enc / sqrt_f64(r^2 + eps^2))
+        m_enc := core_mass + (i as f64) * 0.14
+        v_orb := sqrt_f64(BH_G * m_enc / sqrt_f64(r * r + BH_EPS2))
+        tx := (0.0 - math_sin_fast(ang)) * spin_dir
+        ty := _cos_f64(ang) * spin_dir
+        _nbody_add(mut sim, px, py, vx0 + tx * v_orb, vy0 + ty * v_orb, 0.28 + _rng_f01(mut sim) * 0.42, gal_id)
+        i += 1
+    }
+}
+
+fn _nbody_reset_collision(mut sim: NBodySim) {
+    sim.count = 0
+    sim.sim_steps = 0
+    sim.e0_set = false
+    sim.trail_head = 0
+    sim.rng_state = 0x5EED12349ABCDEF1
+    // Two colliding spiral galaxies on a prograde tidal encounter trajectory!
+    _nbody_seed_galaxy(mut sim, -125.0, -42.0, 0.42, 0.14, 48.0, 174, 128.0, 1.0, 0.0)
+    _nbody_seed_galaxy(mut sim, 130.0, 48.0, -0.46, -0.16, 40.0, 144, 108.0, -1.0, 1.0)
+}
+
+fn _qt_alloc(mut sim: NBodySim, cx: f64, cy: f64, half: f64) -> i64 {
+    if sim.qt_count >= MAX_QT { return -1 }
+    nid := sim.qt_count
+    sim.qt_count += 1
+    mat_set(sim.qt_f, nid, 0, cx)
+    mat_set(sim.qt_f, nid, 1, cy)
+    mat_set(sim.qt_f, nid, 2, half)
+    mat_set(sim.qt_f, nid, 3, 0.0)
+    mat_set(sim.qt_f, nid, 4, 0.0)
+    mat_set(sim.qt_f, nid, 5, 0.0)
+    base := nid * 6
+    _ := dvec_set(mut sim.qt_i, base + 0, -1)
+    _ := dvec_set(mut sim.qt_i, base + 1, -1)
+    _ := dvec_set(mut sim.qt_i, base + 2, -1)
+    _ := dvec_set(mut sim.qt_i, base + 3, -1)
+    _ := dvec_set(mut sim.qt_i, base + 4, -1)
+    _ := dvec_set(mut sim.qt_i, base + 5, 0)
+    return nid
+}
+
+fn _qt_quadrant(cx: f64, cy: f64, px: f64, py: f64) -> i64 {
+    qx := if px >= cx { 1 } else { 0 }
+    qy := if py >= cy { 2 } else { 0 }
+    return qx + qy
+}
+
+fn _qt_ensure_child(mut sim: NBodySim, nid: i64, q: i64) -> i64 {
+    base := nid * 6
+    ch := dvec_get(sim.qt_i, base + q, -1)
+    if ch >= 0 { return ch }
+    cx := mat_get(sim.qt_f, nid, 0)
+    cy := mat_get(sim.qt_f, nid, 1)
+    nh := mat_get(sim.qt_f, nid, 2) * 0.5
+    ncx := if (q & 1) != 0 { cx + nh } else { cx - nh }
+    ncy := if (q & 2) != 0 { cy + nh } else { cy - nh }
+    cid := _qt_alloc(mut sim, ncx, ncy, nh)
+    if cid >= 0 { _ := dvec_set(mut sim.qt_i, base + q, cid) }
+    return cid
+}
+
+fn _qt_insert(mut sim: NBodySim, root: i64, bidx: i64, px: f64, py: f64, pm: f64) {
+    mut cur := root
+    mut depth := 0
+    while cur >= 0 and depth < 22 {
+        base := cur * 6
+        // Update center of mass & total mass incrementally along insertion path
+        old_m := mat_get(sim.qt_f, cur, 3)
+        new_m := old_m + pm
+        if new_m > 0.0 {
+            comx := (mat_get(sim.qt_f, cur, 4) * old_m + px * pm) / new_m
+            comy := (mat_get(sim.qt_f, cur, 5) * old_m + py * pm) / new_m
+            mat_set(sim.qt_f, cur, 3, new_m)
+            mat_set(sim.qt_f, cur, 4, comx)
+            mat_set(sim.qt_f, cur, 5, comy)
+        }
+        cnt := dvec_get(sim.qt_i, base + 5, 0)
+        _ := dvec_set(mut sim.qt_i, base + 5, cnt + 1)
+
+        existing := dvec_get(sim.qt_i, base + 4, -1)
+        if existing == -1 and cnt == 0 {
+            // Empty leaf -> place body here
+            _ := dvec_set(mut sim.qt_i, base + 4, bidx)
+            return
+        }
+        cx := mat_get(sim.qt_f, cur, 0)
+        cy := mat_get(sim.qt_f, cur, 1)
+        if existing >= 0 {
+            // Subdivide leaf: push existing body down into child quadrant
+            _ := dvec_set(mut sim.qt_i, base + 4, -2)
+            ex := mat_get(sim.b, existing, 0)
+            ey := mat_get(sim.b, existing, 1)
+            em := mat_get(sim.b, existing, 6)
+            eq := _qt_quadrant(cx, cy, ex, ey)
+            ech := _qt_ensure_child(mut sim, cur, eq)
+            if ech >= 0 {
+                eb := ech * 6
+                mat_set(sim.qt_f, ech, 3, em)
+                mat_set(sim.qt_f, ech, 4, ex)
+                mat_set(sim.qt_f, ech, 5, ey)
+                _ := dvec_set(mut sim.qt_i, eb + 4, existing)
+                _ := dvec_set(mut sim.qt_i, eb + 5, 1)
+            }
+        }
+        // Route new body into child quadrant
+        nq := _qt_quadrant(cx, cy, px, py)
+        nch := _qt_ensure_child(mut sim, cur, nq)
+        if nch < 0 { return }
+        cur = nch
+        depth += 1
+    }
+}
+
+fn _bh_build_tree(mut sim: NBodySim) {
+    sim.qt_count = 0
+    if sim.count <= 0 { return }
+    mut minx := mat_get(sim.b, 0, 0); mut maxx := minx
+    mut miny := mat_get(sim.b, 0, 1); mut maxy := miny
+    mut i := 1
+    while i < sim.count {
+        x := mat_get(sim.b, i, 0); y := mat_get(sim.b, i, 1)
+        if x < minx { minx = x }
+        if x > maxx { maxx = x }
+        if y < miny { miny = y }
+        if y > maxy { maxy = y }
+        i += 1
+    }
+    cx := (minx + maxx) * 0.5
+    cy := (miny + maxy) * 0.5
+    span_x := maxx - minx
+    span_y := maxy - miny
+    mut half := (if span_x > span_y { span_x } else { span_y }) * 0.55 + 16.0
+    if half < 64.0 { half = 64.0 }
+    root := _qt_alloc(mut sim, cx, cy, half)
+    if root < 0 { return }
+    mut j := 0
+    while j < sim.count {
+        _qt_insert(mut sim, root, j, mat_get(sim.b, j, 0), mat_get(sim.b, j, 1), mat_get(sim.b, j, 6))
+        j += 1
+    }
+}
+
+fn _bh_compute_forces(mut sim: NBodySim, theta: f64) {
+    _bh_build_tree(mut sim)
+    sim.force_evals = 0
+    if sim.qt_count <= 0 { return }
+    th2 := theta * theta
+    mut i := 0
+    while i < sim.count {
+        px := mat_get(sim.b, i, 0)
+        py := mat_get(sim.b, i, 1)
+        mut ax := 0.0
+        mut ay := 0.0
+        dvec_clear(mut sim.stack)
+        dvec_push(mut sim.stack, 0)
+        while dvec_len(sim.stack) > 0 {
+            nid := dvec_pop(mut sim.stack, -1)
+            if nid < 0 { continue }
+            base := nid * 6
+            b_leaf := dvec_get(sim.qt_i, base + 4, -1)
+            if b_leaf == i { continue }
+            m := mat_get(sim.qt_f, nid, 3)
+            if m <= 0.0 { continue }
+            dx := mat_get(sim.qt_f, nid, 4) - px
+            dy := mat_get(sim.qt_f, nid, 5) - py
+            dist2 := dx * dx + dy * dy + BH_EPS2
+            size := mat_get(sim.qt_f, nid, 2) * 2.0
+            if b_leaf >= 0 or (size * size) < th2 * dist2 {
+                inv_d := 1.0 / sqrt_f64(dist2)
+                f := BH_G * m * inv_d * inv_d * inv_d
+                ax += dx * f
+                ay += dy * f
+                sim.force_evals += 1
+            } else {
+                mut q := 0
+                while q < 4 {
+                    ch := dvec_get(sim.qt_i, base + q, -1)
+                    if ch >= 0 { dvec_push(mut sim.stack, ch) }
+                    q += 1
+                }
+            }
+        }
+        mat_set(sim.b, i, 4, ax)
+        mat_set(sim.b, i, 5, ay)
+        i += 1
+    }
+}
+
+fn _nbody_measure_energy_and_spectrum(mut sim: NBodySim) {
+    mut ke := 0.0
+    mut bi := 0
+    while bi < 16 { _ := dvec_set(mut sim.bins, bi, 0); bi += 1 }
+    mut i := 0
+    while i < sim.count {
+        vx := mat_get(sim.b, i, 2)
+        vy := mat_get(sim.b, i, 3)
+        m := mat_get(sim.b, i, 6)
+        v2 := vx * vx + vy * vy
+        ke += 0.5 * m * v2
+        spd := sqrt_f64(v2)
+        mut bidx := (spd * 5.2) as i64
+        if bidx < 0 { bidx = 0 }
+        if bidx > 15 { bidx = 15 }
+        _ := dvec_set(mut sim.bins, bidx, dvec_get(sim.bins, bidx, 0) + 1)
+        i += 1
+    }
+    // Exact pairwise potential energy U = -sum_{i<j} G m_i m_j / sqrt_f64(r^2 + eps^2)
+    mut pe := 0.0
+    mut a := 0
+    while a < sim.count {
+        ax := mat_get(sim.b, a, 0); ay := mat_get(sim.b, a, 1); am := mat_get(sim.b, a, 6)
+        mut b := a + 1
+        while b < sim.count {
+            dx := mat_get(sim.b, b, 0) - ax
+            dy := mat_get(sim.b, b, 1) - ay
+            pe -= BH_G * am * mat_get(sim.b, b, 6) / sqrt_f64(dx * dx + dy * dy + BH_EPS2)
+            b += 1
+        }
+        a += 1
+    }
+    sim.ke = ke
+    sim.pe = pe
+    if not sim.e0_set {
+        sim.e0 = ke + pe
+        sim.e0_set = true
+    }
+}
+
+// Symplectic Velocity-Verlet (Kick-Drift-Kick) step!
+fn _nbody_step_verlet(mut sim: NBodySim, dt: f64, record_trail: bool) {
+    if sim.sim_steps == 0 {
+        _bh_compute_forces(mut sim, BH_THETA)
+    }
+    hdt := 0.5 * dt
+    mut i := 0
+    while i < sim.count {
+        vx := mat_get(sim.b, i, 2) + mat_get(sim.b, i, 4) * hdt
+        vy := mat_get(sim.b, i, 3) + mat_get(sim.b, i, 5) * hdt
+        nx := mat_get(sim.b, i, 0) + vx * dt
+        ny := mat_get(sim.b, i, 1) + vy * dt
+        mat_set(sim.b, i, 0, nx)
+        mat_set(sim.b, i, 1, ny)
+        mat_set(sim.b, i, 2, vx)
+        mat_set(sim.b, i, 3, vy)
+        i += 1
+    }
+    _bh_compute_forces(mut sim, BH_THETA)
+    mut j := 0
+    while j < sim.count {
+        vx := mat_get(sim.b, j, 2) + mat_get(sim.b, j, 4) * hdt
+        vy := mat_get(sim.b, j, 3) + mat_get(sim.b, j, 5) * hdt
+        mat_set(sim.b, j, 2, vx)
+        mat_set(sim.b, j, 3, vy)
+        j += 1
+    }
+    if record_trail {
+        sim.trail_head = (sim.trail_head + 1) % TRAIL_LEN
+        mut k := 0
+        while k < sim.count {
+            mat_set(sim.trails, k, sim.trail_head * 2, mat_get(sim.b, k, 0))
+            mat_set(sim.trails, k, sim.trail_head * 2 + 1, mat_get(sim.b, k, 1))
+            k += 1
+        }
+    }
+    sim.sim_steps += 1
+}
+
+// Custom HLSL 5.0 72-Step Curved Null-Geodesic Gargantua Black Hole Raymarching Pixel Shader!
+fn _gargantua_hlsl_body() -> str {
+    return "
+  float2 p = (uv - 0.5) * float2(iResolution.x / max(iResolution.y, 1.0), 1.0) * 2.15;
+  float yaw = iTime * 0.24 + (iMouse.x - 0.5) * 3.2;
+  float pitch = 0.22 + (iMouse.y - 0.5) * 0.95;
+  float cy = cos(yaw); float sy = sin(yaw);
+  float cp = cos(pitch); float sp = sin(pitch);
+  float3 ro = float3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * 5.2;
+  float3 fwd = normalize(-ro);
+  float3 right = normalize(cross(float3(0.0, 1.0, 0.0), fwd));
+  float3 up = cross(fwd, right);
+  float3 rd = normalize(fwd * 1.65 + right * p.x + up * p.y);
+
+  float rs = 0.72;
+  float3 pos = ro;
+  float3 vel = rd;
+  float3 hvec = cross(pos, vel);
+  float h2 = dot(hvec, hvec);
+  float3 accum = float3(0.0, 0.0, 0.0);
+  float photon_glow = 0.0;
+  float hit_bh = 0.0;
+
+  [loop]
+  for (int step_i = 0; step_i < 72; step_i++) {
+      float r2 = dot(pos, pos);
+      float r = sqrt(max(r2, 0.0001));
+      if (r < rs * 1.02) { hit_bh = 1.0; break; }
+      if (r > 14.0) { break; }
+      float dt = clamp(0.055 * r, 0.045, 0.34);
+      // Curved Schwarzschild null-geodesic deflection: a = -1.5 * rs * |L|^2 * pos / r^5
+      float3 acc = -1.5 * rs * h2 * pos / max(r2 * r2 * r, 0.001);
+      float3 next_vel = normalize(vel + acc * dt);
+      float3 next_pos = pos + vel * dt;
+
+      // Einstein Photon Sphere Ring glow sharply peaked around grazing rays
+      float pr = abs(r - rs * 1.48);
+      photon_glow += exp(-pr * 18.0) * 0.042;
+
+      // Volumetric Swirling Accretion Disk crossing plane y = 0
+      if ((pos.y * next_pos.y <= 0.0 || abs(pos.y) < 0.065) && r > rs * 1.32 && r < 4.35) {
+          float frac_t = clamp(abs(pos.y) / max(abs(pos.y - next_pos.y), 0.0001), 0.0, 1.0);
+          float3 hitp = lerp(pos, next_pos, frac_t);
+          float dr = length(hitp.xz);
+          if (dr > rs * 1.32 && dr < 4.35) {
+              float ang = atan2(hitp.z, hitp.x);
+              float swirl = ang + 5.8 / max(dr, 0.4) - iTime * 1.55;
+              float bands = 0.55 + 0.45 * sin(dr * 9.5 + sin(swirl * 3.0) * 1.4);
+              float turb = 0.65 + 0.35 * sin(swirl * 6.0 + dr * 5.0) * cos(swirl * 4.0 - iTime * 2.1);
+              float radial_fade = smoothstep(rs * 1.32, rs * 1.78, dr) * smoothstep(4.35, 1.95, dr);
+              float density = radial_fade * bands * turb * 0.52;
+
+              // Relativistic Doppler Beaming (approaching plasma shifts blue-white, receding shifts amber-red)
+              float3 tan_vel = normalize(float3(-hitp.z, 0.0, hitp.x));
+              float doppler = dot(tan_vel, -vel);
+              float beam = pow(clamp(1.0 + 0.48 * doppler, 0.35, 1.85), 2.2);
+              float3 hot_c = lerp(uCol2.rgb, uCol1.rgb, clamp(0.5 + 0.65 * doppler, 0.0, 1.0));
+              float3 core_c = lerp(hot_c, float3(1.0, 0.98, 0.94), smoothstep(2.4, 1.1, dr));
+              accum += core_c * density * beam * (0.85 + 0.35 * uParams.x);
+          }
+      }
+      pos = next_pos;
+      vel = next_vel;
+  }
+
+  // Gravitationally Lensed Background Starfield + Nebula
+  float3 bg = float3(0.015, 0.022, 0.048);
+  if (hit_bh < 0.5) {
+      float3 dir = normalize(vel);
+      float neb = 0.5 + 0.5 * sin(dir.x * 5.0 + dir.y * 4.0) * cos(dir.z * 5.0 - dir.y * 3.0);
+      bg += uCol0.rgb * (neb * 0.16);
+      float2 sg = float2(atan2(dir.z, dir.x) * 28.0, asin(clamp(dir.y, -1.0, 1.0)) * 28.0);
+      float2 cell = floor(sg);
+      float2 f = frac(sg) - 0.5;
+      float h = frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453);
+      if (h > 0.90) {
+          float star = exp(-dot(f, f) * 42.0) * (0.5 + 0.5 * sin(iTime * 3.0 + h * 40.0));
+          bg += float3(0.85, 0.92, 1.0) * star * 1.4;
+      }
+  }
+
+  float3 ring_col = lerp(uCol1.rgb, float3(1.0, 0.94, 0.80), 0.70) * photon_glow * (1.45 - hit_bh * 1.15);
+  float3 col = bg * (1.0 - hit_bh) + accum + ring_col;
+  // ACES-like filmic tone mapping
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  return float4(saturate(col), 1.0);
+"
+}
+
+fn _run_bench_mode() -> i64 {
+    println("=== Vyn GPUI Extreme Demo #3: Barnes-Hut O(N log N) & Symplectic Energy Oracle ===")
+    mut sim := _nbody_new()
+    _nbody_reset_collision(mut sim)
+
+    // 1. Compare Barnes-Hut (theta=0.55) against exact O(N^2) direct summation!
+    t0 := clock_ns()
+    _bh_compute_forces(mut sim, 0.55)
+    t1 := clock_ns()
+    bh_evals := sim.force_evals
+    naive_evals := sim.count * (sim.count - 1)
+    mut rel_err_sum := 0.0
+    mut i := 0
+    while i < sim.count {
+        px := mat_get(sim.b, i, 0); py := mat_get(sim.b, i, 1)
+        mut ex_ax := 0.0; mut ex_ay := 0.0
+        mut j := 0
+        while j < sim.count {
+            if j != i {
+                dx := mat_get(sim.b, j, 0) - px
+                dy := mat_get(sim.b, j, 1) - py
+                d2 := dx * dx + dy * dy + BH_EPS2
+                inv := 1.0 / sqrt_f64(d2)
+                f := BH_G * mat_get(sim.b, j, 6) * inv * inv * inv
+                ex_ax += dx * f; ex_ay += dy * f
+            }
+            j += 1
+        }
+        b_ax := mat_get(sim.b, i, 4); b_ay := mat_get(sim.b, i, 5)
+        err_mag := sqrt_f64((b_ax - ex_ax) * (b_ax - ex_ax) + (b_ay - ex_ay) * (b_ay - ex_ay))
+        ex_mag := sqrt_f64(ex_ax * ex_ax + ex_ay * ex_ay) + 0.0001
+        rel_err_sum += err_mag / ex_mag
+        i += 1
+    }
+    mean_err_pct := (rel_err_sum / (sim.count as f64)) * 100.0
+    savings_pct := ((naive_evals - bh_evals) * 100) / naive_evals
+    println(f"[1/2] Barnes-Hut vs O(N^2): bodies={sim.count} qt_nodes={sim.qt_count} evals={bh_evals}/{naive_evals} (-{savings_pct}%) step_us={(t1 - t0) / 1000} mean_err={(mean_err_pct * 100.0) as i64}/100%")
+    if mean_err_pct > 2.5 or savings_pct < 40 {
+        println("[FAIL] Barnes-Hut accuracy or compression outside tolerance")
+        _nbody_free(move sim)
+        return 1
+    }
+
+    // 2. Symplectic Velocity-Verlet 60-step Energy Conservation Check
+    _nbody_measure_energy_and_spectrum(mut sim)
+    e_init := sim.e0
+    ts0 := clock_ns()
+    mut s := 0
+    while s < 60 {
+        _nbody_step_verlet(mut sim, 0.25, (s % 2) == 0)
+        s += 1
+    }
+    ts1 := clock_ns()
+    _nbody_measure_energy_and_spectrum(mut sim)
+    e_now := sim.ke + sim.pe
+    drift_pct := abs_f64((e_now - e_init) / (abs_f64(e_init) + 0.0001)) * 100.0
+    println(f"[2/2] Symplectic Verlet 60 steps: us_per_step={(ts1 - ts0) / 60000} E0={e_init as i64} E60={e_now as i64} drift={(drift_pct * 100.0) as i64}/100%")
+    _nbody_free(move sim)
+    if drift_pct > 2.5 {
+        println("[FAIL] Energy conservation drift exceeded 2.5%")
+        return 1
+    }
+    println("[BENCH PASS] Extreme Demo #3 Barnes-Hut Galaxy Physics verified 2/2!")
+    return 0
+}
+
+fn _render_sim_frame(
+    mut g: GpuiD3D11, fx: GpuiFx3D, s_bh: GpuiFx3DSurface, cs_bh: GpuiCustomShader,
+    sim: NBodySim, w: i64, h: i64, time_s: f64, mx_n: f64, my_n: f64,
+    show_qt: bool, show_trails: bool, dt_scale: f64, last_us: i64, fps_est: i64
+) {
+    th := gpui_theme(0)
+    wf := w as f64; hf := h as f64
+
+    // 1. Render Custom HLSL 5.0 Raymarched Gargantua Black Hole onto Hardware D3D11 Surface!
+    _ := gpui_fx3d_render_custom_shader(
+        fx, g, s_bh, cs_bh, time_s,
+        0xFF3B82F6, 0xFF38BDF8, 0xFFF97316, 0xFF05070D,
+        mx_n, my_n, clamp_f64(dt_scale, 0.2, 3.0), 0.0, 0.0, 0.0
+    )
+
+    // 2. Compose unified GPUI Scene
+    gpui_scene_clear(mut g.scene, w, h, 0xFF070910)
+
+    // Top Command Bar (44px)
+    gpui_rect(mut g, 0.0, 0.0, wf, 44.0, 0, 0xFF0E121E, 1, th.border)
+    gpui_rect(mut g, 12.0, 9.0, 26.0, 26.0, 13, 0xFFF97316)
+    _ := gpui_text(mut g, "G", 19.0, 12.0, 16.0, 20.0, 0xFF070910, 14.0, 700, "Segoe UI")
+    _ := gpui_text(mut g, "Vyn GPUI Astrophysics · Barnes-Hut O(N log N) Galaxy Collision + HLSL 5.0 Raymarched Black Hole", 48.0, 12.0, 820.0, 22.0, th.text_primary, 13.5, 700, "Segoe UI")
+
+    naive_ev := if sim.count > 1 { sim.count * (sim.count - 1) } else { 1 }
+    comp_pct := ((naive_ev - sim.force_evals) * 100) / naive_ev
+    gpui_rect(mut g, wf - 350.0, 9.0, 186.0, 26.0, 6, 0xFF111827, 1, 0xFF38BDF8)
+    _ := gpui_text(mut g, f"BH -{comp_pct}% evals · {sim.qt_count} QT", wf - 340.0, 14.0, 170.0, 18.0, 0xFF38BDF8, 11.0, 700, "Consolas")
+    gpui_rect(mut g, wf - 156.0, 9.0, 144.0, 26.0, 6, 0xFF070910, 1, th.success)
+    _ := gpui_text(mut g, f"{fps_est} FPS · {last_us} us", wf - 146.0, 14.0, 130.0, 18.0, th.success, 11.0, 700, "Consolas")
+
+    // Left 56%: Barnes-Hut Galaxy Collision Viewport
+    gx := 12.0; gy := 54.0
+    gw := (wf - 36.0) * 0.56
+    gh := hf - 90.0
+    gcx0 := gx as i64; gcy0 := gy as i64; gcx1 := (gx + gw) as i64; gcy1 := (gy + gh) as i64
+    gpui_rect(mut g, gx, gy, gw, gh, 12, 0xFF05070E, 1, th.border, 0, gcx0, gcy0, gcx1, gcy1, 12)
+
+    mid_x := gx + gw * 0.5
+    mid_y := gy + gh * 0.5
+    scale := (if gw < gh { gw } else { gh }) / 620.0
+
+    // Subtle polar reference grid
+    gpui_rect(mut g, mid_x - 160.0, mid_y - 160.0, 320.0, 320.0, 160, 0x00000000, 1, 0xFF141B2D, 0, gcx0, gcy0, gcx1, gcy1, 160)
+    gpui_rect(mut g, mid_x - 290.0, mid_y - 290.0, 580.0, 580.0, 290, 0x00000000, 1, 0xFF101626, 0, gcx0, gcy0, gcx1, gcy1, 290)
+
+    // Optional Live Barnes-Hut Quadtree Spatial Subdivision Boxes!
+    if show_qt {
+        mut q := 0
+        while q < sim.qt_count and q < 420 {
+            if dvec_get(sim.qt_i, q * 6 + 5, 0) > 0 {
+                qcx := mat_get(sim.qt_f, q, 0)
+                qcy := mat_get(sim.qt_f, q, 1)
+                qh := mat_get(sim.qt_f, q, 2)
+                sx := mid_x + (qcx - qh) * scale
+                sy := mid_y + (qcy - qh) * scale
+                sw := qh * 2.0 * scale
+                if sw >= 3.0 and sx + sw >= gx and sx <= gx + gw and sy + sw >= gy and sy <= gy + gh {
+                    gpui_rect(mut g, sx, sy, sw, sw, 0, 0x00000000, 1, 0x2638BDF8, 0, gcx0, gcy0, gcx1, gcy1, 0)
+                }
+            }
+            q += 1
+        }
+    }
+
+    // Orbital Motion Trails & Velocity-Colored Stars
+    mut i := 0
+    while i < sim.count {
+        bx := mat_get(sim.b, i, 0); by := mat_get(sim.b, i, 1)
+        vx := mat_get(sim.b, i, 2); vy := mat_get(sim.b, i, 3)
+        mass := mat_get(sim.b, i, 6); gal := mat_get(sim.b, i, 7)
+        sx := mid_x + bx * scale
+        sy := mid_y + by * scale
+        if sx >= gx - 8.0 and sx <= gx + gw + 8.0 and sy >= gy - 8.0 and sy <= gy + gh + 8.0 {
+            spd := sqrt_f64(vx * vx + vy * vy)
+            is_core := mass >= 20.0
+            is_g2 := gal == 1.0 or gal == 11.0
+            is_rogue := gal >= 20.0
+            col := if is_rogue { 0xFFEF4444 }
+                   else if is_core { if is_g2 { 0xFFFDE047 } else { 0xFF7DD3FC } }
+                   else if spd > 1.35 { 0xFFFFFFFF }
+                   else if is_g2 { if spd > 0.85 { 0xFFF472B6 } else { 0xFFF59E0B } }
+                   else { if spd > 0.85 { 0xFF38BDF8 } else { 0xFF818CF8 } }
+
+            if show_trails and not is_core {
+                mut ti := 1
+                while ti < TRAIL_LEN {
+                    slot := (sim.trail_head - ti + TRAIL_LEN) % TRAIL_LEN
+                    tx := mid_x + mat_get(sim.trails, i, slot * 2) * scale
+                    ty := mid_y + mat_get(sim.trails, i, slot * 2 + 1) * scale
+                    alpha := (64 - ti * 9) << 24
+                    gpui_rect(mut g, tx - 1.0, ty - 1.0, 2.0, 2.0, 1, (col & 0x00FFFFFF) | alpha, 0, 0, 0, gcx0, gcy0, gcx1, gcy1, 0)
+                    ti += 1
+                }
+            }
+            if is_core {
+                // Multi-ring glowing Supermassive Galactic Core!
+                gpui_rect(mut g, sx - 16.0, sy - 16.0, 32.0, 32.0, 16, (col & 0x00FFFFFF) | 0x26000000, 0, 0, 0, gcx0, gcy0, gcx1, gcy1, 0)
+                gpui_rect(mut g, sx - 8.5, sy - 8.5, 17.0, 17.0, 8, (col & 0x00FFFFFF) | 0x66000000, 0, 0, 0, gcx0, gcy0, gcx1, gcy1, 0)
+                gpui_rect(mut g, sx - 4.0, sy - 4.0, 8.0, 8.0, 4, 0xFFFFFFFF, 0, 0, 0, gcx0, gcy0, gcx1, gcy1, 0)
+            } else {
+                sz := if spd > 1.1 { 3.4 } else { 2.6 }
+                gpui_rect(mut g, sx - sz * 0.5, sy - sz * 0.5, sz, sz, 2, col, 0, 0, 0, gcx0, gcy0, gcx1, gcy1, 0)
+            }
+        }
+        i += 1
+    }
+
+    // Galaxy Viewport Overlay HUD Badge
+    gpui_rect(mut g, gx + 12.0, gy + 12.0, 418.0, 30.0, 7, 0xCC0A0F1D, 1, 0xFF25324B)
+    _ := gpui_text(mut g, f"N={sim.count} BODIES · STEP #{sim.sim_steps} · THETA=0.65 · CLICK TO SPAWN SMBH", gx + 22.0, gy + 19.0, 400.0, 18.0, 0xFF93C5FD, 11.0, 700, "Consolas")
+
+    // Right 44%: Custom HLSL 5.0 Raymarched Black Hole + 16-Band Velocity Spectrum + Conservation Telemetry
+    rx := gx + gw + 12.0
+    rw := wf - rx - 12.0
+
+    // Panel 1: Custom HLSL 5.0 Gargantua Black Hole Viewport (55% height)
+    p1_h := gh * 0.55
+    gpui_rect(mut g, rx, gy, rw, p1_h, 12, 0xFF0A0D16, 1, 0xFF2B354E)
+    _ := gpui_fx3d_present_to_scene(s_bh, mut g, rx + 6.0, gy + 28.0, rw - 12.0, p1_h - 34.0, 8)
+    cache_s := if cs_bh.shader_cache_hit { "DXBC CACHE HIT" } else { "HLSL 5.0 COMPILED" }
+    _ := gpui_text(mut g, "CUSTOM HLSL 5.0 · GARGANTUA GEODESIC RAYMARCH (" + cache_s + ")", rx + 12.0, gy + 7.0, rw - 24.0, 18.0, 0xFFFDBA74, 11.0, 700, "Consolas")
+
+    // Panel 2: Live 16-Band Relativistic Velocity / Kinetic Energy Spectrum (21% height)
+    p2_y := gy + p1_h + 10.0
+    p2_h := gh * 0.21
+    gpui_rect(mut g, rx, p2_y, rw, p2_h, 12, 0xFF0B0F1A, 1, th.border)
+    _ := gpui_text(mut g, "16-BAND VELOCITY DISTRIBUTION SPECTRUM (LIVE KINETIC PROFILE)", rx + 12.0, p2_y + 8.0, rw - 24.0, 18.0, 0xFF38BDF8, 11.0, 700, "Consolas")
+    bar_x0 := rx + 14.0
+    bar_w_tot := rw - 28.0
+    bar_slot := bar_w_tot / 16.0
+    bar_base_y := p2_y + p2_h - 14.0
+    bar_max_h := p2_h - 46.0
+    mut bi := 0
+    while bi < 16 {
+        cnt := dvec_get(sim.bins, bi, 0)
+        frac := clamp_f64((cnt as f64) / 48.0, 0.04, 1.0)
+        bh := frac * bar_max_h
+        bcol := if bi < 4 { 0xFF6366F1 } else if bi < 8 { 0xFF38BDF8 } else if bi < 12 { 0xFFF59E0B } else { 0xFFEC4899 }
+        bx0 := bar_x0 + (bi as f64) * bar_slot
+        gpui_rect(mut g, bx0 + 2.0, bar_base_y - bh, bar_slot - 5.0, bh, 3, bcol)
+        gpui_rect(mut g, bx0 + 2.0, bar_base_y - bh - 3.0, bar_slot - 5.0, 2.0, 1, 0xFFFFFFFF)
+        bi += 1
+    }
+
+    // Panel 3: Symplectic Conservation & Barnes-Hut Performance Cards (remaining height)
+    p3_y := p2_y + p2_h + 10.0
+    p3_h := gy + gh - p3_y
+    gpui_rect(mut g, rx, p3_y, rw, p3_h, 12, 0xFF0B0F1A, 1, th.border)
+    _ := gpui_text(mut g, "SYMPLECTIC VELOCITY-VERLET CONSERVATION & MULTIPOLE METRICS", rx + 12.0, p3_y + 8.0, rw - 24.0, 18.0, th.text_muted, 11.0, 700, "Consolas")
+
+    e_tot := sim.ke + sim.pe
+    drift_bp := (abs_f64((e_tot - sim.e0) / (abs_f64(sim.e0) + 0.0001)) * 10000.0) as i64
+    d_whole := drift_bp / 100
+    d_frac := drift_bp % 100
+    d_str := if d_frac < 10 { f"{d_whole}.0{d_frac} %" } else { f"{d_whole}.{d_frac} %" }
+    cw3 := (rw - 36.0) / 3.0
+    cy3 := p3_y + 32.0
+    ch3 := p3_h - 42.0
+
+    gpui_rect(mut g, rx + 12.0, cy3, cw3, ch3, 8, 0xFF111728, 1, 0xFF1E293B)
+    _ := gpui_text(mut g, "ENERGY E = K + U", rx + 20.0, cy3 + 10.0, cw3 - 16.0, 16.0, th.text_muted, 10.5, 700, "Consolas")
+    _ := gpui_text(mut g, f"K: {sim.ke as i64}  U: {sim.pe as i64}", rx + 20.0, cy3 + 32.0, cw3 - 16.0, 18.0, 0xFF38BDF8, 12.0, 700, "Consolas")
+    _ := gpui_text(mut g, f"E: {e_tot as i64}", rx + 20.0, cy3 + 56.0, cw3 - 16.0, 18.0, th.text_primary, 12.0, 600, "Consolas")
+
+    gpui_rect(mut g, rx + 18.0 + cw3, cy3, cw3, ch3, 8, 0xFF111728, 1, 0xFF1E293B)
+    _ := gpui_text(mut g, "SYMPLECTIC DRIFT", rx + 26.0 + cw3, cy3 + 10.0, cw3 - 16.0, 16.0, th.text_muted, 10.5, 700, "Consolas")
+    _ := gpui_text(mut g, d_str, rx + 26.0 + cw3, cy3 + 32.0, cw3 - 16.0, 22.0, th.success, 14.0, 700, "Consolas")
+    _ := gpui_text(mut g, f"dt scale: {(dt_scale * 100.0) as i64}%", rx + 26.0 + cw3, cy3 + 58.0, cw3 - 16.0, 18.0, th.text_secondary, 11.5, 600, "Consolas")
+
+    gpui_rect(mut g, rx + 24.0 + cw3 * 2.0, cy3, cw3, ch3, 8, 0xFF111728, 1, 0xFF1E293B)
+    _ := gpui_text(mut g, "QUADTREE SPEEDUP", rx + 32.0 + cw3 * 2.0, cy3 + 10.0, cw3 - 16.0, 16.0, th.text_muted, 10.5, 700, "Consolas")
+    _ := gpui_text(mut g, f"-{comp_pct}% FORCE OPS", rx + 32.0 + cw3 * 2.0, cy3 + 32.0, cw3 - 16.0, 20.0, 0xFFF59E0B, 13.0, 700, "Consolas")
+    _ := gpui_text(mut g, f"{sim.force_evals} vs {naive_ev}", rx + 32.0 + cw3 * 2.0, cy3 + 58.0, cw3 - 16.0, 18.0, th.text_secondary, 11.0, 600, "Consolas")
+
+    // Bottom Hotkey Bar (26px)
+    sy := hf - 26.0
+    gpui_rect(mut g, 0.0, sy, wf, 26.0, 0, 0xFF0E121E, 1, th.border)
+    _ := gpui_text(mut g, "Left-Click Galaxy: Spawn Rogue SMBH · Move Mouse: Orbit Black Hole · [Q] Quadtree Overlay · [T] Trails · [Space] Pause · [R] Reset · [+/-] Time Dilation · [Esc] Quit", 12.0, sy + 5.0, wf - 24.0, 18.0, th.text_muted, 11.0, 500, "Consolas")
+}
+
+fn main() -> i64 {
+    mut headless_out := ""
+    mut ai_idx := 1
+    while ai_idx < args_count() {
+        a := args_get(ai_idx)
+        if str_eq(a, "--bench") { return _run_bench_mode() }
+        if (str_eq(a, "--headless") or str_eq(a, "--screenshot")) and ai_idx + 1 < args_count() {
+            headless_out = args_get(ai_idx + 1)
+            ai_idx += 1
+        }
+        ai_idx += 1
+    }
+
+    mut g := gpui_d3d11_init()
+    if not g.ok { println("[ERR] D3D11 init failed"); return 1 }
+    mut fx := gpui_fx3d_init(g)
+    if not fx.ok { println("[ERR] FX3D init failed"); gpui_d3d11_free(move g); return 1 }
+    mut s_bh := gpui_fx3d_surface_new(g, 560, 400)
+    mut cs_bh := gpui_fx3d_compile_custom_ps(fx, g, _gargantua_hlsl_body(), "gargantua_bh_v2")
+    if not s_bh.ok or not cs_bh.ok {
+        println(f"[ERR] Custom HLSL Black Hole compile failed: surf={s_bh.ok} shader={cs_bh.ok}")
+        gpui_fx3d_custom_shader_free(move cs_bh); gpui_fx3d_surface_free(move s_bh)
+        gpui_fx3d_free(move fx); gpui_d3d11_free(move g)
+        return 1
+    }
+
+    mut sim := _nbody_new()
+    _nbody_reset_collision(mut sim)
+    _nbody_measure_energy_and_spectrum(mut sim)
+
+    if str_len(headless_out) > 0 {
+        // Advance 45 Verlet steps so tidal tails, collision spirals & quadtree density look awesome!
+        mut stp := 0
+        while stp < 45 {
+            _nbody_step_verlet(mut sim, 0.35, true)
+            stp += 1
+        }
+        _nbody_measure_energy_and_spectrum(mut sim)
+        t0 := clock_ns()
+        _render_sim_frame(mut g, fx, s_bh, cs_bh, sim, 1440, 900, 2.4, 0.54, 0.44, true, true, 1.0, 920, 120)
+        t1 := clock_ns()
+        ok := gpui_save_bmp(mut g, 1440, 900, headless_out)
+        println(if ok { f"[OK] Saved Extreme Demo #3 Black Hole + Barnes-Hut snapshot ({(t1 - t0) / 1000} us, cache_hit={cs_bh.shader_cache_hit}) -> {headless_out}" } else { "[ERR] Snapshot save failed" })
+        _nbody_free(move sim)
+        gpui_fx3d_custom_shader_free(move cs_bh); gpui_fx3d_surface_free(move s_bh)
+        gpui_fx3d_free(move fx); gpui_d3d11_free(move g)
+        return if ok { 0 } else { 1 }
+    }
+
+    mut win := gpui_window_open("Vyn GPUI Extreme Barnes-Hut Galaxy + HLSL 5.0 Black Hole", 1440, 900, true, true, 2, true)
+    if not win.ok {
+        _nbody_free(move sim)
+        gpui_fx3d_custom_shader_free(move cs_bh); gpui_fx3d_surface_free(move s_bh)
+        gpui_fx3d_free(move fx); gpui_d3d11_free(move g)
+        return 1
+    }
+
+    mut prev_ns := clock_ns()
+    mut sim_time := 0.0
+    mut dt_scale := 1.0
+    mut paused := false
+    mut show_qt := true
+    mut show_trails := true
+    mut last_us := 950
+    mut running := true
+
+    while running and gpui_window_wait_event(mut win, true, 16) {
+        now_ns := clock_ns()
+        dt_sec := clamp_f64(((now_ns - prev_ns) as f64) * 0.000000001, 0.001, 0.05)
+        prev_ns = now_ns
+        if not paused { sim_time += dt_sec }
+
+        g.scene.scale_factor = win.scale_factor
+        lw := ((win.w as f64) / win.scale_factor) as i64
+        lh := ((win.h as f64) / win.scale_factor) as i64
+        wf := lw as f64; hf := lh as f64
+        mx := (win.mouse_x as f64) / win.scale_factor
+        my := (win.mouse_y as f64) / win.scale_factor
+
+        // Click inside Galaxy viewport spawns a live Rogue Supermassive Black Hole!
+        gx := 12.0; gy := 54.0; gw := (wf - 36.0) * 0.56; gh := hf - 90.0
+        if win.mouse_clicked and mx >= gx and mx <= gx + gw and my >= gy and my <= gy + gh {
+            scale := (if gw < gh { gw } else { gh }) / 620.0
+            wx := (mx - (gx + gw * 0.5)) / scale
+            wy := (my - (gy + gh * 0.5)) / scale
+            _nbody_add(mut sim, wx, wy, 0.0, 0.0, 36.0, 20.0)
+        }
+
+        // Keyboard controls
+        k := win.last_key
+        if k == 0x1B { running = false }
+        else if k == 0x51 { show_qt = not show_qt }
+        else if k == 0x54 { show_trails = not show_trails }
+        else if k == 0x20 { paused = not paused }
+        else if k == 0x52 { _nbody_reset_collision(mut sim); _nbody_measure_energy_and_spectrum(mut sim) }
+        else if k == 0xBB or k == 0x6B { dt_scale = clamp_f64(dt_scale + 0.25, 0.25, 3.0) }
+        else if k == 0xBD or k == 0x6D { dt_scale = clamp_f64(dt_scale - 0.25, 0.25, 3.0) }
+
+        f0 := clock_ns()
+        if not paused {
+            _nbody_step_verlet(mut sim, 0.35 * dt_scale, (sim.sim_steps % 2) == 0)
+            if (sim.sim_steps % 4) == 0 {
+                _nbody_measure_energy_and_spectrum(mut sim)
+            }
+        }
+        fps_est := if dt_sec > 0.0005 { clamp_f64(1.0 / dt_sec, 1.0, 999.0) as i64 } else { 120 }
+        _render_sim_frame(
+            mut g, fx, s_bh, cs_bh, sim, lw, lh, sim_time,
+            clamp_f64(mx / wf, 0.0, 1.0), clamp_f64(my / hf, 0.0, 1.0),
+            show_qt, show_trails, dt_scale, last_us, fps_est
+        )
+        _ := gpui_d3d11_present_nonblocking(mut g, win.hwnd, win.w, win.h, 1)
+        last_us = (clock_ns() - f0) / 1000
+    }
+
+    gpui_window_close(move win)
+    _nbody_free(move sim)
+    gpui_fx3d_custom_shader_free(move cs_bh); gpui_fx3d_surface_free(move s_bh)
+    gpui_fx3d_free(move fx); gpui_d3d11_free(move g)
+    return 0
+}
