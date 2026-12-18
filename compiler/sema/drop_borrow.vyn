@@ -81,11 +81,25 @@ fn db_build_struct_traits_table(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym
         si = 0
         while si < s_cnt {
             so := s_base + si * 6
+            snid_d := ibuf_get(sym, so + 5)
+            fl_off_d := ast_get(nodes, snid_d, 3)
             fmeta := ibuf_get(sym, so + 3)
             fcnt := ibuf_get(sym, so + 4)
             mut cur_fl := ibuf_get(sflags, si * 2 + 1)
             mut fi := 0
             while fi < fcnt {
+                // Borrowed `&'a T` field does NOT own `T` (must NOT drop `T` when view exits scope!) and is `!Send`.
+                fd_d := ibuf_get(extra, fl_off_d + fi)
+                if fd_d > 0 and ast_kind(nodes, ast_get(nodes, fd_d, 3)) == nk_ty_ref() {
+                    if (cur_fl | 1) != cur_fl {
+                        cur_fl = cur_fl | 1
+                        ibuf_set(sflags, si * 2 + 1, cur_fl)
+                        changed = true
+                        any_active = true
+                    }
+                    fi += 1
+                    continue
+                }
                 fty := ibuf_get(sym, fmeta + fi * 4 + 3)
                 if ty_tag(fty) == 10 {
                     sub_si := ty_pay(fty)
@@ -263,10 +277,17 @@ fn db_emit_drop_glue(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, s
     }
     if (ibuf_get(sflags, s_idx * 2 + 1) & 4) != 0 {
         so := ibuf_get(sym, 3) + s_idx * 6
+        snid_d := ibuf_get(sym, so + 5)
+        fl_off_d := ast_get(nodes, snid_d, 3)
         fmeta := ibuf_get(sym, so + 3)
         fcnt := ibuf_get(sym, so + 4)
         mut fi := 0
         while fi < fcnt {
+            fd_d := ibuf_get(extra, fl_off_d + fi)
+            if fd_d > 0 and ast_kind(nodes, ast_get(nodes, fd_d, 3)) == nk_ty_ref() {
+                fi += 1
+                continue
+            }
             fb := fmeta + fi * 4
             fty := ibuf_get(sym, fb + 3)
             if ty_tag(fty) == 10 {
@@ -629,6 +650,30 @@ fn db_mark_loans_for_child(loans: IntBuf, cur_depth: i64, stmt_idx: i64) {
         od := meta & 0xFFFF
         if od == cur_depth {
             act := if stmt_idx <= ibuf_get(loans, lb + 7) { 1 } else { 0 }
+            ibuf_set(loans, lb + 9, od | (act << 16))
+        }
+        i += 1
+    }
+}
+
+// Polonius CFG Branch-Disjoint Loan Liveness:
+// A loan `r` is active inside `branch_nid` iff `r` survives PAST this `if` (`last_u > stmt_idx`)
+// OR `r` is actually used inside THIS specific branch (`branch_nid`)!
+fn db_mark_loans_for_branch(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, loans: IntBuf, cur_depth: i64, stmt_idx: i64, branch_nid: i64) {
+    lcnt := ibuf_len(loans) / 10
+    mut i := 0
+    while i < lcnt {
+        lb := i * 10
+        meta := ibuf_get(loans, lb + 9)
+        od := meta & 0xFFFF
+        if od == cur_depth {
+            last_u := ibuf_get(loans, lb + 7)
+            mut act := 0
+            if last_u > stmt_idx {
+                act = 1
+            } else if last_u == stmt_idx and branch_nid > 0 and db_expr_mentions(pool, nodes, extra, branch_nid, ibuf_get(loans, lb), ibuf_get(loans, lb + 1), 0) {
+                act = 1
+            }
             ibuf_set(loans, lb + 9, od | (act << 16))
         }
         i += 1
@@ -1321,8 +1366,9 @@ fn db_process_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, sf
             init_e := ast_get(nodes, st, 5)
             db_scan_expr_moves_and_borrows(pool, nodes, extra, sym, env, sflags, dstack, loans, moved_flags, p4, scope_depth, si, init_e, 0)
             if init_e > 0 and ast_kind(nodes, init_e) == nk_if_expr() {
-                db_mark_loans_for_child(loans, scope_depth, si)
+                db_mark_loans_for_branch(pool, nodes, extra, loans, scope_depth, si, ast_get(nodes, init_e, 2))
                 _ := db_process_block(pool, nodes, extra, sym, sflags, env, dstack, loans, ast_get(nodes, init_e, 2), scope_depth + 1, loop_depth, stats, depth + 1)
+                db_mark_loans_for_branch(pool, nodes, extra, loans, scope_depth, si, ast_get(nodes, init_e, 3))
                 _ := db_process_block(pool, nodes, extra, sym, sflags, env, dstack, loans, ast_get(nodes, init_e, 3), scope_depth + 1, loop_depth, stats, depth + 1)
             }
 
@@ -1367,6 +1413,68 @@ fn db_process_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, sf
                         ibuf_push(loans, scope_depth)
                     }
                     li_r += 1
+                }
+            } else if bkind == 0 and init_e > 0 and ast_kind(nodes, init_e) == nk_call() {
+                // Phase 3: Propagate loans stored inside lifetime-parameterized struct views (`v := View(item = &x)`)
+                // or returned by lifetime-parameterized functions (`r := pick(&a, &b, flag)`) onto `v`!
+                ca_off_l := ast_get(nodes, init_e, 3)
+                ca_cnt_l := ast_get(nodes, init_e, 4)
+                cs_l := ast_get(nodes, init_e, 1)
+                cl_l := ast_get(nodes, init_e, 2)
+                is_lt_struct := find_struct_idx(pool, sym, cs_l, cl_l) >= 0
+                mut ret_carries_borrow := is_lt_struct
+                if not ret_carries_borrow {
+                    cf_l := find_fn_idx(pool, sym, cs_l, cl_l)
+                    if cf_l >= 0 {
+                        cfnid_l := ibuf_get(sym, ibuf_get(sym, 7) + cf_l * 10 + 2)
+                        cret_l := ast_get(nodes, cfnid_l, 5)
+                        if typespec_has_ref(nodes, extra, cret_l) or typespec_has_lifetime(nodes, extra, cret_l) {
+                            ret_carries_borrow = true
+                        }
+                    }
+                }
+                if ret_carries_borrow {
+                    last_u_c := db_nll_last_use(pool, nodes, extra, bnid, si, vso, vsl)
+                    mut cai := 0
+                    while cai < ca_cnt_l and ibuf_len(loans) + 10 <= 640 {
+                        ae_c := ast_get(nodes, ibuf_get(extra, ca_off_l + cai), 4)
+                        if ae_c > 0 and (ast_kind(nodes, ae_c) == nk_ident() or ast_kind(nodes, ae_c) == nk_field()) {
+                            bk_c := ast_get(nodes, ae_c, 6)
+                            if bk_c == 1 or bk_c == 2 {
+                                if db_extract_place(nodes, ae_c, p4) {
+                                    t_so := ibuf_get(p4, 0); t_sl := ibuf_get(p4, 1)
+                                    f_so := ibuf_get(p4, 2); f_sl := ibuf_get(p4, 3)
+                                    db_check_borrow_conflict(pool, sym, loans, scope_depth, si, t_so, t_sl, f_so, f_sl, bk_c == 2, false, sp)
+                                    ibuf_push(loans, vso); ibuf_push(loans, vsl)
+                                    ibuf_push(loans, t_so); ibuf_push(loans, t_sl)
+                                    ibuf_push(loans, f_so); ibuf_push(loans, f_sl)
+                                    ibuf_push(loans, if bk_c == 2 { 1 } else { 0 })
+                                    ibuf_push(loans, last_u_c)
+                                    ibuf_push(loans, sp)
+                                    ibuf_push(loans, scope_depth)
+                                    ibuf_set(stats, 1, ibuf_get(stats, 1) + 1)
+                                }
+                            } else if ast_kind(nodes, ae_c) == nk_ident() {
+                                aso_c := ast_get(nodes, ae_c, 1); asl_c := ast_get(nodes, ae_c, 2)
+                                lcnt_c := ibuf_len(loans) / 10
+                                mut li_c := 0
+                                while li_c < lcnt_c and ibuf_len(loans) + 10 <= 640 {
+                                    lb_c := li_c * 10
+                                    if ibuf_get(loans, lb_c + 1) == asl_c and pool_str_eq2(pool, ibuf_get(loans, lb_c), asl_c, aso_c) {
+                                        ibuf_push(loans, vso); ibuf_push(loans, vsl)
+                                        ibuf_push(loans, ibuf_get(loans, lb_c + 2)); ibuf_push(loans, ibuf_get(loans, lb_c + 3))
+                                        ibuf_push(loans, ibuf_get(loans, lb_c + 4)); ibuf_push(loans, ibuf_get(loans, lb_c + 5))
+                                        ibuf_push(loans, ibuf_get(loans, lb_c + 6))
+                                        ibuf_push(loans, last_u_c)
+                                        ibuf_push(loans, sp)
+                                        ibuf_push(loans, scope_depth)
+                                    }
+                                    li_c += 1
+                                }
+                            }
+                        }
+                        cai += 1
+                    }
                 }
             }
 
@@ -1610,7 +1718,8 @@ fn db_process_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, sf
         } else if sk == nk_if() {
             db_scan_expr_moves_and_borrows(pool, nodes, extra, sym, env, sflags, dstack, loans, moved_flags, p4, scope_depth, si, ast_get(nodes, st, 1), 0)
             if ibuf_len(dstack) > 0 { db_attach_or_return_drops(pool, nodes, extra, sym, sflags, dstack, ast_get(nodes, st, 1), stats, 0) }
-            db_mark_loans_for_child(loans, scope_depth, si)
+            // Polonius exact CFG branch-disjoint loan liveness: check `then` & `else` independently!
+            db_mark_loans_for_branch(pool, nodes, extra, loans, scope_depth, si, ast_get(nodes, st, 2))
             // Snapshot pre-branch dstack states for exact CFG branch merge (Rust MIR drop elaboration!)
             ds_len_pre := ibuf_len(dstack)
             ds_snap := ibuf_new(ds_len_pre + 4)
@@ -1638,6 +1747,7 @@ fn db_process_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, sf
                     ast_set(nodes, st, 3, eb_blk)
                     modified = true
                 }
+                db_mark_loans_for_branch(pool, nodes, extra, loans, scope_depth, si, eb_blk)
                 else_div = db_process_block(pool, nodes, extra, sym, sflags, env, dstack, loans, eb_blk, scope_depth + 1, loop_depth, stats, depth + 1)
             } else {
                 // No `else` branch -> `else` path retains pre-branch state!

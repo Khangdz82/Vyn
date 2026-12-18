@@ -11,6 +11,7 @@ use compiler::frontend::ast
 use compiler::middle::mir
 use compiler::middle::mir_egraph
 use compiler::middle::mir_fusion_opt
+use compiler::middle::mir_borrow_perceus
 
 fn mopt_pow2_shift(v: i64) -> i64 {
     if v < 2 or (v & (v - 1)) != 0 { return -1 }
@@ -663,16 +664,27 @@ fn mir_pass_field_fwd(blks: IntBuf, insts: IntBuf) -> i64 {
                             updated = true
                             ei += 1
                         } else if ebv != bv {
-                            // Conservatively drop entries on other struct pointers in case of aliasing
-                            last := (ecnt - 1) * 5
-                            if ei != ecnt - 1 {
-                                ibuf_set(cache, eb, ibuf_get(cache, last))
-                                ibuf_set(cache, eb + 1, ibuf_get(cache, last + 1))
-                                ibuf_set(cache, eb + 2, ibuf_get(cache, last + 2))
-                                ibuf_set(cache, eb + 3, ibuf_get(cache, last + 3))
-                                ibuf_set(cache, eb + 4, ibuf_get(cache, last + 4))
+                            // Aliasing XOR Mutability (`mflag_noalias()`): an exclusive `pmode_mut_indir` write cannot alias another `mop_param`!
+                            mut disjoint_na := false
+                            if bv > 0 and ebv > 0 and (ibuf_get(insts, bv * 8 + 5) & mflag_noalias()) != 0 and (ibuf_get(insts, ebv * 8 + 5) & mflag_noalias()) != 0 {
+                                if ibuf_get(insts, bv * 8) == mop_param() and ibuf_get(insts, bv * 8 + 3) == pmode_mut_indir() and ibuf_get(insts, ebv * 8) == mop_param() {
+                                    disjoint_na = true
+                                }
                             }
-                            ecnt -= 1
+                            if disjoint_na {
+                                ei += 1
+                            } else {
+                                // Conservatively drop entries on potentially aliasing struct pointers
+                                last := (ecnt - 1) * 5
+                                if ei != ecnt - 1 {
+                                    ibuf_set(cache, eb, ibuf_get(cache, last))
+                                    ibuf_set(cache, eb + 1, ibuf_get(cache, last + 1))
+                                    ibuf_set(cache, eb + 2, ibuf_get(cache, last + 2))
+                                    ibuf_set(cache, eb + 3, ibuf_get(cache, last + 3))
+                                    ibuf_set(cache, eb + 4, ibuf_get(cache, last + 4))
+                                }
+                                ecnt -= 1
+                            }
                         } else {
                             // Same `base_v`, disjoint field offset -> stays valid!
                             ei += 1
@@ -2132,6 +2144,7 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
     mut entry_has_call := false
     mut any_mutates_len := false
     mut any_mutates_mem := false
+    mut any_opaque_mem := false
     entry_nn_licm := ibuf_new(icnt + 4)
     mut enz := 0
     while enz <= icnt { ibuf_push(entry_nn_licm, 0); enz += 1 }
@@ -2146,7 +2159,17 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
         }
         if cob >= 0 and cob < bcnt {
             if mopt_inst_mutates_len(insts, co) { any_mutates_len = true }
-            if mopt_inst_mutates_mem(insts, co) { any_mutates_mem = true }
+            if mopt_inst_mutates_mem(insts, co) {
+                any_mutates_mem = true
+                mut is_disjoint_fst := false
+                if cop == mop_field_store() {
+                    fbv := ibuf_get(insts, co + 2)
+                    if fbv > 0 and fbv < icnt and (ibuf_get(insts, fbv * 8 + 5) & mflag_noalias()) != 0 and ibuf_get(insts, fbv * 8) == mop_param() and ibuf_get(insts, fbv * 8 + 3) == pmode_mut_indir() {
+                        is_disjoint_fst = true
+                    }
+                }
+                if not is_disjoint_fst { any_opaque_mem = true }
+            }
             if cob == 0 {
                 if cop == mop_alloc_buf() or cop == mop_stack_buf() {
                     ibuf_set(entry_nn_licm, cv_i, 1)
@@ -2187,9 +2210,16 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
                 } else if op == mop_unop() or op == mop_cast() {
                     a := ibuf_get(insts, o + 2)
                     if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 { inv = true }
-                } else if not any_mutates_mem and op == mop_field() and ibuf_get(insts, o + 4) == 1 {
+                } else if op == mop_field() and ibuf_get(insts, o + 4) == 1 {
                     a := ibuf_get(insts, o + 2)
-                    if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 { inv = true }
+                    if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 {
+                        if not any_mutates_mem {
+                            inv = true
+                        } else if not any_opaque_mem and (fl & mflag_noalias()) != 0 and ibuf_get(insts, a * 8) == mop_param() and ibuf_get(insts, a * 8 + 3) == pmode_indir() {
+                            // Immutable `pmode_indir` param field cannot alias `pmode_mut_indir` stores -> safe to hoist!
+                            inv = true
+                        }
+                    }
                 } else if op == mop_binop() {
                     a := ibuf_get(insts, o + 2)
                     b := ibuf_get(insts, o + 3)
@@ -2541,6 +2571,10 @@ fn mir_optimize_fn(blks: IntBuf, insts: IntBuf, margs: IntBuf, st: IntBuf, is_sh
         mut delta := 0
         delta += mir_pass_mem2reg(blks, insts, st)
         delta += mir_pass_copy_prop(blks, insts, margs)
+        if round == 0 {
+            // Stamp Perceus `mflag_noalias()` provenance & FBIP reuse flags before field-forwarding & LICM!
+            delta += mir_pass_borrow_perceus(blks, insts, margs)
+        }
         delta += mir_pass_field_fwd(blks, insts)
         if round == 0 {
             // Run E-Graph saturation on the cleanly Mem2Reg-promoted SSA IR!
