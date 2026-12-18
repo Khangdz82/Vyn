@@ -5,6 +5,7 @@
 //   vync run  tools/strict_gate.vyn -- --base=<ref>         ratchet vs <ref> (CI: merge-base)
 //   vync run  tools/strict_gate.vyn -- --exec               + build/run every pass test at -O0 / -O3 / -O3 --shield
 //   vync run  tools/strict_gate.vyn -- --repro              + rebuild compiler, require byte-identical bin/
+//   vync run  tools/strict_gate.vyn -- --jobs=N             shard `check` + `--exec` across N child gates (default: CPUs/2, max 8; 1 = serial)
 //   vync test tools/strict_gate.vyn                         self-tests (mutation fixtures; must stay green)
 //
 // Exit 0 only when 0 findings. `vync run` folds every non-zero exit to 1.
@@ -1019,7 +1020,7 @@ fn sg_scan_markers(root: str, mut fz: StrVec) {
 
 // ───────────────────────── test-suite scan (SG01..SG11) ─────────────────────────
 
-fn sg_scan_tests(root: str, vync: str, mut snaps: StrMap, mut fz: StrVec) -> i64 {
+fn sg_scan_tests(root: str, vync: str, ck: StrMap, mut snaps: StrMap, mut fz: StrVec) -> i64 {
     readme := fs_read_text(sg_join(root, "tests/README.md")) or ""
     registry := sg_prefix_registry(readme)
     if str_len(str_trim(registry)) == 0 { sg_emit(mut fz, "SG02", "tests/README.md", "no `Standard domain prefixes:` registry line") }
@@ -1039,7 +1040,7 @@ fn sg_scan_tests(root: str, vync: str, mut snaps: StrMap, mut fz: StrVec) -> i64
         sg_scan_pass_source("tests/pass/" + nm, src, mut fz)
         sg_scan_vacuous_tests("tests/pass/" + nm, src, mut fz)
         sg_scan_hatch_reasons("tests/pass/" + nm, src, mut fz)
-        res := sg_run_check(vync, fp)
+        res := sg_check_cached(ck, vync, fp)
         if res.timed_out or res.exit_code != 0 or not sg_json_ok(res.stdout, true) {
             sg_emit(mut fz, "SG11", "tests/pass/" + nm, f"`check --json` rejects a positive test (rc={res.exit_code}){sg_json_codes(res.stdout)}")
         }
@@ -1067,7 +1068,7 @@ fn sg_scan_tests(root: str, vync: str, mut snaps: StrMap, mut fz: StrVec) -> i64
             declared := sg_declared(nm, src)
             cn := sg_code_num(primary)
             if cn > max_code { max_code = cn }
-            res := sg_run_check(vync, fp)
+            res := sg_check_cached(ck, vync, fp)
             smap_set_str(mut snaps, nm, sg_diag_snapshot(res.stdout))
             why := sg_neg_verdict(res.exit_code, res.timed_out, res.stdout + res.stderr, primary, declared, sg_header_codes(src, "ALL"))
             if str_len(why) > 0 { sg_emit(mut fz, "SG10", rel, why) }
@@ -1092,7 +1093,7 @@ fn sg_run_check(vync: str, fp: str) -> SubprocResult {
 
 // SG12: every stdlib module must compile when imported ALONE (stub `use std::m`),
 // and every tool / example program must check as a root file.
-fn sg_scan_standalone(root: str, vync: str, tmp: str, mut fz: StrVec) {
+fn sg_scan_standalone(root: str, vync: str, tmp: str, ck: StrMap, mut fz: StrVec) {
     mut dirs := svec_new(8, 128)
     svec_push(mut dirs, "std")
     svec_push(mut dirs, "std/py")
@@ -1110,16 +1111,14 @@ fn sg_scan_standalone(root: str, vync: str, tmp: str, mut fz: StrVec) {
             fp := path_join(dir, nm)
             mut target := fp
             if is_std {
-                stem := str_slice(nm, 0, str_len(nm) - 4)
-                modp := if str_eq(rel_dir, "std/py") { "std::py::" + stem } else { "std::" + stem }
-                target = path_join(tmp, "sg_stub_" + str_replace(modp, "::", "_") + ".vyn")
-                if not fs_write_text(target, "use " + modp + "\n\nfn main() -> i32 {\n    return 0\n}\n") {
+                target = sg_std_stub(tmp, rel_dir, nm)
+                if str_len(target) == 0 {
                     sg_emit(mut fz, "SG12", fp, "cannot write standalone check stub (fail-closed)")
                     i += 1
                     continue
                 }
             }
-            res := sg_run_check(vync, target)
+            res := sg_check_cached(ck, vync, target)
             if is_std { sys_fs_remove(target) }
             if res.timed_out or res.exit_code != 0 or not sg_json_ok(res.stdout, true) {
                 sg_emit(mut fz, "SG12", fp, f"does not compile standalone (rc={res.exit_code}){sg_json_codes(res.stdout)}")
@@ -1130,7 +1129,7 @@ fn sg_scan_standalone(root: str, vync: str, tmp: str, mut fz: StrVec) {
         d += 1
     }
     svec_free(move dirs)
-    res := sg_run_check(vync, sg_join(root, "compiler/main.vyn"))
+    res := sg_check_cached(ck, vync, sg_join(root, "compiler/main.vyn"))
     if res.exit_code != 0 { sg_emit(mut fz, "SG12", "compiler/main.vyn", f"compiler does not check (rc={res.exit_code}){sg_json_codes(res.stdout)}") }
 }
 
@@ -1461,11 +1460,19 @@ fn sg_norm_timing(s: str) -> str {
     return out + str_slice(s, last, n)
 }
 
-fn sg_scan_exec(root: str, vync: str, tmp: str, mut outs: StrMap, mut fz: StrVec) {
+// Runs the SG30 differential for every pass test whose sorted index satisfies `index % shard_k == shard_i`
+// (`shard_k == 1` = all of them). Returns how many test files this shard owned, so the parent can prove coverage.
+fn sg_scan_exec(root: str, vync: str, tmp: str, shard_i: i64, shard_k: i64, mut outs: StrMap, mut fz: StrVec) -> i64 {
     pdir := sg_join(root, "tests/pass")
     mut files := sg_files_in(pdir, ".vyn")
+    mut owned := 0
     mut i := 0
     while i < svec_len(files) {
+        if shard_k > 1 and i % shard_k != shard_i {
+            i += 1
+            continue
+        }
+        owned += 1
         nm := "" + svec_get(files, i)
         fp := path_join(pdir, nm)
         rel := "tests/pass/" + nm
@@ -1503,6 +1510,311 @@ fn sg_scan_exec(root: str, vync: str, tmp: str, mut outs: StrMap, mut fz: StrVec
         i += 1
     }
     svec_free(move files)
+    return owned
+}
+
+// ───────────────────────── parallel shards (child gates) ─────────────────────────
+// The gate is dominated by ~1,000 independent `vync check` calls and ~800 build+run jobs. With `--jobs=N` the
+// parent re-launches this same gate binary N times as `--shard=i/N --shard-mode=<check|exec> --shard-out=<file>`;
+// each child runs the UNCHANGED serial helpers on the slice `index % N == i` and writes one record per line plus a
+// final `END\t<owned>` line. The parent fails closed when a child cannot spawn, exits non-zero, times out, loses
+// its END line, or the owned counts do not add up. Results are merged in shard order, so output is deterministic.
+//   check records: `R\t<path>\t<rc>\t<timed 0|1>\t<esc stdout>\t<esc stderr>` -> cache consumed by `sg_check_cached`
+//   exec  records: `F\t<finding>` / `O\t<name>\t<sha>`
+
+// Escapes `\`, TAB, LF, CR so arbitrary compiler output survives a one-record-per-line file byte-exactly.
+fn sg_esc(s: str) -> str {
+    n := str_len(s)
+    mut b := buf_new(n * 2 + 8)
+    mut i := 0
+    while i < n {
+        c := str_byte(s, i)
+        if c == 92 { buf_push(b, 92); buf_push(b, 92) }
+        else if c == 9 { buf_push(b, 92); buf_push(b, 116) }
+        else if c == 10 { buf_push(b, 92); buf_push(b, 110) }
+        else if c == 13 { buf_push(b, 92); buf_push(b, 114) }
+        else { buf_push(b, c) }
+        i += 1
+    }
+    return buf_to_owned_str(move b)
+}
+
+fn sg_unesc(s: str) -> str {
+    n := str_len(s)
+    mut b := buf_new(n + 8)
+    mut i := 0
+    while i < n {
+        c := str_byte(s, i)
+        if c == 92 and i + 1 < n {
+            d := str_byte(s, i + 1)
+            if d == 116 { buf_push(b, 9) } else if d == 110 { buf_push(b, 10) } else if d == 114 { buf_push(b, 13) } else { buf_push(b, d) }
+            i += 2
+        } else {
+            buf_push(b, c)
+            i += 1
+        }
+    }
+    return buf_to_owned_str(move b)
+}
+
+// Field `idx` (0-based) of a TAB-separated record, "" when absent.
+fn sg_field(l: str, idx: i64) -> str {
+    mut st := 0
+    mut f := 0
+    while f < idx {
+        tb := str_find_byte(l, 9, st)
+        if tb < 0 { return "" }
+        st = tb + 1
+        f += 1
+    }
+    e := str_find_byte(l, 9, st)
+    return str_slice(l, st, if e < 0 { str_len(l) } else { e })
+}
+
+fn sg_shard_render(owned: i64, outs: StrMap, fz: StrVec) -> str {
+    mut out := ""
+    mut i := 0
+    while i < svec_len(fz) {
+        out = out + "F\t" + sg_esc(svec_get(fz, i)) + "\n"
+        i += 1
+    }
+    mut keys := smap_keys(outs)
+    svec_sort(keys)
+    mut k := 0
+    while k < svec_len(keys) {
+        nm := "" + svec_get(keys, k)
+        out = out + "O\t" + nm + "\t" + smap_get_str(outs, nm, "") + "\n"
+        k += 1
+    }
+    svec_free(move keys)
+    return out + f"END\t{owned}\n"
+}
+
+// Child side of `--shard-mode=check`: run `check --json` on the owned slice of the list file.
+fn sg_check_shard_render(vync: str, list_path: str, shard_i: i64, shard_k: i64) -> str {
+    mut paths := sg_split_lines(fs_read_text(list_path) or "")
+    mut out := ""
+    mut owned := 0
+    mut i := 0
+    while i < svec_len(paths) {
+        fp := "" + svec_get(paths, i)
+        if i % shard_k == shard_i and str_len(fp) > 0 {
+            owned += 1
+            r := sg_run_check(vync, fp)
+            t := if r.timed_out { 1 } else { 0 }
+            out = out + "R\t" + fp + f"\t{r.exit_code}\t{t}\t" + sg_esc(r.stdout) + "\t" + sg_esc(r.stderr) + "\n"
+        }
+        i += 1
+    }
+    svec_free(move paths)
+    return out + f"END\t{owned}\n"
+}
+
+// Owned count of one shard text (its `END` line), or -1 when missing/truncated.
+fn sg_shard_owned(text: str) -> i64 {
+    mut lines := sg_split_lines(text)
+    mut owned := -1
+    mut i := 0
+    while i < svec_len(lines) {
+        l := "" + svec_get(lines, i)
+        if str_starts_with(l, "END\t") { owned = parse_i64(str_slice(l, 4, str_len(l))) or -1 }
+        i += 1
+    }
+    svec_free(move lines)
+    return owned
+}
+
+fn sg_shard_file(tmp: str, mode: str, i: i64) -> str { return path_join(tmp, f"shard_{mode}_{i}.txt") }
+
+// Spawns shard `i`, recurses to spawn `i+1..k` (each Subproc lives in its own frame), then waits for shard `i`.
+// Shard texts land in `texts` keyed by shard index. Returns the summed owned count, or -1 if any shard failed.
+fn sg_fanout(self_exe: str, vync: str, tmp: str, mode: str, list_path: str, i: i64, k: i64, mut texts: StrMap, mut fz: StrVec) -> i64 {
+    if i >= k { return 0 }
+    sf := sg_shard_file(tmp, mode, i)
+    mut argv := svec_new(8, 4096)
+    svec_push(mut argv, self_exe)
+    svec_push(mut argv, "--vync=" + vync)
+    svec_push(mut argv, f"--shard={i}/{k}")
+    svec_push(mut argv, "--shard-mode=" + mode)
+    if str_len(list_path) > 0 { svec_push(mut argv, "--check-list=" + list_path) }
+    svec_push(mut argv, "--shard-out=" + sf)
+    p := subproc_spawn(argv, "", true) or Subproc(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    svec_free(move argv)
+    rest := sg_fanout(self_exe, vync, tmp, mode, list_path, i + 1, k, mut texts, mut fz)
+    id := if str_eq(mode, "exec") { "SG30" } else { "SG11" }
+    if p.h_proc == 0 {
+        sg_emit(mut fz, id, f"shard {mode} {i}/{k}", "cannot spawn child gate (fail-closed)")
+        return -1
+    }
+    mut rc := -1
+    mut timed_out := false
+    mut waited := 0
+    while true {
+        // Drain the child's (normally silent) pipe so a crash backtrace can never block it.
+        _ := subproc_read_available(p, false, 65536)
+        w := subproc_wait(p, 500) or -999
+        if w != -999 {
+            rc = w
+            break
+        }
+        waited += 500
+        if waited >= 3600000 {
+            _ := subproc_kill_tree(p)
+            timed_out = true
+            break
+        }
+    }
+    subproc_close(move p)
+    if timed_out or rc != 0 {
+        sg_emit(mut fz, id, f"shard {mode} {i}/{k}", f"child gate rc={rc} timed_out={timed_out} (fail-closed)")
+        return -1
+    }
+    text := fs_read_text(sf) or ""
+    sys_fs_remove(sf)
+    owned := sg_shard_owned(text)
+    if owned < 0 {
+        sg_emit(mut fz, id, f"shard {mode} {i}/{k}", "shard result missing or truncated (no END line, fail-closed)")
+        return -1
+    }
+    smap_set_str(mut texts, f"{i}", text)
+    if rest < 0 { return -1 }
+    return rest + owned
+}
+
+// Default parallelism: half the logical CPUs (timing-sensitive tests stay stable), clamped to 1..8.
+fn sg_default_jobs() -> i64 {
+    cpus := parse_i64(sys_env_get("NUMBER_OF_PROCESSORS")) or 0
+    mut j := cpus / 2
+    if j < 1 { j = 1 }
+    if j > 8 { j = 8 }
+    return j
+}
+
+fn sg_self_exe() -> str { return "" + args_get(0) }
+
+fn sg_exec_parallel(vync: str, tmp: str, jobs: i64, mut outs: StrMap, mut fz: StrVec) {
+    self_exe := sg_self_exe()
+    if jobs <= 1 or not fs_is_file(self_exe) {
+        _ := sg_scan_exec("", vync, tmp, 0, 1, mut outs, mut fz)
+        return
+    }
+    mut all := sg_files_in(sg_join("", "tests/pass"), ".vyn")
+    want := svec_len(all)
+    svec_free(move all)
+    mut texts := smap_new(64)
+    got := sg_fanout(self_exe, vync, tmp, "exec", "", 0, jobs, mut texts, mut fz)
+    mut t := 0
+    while t < jobs {
+        mut lines := sg_split_lines(smap_get_str(texts, f"{t}", ""))
+        mut i := 0
+        while i < svec_len(lines) {
+            l := "" + svec_get(lines, i)
+            if str_starts_with(l, "F\t") {
+                svec_push(mut fz, sg_unesc(str_slice(l, 2, str_len(l))))
+            } else if str_starts_with(l, "O\t") {
+                smap_set_str(mut outs, sg_field(l, 1), sg_field(l, 2))
+            }
+            i += 1
+        }
+        svec_free(move lines)
+        t += 1
+    }
+    smap_free(move texts)
+    if got >= 0 and got != want {
+        sg_emit(mut fz, "SG30", "tests/pass", f"shards covered {got} of {want} pass tests (fail-closed)")
+    }
+}
+
+// Writes the standalone-import stub for a std module (`use std::m` + empty main); "" when it cannot be written.
+fn sg_std_stub(tmp: str, rel_dir: str, nm: str) -> str {
+    stem := str_slice(nm, 0, str_len(nm) - 4)
+    modp := if str_eq(rel_dir, "std/py") { "std::py::" + stem } else { "std::" + stem }
+    target := path_join(tmp, "sg_stub_" + str_replace(modp, "::", "_") + ".vyn")
+    if not fs_write_text(target, "use " + modp + "\n\nfn main() -> i32 {\n    return 0\n}\n") { return "" }
+    return target
+}
+
+// Every `check --json` target of `sg_scan_tests` + `sg_scan_standalone` for root "", in scan order (stubs written).
+fn sg_check_targets(tmp: str) -> StrVec {
+    mut out := svec_new(2048, 262144)
+    mut dirs := svec_new(8, 256)
+    svec_push(mut dirs, "tests/pass"); svec_push(mut dirs, "tests/fail_compile")
+    svec_push(mut dirs, "std"); svec_push(mut dirs, "std/py"); svec_push(mut dirs, "tools"); svec_push(mut dirs, "examples")
+    mut d := 0
+    while d < svec_len(dirs) {
+        rel_dir := "" + svec_get(dirs, d)
+        dir := sg_join("", rel_dir)
+        mut files := sg_files_in(dir, ".vyn")
+        mut i := 0
+        while i < svec_len(files) {
+            nm := "" + svec_get(files, i)
+            if str_starts_with(rel_dir, "std") {
+                st := sg_std_stub(tmp, rel_dir, nm)
+                if str_len(st) > 0 { svec_push(mut out, st) }
+            } else {
+                svec_push(mut out, path_join(dir, nm))
+            }
+            i += 1
+        }
+        svec_free(move files)
+        d += 1
+    }
+    svec_free(move dirs)
+    svec_push(mut out, sg_join("", "compiler/main.vyn"))
+    return out
+}
+
+// Runs every check target through the shard pool; returns path -> record cache (empty = serial fallback).
+fn sg_check_prefetch(vync: str, tmp: str, jobs: i64, mut fz: StrVec) -> StrMap {
+    mut ck := smap_new(4096)
+    self_exe := sg_self_exe()
+    if jobs <= 1 or not fs_is_file(self_exe) { return ck }
+    mut targets := sg_check_targets(tmp)
+    mut list := ""
+    mut i := 0
+    while i < svec_len(targets) {
+        list = list + svec_get(targets, i) + "\n"
+        i += 1
+    }
+    want := svec_len(targets)
+    svec_free(move targets)
+    lp := path_join(tmp, "check_list.txt")
+    if not fs_write_text(lp, list) { return ck }
+    mut texts := smap_new(64)
+    got := sg_fanout(self_exe, vync, tmp, "check", lp, 0, jobs, mut texts, mut fz)
+    sys_fs_remove(lp)
+    if got != want {
+        // A failed or short pool is reported above (fail-closed); the serial fallback still checks every file.
+        if got >= 0 { sg_emit(mut fz, "SG11", "check pool", f"shards covered {got} of {want} check targets (fail-closed)") }
+        smap_free(move texts)
+        return ck
+    }
+    mut t := 0
+    while t < jobs {
+        mut lines := sg_split_lines(smap_get_str(texts, f"{t}", ""))
+        mut j := 0
+        while j < svec_len(lines) {
+            l := "" + svec_get(lines, j)
+            if str_starts_with(l, "R\t") {
+                fp := sg_field(l, 1)
+                smap_set_str(mut ck, fp, str_slice(l, 2 + str_len(fp), str_len(l)))
+            }
+            j += 1
+        }
+        svec_free(move lines)
+        t += 1
+    }
+    smap_free(move texts)
+    return ck
+}
+
+// `check --json` result for `fp`: from the prefetch cache when present, otherwise a live serial run.
+fn sg_check_cached(ck: StrMap, vync: str, fp: str) -> SubprocResult {
+    rec := smap_get_str(ck, fp, "")
+    if str_len(rec) == 0 { return sg_run_check(vync, fp) }
+    // rec = "\t<rc>\t<timed>\t<esc out>\t<esc err>"
+    rc := parse_i64(sg_field(rec, 1)) or -1
+    return SubprocResult(ok_flag = true, exit_code = rc, stdout = sg_unesc(sg_field(rec, 3)), stderr = sg_unesc(sg_field(rec, 4)), duration_us = 0, timed_out = str_eq(sg_field(rec, 2), "1"))
 }
 
 fn sg_count_decorators(src: str) -> i64 {
@@ -2209,6 +2521,12 @@ fn main() -> i32 {
     mut do_repro := false
     mut do_git := true
     mut do_bless := false
+    mut jobs := sg_default_jobs()
+    mut shard_i := -1
+    mut shard_k := 0
+    mut shard_out := ""
+    mut shard_mode := ""
+    mut check_list := ""
     mut ai := 1
     while ai < args_count() {
         a := "" + args_get(ai)
@@ -2224,6 +2542,29 @@ fn main() -> i32 {
             do_git = false
         } else if str_eq(a, "--bless") {
             do_bless = true
+        } else if str_starts_with(a, "--jobs=") {
+            jobs = parse_i64(str_slice(a, 7, str_len(a))) or -1
+            if jobs < 1 or jobs > 64 {
+                println(f"[STRICT GATE] bad `{a}` (want 1..64, fail-closed)")
+                return 2
+            }
+        } else if str_starts_with(a, "--shard=") {
+            spec := str_slice(a, 8, str_len(a))
+            sl := str_find_byte(spec, 47, 0)
+            if sl > 0 {
+                shard_i = parse_i64(str_slice(spec, 0, sl)) or -1
+                shard_k = parse_i64(str_slice(spec, sl + 1, str_len(spec))) or 0
+            }
+            if shard_k < 1 or shard_i < 0 or shard_i >= shard_k {
+                println(f"[STRICT GATE] bad `{a}` (want i/k with 0 <= i < k, fail-closed)")
+                return 2
+            }
+        } else if str_starts_with(a, "--shard-out=") {
+            shard_out = str_slice(a, 12, str_len(a))
+        } else if str_starts_with(a, "--shard-mode=") {
+            shard_mode = str_slice(a, 13, str_len(a))
+        } else if str_starts_with(a, "--check-list=") {
+            check_list = str_slice(a, 13, str_len(a))
         } else {
             println(f"[STRICT GATE] unknown flag `{a}` (fail-closed)")
             return 2
@@ -2241,17 +2582,36 @@ fn main() -> i32 {
         println(f"[STRICT GATE] cannot create temp dir `{tmp}` (fail-closed)")
         return 2
     }
+    if shard_k > 0 {
+        // Child of `sg_exec_parallel`: only the SG30 slice; stays silent and reports through `--shard-out`.
+        if str_len(shard_out) == 0 { return 2 }
+        mut wrote := false
+        if str_eq(shard_mode, "exec") {
+            mut souts := smap_new(1024)
+            owned := sg_scan_exec("", vync, tmp, shard_i, shard_k, mut souts, mut fz)
+            wrote = fs_write_text(shard_out, sg_shard_render(owned, souts, fz))
+            smap_free(move souts)
+        } else if str_eq(shard_mode, "check") and str_len(check_list) > 0 {
+            wrote = fs_write_text(shard_out, sg_check_shard_render(vync, check_list, shard_i, shard_k))
+        }
+        svec_free(move fz)
+        shutil_rmtree(tmp, 8)
+        if not wrote { return 3 }
+        return 0
+    }
+    mut ck := sg_check_prefetch(vync, tmp, jobs, mut fz)
     mut snaps := smap_new(1024)
-    max_code := sg_scan_tests("", vync, mut snaps, mut fz)
+    max_code := sg_scan_tests("", vync, ck, mut snaps, mut fz)
     sg_lock_step("SG28", "tests/fail_compile.lock", "# SG28 golden: exact diagnostics (code@line:col, emission order) of every negative test.\n# Regenerate ONLY via `vync run tools/strict_gate.vyn -- --bless`; a changed value needs `GATE-CHANGE:` (SG27).\n", snaps, do_bless, mut fz)
     smap_free(move snaps)
     sg_scan_docs("", max_code, mut fz)
     sg_scan_markers("", mut fz)
-    sg_scan_standalone("", vync, tmp, mut fz)
+    sg_scan_standalone("", vync, tmp, ck, mut fz)
+    smap_free(move ck)
     if do_git { sg_scan_git("", base, mut fz) }
     if do_exec {
         mut outs := smap_new(1024)
-        sg_scan_exec("", vync, tmp, mut outs, mut fz)
+        sg_exec_parallel(vync, tmp, jobs, mut outs, mut fz)
         sg_lock_step("SG29", "tests/pass." + sg_target_tag() + ".lock", "# SG29 golden: sha256 of normalised -O0 stdout of every deterministic positive test (" + sg_target_tag() + ").\n# Regenerate ONLY via `-- --exec --bless`; a changed value needs `GATE-CHANGE:` (SG27).\n", outs, do_bless, mut fz)
         smap_free(move outs)
     }
@@ -2544,7 +2904,7 @@ fn test_sg_fixture_repo_end_to_end() -> i64 {
     sgt_write(dirty, "compiler/m.vyn", "fn f() {\n<<<<<<< HEAD\n    // ... existing code\n}\n")
     mut fz := svec_new(32, 8192)
     mut dsn := smap_new(64)
-    mx := sg_scan_tests(dirty, vync, mut dsn, mut fz)
+    mx := sg_scan_tests(dirty, vync, smap_new(4), mut dsn, mut fz)
     smap_free(move dsn)
     sg_scan_docs(dirty, mx, mut fz)
     sg_scan_markers(dirty, mut fz)
@@ -2580,7 +2940,7 @@ fn test_sg_fixture_repo_end_to_end() -> i64 {
     sgt_write(clean, "compiler/m.vyn", "fn f() -> i64 {\n    // ... note: plain comment\n    return 1\n}\n")
     mut cz := svec_new(8, 2048)
     mut csn := smap_new(64)
-    cm := sg_scan_tests(clean, vync, mut csn, mut cz)
+    cm := sg_scan_tests(clean, vync, smap_new(4), mut csn, mut cz)
     bad += sgt(str_eq(smap_get_str(csn, "ok_good_e0301.vyn", ""), "E0301@4:5"), 716)
     smap_free(move csn)
     sg_scan_docs(clean, cm, mut cz)
