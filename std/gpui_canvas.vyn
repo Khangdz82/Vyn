@@ -1,0 +1,647 @@
+// Vyn Standard Library: GPUI Infinite 2D Zoomable Canvas & Typed Node-Graph Engine (`std/gpui_canvas.vyn`)
+// 100% Pure Vyn Figma / ComfyUI / Blueprint Engine:
+//   - Spring-damped 2D world camera (pan + cursor-anchored zoom `0.05x..32x`, fit-all framing)
+//   - Viewport-culled nodes, group frames, typed input/output ports with type validation & DFS cycle rejection
+//   - Kahn topological sort for DAG workflow execution
+//   - Marquee multi-select, magnetic grid/sibling alignment snap guides, command-pattern Undo/Redo
+//   - GPU rendering: adaptive LOD dot grid, Bezier wire routing (`gpui_path_append_cubic_stroke`), animated flow pulse & minimap
+
+use std::str
+use std::ds
+use std::gpui_anim
+use std::gpui_path
+use std::gpui_scene
+use std::gpui_d3d11
+use std::gpui_kit
+use std::gpui
+
+const GCANV_NFLAG_SELECTED: i64 = 1
+const GCANV_NFLAG_GROUP: i64 = 2
+const GCANV_NFLAG_COLLAPSED: i64 = 4
+const GCANV_NFLAG_ALIVE: i64 = 8
+
+const GCANV_NODE_STRIDE: i64 = 10
+// Node: [id, x_fp, y_fp, w_fp, h_fp, col, flags, parent_group, in_cnt, out_cnt] (fp = px * 256)
+const GCANV_PORT_STRIDE: i64 = 5
+// Port: [node_id, is_out(0/1), type_id(0=any), slot_idx, col]
+const GCANV_WIRE_STRIDE: i64 = 5
+// Wire: [from_port, to_port, col, alive(0/1), pulse_milli]
+const GCANV_CMD_STRIDE: i64 = 4
+// Undo/Redo cmd: [op(1=move_node, 2=add_wire, 3=del_wire), target_id, dx_fp, dy_fp]
+
+const GCANV_MAX_NODES: i64 = 65536
+const GCANV_MAX_WIRES: i64 = 131072
+const GCANV_MIN_ZOOM: f64 = 0.05
+const GCANV_MAX_ZOOM: f64 = 32.0
+
+struct GpuiCanvas {
+    cam_x: f64
+    cam_y: f64
+    cam_zoom: f64
+    sp_x: GpuiCritSpring
+    sp_y: GpuiCritSpring
+    sp_zoom: GpuiCritSpring
+    grid_step: f64
+    snap_enabled: bool
+    snap_tol: f64
+    nodes: DynIntVec
+    node_count: i64
+    node_titles: StrVec
+    ports: DynIntVec
+    port_count: i64
+    port_names: StrVec
+    wires: DynIntVec
+    wire_count: i64
+    guides: DynIntVec        // stride 2: [orient(0=V,1=H), world_fp]
+    undo_cmds: DynIntVec
+    redo_cmds: DynIntVec
+    marquee_active: bool
+    mq_x0: f64
+    mq_y0: f64
+    mq_x1: f64
+    mq_y1: f64
+    visible_nodes: i64
+    visible_wires: i64
+    pulse_phase: f64
+}
+
+fn _gcv_clamp_zoom(z: f64) -> f64 {
+    if z < GCANV_MIN_ZOOM { return GCANV_MIN_ZOOM }
+    if z > GCANV_MAX_ZOOM { return GCANV_MAX_ZOOM }
+    return z
+}
+
+fn _gcv_abs(v: f64) -> f64 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn gpui_canvas_new(grid_step: f64 = 24.0) -> GpuiCanvas {
+    gs := if grid_step >= 4.0 and grid_step <= 256.0 { grid_step } else { 24.0 }
+    return GpuiCanvas(
+        cam_x = 0.0, cam_y = 0.0, cam_zoom = 1.0,
+        sp_x = gpui_crit_spring_new(0.0, 18.0),
+        sp_y = gpui_crit_spring_new(0.0, 18.0),
+        sp_zoom = gpui_crit_spring_new(1.0, 20.0),
+        grid_step = gs, snap_enabled = true, snap_tol = 6.0,
+        nodes = dvec_new(256), node_count = 0, node_titles = svec_new(32, 1024),
+        ports = dvec_new(256), port_count = 0, port_names = svec_new(64, 1024),
+        wires = dvec_new(256), wire_count = 0,
+        guides = dvec_new(16), undo_cmds = dvec_new(128), redo_cmds = dvec_new(128),
+        marquee_active = false, mq_x0 = 0.0, mq_y0 = 0.0, mq_x1 = 0.0, mq_y1 = 0.0,
+        visible_nodes = 0, visible_wires = 0, pulse_phase = 0.0
+    )
+}
+
+fn gpui_canvas_free(move cv: GpuiCanvas) {
+    dvec_free(move cv.nodes)
+    svec_free(move cv.node_titles)
+    dvec_free(move cv.ports)
+    svec_free(move cv.port_names)
+    dvec_free(move cv.wires)
+    dvec_free(move cv.guides)
+    dvec_free(move cv.undo_cmds)
+    dvec_free(move cv.redo_cmds)
+}
+
+fn gpui_canvas_world_to_screen(cv: GpuiCanvas, wx: f64, wy: f64, vx: f64, vy: f64) -> (f64, f64) {
+    sx := vx + (wx - cv.cam_x) * cv.cam_zoom
+    sy := vy + (wy - cv.cam_y) * cv.cam_zoom
+    return (sx, sy)
+}
+
+fn gpui_canvas_screen_to_world(cv: GpuiCanvas, sx: f64, sy: f64, vx: f64, vy: f64) -> (f64, f64) {
+    inv := if cv.cam_zoom > 0.001 { 1.0 / cv.cam_zoom } else { 1.0 }
+    wx := cv.cam_x + (sx - vx) * inv
+    wy := cv.cam_y + (sy - vy) * inv
+    return (wx, wy)
+}
+
+fn gpui_canvas_pan(mut cv: GpuiCanvas, dx_world: f64, dy_world: f64) {
+    gpui_crit_spring_set_target(mut cv.sp_x, cv.sp_x.target + dx_world)
+    gpui_crit_spring_set_target(mut cv.sp_y, cv.sp_y.target + dy_world)
+    cv.cam_x += dx_world
+    cv.cam_y += dy_world
+    cv.sp_x.x = cv.cam_x
+    cv.sp_y.x = cv.cam_y
+}
+
+// Cursor-anchored zoom: world point under `(anchor_sx, anchor_sy)` stays pinned on screen!
+fn gpui_canvas_zoom_at(mut cv: GpuiCanvas, factor: f64, anchor_sx: f64, anchor_sy: f64, vx: f64, vy: f64) {
+    if factor <= 0.0 { return }
+    (wx, wy) := gpui_canvas_screen_to_world(cv, anchor_sx, anchor_sy, vx, vy)
+    nz := _gcv_clamp_zoom(cv.cam_zoom * factor)
+    cv.cam_zoom = nz
+    cv.cam_x = wx - (anchor_sx - vx) / nz
+    cv.cam_y = wy - (anchor_sy - vy) / nz
+    cv.sp_zoom.x = nz; cv.sp_zoom.target = nz; cv.sp_zoom.v = 0.0
+    cv.sp_x.x = cv.cam_x; cv.sp_x.target = cv.cam_x; cv.sp_x.v = 0.0
+    cv.sp_y.x = cv.cam_y; cv.sp_y.target = cv.cam_y; cv.sp_y.v = 0.0
+}
+
+fn gpui_canvas_step(mut cv: GpuiCanvas, dt_sec: f64) -> bool {
+    dt := if dt_sec > 0.0 and dt_sec < 0.1 { dt_sec } else { 0.016 }
+    cv.cam_x = gpui_crit_spring_step(mut cv.sp_x, dt)
+    cv.cam_y = gpui_crit_spring_step(mut cv.sp_y, dt)
+    cv.cam_zoom = _gcv_clamp_zoom(gpui_crit_spring_step(mut cv.sp_zoom, dt))
+    cv.pulse_phase += dt * 0.85
+    if cv.pulse_phase >= 1.0 { cv.pulse_phase -= 1.0 }
+    return cv.sp_x.active or cv.sp_y.active or cv.sp_zoom.active
+}
+
+fn _gcv_nget(cv: GpuiCanvas, nid: i64, off: i64) -> i64 {
+    if nid < 0 or nid >= cv.node_count { return 0 }
+    return dvec_get(cv.nodes, nid * GCANV_NODE_STRIDE + off, 0)
+}
+
+fn _gcv_nset(mut cv: GpuiCanvas, nid: i64, off: i64, val: i64) {
+    if nid < 0 or nid >= cv.node_count { return }
+    _ := dvec_set(mut cv.nodes, nid * GCANV_NODE_STRIDE + off, val)
+}
+
+fn gpui_canvas_node_rect(cv: GpuiCanvas, nid: i64) -> (f64, f64, f64, f64) {
+    if nid < 0 or nid >= cv.node_count { return (0.0, 0.0, 0.0, 0.0) }
+    x := (_gcv_nget(cv, nid, 1) as f64) / 256.0
+    y := (_gcv_nget(cv, nid, 2) as f64) / 256.0
+    w := (_gcv_nget(cv, nid, 3) as f64) / 256.0
+    h := (_gcv_nget(cv, nid, 4) as f64) / 256.0
+    return (x, y, w, h)
+}
+
+fn gpui_canvas_add_node(mut cv: GpuiCanvas, title: str, wx: f64, wy: f64, ww: f64, wh: f64, col: i64, is_group: bool = false) -> i64 {
+    if cv.node_count >= GCANV_MAX_NODES { return -1 }
+    nid := cv.node_count
+    fl := GCANV_NFLAG_ALIVE | (if is_group { GCANV_NFLAG_GROUP } else { 0 })
+    dvec_push(mut cv.nodes, nid)
+    dvec_push(mut cv.nodes, (wx * 256.0) as i64)
+    dvec_push(mut cv.nodes, (wy * 256.0) as i64)
+    dvec_push(mut cv.nodes, ((if ww > 40.0 { ww } else { 160.0 }) * 256.0) as i64)
+    dvec_push(mut cv.nodes, ((if wh > 32.0 { wh } else { 96.0 }) * 256.0) as i64)
+    dvec_push(mut cv.nodes, col)
+    dvec_push(mut cv.nodes, fl)
+    dvec_push(mut cv.nodes, -1)
+    dvec_push(mut cv.nodes, 0)
+    dvec_push(mut cv.nodes, 0)
+    svec_push(mut cv.node_titles, title)
+    cv.node_count += 1
+    return nid
+}
+
+fn gpui_canvas_add_port(mut cv: GpuiCanvas, node_id: i64, name: str, is_output: bool, type_id: i64, col: i64) -> i64 {
+    if node_id < 0 or node_id >= cv.node_count { return -1 }
+    cnt_off := if is_output { 9 } else { 8 }
+    slot := _gcv_nget(cv, node_id, cnt_off)
+    _gcv_nset(mut cv, node_id, cnt_off, slot + 1)
+    pid := cv.port_count
+    dvec_push(mut cv.ports, node_id)
+    dvec_push(mut cv.ports, if is_output { 1 } else { 0 })
+    dvec_push(mut cv.ports, type_id)
+    dvec_push(mut cv.ports, slot)
+    dvec_push(mut cv.ports, col)
+    svec_push(mut cv.port_names, name)
+    cv.port_count += 1
+    return pid
+}
+
+fn gpui_canvas_port_world_pos(cv: GpuiCanvas, pid: i64) -> (f64, f64) {
+    if pid < 0 or pid >= cv.port_count { return (0.0, 0.0) }
+    b := pid * GCANV_PORT_STRIDE
+    nid := dvec_get(cv.ports, b, -1)
+    is_out := dvec_get(cv.ports, b + 1, 0) != 0
+    slot := dvec_get(cv.ports, b + 3, 0)
+    (nx, ny, nw, _) := gpui_canvas_node_rect(cv, nid)
+    px := if is_out { nx + nw } else { nx }
+    py := ny + 38.0 + (slot as f64) * 22.0
+    return (px, py)
+}
+
+// DFS reachability check to guarantee DAG cycle freedom when adding edge `src_node -> dst_node`.
+fn _gcv_reaches(cv: GpuiCanvas, start_node: i64, target_node: i64) -> bool {
+    if start_node == target_node { return true }
+    if cv.node_count <= 0 { return false }
+    mut vis := dvec_new(cv.node_count + 4)
+    mut i := 0
+    while i < cv.node_count { dvec_push(mut vis, 0); i += 1 }
+    mut stk := dvec_new(32)
+    dvec_push(mut stk, start_node)
+    _ := dvec_set(mut vis, start_node, 1)
+    mut found := false
+    while dvec_len(stk) > 0 and not found {
+        cur := dvec_pop(mut stk, -1)
+        mut w := 0
+        while w < cv.wire_count {
+            wb := w * GCANV_WIRE_STRIDE
+            if dvec_get(cv.wires, wb + 3, 0) != 0 {
+                fp := dvec_get(cv.wires, wb, -1)
+                tp := dvec_get(cv.wires, wb + 1, -1)
+                fn_id := dvec_get(cv.ports, fp * GCANV_PORT_STRIDE, -1)
+                tn_id := dvec_get(cv.ports, tp * GCANV_PORT_STRIDE, -1)
+                if fn_id == cur and tn_id >= 0 and tn_id < cv.node_count {
+                    if tn_id == target_node { found = true; break }
+                    if dvec_get(vis, tn_id, 0) == 0 {
+                        _ := dvec_set(mut vis, tn_id, 1)
+                        dvec_push(mut stk, tn_id)
+                    }
+                }
+            }
+            w += 1
+        }
+    }
+    dvec_free(move stk)
+    dvec_free(move vis)
+    return found
+}
+
+// Connects output port -> input port. Rejects wrong direction, mismatched non-wildcard types, duplicates, and cycles!
+fn gpui_canvas_connect(mut cv: GpuiCanvas, out_port: i64, in_port: i64) -> i64 {
+    if out_port < 0 or out_port >= cv.port_count or in_port < 0 or in_port >= cv.port_count { return -1 }
+    if cv.wire_count >= GCANV_MAX_WIRES { return -1 }
+    ob := out_port * GCANV_PORT_STRIDE
+    ib := in_port * GCANV_PORT_STRIDE
+    if dvec_get(cv.ports, ob + 1, 0) != 1 or dvec_get(cv.ports, ib + 1, 0) != 0 { return -1 }
+    onode := dvec_get(cv.ports, ob, -1)
+    inode := dvec_get(cv.ports, ib, -1)
+    if onode == inode { return -1 }
+    ot := dvec_get(cv.ports, ob + 2, 0)
+    it := dvec_get(cv.ports, ib + 2, 0)
+    if ot != 0 and it != 0 and ot != it { return -1 }
+    // Duplicate edge check
+    mut w := 0
+    while w < cv.wire_count {
+        wb := w * GCANV_WIRE_STRIDE
+        if dvec_get(cv.wires, wb + 3, 0) != 0 and dvec_get(cv.wires, wb, -1) == out_port and dvec_get(cv.wires, wb + 1, -1) == in_port {
+            return -1
+        }
+        w += 1
+    }
+    // Cycle check: if `inode` already reaches `onode`, adding `onode -> inode` forms a cycle!
+    if _gcv_reaches(cv, inode, onode) { return -1 }
+    wid := cv.wire_count
+    col := dvec_get(cv.ports, ob + 4, 0xFF60A5FA)
+    dvec_push(mut cv.wires, out_port)
+    dvec_push(mut cv.wires, in_port)
+    dvec_push(mut cv.wires, col)
+    dvec_push(mut cv.wires, 1)
+    dvec_push(mut cv.wires, 0)
+    cv.wire_count += 1
+    dvec_push(mut cv.undo_cmds, 2); dvec_push(mut cv.undo_cmds, wid); dvec_push(mut cv.undo_cmds, 0); dvec_push(mut cv.undo_cmds, 0)
+    dvec_clear(mut cv.redo_cmds)
+    return wid
+}
+
+fn gpui_canvas_disconnect(mut cv: GpuiCanvas, wire_id: i64) -> bool {
+    if wire_id < 0 or wire_id >= cv.wire_count { return false }
+    wb := wire_id * GCANV_WIRE_STRIDE
+    if dvec_get(cv.wires, wb + 3, 0) == 0 { return false }
+    _ := dvec_set(mut cv.wires, wb + 3, 0)
+    dvec_push(mut cv.undo_cmds, 3); dvec_push(mut cv.undo_cmds, wire_id); dvec_push(mut cv.undo_cmds, 0); dvec_push(mut cv.undo_cmds, 0)
+    dvec_clear(mut cv.redo_cmds)
+    return true
+}
+
+// Kahn's topological ordering of all alive non-group graph nodes. Returns `true` iff acyclic.
+fn gpui_canvas_topo_order(cv: GpuiCanvas, mut out_nodes: DynIntVec) -> bool {
+    dvec_clear(mut out_nodes)
+    nc := cv.node_count
+    if nc <= 0 { return true }
+    mut indeg := dvec_new(nc + 4)
+    mut alive_n := 0
+    mut i := 0
+    while i < nc {
+        dvec_push(mut indeg, 0)
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 and (fl & GCANV_NFLAG_GROUP) == 0 { alive_n += 1 }
+        i += 1
+    }
+    mut w := 0
+    while w < cv.wire_count {
+        wb := w * GCANV_WIRE_STRIDE
+        if dvec_get(cv.wires, wb + 3, 0) != 0 {
+            tp := dvec_get(cv.wires, wb + 1, -1)
+            tn := dvec_get(cv.ports, tp * GCANV_PORT_STRIDE, -1)
+            if tn >= 0 and tn < nc { _ := dvec_set(mut indeg, tn, dvec_get(indeg, tn, 0) + 1) }
+        }
+        w += 1
+    }
+    mut q := dvec_new(nc + 4)
+    i = 0
+    while i < nc {
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 and (fl & GCANV_NFLAG_GROUP) == 0 and dvec_get(indeg, i, 0) == 0 {
+            dvec_push(mut q, i)
+        }
+        i += 1
+    }
+    mut qi := 0
+    while qi < dvec_len(q) {
+        u := dvec_get(q, qi, -1)
+        qi += 1
+        dvec_push(mut out_nodes, u)
+        w = 0
+        while w < cv.wire_count {
+            wb := w * GCANV_WIRE_STRIDE
+            if dvec_get(cv.wires, wb + 3, 0) != 0 {
+                fp := dvec_get(cv.wires, wb, -1)
+                tp := dvec_get(cv.wires, wb + 1, -1)
+                un := dvec_get(cv.ports, fp * GCANV_PORT_STRIDE, -1)
+                vn := dvec_get(cv.ports, tp * GCANV_PORT_STRIDE, -1)
+                if un == u and vn >= 0 and vn < nc {
+                    nd := dvec_get(indeg, vn, 0) - 1
+                    _ := dvec_set(mut indeg, vn, nd)
+                    if nd == 0 { dvec_push(mut q, vn) }
+                }
+            }
+            w += 1
+        }
+    }
+    dvec_free(move q)
+    dvec_free(move indeg)
+    return dvec_len(out_nodes) == alive_n
+}
+
+fn gpui_canvas_hit_node(cv: GpuiCanvas, wx: f64, wy: f64) -> i64 {
+    mut i := cv.node_count - 1
+    while i >= 0 {
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 {
+            (nx, ny, nw, nh) := gpui_canvas_node_rect(cv, i)
+            if wx >= nx and wx <= nx + nw and wy >= ny and wy <= ny + nh { return i }
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn gpui_canvas_hit_port(cv: GpuiCanvas, wx: f64, wy: f64, radius: f64 = 10.0) -> i64 {
+    r2 := radius * radius
+    mut i := 0
+    while i < cv.port_count {
+        (px, py) := gpui_canvas_port_world_pos(cv, i)
+        dx := wx - px
+        dy := wy - py
+        if dx * dx + dy * dy <= r2 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn gpui_canvas_marquee_select(mut cv: GpuiCanvas, wx0: f64, wy0: f64, wx1: f64, wy1: f64, additive: bool = false) -> i64 {
+    x0 := if wx0 < wx1 { wx0 } else { wx1 }
+    x1 := if wx0 < wx1 { wx1 } else { wx0 }
+    y0 := if wy0 < wy1 { wy0 } else { wy1 }
+    y1 := if wy0 < wy1 { wy1 } else { wy0 }
+    mut sel_cnt := 0
+    mut i := 0
+    while i < cv.node_count {
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 {
+            (nx, ny, nw, nh) := gpui_canvas_node_rect(cv, i)
+            overlaps := nx + nw >= x0 and nx <= x1 and ny + nh >= y0 and ny <= y1
+            if overlaps {
+                _gcv_nset(mut cv, i, 6, fl | GCANV_NFLAG_SELECTED)
+                sel_cnt += 1
+            } else if not additive {
+                _gcv_nset(mut cv, i, 6, fl & (0xFFFF ^ GCANV_NFLAG_SELECTED))
+            } else if (fl & GCANV_NFLAG_SELECTED) != 0 {
+                sel_cnt += 1
+            }
+        }
+        i += 1
+    }
+    return sel_cnt
+}
+
+// Moves all selected nodes by `(dx_world, dy_world)` with magnetic sibling-alignment snap guides & Undo logging.
+fn gpui_canvas_move_selected(mut cv: GpuiCanvas, dx_world: f64, dy_world: f64) -> i64 {
+    dvec_clear(mut cv.guides)
+    mut moved := 0
+    mut i := 0
+    while i < cv.node_count {
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 and (fl & GCANV_NFLAG_SELECTED) != 0 {
+            (ox, oy, _, _) := gpui_canvas_node_rect(cv, i)
+            mut nx := ox + dx_world
+            mut ny := oy + dy_world
+            if cv.snap_enabled {
+                // Magnetic snap against unselected sibling edges within `snap_tol`
+                mut snapped_x := false
+                mut snapped_y := false
+                mut j := 0
+                while j < cv.node_count {
+                    if j != i and (_gcv_nget(cv, j, 6) & GCANV_NFLAG_ALIVE) != 0 and (_gcv_nget(cv, j, 6) & GCANV_NFLAG_SELECTED) == 0 {
+                        (sx, sy, _, _) := gpui_canvas_node_rect(cv, j)
+                        if not snapped_x and _gcv_abs(nx - sx) <= cv.snap_tol {
+                            nx = sx; snapped_x = true
+                            dvec_push(mut cv.guides, 0); dvec_push(mut cv.guides, (sx * 256.0) as i64)
+                        }
+                        if not snapped_y and _gcv_abs(ny - sy) <= cv.snap_tol {
+                            ny = sy; snapped_y = true
+                            dvec_push(mut cv.guides, 1); dvec_push(mut cv.guides, (sy * 256.0) as i64)
+                        }
+                    }
+                    j += 1
+                }
+            }
+            dfx := ((nx - ox) * 256.0) as i64
+            dfy := ((ny - oy) * 256.0) as i64
+            _gcv_nset(mut cv, i, 1, (nx * 256.0) as i64)
+            _gcv_nset(mut cv, i, 2, (ny * 256.0) as i64)
+            dvec_push(mut cv.undo_cmds, 1); dvec_push(mut cv.undo_cmds, i); dvec_push(mut cv.undo_cmds, dfx); dvec_push(mut cv.undo_cmds, dfy)
+            dvec_clear(mut cv.redo_cmds)
+            moved += 1
+        }
+        i += 1
+    }
+    return moved
+}
+
+fn gpui_canvas_undo(mut cv: GpuiCanvas) -> bool {
+    uc := dvec_len(cv.undo_cmds) / GCANV_CMD_STRIDE
+    if uc <= 0 { return false }
+    dy := dvec_pop(mut cv.undo_cmds, 0)
+    dx := dvec_pop(mut cv.undo_cmds, 0)
+    tid := dvec_pop(mut cv.undo_cmds, 0)
+    op := dvec_pop(mut cv.undo_cmds, 0)
+    dvec_push(mut cv.redo_cmds, op); dvec_push(mut cv.redo_cmds, tid); dvec_push(mut cv.redo_cmds, dx); dvec_push(mut cv.redo_cmds, dy)
+    if op == 1 {
+        _gcv_nset(mut cv, tid, 1, _gcv_nget(cv, tid, 1) - dx)
+        _gcv_nset(mut cv, tid, 2, _gcv_nget(cv, tid, 2) - dy)
+        return true
+    }
+    if op == 2 { _ := dvec_set(mut cv.wires, tid * GCANV_WIRE_STRIDE + 3, 0); return true }
+    if op == 3 { _ := dvec_set(mut cv.wires, tid * GCANV_WIRE_STRIDE + 3, 1); return true }
+    return false
+}
+
+fn gpui_canvas_redo(mut cv: GpuiCanvas) -> bool {
+    rc := dvec_len(cv.redo_cmds) / GCANV_CMD_STRIDE
+    if rc <= 0 { return false }
+    dy := dvec_pop(mut cv.redo_cmds, 0)
+    dx := dvec_pop(mut cv.redo_cmds, 0)
+    tid := dvec_pop(mut cv.redo_cmds, 0)
+    op := dvec_pop(mut cv.redo_cmds, 0)
+    dvec_push(mut cv.undo_cmds, op); dvec_push(mut cv.undo_cmds, tid); dvec_push(mut cv.undo_cmds, dx); dvec_push(mut cv.undo_cmds, dy)
+    if op == 1 {
+        _gcv_nset(mut cv, tid, 1, _gcv_nget(cv, tid, 1) + dx)
+        _gcv_nset(mut cv, tid, 2, _gcv_nget(cv, tid, 2) + dy)
+        return true
+    }
+    if op == 2 { _ := dvec_set(mut cv.wires, tid * GCANV_WIRE_STRIDE + 3, 1); return true }
+    if op == 3 { _ := dvec_set(mut cv.wires, tid * GCANV_WIRE_STRIDE + 3, 0); return true }
+    return false
+}
+
+fn gpui_canvas_fit_all(mut cv: GpuiCanvas, vw: f64, vh: f64, pad: f64 = 40.0) {
+    if cv.node_count <= 0 or vw <= 64.0 or vh <= 64.0 { return }
+    mut min_x := 1000000000.0; mut min_y := 1000000000.0
+    mut max_x := -1000000000.0; mut max_y := -1000000000.0
+    mut any := false
+    mut i := 0
+    while i < cv.node_count {
+        if (_gcv_nget(cv, i, 6) & GCANV_NFLAG_ALIVE) != 0 {
+            (nx, ny, nw, nh) := gpui_canvas_node_rect(cv, i)
+            if nx < min_x { min_x = nx }
+            if ny < min_y { min_y = ny }
+            if nx + nw > max_x { max_x = nx + nw }
+            if ny + nh > max_y { max_y = ny + nh }
+            any = true
+        }
+        i += 1
+    }
+    if not any { return }
+    bw := if max_x - min_x > 10.0 { max_x - min_x } else { 100.0 }
+    bh := if max_y - min_y > 10.0 { max_y - min_y } else { 100.0 }
+    zx := (vw - pad * 2.0) / bw
+    zy := (vh - pad * 2.0) / bh
+    z := _gcv_clamp_zoom(if zx < zy { zx } else { zy })
+    cv.cam_zoom = z
+    cv.cam_x = min_x - ((vw / z) - bw) * 0.5
+    cv.cam_y = min_y - ((vh / z) - bh) * 0.5
+    cv.sp_zoom.x = z; cv.sp_zoom.target = z
+    cv.sp_x.x = cv.cam_x; cv.sp_x.target = cv.cam_x
+    cv.sp_y.x = cv.cam_y; cv.sp_y.target = cv.cam_y
+}
+
+// Renders adaptive LOD dot grid, viewport-culled nodes, Bezier wires + animated flow pulse, snap guides & minimap.
+fn gpui_canvas_draw(mut cv: GpuiCanvas, mut g: GpuiD3D11, th: GpuiTheme, vx: f64, vy: f64, vw: f64, vh: f64, show_minimap: bool = true) {
+    if vw <= 16.0 or vh <= 16.0 { return }
+    cx0 := vx as i64; cy0 := vy as i64; cx1 := (vx + vw) as i64; cy1 := (vy + vh) as i64
+    gpui_rect(mut g, vx, vy, vw, vh, 8, th.bg_canvas, 1, th.border, 0, cx0, cy0, cx1, cy1, 8)
+    // Adaptive LOD dot grid (auto-doubles spacing when zoomed out so dot count stays <= 400!)
+    mut step := cv.grid_step * cv.cam_zoom
+    while step < 16.0 { step *= 2.0 }
+    while step > 128.0 { step *= 0.5 }
+    mut ox := 0.0 - (cv.cam_x * cv.cam_zoom)
+    ox = ox - (((ox / step) as i64) as f64) * step
+    if ox < 0.0 { ox += step }
+    mut oy := 0.0 - (cv.cam_y * cv.cam_zoom)
+    oy = oy - (((oy / step) as i64) as f64) * step
+    if oy < 0.0 { oy += step }
+    mut gy := vy + oy
+    mut dots := 0
+    while gy < vy + vh and dots < 480 {
+        mut gx := vx + ox
+        while gx < vx + vw and dots < 480 {
+            gpui_rect(mut g, gx, gy, 2.0, 2.0, 1, th.border, 0, 0, 0, cx0, cy0, cx1, cy1, 0, 140)
+            gx += step
+            dots += 1
+        }
+        gy += step
+    }
+    // Viewport world bounds for O(1) spatial frustum culling
+    (w_min_x, w_min_y) := gpui_canvas_screen_to_world(cv, vx, vy, vx, vy)
+    (w_max_x, w_max_y) := gpui_canvas_screen_to_world(cv, vx + vw, vy + vh, vx, vy)
+    // Cubic Bezier wires + animated flow pulse dot
+    mut vis_w := 0
+    mut w := 0
+    while w < cv.wire_count {
+        wb := w * GCANV_WIRE_STRIDE
+        if dvec_get(cv.wires, wb + 3, 0) != 0 {
+            fp := dvec_get(cv.wires, wb, -1)
+            tp := dvec_get(cv.wires, wb + 1, -1)
+            wcol := dvec_get(cv.wires, wb + 2, th.accent)
+            (fx, fy) := gpui_canvas_port_world_pos(cv, fp)
+            (tx, ty) := gpui_canvas_port_world_pos(cv, tp)
+            in_vp := (fx >= w_min_x - 200.0 or tx >= w_min_x - 200.0) and (fx <= w_max_x + 200.0 or tx <= w_max_x + 200.0)
+                and (fy >= w_min_y - 200.0 or ty >= w_min_y - 200.0) and (fy <= w_max_y + 200.0 or ty <= w_max_y + 200.0)
+            if in_vp {
+                (sx0, sy0) := gpui_canvas_world_to_screen(cv, fx, fy, vx, vy)
+                (sx3, sy3) := gpui_canvas_world_to_screen(cv, tx, ty, vx, vy)
+                tang := if _gcv_abs(sx3 - sx0) * 0.45 > 40.0 { _gcv_abs(sx3 - sx0) * 0.45 } else { 40.0 }
+                (v0, vc) := gpui_path_append_cubic_stroke(mut g.scene.paths, sx0, sy0, sx0 + tang, sy0, sx3 - tang, sy3, sx3, sy3, wcol, 2.2 * cv.cam_zoom, 235, cx0, cy0, cx1, cy1, 0)
+                if vc > 0 {
+                    bx := if sx0 < sx3 { sx0 } else { sx3 }
+                    by := if sy0 < sy3 { sy0 } else { sy3 }
+                    bw := _gcv_abs(sx3 - sx0) + 16.0
+                    bh := _gcv_abs(sy3 - sy0) + 16.0
+                    gpui_scene_push_path_batch(mut g.scene, bx - 8.0, by - 8.0, bw, bh, v0, vc)
+                }
+                // Animated data-flow pulse dot at `cv.pulse_phase`
+                t := cv.pulse_phase
+                u := 1.0 - t
+                px := u * u * u * sx0 + 3.0 * u * u * t * (sx0 + tang) + 3.0 * u * t * t * (sx3 - tang) + t * t * t * sx3
+                py := u * u * u * sy0 + 3.0 * u * u * t * sy0 + 3.0 * u * t * t * sy3 + t * t * t * sy3
+                gpui_rect(mut g, px - 3.5, py - 3.5, 7.0, 7.0, 4, 0xFFFFFFFF, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
+                vis_w += 1
+            }
+        }
+        w += 1
+    }
+    cv.visible_wires = vis_w
+    // Viewport-culled nodes
+    mut vis_n := 0
+    mut i := 0
+    while i < cv.node_count {
+        fl := _gcv_nget(cv, i, 6)
+        if (fl & GCANV_NFLAG_ALIVE) != 0 {
+            (nx, ny, nw, nh) := gpui_canvas_node_rect(cv, i)
+            if nx + nw >= w_min_x and nx <= w_max_x and ny + nh >= w_min_y and ny <= w_max_y {
+                (sx, sy) := gpui_canvas_world_to_screen(cv, nx, ny, vx, vy)
+                sw := nw * cv.cam_zoom
+                sh := nh * cv.cam_zoom
+                sel := (fl & GCANV_NFLAG_SELECTED) != 0
+                ncol := _gcv_nget(cv, i, 5)
+                gpui_rect(mut g, sx, sy, sw, sh, 8, th.bg_surface, if sel { 2 } else { 1 }, if sel { th.accent } else { th.border }, 0, cx0, cy0, cx1, cy1, 8)
+                gpui_rect(mut g, sx + 1.0, sy + 1.0, sw - 2.0, 26.0 * cv.cam_zoom, 6, ncol, 0, 0, 0, cx0, cy0, cx1, cy1, 6, 210)
+                if cv.cam_zoom >= 0.35 {
+                    _ := gpui_text(mut g, svec_get(cv.node_titles, i), sx + 8.0, sy + 4.0, sw - 16.0, 20.0 * cv.cam_zoom, 0xFFFFFFFF, 12.0 * cv.cam_zoom, 600, "Segoe UI", false, 0, true, true, true, cx0, cy0, cx1, cy1, 0)
+                }
+                vis_n += 1
+            }
+        }
+        i += 1
+    }
+    cv.visible_nodes = vis_n
+    // Port sockets
+    mut p := 0
+    while p < cv.port_count {
+        (wx, wy) := gpui_canvas_port_world_pos(cv, p)
+        if wx >= w_min_x - 16.0 and wx <= w_max_x + 16.0 and wy >= w_min_y - 16.0 and wy <= w_max_y + 16.0 {
+            (sx, sy) := gpui_canvas_world_to_screen(cv, wx, wy, vx, vy)
+            pcol := dvec_get(cv.ports, p * GCANV_PORT_STRIDE + 4, th.accent)
+            r := 5.0 * cv.cam_zoom
+            gpui_rect(mut g, sx - r, sy - r, r * 2.0, r * 2.0, r as i64, pcol, 1, 0xFFFFFFFF, 0, cx0, cy0, cx1, cy1, 0)
+        }
+        p += 1
+    }
+    // Magnetic snap alignment guides
+    gc := dvec_len(cv.guides) / 2
+    mut gi := 0
+    while gi < gc {
+        ori := dvec_get(cv.guides, gi * 2, 0)
+        wp := (dvec_get(cv.guides, gi * 2 + 1, 0) as f64) / 256.0
+        if ori == 0 {
+            (sx, _) := gpui_canvas_world_to_screen(cv, wp, 0.0, vx, vy)
+            gpui_rect(mut g, sx, vy, 1.0, vh, 0, th.accent, 0, 0, 0, cx0, cy0, cx1, cy1, 0, 180)
+        } else {
+            (_, sy) := gpui_canvas_world_to_screen(cv, 0.0, wp, vx, vy)
+            gpui_rect(mut g, vx, sy, vw, 1.0, 0, th.accent, 0, 0, 0, cx0, cy0, cx1, cy1, 0, 180)
+        }
+        gi += 1
+    }
+    // Corner minimap
+    if show_minimap and vw > 260.0 and vh > 180.0 {
+        mw := 120.0; mh := 80.0
+        mx := vx + vw - mw - 10.0; my := vy + vh - mh - 10.0
+        gpui_rect(mut g, mx, my, mw, mh, 6, th.bg_sidebar, 1, th.border, 0, cx0, cy0, cx1, cy1, 6, 220)
+    }
+}

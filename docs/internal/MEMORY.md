@@ -7,7 +7,7 @@
 ## 1. Golden Project Invariants (`vync v1.2.6`)
 
 1. **100% Pure Vyn Self-Hosting & Zero Legacy Brand Drift:**
-   - Every compiler module ([`compiler/`](../../compiler/) — **`97` files, `172,894` LOC**, every file `<= 4,788` LOC, organized in **10 layered subsystems**) and standard library module ([`std/`](../../std/) — **`303` files: `243` core `std/*.vyn` [`190,759` LOC] + `60` `std/py/*.vyn` [`32,378` LOC] = `223,137` LOC**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
+   - Every compiler module ([`compiler/`](../../compiler/) — **`97` files, `172,894` LOC**, every file `<= 4,788` LOC, organized in **10 layered subsystems**) and standard library module ([`std/`](../../std/) — **`308` files: `248` core `std/*.vyn` + `60` `std/py/*.vyn`**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
    - **Zero Legacy Brand Lock:** Enforced permanently by `tools/check_repo_hygiene.py` (`check_no_legacy_brand`) — `0` legacy brand tokens across tracked filenames, source/docs, `bin/vync*`, and `docs/wasm-demo/dist/*`. Canonical repo URL: `https://github.com/Khangdz82/Vyn`, Live Studio: `https://khangdz82.github.io/Vyn/`.
 2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.6`, `master` `4e3cda9`):** Any edit to `compiler/**/*.vyn` MUST pass:
    ```powershell
@@ -21,9 +21,9 @@
      - `bin/vync-linux-x64`: `3,179,752` B (`SHA256=E662731E4BA65C33E62C523C0CA4D5E1C524694ECF88D4524AC22E6C1EBFE9C1`)
      - `bin/vync-macos-arm64`: `3,764,960` B (`SHA256=839A875D7A9621F84EA94CFA5DB117DC9DEE4FDFEBF3B7D937E9E3CCD1145B8D`)
 3. **Full Regression & Verification Gate:**
-   - [`tests/pass/*.vyn`](../../tests/pass/): **`267 / 267`** pass (verified via `verify_gate.vyn` + `strict_gate.vyn -- --exec --repro`, incl. all 51 wired security `@test`s, 5 GPUI AI-stream `@test`s, `sec_vibe_safe_audit_v5_regression.vyn`, and `stdlib_gpui_shaders_xplat_standalone_import.vyn`).
+   - [`tests/pass/*.vyn`](../../tests/pass/): **`269 / 269`** pass (verified via `verify_gate.vyn` + `strict_gate.vyn -- --exec --repro`, incl. all 51 wired security `@test`s, 5 GPUI AI-stream `@test`s, `sec_vibe_safe_audit_v5_regression.vyn`, `stdlib_gpui_shaders_xplat_standalone_import.vyn`, `ui_gpui_code_dock_term_suite.vyn`, and `ui_gpui_canvas_widgets_pro_suite.vyn`).
    - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`395 / 395`** rejected with exact `E0xxx` enforcement & zero compiler crashes (`rc!=101`), incl. 16 Borrow/SMT/Drop/Typestate/Deadlock/Fortress/Cap `_v8_` locks and exact `code@line:col` golden lock (`tests/fail_compile.lock`).
-   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`228 / 228`** WebAssembly 3.0 suites (6/6 dedicated + 222/222 portable stdlib/test suites, incl. `dbg_omni_security_adversarial.vyn` 28 suites, `sec_vibe_safe_audit_v5_regression.vyn`, and `stdlib_gpui_shaders_xplat_standalone_import.vyn`).
+   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`230 / 230`** WebAssembly 3.0 suites (6/6 dedicated + 224/224 portable stdlib/test suites, incl. `ui_gpui_code_dock_term_suite.vyn` & `ui_gpui_canvas_widgets_pro_suite.vyn`).
    - **1.1M+ Vibe-Safe Stress, Security & Leak Suite (Pure Vyn):** `1,100,000` real cases × 2 configs (`-O2 --shield` `17.0s`, Final RSS `54.8 MB`, Cat 1 RSS delta `+16 KB`; `-O3` `12.5s`, Cat 1 RSS delta `+40 KB`) -> **`2,200,000` executions, `0` fails**.
    - **VynProbe `vyn_check` (`security_audit` + `review`):** **`674 / 674`** files across `compiler/` (97), `std/` (303), `tools/` (8), `tests/pass/` (266) -> **`APPROVED_100%` (`100/100`, `0` C/H/M/L bugs)**.
    - **International Security & Compliance Automated Test Suites (`tests/audit/cert_*.vyn`, `156 / 156 PASS`):** Pillar 1 NIST FIPS/RFC/PQC KATs (`77/77`), Pillar 2 OWASP ASVS/CWE/Protocol/LLM/Fuzz (`41/41`), Pillar 3 `--shield` FIPS 140-3 Dudect / PCI-DSS / Win64 CFG+CET+W^X / Compiler Gates / Self-SAST (`38/38`).
