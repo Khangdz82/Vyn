@@ -1284,6 +1284,7 @@ fn sg_scan_git(root: str, base: str, mut fz: StrVec) {
         ui += 1
     }
     sg_scan_added_lines(root, base, untracked, mut fz)
+    sg_scan_structure(root, base, lg.stdout, status, mut fz)
     svec_free(move untracked)
     mut lines := sg_split_lines(status)
     mut touched_compiler := false
@@ -1377,6 +1378,361 @@ fn sg_scan_git(root: str, base: str, mut fz: StrVec) {
     if touched_compiler and (not touched_bin_win or not touched_bin_lnx or not touched_bin_mac) {
         sg_emit(mut fz, "SG23", "bin/", "compiler/ changed but bin/vync.exe, bin/vync-linux-x64, and bin/vync-macos-arm64 were not all rebuilt")
     }
+}
+
+// ───────────────────────── structural ratchets (SG33..SG38) ─────────────────────────
+// Stop AI-scale growth from rotting the tree. Each rule judges only what a change ADDS or GROWS relative to
+// `--base`, so the existing tree is grandfathered and can only get better:
+//   SG33 size       a new fn is at most 150 lines; a fn already over 150 lines may not grow; a new file is at most 3000 lines
+//   SG34 copy       a new or changed fn body (>= 8 code lines) is not a verbatim copy of another fn in compiler/std/tools/examples
+//   SG35 dead       a new fn is referenced somewhere besides its own definition (`main`, `@`-decorated and `test_*` exempt)
+//   SG36 unsafe     `unsafe {` / `unsafe fn` sites per file in compiler/std/tools/examples may not grow
+//   SG37 collision  a new top-level std fn does not reuse a name already defined in another std module
+//   SG38 coverage   a new std module is imported by at least one tests/pass file
+// Waivers are commit trailers with a >=10-char reason: `STRUCTURE-WAIVER:` (SG33-SG35, SG37, SG38), `UNSAFE-REVIEWED:` (SG36).
+
+fn sg_fn_max_lines() -> i64 { return 150 }
+fn sg_file_max_lines() -> i64 { return 3000 }
+fn sg_dup_min_lines() -> i64 { return 8 }
+
+// Fns of one source file. Repeated names (methods of different impls) get a `#k` suffix.
+struct SgFns {
+    names: StrVec
+    lines: DynIntVec   // physical lines, header through closing brace
+    bodies: StrVec     // normalised body: trimmed lines between the braces, blank / comment-only lines dropped
+    flags: DynIntVec   // bit0 = `@`-decorated, bit1 = top level (header at column 0)
+    blines: DynIntVec  // number of normalised body lines
+}
+
+fn sg_fns_free(move f: SgFns) {
+    svec_free(move f.names)
+    dvec_free(move f.lines)
+    svec_free(move f.bodies)
+    dvec_free(move f.flags)
+    dvec_free(move f.blines)
+}
+
+// Name declared by a fn header line (already trimmed), or "" when the line is not a fn header.
+fn sg_fn_header_name(t: str) -> str {
+    mut s := t
+    if str_starts_with(s, "pub ") { s = str_slice(s, 4, str_len(s)) }
+    if str_starts_with(s, "unsafe ") { s = str_slice(s, 7, str_len(s)) }
+    if str_starts_with(s, "async ") { s = str_slice(s, 6, str_len(s)) }
+    if not str_starts_with(s, "fn ") { return "" }
+    mut e := 3
+    while e < str_len(s) and sg_is_ident(str_byte(s, e)) { e += 1 }
+    if e == 3 { return "" }
+    return str_slice(s, 3, e)
+}
+
+fn sg_count_byte(s: str, b: i64) -> i64 {
+    mut n := 0
+    mut i := 0
+    while i < str_len(s) {
+        if str_byte(s, i) == b { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// Brace-matched fn extents on the code-only view (strings, chars and comments cannot unbalance it).
+// A header whose parentheses close without a `{` is a body-less declaration and is skipped.
+fn sg_parse_fns(src: str) -> SgFns {
+    mut out := SgFns(names = svec_new(64, 4096), lines = dvec_new(64), bodies = svec_new(64, 65536), flags = dvec_new(64), blines = dvec_new(64))
+    mut lines := sg_split_lines(sg_strip_block_comments(src))
+    mut seen := smap_new(64)
+    mut cur := ""
+    mut start := 0
+    mut fl := 0
+    mut depth := 0
+    mut opened := false
+    mut parens := 0
+    mut body := ""
+    mut bl := 0
+    mut prev := ""
+    mut i := 0
+    while i < svec_len(lines) {
+        raw := "" + svec_get(lines, i)
+        t := str_trim(raw)
+        code := sg_code_only(raw)
+        if str_len(cur) == 0 {
+            nm := sg_fn_header_name(t)
+            if str_len(nm) > 0 {
+                k := smap_get_i64(seen, nm, 0)
+                smap_set_i64(mut seen, nm, k + 1)
+                cur = if k == 0 { nm } else { nm + "#" + f"{k}" }
+                start = i
+                fl = (if str_starts_with(prev, "@") { 1 } else { 0 }) | (if str_byte(raw, 0) != 32 { 2 } else { 0 })
+                depth = 0
+                opened = false
+                parens = 0
+                body = ""
+                bl = 0
+            }
+        } else if opened and depth > 0 {
+            ct := str_trim(code)
+            if str_len(ct) > 0 and not (str_eq(ct, "}") and depth == 1) {
+                body = body + t + "\n"
+                bl += 1
+            }
+        }
+        if str_len(cur) > 0 {
+            op := sg_count_byte(code, 123)
+            cl := sg_count_byte(code, 125)
+            if op > 0 { opened = true }
+            depth += op - cl
+            parens += sg_count_byte(code, 40) - sg_count_byte(code, 41)
+            if opened and depth <= 0 {
+                svec_push(mut out.names, cur)
+                dvec_push(mut out.lines, i - start + 1)
+                svec_push(mut out.bodies, body)
+                dvec_push(mut out.flags, fl)
+                dvec_push(mut out.blines, bl)
+                cur = ""
+            } else if not opened and parens <= 0 and i > start - 1 and str_find_byte(code, 41, 0) >= 0 and not str_ends_with(str_trim(code), "->") {
+                cur = ""
+            }
+        }
+        if str_len(t) > 0 { prev = t }
+        i += 1
+    }
+    smap_free(move seen)
+    svec_free(move lines)
+    return out
+}
+
+// `unsafe {` / `unsafe fn` sites on the code-only view, whole word only (`waive_unsafe {` is not a site).
+fn sg_count_unsafe(src: str) -> i64 {
+    mut lines := sg_split_lines(sg_strip_block_comments(src))
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        code := sg_code_only(svec_get(lines, i))
+        mut p := str_find(code, "unsafe ", 0)
+        while p >= 0 {
+            q := p + 7
+            if (p == 0 or not sg_is_ident(str_byte(code, p - 1))) and q < str_len(code) and (str_byte(code, q) == 123 or str_starts_with(str_slice(code, q, str_len(code)), "fn ")) { n += 1 }
+            p = str_find(code, "unsafe ", p + 1)
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+fn sg_fn_index(f: SgFns, name: str) -> i64 {
+    mut i := 0
+    while i < svec_len(f.names) {
+        if str_eq(svec_get(f.names, i), name) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn sg_slash(p: str) -> str { return str_replace(p, "\\", "/") }
+
+// git with a `|`-separated argument list (names and paths never contain `|`).
+fn sg_git_args(root: str, spec: str) -> SubprocResult {
+    mut argv := svec_new(16, 1024)
+    svec_push(mut argv, "git")
+    svec_push(mut argv, "-C")
+    svec_push(mut argv, if str_len(root) == 0 { "." } else { root })
+    mut p := 0
+    while p <= str_len(spec) {
+        q := str_find_byte(spec, 124, p)
+        e := if q < 0 { str_len(spec) } else { q }
+        svec_push(mut argv, str_slice(spec, p, e))
+        if q < 0 { break }
+        p = q + 1
+    }
+    r := sg_run(argv, 120000)
+    svec_free(move argv)
+    return r
+}
+
+// Lines containing `name` as a whole word in tracked + untracked `.vyn` files; -1 when git grep fails.
+fn sg_word_refs(root: str, name: str) -> i64 {
+    r := sg_git_args(root, "grep|-w|-c|--untracked|-e|" + name + "|--|*.vyn")
+    if r.timed_out or (r.exit_code != 0 and r.exit_code != 1) { return -1 }
+    mut lines := sg_split_lines(r.stdout)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        l := "" + svec_get(lines, i)
+        // `path:count` - the count follows the LAST colon (Windows paths may contain one)
+        mut c := str_len(l) - 1
+        while c >= 0 and str_byte(l, c) != 58 { c -= 1 }
+        if c >= 0 { n += parse_i64(str_slice(l, c + 1, str_len(l))) or 0 }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// Whole-tree index for SG34 / SG37: body -> first & other location, top-level std fn name -> first & other file.
+struct SgIndex {
+    body_first: StrMap
+    body_other: StrMap
+    name_first: StrMap
+    name_other: StrMap
+}
+
+fn sg_index_build(root: str) -> SgIndex {
+    mut ix := SgIndex(body_first = smap_new(16384), body_other = smap_new(256), name_first = smap_new(16384), name_other = smap_new(256))
+    mut files := svec_new(2048, 131072)
+    sg_walk_vyn(sg_join(root, "compiler"), 0, mut files)
+    sg_walk_vyn(sg_join(root, "std"), 0, mut files)
+    sg_walk_vyn(sg_join(root, "tools"), 0, mut files)
+    sg_walk_vyn(sg_join(root, "examples"), 0, mut files)
+    pre := if str_len(root) == 0 { "" } else { sg_slash(root) + "/" }
+    mut i := 0
+    while i < svec_len(files) {
+        full := sg_slash("" + svec_get(files, i))
+        rel := if str_len(pre) > 0 and str_starts_with(full, pre) { str_slice(full, str_len(pre), str_len(full)) } else { full }
+        src := fs_read_text("" + svec_get(files, i)) or ""
+        f := sg_parse_fns(src)
+        is_std := str_starts_with(rel, "std/")
+        mut k := 0
+        while k < svec_len(f.names) {
+            nm := "" + svec_get(f.names, k)
+            loc := rel + "::" + nm
+            if dvec_get(f.blines, k) >= sg_dup_min_lines() {
+                b := "" + svec_get(f.bodies, k)
+                if not smap_has(ix.body_first, b) { smap_set_str(mut ix.body_first, b, loc) } else { smap_set_str(mut ix.body_other, b, loc) }
+            }
+            if is_std and (dvec_get(f.flags, k) & 2) != 0 and str_find_byte(nm, 35, 0) < 0 {
+                fst := smap_get_str(ix.name_first, nm, "")
+                if str_len(fst) == 0 { smap_set_str(mut ix.name_first, nm, rel) } else if not str_eq(fst, rel) { smap_set_str(mut ix.name_other, nm, rel) }
+            }
+            k += 1
+        }
+        sg_fns_free(move f)
+        i += 1
+    }
+    svec_free(move files)
+    return ix
+}
+
+fn sg_index_free(move ix: SgIndex) {
+    smap_free(move ix.body_first)
+    smap_free(move ix.body_other)
+    smap_free(move ix.name_first)
+    smap_free(move ix.name_other)
+}
+
+fn sg_std_module(path: str) -> str {
+    stem := str_slice(path, 4, str_len(path) - 4)
+    return "std::" + str_replace(stem, "/", "::")
+}
+
+fn sg_struct_scope(p: str) -> bool {
+    return str_ends_with(p, ".vyn") and (str_starts_with(p, "compiler/") or str_starts_with(p, "std/") or str_starts_with(p, "tools/") or str_starts_with(p, "examples/") or str_starts_with(p, "tests/pass/"))
+}
+
+fn sg_shared_scope(p: str) -> bool {
+    return str_starts_with(p, "compiler/") or str_starts_with(p, "std/") or str_starts_with(p, "tools/") or str_starts_with(p, "examples/")
+}
+
+// SG33 / SG35 / SG36 / SG38 for one changed file. SG34 / SG37 candidates are queued as
+// `N|C <TAB> path <TAB> name <TAB> escaped body` (N = new fn, C = changed body; body "" = not a SG34 candidate).
+fn sg_struct_file(root: str, st: str, cur: str, before: str, now: str, waive: bool, waive_unsafe: bool, mut cand: StrVec, mut fz: StrVec) {
+    fb := sg_parse_fns(before)
+    fa := sg_parse_fns(now)
+    shared := sg_shared_scope(cur)
+    mut i := 0
+    while i < svec_len(fa.names) {
+        nm := "" + svec_get(fa.names, i)
+        n := dvec_get(fa.lines, i)
+        bi := sg_fn_index(fb, nm)
+        body := "" + svec_get(fa.bodies, i)
+        dup_ok := dvec_get(fa.blines, i) >= sg_dup_min_lines()
+        if bi < 0 {
+            if n > sg_fn_max_lines() and not waive { sg_emit(mut fz, "SG33", cur, f"new fn `{nm}` is {n} lines (max {sg_fn_max_lines()}): split it") }
+            fl := dvec_get(fa.flags, i)
+            exempt := str_eq(nm, "main") or str_starts_with(nm, "test_") or (fl & 1) != 0 or str_find_byte(nm, 35, 0) >= 0
+            if not exempt and not waive {
+                refs := sg_word_refs(root, nm)
+                if refs < 0 { sg_emit(mut fz, "SG35", cur, f"cannot count references of `{nm}` (git grep failed, fail-closed)") }
+                else if refs < 2 { sg_emit(mut fz, "SG35", cur, f"new fn `{nm}` is never referenced (dead code on arrival)") }
+            }
+            if shared and (dup_ok or (str_starts_with(cur, "std/") and (fl & 2) != 0)) { svec_push(mut cand, "N\t" + cur + "\t" + nm + "\t" + (if dup_ok { sg_esc(body) } else { "" })) }
+        } else {
+            was := dvec_get(fb.lines, bi)
+            if was > sg_fn_max_lines() and n > was and not waive { sg_emit(mut fz, "SG33", cur, f"fn `{nm}` is already over {sg_fn_max_lines()} lines and grew {was} -> {n}: extract instead of growing") }
+            if shared and dup_ok and not str_eq(body, svec_get(fb.bodies, bi)) { svec_push(mut cand, "C\t" + cur + "\t" + nm + "\t" + sg_esc(body)) }
+        }
+        i += 1
+    }
+    if str_eq(st, "A") and not waive {
+        total := sg_count_byte(now, 10) + 1
+        if total > sg_file_max_lines() { sg_emit(mut fz, "SG33", cur, f"new file is {total} lines (max {sg_file_max_lines()}): split the module") }
+    }
+    if shared and not waive_unsafe {
+        ub := sg_count_unsafe(before)
+        ua := sg_count_unsafe(now)
+        if ua > ub { sg_emit(mut fz, "SG36", cur, f"`unsafe` sites grew {ub} -> {ua} without an `UNSAFE-REVIEWED: <reason>` trailer") }
+    }
+    if str_eq(st, "A") and str_starts_with(cur, "std/") and not waive {
+        mp := sg_std_module(cur)
+        r := sg_git_args(root, "grep|-l|-w|-F|--untracked|-e|use " + mp + "|--|tests/pass")
+        if r.timed_out or (r.exit_code != 0 and r.exit_code != 1) { sg_emit(mut fz, "SG38", cur, "cannot search tests/pass (git grep failed, fail-closed)") }
+        else if str_len(str_trim(r.stdout)) == 0 { sg_emit(mut fz, "SG38", cur, f"new std module `{mp}` is not imported by any tests/pass file") }
+    }
+    sg_fns_free(move fb)
+    sg_fns_free(move fa)
+}
+
+// Entry point, called from `sg_scan_git` with its name-status listing (untracked files appear as `A`).
+fn sg_scan_structure(root: str, base: str, log_body: str, status: str, mut fz: StrVec) {
+    waive := sg_has_trailer(log_body, "STRUCTURE-WAIVER:")
+    waive_unsafe := sg_has_trailer(log_body, "UNSAFE-REVIEWED:")
+    mut cand := svec_new(64, 65536)
+    mut lines := sg_split_lines(status)
+    mut i := 0
+    while i < svec_len(lines) {
+        ln := "" + svec_get(lines, i)
+        t1 := str_find_byte(ln, 9, 0)
+        if t1 > 0 {
+            st := str_slice(ln, 0, 1)
+            t2 := str_find_byte(ln, 9, t1 + 1)
+            old := if t2 > 0 { str_slice(ln, t1 + 1, t2) } else { str_slice(ln, t1 + 1, str_len(ln)) }
+            cur := if t2 > 0 { str_slice(ln, t2 + 1, str_len(ln)) } else { old }
+            if not str_eq(st, "D") and sg_struct_scope(cur) {
+                before := if str_eq(st, "A") { "" } else { sg_show(root, base, old) }
+                now := fs_read_text(sg_join(root, cur)) or ""
+                sg_struct_file(root, st, cur, before, now, waive, waive_unsafe, mut cand, mut fz)
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    if svec_len(cand) > 0 and not waive {
+        ix := sg_index_build(root)
+        mut c := 0
+        while c < svec_len(cand) {
+            rec := "" + svec_get(cand, c)
+            is_new := str_eq(sg_field(rec, 0), "N")
+            cur := sg_field(rec, 1)
+            nm := sg_field(rec, 2)
+            body := sg_unesc(sg_field(rec, 3))
+            self_loc := cur + "::" + nm
+            if str_len(body) > 0 {
+                fst := smap_get_str(ix.body_first, body, "")
+                oth := smap_get_str(ix.body_other, body, "")
+                other := if str_len(fst) > 0 and not str_eq(fst, self_loc) { fst } else if str_len(oth) > 0 and not str_eq(oth, self_loc) { oth } else { "" }
+                if str_len(other) > 0 { sg_emit(mut fz, "SG34", cur, f"fn `{nm}` body is a verbatim copy of `{other}`: reuse or move the shared helper") }
+            }
+            if is_new and str_starts_with(cur, "std/") {
+                fst := smap_get_str(ix.name_first, nm, "")
+                oth := smap_get_str(ix.name_other, nm, "")
+                other := if str_len(fst) > 0 and not str_eq(fst, cur) { fst } else if str_len(oth) > 0 and not str_eq(oth, cur) { oth } else { "" }
+                if str_len(other) > 0 { sg_emit(mut fz, "SG37", cur, f"new std fn `{nm}` collides with the definition in {other} (std is one namespace)") }
+            }
+            c += 1
+        }
+        sg_index_free(move ix)
+    }
+    svec_free(move cand)
 }
 
 // ───────────────────────── execution differential (SG30) ─────────────────────────
@@ -2420,8 +2776,8 @@ fn sg_selftest(vync: str, mut fz: StrVec) {
     r := sg_run(argv, 600000)
     svec_free(move argv)
     got := sg_test_count(r.stdout)
-    if r.timed_out or r.exit_code != 0 or got != want or want < 11 {
-        sg_emit(mut fz, "SG32", "tools/strict_gate.vyn", f"gate self-tests failed: rc={r.exit_code}, ran {got} of {want} (floor 11)")
+    if r.timed_out or r.exit_code != 0 or got != want or want < 12 {
+        sg_emit(mut fz, "SG32", "tools/strict_gate.vyn", f"gate self-tests failed: rc={r.exit_code}, ran {got} of {want} (floor 12)")
     }
 }
 
@@ -2637,7 +2993,7 @@ fn main() -> i32 {
     total := svec_len(fin)
     mut ids := ""
     mut k := 0
-    while k <= 32 {
+    while k <= 38 {
         id := if k < 10 { f"SG0{k}" } else { f"SG{k}" }
         c := sg_count_id(fin, id)
         if c > 0 { ids = ids + f" {id}={c}" }
@@ -3012,6 +3368,111 @@ fn test_sg_git_ratchet_end_to_end() -> i64 {
     sg_scan_git(root, "no_such_ref_strict_gate", mut ez)
     bad += sgt(sg_count_id(ez, "SG20") == 1 and sgt_has(ez, "SG20", "fail-closed"), 813)
     svec_free(move ez)
+    shutil_rmtree(root, 16)
+    return bad
+}
+
+// N distinct body lines `    v = v +% <k>`; the salt keeps unrelated fixture bodies from colliding.
+fn sgt_body(n: i64, salt: i64) -> str {
+    mut out := ""
+    mut k := 0
+    while k < n {
+        out = out + f"    v = v +% {k * 31 + salt}\n"
+        k += 1
+    }
+    return out
+}
+
+fn sgt_comment_lines(n: i64) -> str {
+    mut out := ""
+    mut k := 0
+    while k < n {
+        out = out + "// row\n"
+        k += 1
+    }
+    return out
+}
+
+fn sgt_struct_total(fz: StrVec) -> i64 {
+    return sg_count_id(fz, "SG33") + sg_count_id(fz, "SG34") + sg_count_id(fz, "SG35") + sg_count_id(fz, "SG36") + sg_count_id(fz, "SG37") + sg_count_id(fz, "SG38")
+}
+
+@test
+fn test_sg_structure_ratchets() -> i64 {
+    mut bad := 0
+    // Parser: brace-matched extents on the code-only view; body-less trait decls are skipped.
+    pf := sg_parse_fns("fn one() -> i64 { return 1 }\n\n@inline\npub fn two(\n    a: i64,\n) -> i64 {\n    s := \"{ not a brace\"\n    // }\n    return a\n}\ntrait T {\n    fn decl(self) -> i64\n}\n    fn meth() {\n        x := 1\n    }\n")
+    bad += sgt(svec_len(pf.names) == 3, 1201)
+    bad += sgt(str_eq(svec_get(pf.names, 0), "one") and dvec_get(pf.lines, 0) == 1, 1202)
+    bad += sgt(str_eq(svec_get(pf.names, 1), "two") and dvec_get(pf.lines, 1) == 7 and dvec_get(pf.blines, 1) == 2 and (dvec_get(pf.flags, 1) & 3) == 3, 1203)
+    bad += sgt(str_eq(svec_get(pf.names, 2), "meth") and (dvec_get(pf.flags, 2) & 2) == 0, 1204)
+    sg_fns_free(move pf)
+    bad += sgt(str_eq(sg_fn_header_name("pub unsafe fn raw_peek(p: i64) -> i64 {"), "raw_peek") and str_len(sg_fn_header_name("fn_ptr := 1")) == 0, 1205)
+    bad += sgt(str_eq(sg_std_module("std/py/json.vyn"), "std::py::json") and str_eq(sg_std_module("std/net.vyn"), "std::net"), 1206)
+    // Whole-word `unsafe` sites only: identifiers ending in `unsafe`, strings and comments never count.
+    bad += sgt(sg_count_unsafe("a := unsafe { p }\npub unsafe fn f() {}\nif not waive_unsafe {\ns := \"unsafe { x }\" // unsafe {\n") == 2, 1220)
+
+    root := sg_tmp_dir("selftest_struct")
+    shutil_rmtree(root, 16)
+    sgt_write(root, "compiler/big.vyn", "fn big_fn() -> i64 {\n    mut v := 0\n" + sgt_body(152, 1) + "    return v\n}\n\nfn caller() -> i64 {\n    return big_fn() + helper_a()\n}\n")
+    sgt_write(root, "compiler/util.vyn", "fn helper_a() -> i64 {\n    mut v := 0\n" + sgt_body(9, 2) + "    return v\n}\n")
+    sgt_write(root, "std/alpha.vyn", "fn alpha_one() -> i64 {\n    return 1\n}\n")
+    sgt_write(root, "std/u.vyn", "fn u_peek(p: i64) -> i64 {\n    return unsafe { ptr_read_i64(p) }\n}\n")
+    sgt_write(root, "tests/pass/t_alpha.vyn", "use std::alpha\nuse std::u\n\nfn main() -> i32 {\n    assert(alpha_one() == 1)\n    assert(u_peek(0) == 0)\n    return 0\n}\n")
+    bad += sgt(sgt_git(root, "init|-q") == 0, 1207)
+    bad += sgt(sgt_git(root, "add|-A") == 0 and sgt_git(root, "commit|-q|-m|base") == 0, 1208)
+
+    // One planted violation per rule (SG33 three ways); every other line stays clean.
+    sgt_write(root, "compiler/big.vyn", "fn big_fn() -> i64 {\n    mut v := 0\n" + sgt_body(153, 1) + "    return v\n}\n\nfn caller() -> i64 {\n    return big_fn() + helper_a() + huge() + helper_b()\n}\n")
+    sgt_write(root, "compiler/huge.vyn", "fn huge() -> i64 {\n    mut v := 0\n" + sgt_body(151, 3) + "    return v\n}\n")
+    sgt_write(root, "compiler/copy.vyn", "fn helper_b() -> i64 {\n    mut v := 0\n" + sgt_body(9, 2) + "    return v\n}\n")
+    sgt_write(root, "compiler/dead.vyn", "fn never_called_anywhere() -> i64 {\n    return 7\n}\n")
+    sgt_write(root, "std/u.vyn", "fn u_peek(p: i64) -> i64 {\n    a := unsafe { ptr_read_i64(p) }\n    return a + unsafe { ptr_read_i64(p + 8) }\n}\n")
+    sgt_write(root, "std/gamma.vyn", "fn alpha_one() -> i64 {\n    return 3\n}\n")
+    sgt_write(root, "tools/table.vyn", sgt_comment_lines(3001))
+
+    mut fz := svec_new(32, 8192)
+    sg_scan_git(root, "HEAD", mut fz)
+    bad += sgt(sg_count_id(fz, "SG33") == 3 and sgt_has(fz, "SG33", "grew 156 -> 157") and sgt_has(fz, "SG33", "new fn `huge` is 155 lines") and sgt_has(fz, "SG33", "new file is 3002 lines"), 1209)
+    bad += sgt(sg_count_id(fz, "SG34") == 1 and sgt_has(fz, "SG34", "`helper_b` body is a verbatim copy of `compiler/util.vyn::helper_a`"), 1210)
+    bad += sgt(sg_count_id(fz, "SG35") == 1 and sgt_has(fz, "SG35", "`never_called_anywhere`"), 1211)
+    bad += sgt(sg_count_id(fz, "SG36") == 1 and sgt_has(fz, "SG36", "std/u.vyn :: `unsafe` sites grew 1 -> 2"), 1212)
+    bad += sgt(sg_count_id(fz, "SG37") == 1 and sgt_has(fz, "SG37", "`alpha_one` collides with the definition in std/alpha.vyn"), 1213)
+    bad += sgt(sg_count_id(fz, "SG38") == 1 and sgt_has(fz, "SG38", "`std::gamma`"), 1214)
+    if bad > 0 {
+        mut i := 0
+        while i < svec_len(fz) {
+            println("    [SELFTEST struct] " + svec_get(fz, i))
+            i += 1
+        }
+    }
+    svec_free(move fz)
+
+    // Trailers waive exactly their own rules: UNSAFE-REVIEWED alone leaves SG33-SG35/SG37/SG38 standing.
+    bad += sgt(sgt_git(root, "add|-A") == 0 and sgt_git(root, "commit|-q|-m|mutate|-m|UNSAFE-REVIEWED: selftest fixture") == 0, 1215)
+    mut uz := svec_new(32, 8192)
+    sg_scan_git(root, "HEAD~1", mut uz)
+    bad += sgt(sg_count_id(uz, "SG36") == 0 and sgt_struct_total(uz) == 7, 1216)
+    svec_free(move uz)
+    bad += sgt(sgt_git(root, "commit|-q|--amend|-m|mutate|-m|UNSAFE-REVIEWED: selftest fixture|-m|STRUCTURE-WAIVER: selftest fixture") == 0, 1217)
+    mut wz := svec_new(32, 8192)
+    sg_scan_git(root, "HEAD~1", mut wz)
+    bad += sgt(sgt_struct_total(wz) == 0, 1218)
+    svec_free(move wz)
+
+    // Clean twin: a small, unique, referenced fn in a touched (not grown) file trips nothing.
+    sgt_write(root, "compiler/util.vyn", "fn helper_a() -> i64 {\n    mut v := 0\n" + sgt_body(9, 2) + "    return v + fine_one()\n}\n\nfn fine_one() -> i64 {\n    return 5\n}\n")
+    mut cz := svec_new(32, 8192)
+    sg_scan_git(root, "HEAD", mut cz)
+    bad += sgt(sgt_struct_total(cz) == 0, 1219)
+    if sgt_struct_total(cz) > 0 {
+        mut i := 0
+        while i < svec_len(cz) {
+            println("    [SELFTEST struct clean] " + svec_get(cz, i))
+            i += 1
+        }
+    }
+    svec_free(move cz)
     shutil_rmtree(root, 16)
     return bad
 }
