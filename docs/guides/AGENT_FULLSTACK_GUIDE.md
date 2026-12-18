@@ -193,12 +193,15 @@ Never write C glue code. Bind any `.dll`, `.so`, or `.dylib` in 5 lines using `s
 use std::ffi
 
 fn call_custom_c_lib() {
-    lib := ffi_open("mylib.dll", "libmylib.so", "libmylib.dylib")
-    if lib == 0 { return }
-    fn_add := ffi_sym(lib, "my_add_i64")
-    res := ffi_call2(fn_add, 40, 2)
-    println(f"C returned: {res}")
-    ffi_close(lib)
+    // Raw FFI calls cross the safety boundary: they must sit inside `unsafe` (E0503 otherwise).
+    unsafe {
+        lib := ffi_open("mylib.dll", "libmylib.so", "libmylib.dylib")
+        if lib == 0 { return }
+        fn_add := ffi_sym(lib, "my_add_i64")
+        res := ffi_call2(fn_add, 40, 2)
+        println(f"C returned: {res}")
+        ffi_close(lib)
+    }
 }
 ```
 - Supports `ffi_call0`..`ffi_call8` and `ffi_call_arr(fn_ptr, argc, args_ibuf)` up to **16 arguments** on **both Win64 and Linux/macOS SysV x86_64 ABI**.

@@ -15,7 +15,7 @@
 | L1 | **before every commit** | `bin/vync.exe run tools/strict_gate.vyn` | `findings=0` |
 | L1 | if you touched `tools/strict_gate*` | `bin/vync.exe test tools/strict_gate.vyn` | `passed: 12` (all) |
 | L2 | `compiler/**`, codegen-relevant `std/**`, any `@test`/runtime change | `bin/vync.exe run tools/strict_gate.vyn -- --exec --repro` + `bin/vync.exe run tools/verify_gate.vyn` | `findings=0`; `pass=N/N`, `fail_compile=M/M` |
-| L2 | `compiler/**` | 3-stage bootstrap: `build -o s1` → `s1 build --verify-ir -o s2` → `s2 build --verify-ir -o s3`; `sha256(s2) == sha256(s3)`; `verify_gate -- --audit-seh=s3 --strict-seh`; `run tools/alive_check.vyn` | hashes equal, exit 0 |
+| L2 | `compiler/**` | 3-stage bootstrap (same flags as `bin/` and `release.yml`): `build compiler/main.vyn -Os -o s1` → `s1 build compiler/main.vyn -Os --verify-ir -o s2` → `s2 build compiler/main.vyn -Os --verify-ir -o s3`; `sha256(s2) == sha256(s3)`; `verify_gate -- --audit-seh=s3 --strict-seh`; `run tools/alive_check.vyn` | hashes equal, exit 0 |
 | L3 | CI / pre-merge | `bin/vync.exe run tools/strict_gate.vyn -- --base=<merge-base>` | `findings=0` |
 
 **Evidence rule:** "done" = you ran the command on the final tree and quote its summary line (`[STRICT GATE] findings=0 …`, `[PASS] … passed: 12`). "Should pass", "looks fine", or a run before the last edit is not evidence.
@@ -28,7 +28,7 @@
 | ID | Rule | Gate | Why (history) |
 |---|---|---|---|
 | NB-101 | Grep every caller of a symbol before changing its signature; update all callers, tests and docs in the **same** change. A stdlib module must compile when imported alone. | SG12 | 447665d (`std/simd_str` E0403 standalone), 587fd57 (missing `move` in `std/webview`) |
-| NB-102 | One concern per change. No drive-by refactors in hotspots: `compiler/main.vyn`, `compiler/sema/perceus*`, `compiler/sema/borrow*`, `compiler/codegen/{x86_64,arm64,calls}*`, `compiler/frontend/parser*`, `compiler/backend/wasm*`, `std/{gui,ui,html,ui_layout,ui_render,lumina,tls,mysql,webview,kv_acid,fetch,auth}`. | review | top fix-commit hotspots (29× `compiler/main.vyn`) |
+| NB-102 | One concern per change. Extracting a helper from a fn you are already changing (to satisfy SG33) is part of the change, not a drive-by. No drive-by refactors in hotspots: `compiler/main.vyn`, `compiler/sema/perceus*`, `compiler/sema/borrow*`, `compiler/codegen/{x86_64,arm64,calls}*`, `compiler/frontend/parser*`, `compiler/backend/wasm*`, `std/{gui,ui,html,ui_layout,ui_render,lumina,tls,mysql,webview,kv_acid,fetch,auth}`. | review | top fix-commit hotspots (29× `compiler/main.vyn`) |
 | NB-103 | Never hand-edit or hand-copy `bin/`. Binaries come only from `bin/vync.exe build compiler/main.vyn -Os -o …` run **at the repo root with a relative path** (absolute paths change 34 bytes). | SG31 | 85 commits changed `compiler/` without rebuilding `bin/` |
 | NB-104 | A change to `compiler/**` rebuilds `bin/vync.exe`, `bin/vync-linux-x64`, `bin/vync-macos-arm64`, and `bin/vync_jit.dll` in the same change, byte-reproducible from source. | SG23, SG31 | 55dc11e → separate rebuild 6b1b7e6 |
 | NB-105 | No new raw numeric codegen slots (`ibuf_get(state, 12)`, `ibuf_set(cg.state, 7, …)`). Add a named slot constant; the per-file count may only go down. | SG24 | e34a37b, 5b767f5 (CWE-787 slot 97), 5cfc55e (broke 9 suites) |
@@ -37,7 +37,8 @@
 | NB-108 | Spec constants cite the spec table (name + section) in a comment and get a validator-backed test (`spirv-val`, KAT, RFC vector). Never guess. | review | SPIR-V capability 58→42→41→49 in one day |
 | NB-109 | After **any** merge, re-run L2 even if both branches were green. | L2 | 18431c8 + Wave-11 → 5cfc55e |
 | NB-110 | Every `os ==` / target-specific branch has a test executed on that target (or a cross-built binary executed in CI). Offsets passed to `ptr_*` are named `_IDX`/`_OFF` constants. | review | 114e7fa, c11ae3b, 447665d |
-| NB-111 | Documented counts are facts: test-dir counts, error-code range, stdlib module counts. Update them in the same change. | SG09 | README said 173/173 (real 266/395); AGENTS said 290 modules (real 303) |
+| NB-111 | Documented counts are facts: test-dir counts, error-code range, stdlib module counts, negative-test totals, gate self-test counts. Update them in the same change; better, link to the one place that states them (`AGENTS.md`) instead of repeating them. Checked in `AGENTS.md`, `README.md`, `CONTRIBUTING.md`, `tests/README.md`, `VYN_LLM_SPEC.md`, the PR template, `docs/guides/AGENT_*.md`, every `.agents/rules/*.md` and every `.agents/skills/*/SKILL.md`. | SG09 |
+| NB-113 | One source of truth per topic, one definition of done. Rule precedence is fixed in `AGENTS.md` (compiler + tests > this file > `AGENTS.md` > domain rules > guides/skills/specs); a lower doc links instead of restating, and a contradiction is fixed in the lower doc in the same change. Every agent rule doc names `tools/strict_gate.vyn` as the mandatory gate; domain gates (porting diff, Lumina verify) are additions, never replacements. | SG09 | README said 173/173 (real 266/395); AGENTS said 290 modules (real 303) |
 | NB-112 | `-O0`, `-O3`, `-O3 --shield`, comptime and every backend must agree. A lowering fix is applied to **all** lowering paths in one change. | SG30 | 4d6f4d5, 587fd57 (7 paths), 8808216 |
 
 ---
@@ -121,7 +122,7 @@ AI agents write code fast; without limits the tree drifts into giant functions, 
 | SG04 | conflict / truncation markers in all `.vyn` under `compiler std tools tests examples` | always |
 | SG05–SG07 | tautologies (incl. `// nan-check` bypasses), disabled `//`/`/* */` tests, oracles, reachable `@test`, vacuous `@test` | always |
 | SG08, SG10 | negative-test declaration + exact diagnostic contract (`check --json`) | always |
-| SG09 | doc counts and error-code range vs the tree | always |
+| SG09 | doc counts and error-code range vs the tree across all user + agent rule docs; every agent rule doc names `tools/strict_gate.vyn` | always |
 | SG11 | positive tests check clean | always |
 | SG12 | each `std` module compiles as a sole import; each `tools/` / `examples/` program checks; `compiler/main.vyn` checks | always |
 | SG16 | escape hatches carry a written reason (uniform 12-line header window) | always |
@@ -135,7 +136,7 @@ AI agents write code fast; without limits the tree drifts into giant functions, 
 | SG32 | gate self-tests (>=12 groups) pass inside the gate run | always |
 | SG33–SG38 | structural ratchets: fn/file size, verbatim copies, dead fns, `unsafe` growth, std name collisions, untested new std modules (trailers `STRUCTURE-WAIVER:` / `UNSAFE-REVIEWED:`) | default, `--base=<ref>` |
 
-Self-tests: `bin/vync.exe test tools/strict_gate.vyn` — 12 `@test` groups, 190 assertion cases. They include:
+Self-tests: `bin/vync.exe test tools/strict_gate.vyn` — 12 `@test` groups, 192 assertion cases. They include:
 - a dirty fixture repository that must produce exactly 13 planted findings, and a clean twin that must produce 0, both checked with the real compiler;
 - a throw-away git repository that exercises every ratchet, with and without trailers.
 - a second git repository proving untracked files are ratcheted, added lines are hygiene-checked and a re-blessed lock is caught.

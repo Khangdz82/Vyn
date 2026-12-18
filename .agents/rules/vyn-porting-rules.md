@@ -1,6 +1,7 @@
 # Vyn Porting Rules for AI Coding Agents (`.agents/rules/vyn-porting-rules.md`)
 
-> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.6 — 230 Native `std/*.vyn` Modules: 180 core + 50 `std/py`):**
+> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.6; live module count in [`AGENTS.md`](../../AGENTS.md)):**
+> These rules ADD porting gates on top of [`AGENTS.md`](../../AGENTS.md) and [`vyn-no-break-rules.md`](vyn-no-break-rules.md); they never relax them. Grammar below is a porting-focused summary of `AGENTS.md` §3, which wins on any disagreement.
 > When translating, migrating, or porting ANY codebase or algorithm from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, or Lua** into Vyn (`.vyn`), you MUST write **100% pure Vyn** using Vyn's built-in 230 `std/*.vyn` modules and `std::ffi`.
 > - **NEVER** shell out to Python/Node/C helper scripts to implement ported logic.
 > - **NEVER** modify or delete legacy source files in place during migration (always work on an isolated branch and keep legacy code as the read-only oracle).
@@ -13,7 +14,7 @@
 1. **Logical Operators, Literals & Keywords:**
    - Translate `&&`, `||`, `!` to **`and`**, **`or`**, **`not`**.
    - NEVER name a variable, field, or parameter `pass` (`pass` is a reserved no-op keyword -> `E0020`; rename to `passwd`, `pass_idx`, or `secret`).
-   - Float literals MUST be decimal (`0.000000000001` or `num_pow2_int(-50)`), NOT scientific `1e-12` (`E0020`).
+   - Float literals may be decimal or scientific (`0.000000000001`, `1e-12`, `2.5e3` all parse); keep the legacy literal's exact value.
    - Prefer statement-form `if / else if / else`; if chaining `if` expressions inside `else`, parenthesize: `if a { 1 } else { (if b { 2 } else { 3 }) }`.
    - Named struct fields & arguments use `=` (not `:`): `Point(x = 1, y = 2)`.
 
@@ -44,14 +45,14 @@
    - When porting Python/Rust/JS higher-order numerical or iterator APIs (`scipy.optimize.brentq`, `odeint`, `L-BFGS`), use Vyn's zero-allocation **Reverse-Communication Stepper Structs** (`BrentSolver`, `Rk4State`, `LbfgsState` in `std::numeric`).
 
 7. **Safe `unsafe` Boundary (`E0503`):**
-   - Application code calling `std::*` (including `std::net`, `std::tls`, `std::sqlite`, `std::postgres`, `std::mysql`, `std::grpc`, `std::gui`, `std::ffi`, `std::subprocess`) requires **ZERO `unsafe` blocks**.
-   - Raw memory/DLL intrinsics (`ptr_read_*`, `ptr_write_*`, `mem_alloc_aligned`, `dll_load`) MUST be isolated inside `unsafe { ... }` or `unsafe fn`.
+   - Application code calling high-level `std::*` APIs (`std::net`, `std::tls`, `std::sqlite`, `std::postgres`, `std::mysql`, `std::grpc`, `std::gui`, `std::subprocess`) requires **ZERO `unsafe` blocks**.
+   - Raw memory/DLL/FFI helpers (`ptr_read_*`, `ptr_write_*`, `mem_alloc_aligned`, `dll_load`, and the raw `std::ffi` calls `ffi_open*`/`ffi_sym*`/`ffi_call*`/`ffi_read_*`/`ffi_write_*`/`ffi_free`/`ffi_close`) MUST be isolated inside `unsafe { ... }` or `unsafe fn` (full list: `AGENTS.md` §3 rule 4).
 
 ---
 
 ## 2. Mandatory Verification & 10x Optimization Discipline
 
-1. **Branch Isolation:** Always port on a dedicated git branch (`port/<name>-to-vyn`) and commit locally only after all gates pass.
+1. **Branch Isolation:** Always port on a dedicated git branch (`port/<name>-to-vyn`) and commit locally only after all gates pass: the porting gates below AND `bin/vync.exe run tools/strict_gate.vyn` -> `findings=0`.
 2. **Oracle Before Code:** Record Golden I/O vectors (happy path + boundaries + error paths) from the legacy code before writing Vyn code.
 3. **Sub-10ms Check Loop:** Run `.\bin\vync.exe check --json <file.vyn>` after every file edit.
 4. **4-Gate + Diff Proof:** Run `vyn_anything.vyn -- gate <file.vyn>` AND `vyn_anything.vyn -- diff <oracle> <file.vyn>` before declaring parity.

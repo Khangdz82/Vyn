@@ -1,6 +1,6 @@
 ---
 name: lumina-ui
-description: Zero-mistake, zero-drift Pure Vyn Desktop UI builder using `std::lumina` (Lumina v6 Direct2D 1.1 + Unbreakable Flexbox/Grid/Table engine + 12 Studio WCAG-AA themes + 155+ Lucide icons + Smooth Bezier gradient charts + 7-viewport x 24-detector UI Doctor + Intent-Contract & Dual-Theme Verifier). Activate whenever building, editing, styling, fixing, or reviewing ANY Vyn desktop GUI, dashboard, chat app, kanban board, CRUD explorer, master-detail view, form wizard, chart, modal, or Lumina `.vyn` application.
+description: Zero-mistake, zero-drift Pure Vyn Desktop UI builder using `std::lumina` (Lumina v6 Direct2D 1.1 + Unbreakable Flexbox/Grid/Table engine + 12 Studio WCAG-AA themes + 159 Lucide icon names + Smooth Bezier gradient charts + 7-viewport x 24-detector UI Doctor + Intent-Contract & Dual-Theme Verifier). Activate whenever building, editing, styling, fixing, or reviewing ANY Vyn desktop GUI, dashboard, chat app, kanban board, CRUD explorer, master-detail view, form wizard, chart, modal, or Lumina `.vyn` application.
 ---
 
 # `lumina-ui` — Zero-Drift Studio Desktop UI Guide (`std::lumina` v6)
@@ -183,7 +183,7 @@ fn main() -> i64 {
 - `lumina_chip(id, label, active=false, onclick_js="", icon_name="")` / `lumina_tab_bar(id, tabs_pipe, active_idx=0, cmd_name="tab")` / `lumina_segmented_control(id, options_pipe, active_idx=0, cmd_name="segment")` / `lumina_stepper(steps_pipe, active_idx=0)` / `lumina_pagination(id, current_page_in, total_pages_in, cmd_name="page")`
 - `lumina_accordion(id, title, body_html, expanded=false, onclick_js="")` / `lumina_dropzone(id, title, subtitle="Click to browse files (.vyn, .json, .png)", onclick_js="")` / `lumina_theme_picker(id, active_theme_id=0, cmd_name="theme")`
 
-### 155+ Built-in Lucide Icons (`lumina_icon(name, size_px=16, cls="")`, supports `snake_case` & `kebab-case`)
+### 159 Built-in Lucide Icon Names (`lumina_icon(name, size_px=16, cls="")`, supports `snake_case` & `kebab-case`)
 - **Nav & App:** `home`, `dashboard`, `layout-dashboard`, `kanban`, `columns`, `table`, `list`, `grid`, `menu`, `sidebar`, `collapse`, `search`, `filter`, `sliders`, `settings`, `gear`, `cog`, `command`, `layers`, `artifacts`, `package`, `archive`, `bookmark`, `flag`, `tag`, `compass`, `map-pin`, `globe`, `external-link`, `link`
 - **Charts & Finance:** `chart`, `bar-chart`, `analytics`, `stats`, `pie-chart`, `activity`, `trending-up`, `trending-down`, `wallet`, `credit-card`, `dollar-sign`, `shopping-cart`, `cart`, `briefcase`, `target`, `award`
 - **Actions & Edit:** `plus`, `add`, `minus`, `remove`, `x`, `close`, `check`, `check-circle`, `check-square`, `edit`, `trash`, `delete`, `copy`, `save`, `undo`, `redo`, `refresh`, `download`, `upload`, `share`, `send`, `paperclip`, `maximize`, `minimize`, `more-horizontal`, `more-vertical`, `play`, `pause`, `power`
@@ -201,6 +201,6 @@ fn main() -> i64 {
 3. **Never hardcode colors for text/bg/border** — use `var(--lm-*)` tokens or pass `""` to charts so Dark & Light themes stay 100% cohesive.
 
 **Mandatory Pre-Ship Gates:**
-1. **Static Check:** `.\bin\vync.exe check <app.vyn>` -> MUST exit `0` (`0` errors).
+1. **Static Check:** `.\bin\vync.exe check --json <app.vyn>` -> MUST print `{"ok":true` (`0` errors); before committing, `.\bin\vync.exe run tools/strict_gate.vyn` -> `findings=0`.
 2. **Dual-Theme + Intent Contract Gate:** Ensure `lumina_verify_dual_theme(mut app, true)` AND `lumina_verify_contract(mut app, required_ids, required_cmds, true, required_texts)` return `true` on **EVERY tab/view** (proves 7 viewports × 24 detectors across Dark + Light AND zero missing features, unwired commands, or dropped copy!). All 12 themes (`0..11`) self-calibrate `--lm-*-ink` for >= 5.0:1 WCAG AA on every badge & status pill.
 3. **Interaction Proof:** Run `lumina_verify_click(mut app, elem_id, expected_cmd, expected_arg)` on primary tabs, buttons, list items, and modals before declaring done.

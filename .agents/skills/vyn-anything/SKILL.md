@@ -5,7 +5,7 @@ description: Autonomous, zero-drift, 10x+ speedup code migration & porting engin
 
 # `vyn-anything` v1.2.6 — Zero-Drift, 10x-Speedup Universal Porting Engine (`vync` v1.2.6)
 
-Deterministic **8-Stage Measure-First Porting Pipeline** (`ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL`) backed by Vyn's **230 native `std/*.vyn` modules (`180` core + `50` `std/py`)**, `VynIR` (`-O2`/`-O3`/`-Os`, `SRoA`, `MagicDiv`, `RCE`, `Auto-SIMD` AVX2/NEON/WASM), Perceus 0-GC ownership verifier, and `--shield` runtime safety traps.
+Deterministic **8-Stage Measure-First Porting Pipeline** (`ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL`) backed by Vyn's **native `std/*.vyn` + `std/py/*.vyn` modules** (live count in `AGENTS.md`), `VynIR` (`-O2`/`-O3`/`-Os`, `SRoA`, `MagicDiv`, `RCE`, `Auto-SIMD` AVX2/NEON/WASM), Perceus 0-GC ownership verifier, and `--shield` runtime safety traps.
 
 **Non-Negotiable Guarantees:**
 1. **Zero Code/Logic Corruption:** Legacy files stay **100% untouched** on an isolated branch; Vyn code lives in a dedicated target path until all gates pass.
@@ -40,7 +40,7 @@ Run the pure-Vyn recursive analyzer on the target file or directory:
 1. Inventory all source files, LOC, entry points, external dependencies, I/O/FFI seams, and concurrency primitives.
 2. Order modules **bottom-up** (DAG topological order):
    `Pure types & math leaves -> Data structures & codecs -> Parsers & business logic -> Storage & networking -> CLI / Server / GUI entrypoint`.
-3. Map every external package to Vyn's **230 built-in `std::*` modules** (`180` core + `50` `std/py`, see [stdlib_map_143.md](references/stdlib_map_143.md) and [`docs/specs/PY50_CATALOG.md`](../../../docs/specs/PY50_CATALOG.md)) (`0` Python/Node/C helper fallbacks allowed).
+3. Map every external package to Vyn's **built-in `std::*` modules** (see [stdlib_map_143.md](references/stdlib_map_143.md) and [`docs/specs/PY50_CATALOG.md`](../../../docs/specs/PY50_CATALOG.md)) (`0` Python/Node/C helper fallbacks allowed).
 4. Tag every **Semantic Risk** upfront using [parity_and_semantics.md](references/parity_and_semantics.md) (e.g., Python `//`/`%` on negatives, JS `Number` 53-bit precision, C unsigned wrap-around, UTF-8 byte vs char indexing, locale/timezone, deterministic RNG seeds).
 
 ### Stage 2 — `RECORD` (Capture Golden I/O Oracle BEFORE Porting)
@@ -65,7 +65,7 @@ Translate one module at a time, bottom-up, obeying [`.agents/rules/vyn-porting-r
    ```powershell
    .\bin\vync.exe check --json path/to/ported.vyn
    ```
-   Fix all diagnostics (`E0001..E0604`) immediately before writing the next module.
+   Fix every diagnostic immediately before writing the next module (code dictionary: `docs/internal/MEMORY.md`).
 4. **Co-located `@test` Parity Suite:** Write `@test fn test_<case>()` directly in the ported module covering every normal, boundary, and error vector from Stage 2.
 
 ### Stage 5 — `VERIFY` (4-Gate Zero-Regression & Differential Proof)
@@ -105,7 +105,7 @@ Apply [perf_10x_playbook.md](references/perf_10x_playbook.md) **iteratively**, r
    .\bin\vync.exe build path/to/ported.vyn -O3 --shield --emit-map -o app.exe
    ```
    (Use `-Os` for minimal binary size, or `--target linux-x64` / `macos-arm64` / `wasm32` for cross-compilation.)
-3. Commit locally on the port branch with a structured message recording:
+3. Run `bin/vync.exe run tools/strict_gate.vyn` (must print `findings=0`), then commit locally on the port branch with a structured message recording:
    - Ported modules & source language
    - Verification proof (`check`, `@test`, `-O2/-O3 --shield`, Golden Oracle diff = 100%)
    - Measured speedup (`legacy ms` -> `Vyn -O3 ms`, `Nx faster`).

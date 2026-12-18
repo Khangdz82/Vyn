@@ -1,7 +1,9 @@
 # AI Agent Master Guide for Vyn (`docs/guides/AGENT_MASTER_GUIDE.md`)
 
-> **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.vyn` + `50` `std/py/*.vyn`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`vync` v1.2.6).**
-> Read this guide to generate **100% first-try compiling, zero-leak, memory-safe pure Vyn (`.vyn`)** without falling back to C, Python, Node.js, or PowerShell.
+> **Standard library lookup matrix, error dictionary and full-stack templates (`vync` v1.2.6).**
+> Read this guide to generate first-try compiling, leak-free, memory-safe pure Vyn (`.vyn`). Product code (compiler, stdlib, tools, examples, tests) is written in Vyn, never in C, Python, Node.js or PowerShell helper scripts; shell commands that only *run or verify* Vyn (as below) are fine.
+>
+> **Precedence:** this guide is a convenience view. The canonical grammar rules are [`AGENTS.md` §3](../../AGENTS.md), the mandatory gates are [`.agents/rules/vyn-no-break-rules.md`](../../.agents/rules/vyn-no-break-rules.md), and live module/error counts are in `AGENTS.md`. If this guide disagrees with them, they win and this guide has a bug.
 
 ---
 
@@ -19,6 +21,9 @@ Always verify every `.vyn` file immediately after writing or editing:
 
 # 3. Production build with overflow/integrity Shield + symbol map
 .\bin\vync.exe build path/to/file.vyn --shield --emit-map -o app.exe
+
+# 4. Before EVERY commit: the strict no-break gate must print findings=0
+.\bin\vync.exe run tools/strict_gate.vyn
 ```
 
 ---
@@ -28,13 +33,13 @@ Always verify every `.vyn` file immediately after writing or editing:
 | Rule | CORRECT Vyn (`.vyn`) | FORBIDDEN (Will Fail Compile!) |
 | :--- | :--- | :--- |
 | **Boolean Logic** | `if a and b or not c { ... }` | `&&`, `||`, `!c` |
-| **Immutable / Mutable** | `x := 10` / `mut y := 20` | `let x = 10`, `const x = 10`, `var y = 20` |
-| **Reserved Keyword `pass`** | `mut bp := 0`, `mut step := 0` | `mut pass := 0` (`pass` is a keyword -> `E0020`!) |
+| **Immutable / Mutable** | `x := 10` / `mut y := 20` (preferred style; `let` / `var` / `const` also parse) | Assigning to an immutable binding (`E0301`) |
+| **Reserved Keywords** | `mut bp := 0`, `mut step := 0` | `mut pass := 0`, `let := 1` (`pass` and `let` are keywords -> `E0020`) |
 | **Struct Init & Named Args** | `Point(x = 1, y = 2)` | `Point { x: 1, y: 2 }` (`:` is only for types!) |
 | **If-Expression** | `v := if c { 1 } else { 2 }` | `v := c ? 1 : 2`, or `else if` without `{}` in expr |
 | **Error Union Type** | `fn f() -> str ! i64` | `Result<String, i64>`, `(str, error)` |
 | **Error Return** | `return ok(val)` / `return err(404)` | `Ok(val)`, `Err(404)`, `throw` |
-| **Error Unwrap** | `x := f() or return` / `x := f() or "def"` | `f()?`, `f().unwrap()`, `f() or { ... }` |
+| **Error Unwrap** | `x := f() or return` / `x := f() or "def"` / `x := f()?` (propagate) | `f().unwrap()`, `f() or { ... }` |
 | **Mut / Move Call Args** | `dvec_push(mut v, 1)` / `dvec_free(move v)` | `dvec_push(&mut v, 1)` / forgetting `move` |
 | **Wrapping 64-bit Math** | `a +% b`, `a -% b`, `a *% b`, `i64_min -% 1` | Using `-` on `INT64_MIN - 1` under `--shield` |
 | **Unsigned Right Shift** | `ushr64(x, k)` | `(x as u64) >> k` (`>>` on `i64` is signed `SAR`!) |
@@ -44,7 +49,7 @@ Always verify every `.vyn` file immediately after writing or editing:
 
 ---
 
-## 3. Complete 103-Module "Need X -> Use Y" Matrix
+## 3. "Need X -> Use Y" Matrix (selected modules)
 
 ### 3.1 Algorithms, Dynamic Data Structures & Graphs (v1.2 Core)
 | Need | Module | Exact Functions & Types |
@@ -84,14 +89,14 @@ Always verify every `.vyn` file immediately after writing or editing:
 
 ---
 
-## 4. Compiler Diagnostic Fix Dictionary (`E0001 .. E0604`)
+## 4. Compiler Diagnostic Fix Dictionary (most common codes)
 
 | Code | Meaning | Exact 1-Line Agent Fix |
 | :--- | :--- | :--- |
 | **`E0020`** | Syntax error / unexpected token / recursion >256 | Check: (1) did you name a var `pass`? Rename it; (2) replace `&&`/`||`/`!` with `and`/`or`/`not`; (3) replace `Struct { f: 1 }` with `Struct(f = 1)`; (4) wrap nested `else { if ... }` in if-expressions. |
 | **`E0101` / `E0102`** | Second-class `&T` reference escaped | Store indices/handles (`i64`) or owned values in structs/returns instead of `&T`. |
 | **`E0201`** | Use-after-move | Clone/extract needed values BEFORE passing `move x`. |
-| **`E0202`** | Unconsumed owned variable leak | Call the matching destructor (`buf_free(move b)`, `svec_free(move sv)`, `smap_free(move sm)`, `dmap_free(move m)`, `graph_free(move g)`) or `return` it on every path. |
+| **`E0202`** | Thread capture isolation: owned / non-`Sync` value captured by `spawn` without `move` | Pass the value with `move` into the spawned closure, or share it through a `Sync` handle. |
 | **`E0203`** | Outer variable moved inside loop | Move `buf_free(move x)` AFTER the `while`/`for` loop, or allocate inside the loop. |
 | **`E0204`** | Mutable capture race in `par_for` | Use `Table[T]` column writes inside `par_for`, or use regular `for` for scalar reductions. |
 | **`E0301`** | Assignment to immutable variable | Change declaration `x := ...` to `mut x := ...` (and param `x: T` to `mut x: T`). |
@@ -101,7 +106,7 @@ Always verify every `.vyn` file immediately after writing or editing:
 | **`E0405`** | Missing `return` in non-void function | Add explicit `return expr` on the final path (`return if c { a } else { b }`). |
 | **`E0501`** | Missing capability (`FsCap`/`NetCap`) | Thread capability parameter from `main(root: RootCap)` or use high-level `std::fs`/`std::net`. |
 | **`E0502`** | Unsanitized `tainted[str]` sink | Validate/parameterize input (e.g., `sqlite_bind_text` instead of SQL string concat) before sink. |
-| **`E0503`** | Raw intrinsic outside `unsafe` | Prefer safe `std::*` wrappers (`std::ds`, `std::fs`, `std::ffi`), or wrap raw `ptr_read_*`/`ptr_write_*`/`mem_alloc_aligned` in `unsafe { ... }`. |
+| **`E0503`** | Raw intrinsic outside `unsafe` | Prefer a safe high-level `std::*` API (`std::ds`, `std::fs`, `std::net`, ...). Raw helpers - `ptr_*`, `mem_alloc_aligned`, `dll_*`, and the raw FFI calls `ffi_open*`/`ffi_sym*`/`ffi_call*`/`ffi_read_*`/`ffi_write_*`/`ffi_free`/`ffi_close` - must sit inside `unsafe { ... }` (full list: `AGENTS.md` §3 rule 4). |
 | **`E0601`** | Heap allocation inside `@no_alloc` fn | Remove `buf_new`/string `+` inside `@no_alloc` hot function or pass preallocated buffer. |
 | **`E0602` / `E0604`** | Tensor shape / `comptime_assert` failure | Align matrix inner dimensions `[M, K] @ [K, N]` or fix failed compile-time assertion. |
 

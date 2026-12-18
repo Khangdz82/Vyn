@@ -30,7 +30,8 @@ Apply these rules automatically whenever creating, editing, or fixing ANY deskto
    - Never hardcode `#FFFFFF`/`#000000` or dark-only `text-white`/`bg-zinc-*` for text/backgrounds — use `var(--lm-*)` tokens (including self-calibrated `--lm-*-ink` across all 12 themes) or pass `""` to charts so Dark & Light themes stay WCAG AA compliant.
 
 6. **Mandatory Pre-Ship Verification Gate (`vync check` + Dual-Theme + Intent Contract + Click):**
-   - `.\bin\vync.exe check <file.vyn>` -> `0` errors.
+   - `.\bin\vync.exe check --json <file.vyn>` -> `{"ok":true`.
+   - Before committing: `.\bin\vync.exe run tools/strict_gate.vyn` -> `findings=0` (these UI gates add to it, never replace it).
    - `lumina_verify_dual_theme(mut app, true)` -> `true` (7 viewports × 24 detectors in BOTH Dark & Light themes) on every major view.
    - `lumina_verify_contract(mut app, required_ids_pipe, required_cmds_pipe, true, required_texts_pipe)` -> `true` (every requested widget visible + every required command wired + every requested copy snippet rendered).
    - `lumina_verify_click(mut app, elem_id, expected_cmd, expected_arg)` -> `true` for core interactive flows.

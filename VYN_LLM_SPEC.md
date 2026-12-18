@@ -1,6 +1,8 @@
 # Vyn Programming Language v1.2.6 Compact Language Specification (`VYN_LLM_SPEC.md`)
 
-Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Vyn Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Vyn), sub-millisecond static verification (`vync check --json <file.vyn>`), a **230-module pure-Vyn standard library**, and an embedded JSON-RPC 2.0 MCP server (`vync mcp`).
+Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Vyn Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Vyn), sub-millisecond static verification (`vync check --json <file.vyn>`), a pure-Vyn standard library (live module count: [`AGENTS.md`](AGENTS.md)), and an embedded JSON-RPC 2.0 MCP server (`vync mcp`).
+
+> **Precedence:** this is a compact summary. Canonical grammar: [`AGENTS.md` §3](AGENTS.md); definition of done and mandatory gates: [`.agents/rules/vyn-no-break-rules.md`](.agents/rules/vyn-no-break-rules.md) (`bin/vync.exe run tools/strict_gate.vyn` before every commit). If this file disagrees with them, they win.
 
 ## 1. Fast Feedback Loop
 - Verify syntax, types, Perceus ownership, taint, `@no_alloc`, `par_for` data races, and tensor shapes in `< 1 ms`:
@@ -62,6 +64,6 @@ Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native
 - `comptime fn`, `const`/`comptime` constants, `comptime { comptime_assert(...) }`, zero-reflection `to_json(val)`.
 - Direct C header import: `@cImport("sqlite3.h", link = "sqlite3.dll")`; shared lib export: `@py_export` / `@export` (`--shared`).
 - Decorators: `@no_alloc` (`E0601`), `@nan_guard`, `@gpu_kernel`, `@tile`, `@pipeline_stages`, `@shield`, `@whitebox`, `@secret`, `@inline`, `@frame_arena`, `@reactive`, `@test`.
-- Enforced `unsafe` boundary (`E0503`): raw pointers, Ring-0/MMIO, `dll_*`/`c_call_v`, atomics, and `unsafe fn` require `unsafe { ... }`; all 143 `std::*` modules are safe to call directly.
+- Enforced `unsafe` boundary (`E0503`): raw pointers, Ring-0/MMIO, `dll_*`/`c_call_v`, atomics, raw FFI (`ffi_open*`/`ffi_sym*`/`ffi_call*`/`ffi_read_*`/`ffi_write_*`/`ffi_free`/`ffi_close`), and `unsafe fn` require `unsafe { ... }` (full list: `AGENTS.md` §3 rule 4). High-level `std::*` APIs (`std::net`, `std::fs`, `std::sqlite`, ...) are safe to call directly.
 - **Diagnostics:** `E0010`/`E0020` (Lex/Parse), `E0030` (Module not found), `E0101`–`E0102` (Second-class refs), `E0201`–`E0204` (Perceus move/spawn/loop/`par_for`), `E0301` (Immutability), `E0401`–`E0408` (Types/return/unresolved/arity/missing-return/div0/break/recursive-struct), `E0501` (Capability), `E0502` (Taint sink), `E0503` (Unsafe boundary), `E0601` (`@no_alloc`), `E0602` (Tensor shape), `E0603`–`E0604` (`comptime`), `E0605` (`@cImport`).
-- **Full 143-Module Stdlib Reference:** See [`docs/STDLIB_FULL_REFERENCE.md`](docs/STDLIB_FULL_REFERENCE.md).
+- **Stdlib Reference:** See [`docs/STDLIB_FULL_REFERENCE.md`](docs/STDLIB_FULL_REFERENCE.md).
