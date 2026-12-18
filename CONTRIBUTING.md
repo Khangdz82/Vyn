@@ -32,7 +32,7 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 ### 2. Full Regression, SEH, Alive2-Lite & GPU/ABI Gates
 
 ```powershell
-# Run positive runtime tests + all 147 negative fail_compile gates
+# Run all positive runtime tests + all negative fail_compile gates
 .\bin\vync.exe run tools/verify_gate.vyn
 
 # Audit Win64 PE32+ .pdata/.xdata SEH unwind coverage (must report 0 S1)

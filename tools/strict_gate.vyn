@@ -1,0 +1,2780 @@
+// tools/strict_gate.vyn — Strict No-Break Conformance Gate (pure Vyn).
+// Enforces `.agents/rules/vyn-no-break-rules.md`. Every finding carries a rule id (SGnn).
+//
+//   vync run  tools/strict_gate.vyn                         static + check-level gates, git ratchet vs HEAD
+//   vync run  tools/strict_gate.vyn -- --base=<ref>         ratchet vs <ref> (CI: merge-base)
+//   vync run  tools/strict_gate.vyn -- --exec               + build/run every pass test at -O0 / -O3 / -O3 --shield
+//   vync run  tools/strict_gate.vyn -- --repro              + rebuild compiler, require byte-identical bin/
+//   vync test tools/strict_gate.vyn                         self-tests (mutation fixtures; must stay green)
+//
+// Exit 0 only when 0 findings. `vync run` folds every non-zero exit to 1.
+
+use std::subprocess
+use std::ds
+use std::fs
+use std::path
+use std::shutil
+use std::str
+use std::os
+use std::sys
+use std::crypto
+
+// ───────────────────────── helpers ─────────────────────────
+
+fn sg_is_digit(b: i64) -> bool { return b >= 48 and b <= 57 }
+
+fn sg_is_ident(b: i64) -> bool {
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or sg_is_digit(b) or b == 95
+}
+
+fn sg_emit(mut fz: StrVec, id: str, loc: str, msg: str) {
+    svec_push(mut fz, id + " " + loc + " :: " + msg)
+}
+
+fn sg_count_id(fz: StrVec, id: str) -> i64 {
+    mut n := 0
+    mut i := 0
+    while i < svec_len(fz) {
+        if str_starts_with(svec_get(fz, i), id + " ") { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn sg_split_lines(src: str) -> StrVec {
+    n := str_len(src)
+    mut out := svec_new(64, n + 64)
+    mut pos := 0
+    while pos < n {
+        nl := str_find_byte(src, 10, pos)
+        mut end := n
+        if nl >= 0 { end = nl }
+        mut e2 := end
+        if e2 > pos and str_byte(src, e2 - 1) == 13 { e2 = e2 - 1 }
+        svec_push(mut out, str_slice(src, pos, e2))
+        if nl < 0 { break }
+        pos = nl + 1
+    }
+    return out
+}
+
+fn sg_is_comment_line(line: str) -> bool {
+    return str_starts_with(str_trim(line), "//")
+}
+
+// `E` + 4 digits at pos (case-insensitive `e`).
+fn sg_code_at(s: str, pos: i64) -> bool {
+    if pos < 0 or pos + 5 > str_len(s) { return false }
+    b0 := str_byte(s, pos)
+    if b0 != 69 and b0 != 101 { return false }
+    if pos > 0 and sg_is_ident(str_byte(s, pos - 1)) and str_byte(s, pos - 1) != 95 { return false }
+    if pos + 5 < str_len(s) and sg_is_digit(str_byte(s, pos + 5)) { return false }
+    return sg_is_digit(str_byte(s, pos + 1)) and sg_is_digit(str_byte(s, pos + 2)) and sg_is_digit(str_byte(s, pos + 3)) and sg_is_digit(str_byte(s, pos + 4))
+}
+
+// All E-codes in `s`, uppercased, space-delimited with leading+trailing space: " E0201 E0206 ".
+fn sg_codes_in(s: str) -> str {
+    mut out := " "
+    mut k := 0
+    while k + 5 <= str_len(s) {
+        if sg_code_at(s, k) {
+            out = out + "E" + str_slice(s, k + 1, k + 5) + " "
+            k += 5
+        } else {
+            k += 1
+        }
+    }
+    return out
+}
+
+fn sg_set_has(set: str, code: str) -> bool { return str_contains(set, " " + code + " ") }
+
+fn sg_first_code(set: str) -> str {
+    if str_len(set) < 7 { return "" }
+    return str_slice(set, 1, 6)
+}
+
+fn sg_set_size(set: str) -> i64 { return (str_len(set) - 1) / 6 }
+
+fn sg_set_at(set: str, i: i64) -> str { return str_slice(set, 1 + i * 6, 6 + i * 6) }
+
+fn sg_code_num(code: str) -> i64 { return parse_i64(str_slice(code, 1, 5)) or -1 }
+
+// Integer written immediately before `idx` (skips one backtick / spaces). -1 when none.
+fn sg_int_before(s: str, idx: i64) -> i64 {
+    mut j := idx - 1
+    while j >= 0 and (str_byte(s, j) == 96 or str_byte(s, j) == 32) { j -= 1 }
+    end := j + 1
+    while j >= 0 and (sg_is_digit(str_byte(s, j)) or str_byte(s, j) == 44) { j -= 1 }
+    if end - (j + 1) <= 0 { return -1 }
+    return parse_i64(str_replace(str_slice(s, j + 1, end), ",", "")) or -1
+}
+
+fn sg_join(a: str, b: str) -> str {
+    if str_len(a) == 0 { return b }
+    return path_join(a, b)
+}
+
+fn sg_files_in(dir: str, ext: str) -> StrVec {
+    mut out := svec_new(64, 4096)
+    if not fs_is_dir(dir) { return out }
+    mut names := fs_list_dir(dir)
+    svec_sort(names)
+    mut i := 0
+    while i < svec_len(names) {
+        nm := "" + svec_get(names, i)
+        if str_ends_with(nm, ext) and fs_is_file(path_join(dir, nm)) { svec_push(mut out, nm) }
+        i += 1
+    }
+    svec_free(move names)
+    return out
+}
+
+fn sg_count_files(dir: str) -> i64 {
+    if not fs_is_dir(dir) { return -1 }
+    mut names := fs_list_dir(dir)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(names) {
+        if fs_is_file(path_join(dir, svec_get(names, i))) { n += 1 }
+        i += 1
+    }
+    svec_free(move names)
+    return n
+}
+
+fn sg_walk_vyn(dir: str, depth: i64, mut out: StrVec) {
+    if depth > 12 or not fs_is_dir(dir) { return }
+    mut names := fs_list_dir(dir)
+    svec_sort(names)
+    mut i := 0
+    while i < svec_len(names) {
+        nm := "" + svec_get(names, i)
+        p := path_join(dir, nm)
+        if fs_is_dir(p) {
+            if not str_starts_with(nm, ".") and not str_starts_with(nm, "_tmp") { sg_walk_vyn(p, depth + 1, mut out) }
+        } else if str_ends_with(nm, ".vyn") {
+            svec_push(mut out, p)
+        }
+        i += 1
+    }
+    svec_free(move names)
+}
+
+fn sg_run(argv: StrVec, timeout_ms: i64) -> SubprocResult {
+    return subproc_run(argv, "", "", timeout_ms, 8388608)
+}
+
+fn sg_run3(a: str, b: str, c: str, timeout_ms: i64) -> SubprocResult {
+    mut argv := svec_new(4, 512)
+    svec_push(mut argv, a)
+    svec_push(mut argv, b)
+    svec_push(mut argv, c)
+    res := sg_run(argv, timeout_ms)
+    svec_free(move argv)
+    return res
+}
+
+// ───────────────────────── fail_compile expectations ─────────────────────────
+
+// Suffix `_eNNNN.vyn` -> "ENNNN".
+fn sg_suffix_code(name: str) -> str {
+    n := str_len(name)
+    if n < 11 or not str_ends_with(name, ".vyn") { return "" }
+    if str_byte(name, n - 10) != 95 { return "" }
+    if str_byte(name, n - 9) != 101 { return "" }
+    if not sg_code_at(name, n - 9) { return "" }
+    return "E" + str_slice(name, n - 8, n - 4)
+}
+
+// Codes on the first `EXPECT_ERR|EXPECT_ERROR|EXPECT_FAIL` line within the first 6 lines (key = "ERR")
+// or on every `EXPECT_ALSO` line within the first 8 lines (key = "ALSO").
+fn sg_header_codes(src: str, key: str) -> str {
+    mut lines := sg_split_lines(src)
+    mut out := " "
+    mut i := 0
+    lim := if str_eq(key, "ERR") { 6 } else { 8 }
+    while i < svec_len(lines) and i < lim {
+        line := svec_get(lines, i)
+        if sg_is_comment_line(line) {
+            is_also := str_contains(line, "EXPECT_ALSO")
+            is_all := str_contains(line, "EXPECT_ALL:")
+            is_err := str_contains(line, "EXPECT_ERR") or str_contains(line, "EXPECT_FAIL")
+            if str_eq(key, "ALL") and is_all {
+                cs := sg_codes_in(line)
+                out = out + str_slice(cs, 1, str_len(cs))
+            } else if str_eq(key, "ALSO") and is_also {
+                cs := sg_codes_in(line)
+                out = out + str_slice(cs, 1, str_len(cs))
+            } else if str_eq(key, "ERR") and is_err and not is_also {
+                cs := "" + sg_codes_in(line)
+                svec_free(move lines)
+                return cs
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return out
+}
+
+// Parse-level / resolution codes that may NEVER appear as an incidental secondary diagnostic.
+fn sg_is_parse_code(code: str) -> bool {
+    return str_eq(code, "E0010") or str_eq(code, "E0020") or str_eq(code, "E0030")
+}
+
+// SG08: validates the declaration. Returns "" when well-formed, else the reason.
+fn sg_expect_problem(name: str, src: str) -> str {
+    suf := sg_suffix_code(name)
+    hdr := sg_header_codes(src, "ERR")
+    also := sg_header_codes(src, "ALSO") + str_slice(sg_header_codes(src, "ALL"), 1, str_len(sg_header_codes(src, "ALL")))
+    if str_len(suf) == 0 and sg_set_size(hdr) == 0 {
+        return "no expected code: add `// EXPECT_ERR: E####` in the first 6 lines or an `_eNNNN.vyn` suffix"
+    }
+    if str_len(suf) > 0 and sg_set_size(hdr) > 0 and not str_eq(suf, sg_first_code(hdr)) {
+        return f"filename suffix {suf} disagrees with header primary {sg_first_code(hdr)}"
+    }
+    mut i := 0
+    while i < sg_set_size(also) {
+        c := sg_set_at(also, i)
+        if sg_is_parse_code(c) { return f"EXPECT_ALSO/EXPECT_ALL may not list parse/module code {c}" }
+        i += 1
+    }
+    // Any E-code named in the leading comment block must be a declared one (stale headers lie).
+    declared := sg_declared(name, src)
+    mut lines := sg_split_lines(src)
+    mut k := 0
+    while k < svec_len(lines) and k < 4 and sg_is_comment_line(svec_get(lines, k)) {
+        // `rustc E0382` style references to another compiler's codes are explicit and exempt.
+        hl := str_replace(svec_get(lines, k), "rustc E", "rustc #")
+        cs := sg_codes_in(hl)
+        mut j := 0
+        while j < sg_set_size(cs) {
+            c := sg_set_at(cs, j)
+            if not sg_set_has(declared, c) {
+                svec_free(move lines)
+                return f"header comment names {c}, which the test does not declare (stale or misleading)"
+            }
+            j += 1
+        }
+        k += 1
+    }
+    svec_free(move lines)
+    return ""
+}
+
+fn sg_primary(name: str, src: str) -> str {
+    hdr := sg_header_codes(src, "ERR")
+    if sg_set_size(hdr) > 0 { return sg_first_code(hdr) }
+    return sg_suffix_code(name)
+}
+
+fn sg_declared(name: str, src: str) -> str {
+    mut d := sg_header_codes(src, "ERR")
+    suf := sg_suffix_code(name)
+    if str_len(suf) > 0 and not sg_set_has(d, suf) { d = d + suf + " " }
+    also := sg_header_codes(src, "ALSO")
+    req := sg_header_codes(src, "ALL")
+    return d + str_slice(also, 1, str_len(also)) + str_slice(req, 1, str_len(req))
+}
+
+// Diagnostic codes from `vync check --json` output, in emission order (" E0717 E0403 ").
+fn sg_json_codes(out: str) -> str {
+    mut res := " "
+    key := "\"code\":\""
+    mut pos := str_find(out, key, 0)
+    while pos >= 0 {
+        st := pos + str_len(key)
+        if sg_code_at(out, st) and st + 5 < str_len(out) and str_byte(out, st + 5) == 34 {
+            res = res + str_slice(out, st, st + 5) + " "
+        }
+        pos = str_find(out, key, st)
+    }
+    return res
+}
+
+fn sg_json_ok(out: str, want_ok: bool) -> bool {
+    idx := str_find(out, "{\"ok\":", 0)
+    if idx < 0 { return false }
+    if want_ok { return str_starts_with(str_slice(out, idx, str_len(out)), "{\"ok\":true") }
+    return str_starts_with(str_slice(out, idx, str_len(out)), "{\"ok\":false")
+}
+
+// SG10 verdict for one negative test. "" = conforming.
+fn sg_neg_verdict(rc: i64, timed_out: bool, out: str, primary: str, declared: str, required: str) -> str {
+    if timed_out { return "TIMEOUT (compiler hang)" }
+    if rc == 0 { return "UNEXPECTED_PASS (negative test compiled cleanly)" }
+    if str_contains(out, "[VYN SECURITY]") or str_contains(out, "Stack backtrace:") { return f"COMPILER_CRASH rc={rc}" }
+    if rc != 1 { return f"COMPILER_CRASH rc={rc} (diagnostic exit must be 1)" }
+    if not sg_json_ok(out, false) { return "NO_JSON (`check --json` printed no {\"ok\":false...} object)" }
+    codes := sg_json_codes(out)
+    if sg_set_size(codes) == 0 { return "NO_DIAGNOSTICS (rc=1 without any coded diagnostic)" }
+    if not sg_set_has(codes, primary) { return f"MISSING_EXPECTED {primary}; emitted{codes}" }
+    mut r := 0
+    while r < sg_set_size(required) {
+        rq := sg_set_at(required, r)
+        if not sg_set_has(codes, rq) { return f"MISSING_REQUIRED {rq} (EXPECT_ALL); emitted{codes}" }
+        r += 1
+    }
+    first := sg_first_code(codes)
+    if not str_eq(first, primary) and not sg_set_has(declared, first) {
+        return f"FIRST_DIAGNOSTIC {first} is not declared (primary {primary})"
+    }
+    mut i := 0
+    while i < sg_set_size(codes) {
+        c := sg_set_at(codes, i)
+        if sg_is_parse_code(c) and not sg_is_parse_code(primary) {
+            return f"INCIDENTAL_PARSE_ERROR {c}: the test fails for the wrong reason"
+        }
+        if not sg_set_has(declared, c) { return f"UNDECLARED_DIAGNOSTIC {c} (declare via `// EXPECT_ALSO: {c}` or fix the test)" }
+        i += 1
+    }
+    return ""
+}
+
+// ───────────────────────── positive-test source rules ─────────────────────────
+
+// Detects a top-level `fn main(` or `pub fn main(` outside strings, char literals, `//` / `/* */` comments, and `{...}`.
+fn sg_has_top_main(src: str) -> bool {
+    n := str_len(src)
+    mut i := 0
+    mut in_str := 0
+    mut in_blk := false
+    mut brace_depth := 0
+    mut line_start := true
+    while i < n {
+        c := str_byte(src, i)
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(src, i + 1) == 47 {
+                in_blk = false
+                i += 2
+                continue
+            }
+            if c == 10 or c == 13 { line_start = true }
+            i += 1
+            continue
+        }
+        if in_str != 0 {
+            if c == 92 and i + 1 < n { i += 2; continue }
+            if c == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == 10 or c == 13 {
+            line_start = true
+            i += 1
+            continue
+        }
+        if c == 47 and i + 1 < n and str_byte(src, i + 1) == 47 {
+            while i < n and str_byte(src, i) != 10 and str_byte(src, i) != 13 { i += 1 }
+            continue
+        }
+        if c == 47 and i + 1 < n and str_byte(src, i + 1) == 42 {
+            in_blk = true
+            i += 2
+            continue
+        }
+        if line_start {
+            if c == 32 or c == 9 { i += 1; continue }
+            if brace_depth == 0 and (c == 102 or c == 112) {
+                mut pos := i
+                if c == 112 and pos + 4 <= n and str_eq(str_slice(src, pos, pos + 4), "pub ") {
+                    pos += 4
+                    while pos < n and (str_byte(src, pos) == 32 or str_byte(src, pos) == 9) { pos += 1 }
+                }
+                if pos + 7 <= n and str_eq(str_slice(src, pos, pos + 7), "fn main") {
+                    mut k := pos + 7
+                    while k < n and (str_byte(src, k) == 32 or str_byte(src, k) == 9) { k += 1 }
+                    if k < n and str_byte(src, k) == 40 { return true }
+                }
+            }
+            line_start = false
+        }
+        if c == 34 or c == 39 { in_str = c }
+        else if c == 123 { brace_depth += 1 }
+        else if c == 125 and brace_depth > 0 { brace_depth -= 1 }
+        i += 1
+    }
+    return false
+}
+
+// Replaces `/* ... */` block comments (outside string/char literals and `//` line comments) with spaces,
+// preserving `\n` so line numbers never shift.
+fn sg_strip_block_comments(src: str) -> str {
+    if not str_contains(src, "/*") { return src }
+    n := str_len(src)
+    mut b := buf_new(n + 8)
+    mut in_str := 0
+    mut in_line := false
+    mut in_blk := false
+    mut i := 0
+    while i < n {
+        c := str_byte(src, i)
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(src, i + 1) == 47 {
+                buf_push(b, 32)
+                buf_push(b, 32)
+                in_blk = false
+                i += 2
+                continue
+            }
+            buf_push(b, if c == 10 { 10 } else { 32 })
+        } else if in_line {
+            buf_push(b, c)
+            if c == 10 { in_line = false }
+        } else if in_str != 0 {
+            buf_push(b, c)
+            if c == 92 and i + 1 < n {
+                buf_push(b, str_byte(src, i + 1))
+                i += 2
+                continue
+            }
+            if c == in_str { in_str = 0 }
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 47 {
+            buf_push(b, 47)
+            buf_push(b, 47)
+            in_line = true
+            i += 2
+            continue
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 42 {
+            buf_push(b, 32)
+            buf_push(b, 32)
+            in_blk = true
+            i += 2
+            continue
+        } else if c == 34 or c == 39 {
+            in_str = c
+            buf_push(b, c)
+        } else {
+            buf_push(b, c)
+        }
+        i += 1
+    }
+    return buf_to_owned_str(move b)
+}
+
+// First `max_lines` lines of `src` joined with `\n` (uniform header window across SG16/SG25/SG30/SG06).
+fn sg_head_lines(src: str, max_lines: i64) -> str {
+    mut lines := sg_split_lines(src)
+    mut out := ""
+    mut i := 0
+    while i < svec_len(lines) and i < max_lines {
+        if i > 0 { out = out + "\n" }
+        out = out + svec_get(lines, i)
+        i += 1
+    }
+    svec_free(move lines)
+    return out
+}
+
+// Exact `@test` decorator at start of trimmed line (rejects `@test_foo` / `@testing`).
+fn sg_is_test_attr(t: str) -> bool {
+    if not str_starts_with(t, "@test") { return false }
+    return str_len(t) == 5 or not sg_is_ident(str_byte(t, 5))
+}
+
+// True when `fn_name(` is called in real code (outside comments and string literals) with a word boundary.
+fn sg_has_call_in_code(src: str, fn_name: str, skip_def: bool) -> bool {
+    if str_len(fn_name) == 0 { return false }
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    needle := fn_name + "("
+    mut found := false
+    mut i := 0
+    while i < svec_len(lines) and not found {
+        ct := sg_code_only(svec_get(lines, i))
+        mut p := str_find(ct, needle, 0)
+        while p >= 0 {
+            pre_ok := p == 0 or not sg_is_ident(str_byte(ct, p - 1))
+            is_def := skip_def and p >= 3 and str_eq(str_slice(ct, p - 3, p), "fn ")
+            if pre_ok and not is_def {
+                found = true
+                break
+            }
+            p = str_find(ct, needle, p + 1)
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return found
+}
+
+// Emits SG05 for any `@test` hidden inside a `/* ... */` block comment.
+fn sg_scan_block_disabled_tests(path: str, src: str, mut fz: StrVec) {
+    if not str_contains(src, "/*") or not str_contains(src, "@test") { return }
+    n := str_len(src)
+    mut in_str := 0
+    mut in_line := false
+    mut in_blk := false
+    mut ln := 1
+    mut i := 0
+    while i < n {
+        c := str_byte(src, i)
+        if c == 10 {
+            ln += 1
+            in_line = false
+        }
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(src, i + 1) == 47 {
+                in_blk = false
+                i += 2
+                continue
+            }
+            if c == 64 and i + 5 <= n and str_eq(str_slice(src, i, i + 5), "@test") {
+                if i + 5 == n or not sg_is_ident(str_byte(src, i + 5)) {
+                    sg_emit(mut fz, "SG05", f"{path}:{ln}", "block-commented @test (disabled test)")
+                    i += 5
+                    continue
+                }
+            }
+        } else if in_line {
+        } else if in_str != 0 {
+            if c == 92 and i + 1 < n { i += 2; continue }
+            if c == in_str { in_str = 0 }
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 47 {
+            in_line = true
+            i += 2
+            continue
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 42 {
+            in_blk = true
+            i += 2
+            continue
+        } else if c == 34 or c == 39 {
+            in_str = c
+        }
+        i += 1
+    }
+}
+
+// Argument text of the call whose `(` is at `open`; stops at the matching `)`.
+fn sg_call_arg(line: str, open: i64) -> str {
+    mut depth := 0
+    mut j := open
+    mut in_s := false
+    while j < str_len(line) {
+        b := str_byte(line, j)
+        if in_s {
+            if b == 92 { j += 1 } else if b == 34 { in_s = false }
+        } else if b == 34 {
+            in_s = true
+        } else if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 { return str_slice(line, open + 1, j) }
+        }
+        j += 1
+    }
+    return str_slice(line, open + 1, str_len(line))
+}
+
+// Cuts a top-level `, "msg"` from an assert argument.
+fn sg_assert_cond(arg: str) -> str {
+    mut depth := 0
+    mut in_s := false
+    mut j := 0
+    while j < str_len(arg) {
+        b := str_byte(arg, j)
+        if in_s {
+            if b == 92 { j += 1 } else if b == 34 { in_s = false }
+        } else if b == 34 {
+            in_s = true
+        } else if b == 40 or b == 91 {
+            depth += 1
+        } else if b == 41 or b == 93 {
+            depth -= 1
+        } else if b == 44 and depth == 0 {
+            return str_trim(str_slice(arg, 0, j))
+        }
+        j += 1
+    }
+    return str_trim(arg)
+}
+
+fn sg_is_int_lit(s: str) -> bool {
+    if str_len(s) == 0 { return false }
+    mut j := 0
+    while j < str_len(s) {
+        if not sg_is_digit(str_byte(s, j)) { return false }
+        j += 1
+    }
+    return true
+}
+
+// SG05: an assert whose condition cannot fail. `x != x` stays legal (NaN probe).
+fn sg_is_tautology(cond: str) -> bool {
+    c := str_trim(cond)
+    if str_eq(c, "true") or str_eq(c, "not false") or str_eq(c, "(true)") or str_eq(c, "1") { return true }
+    if str_contains(c, " and ") or str_contains(c, " or ") { return false }
+    op := sg_cmp_op(c)
+    if op > 0 {
+        pos := op / 4
+        lhs := str_trim(str_slice(c, 0, pos))
+        rhs := str_trim(str_slice(c, pos + op % 4, str_len(c)))
+        // `x == x` / `x <= x` always hold; `x != x` is the NaN probe, not a tautology
+        reflexive := op % 4 == 2 and str_byte(c, pos) != 33
+        if reflexive and str_len(lhs) > 0 and str_eq(lhs, rhs) { return true }
+        // literal vs literal is constant: vacuous when true, a guaranteed failure when false
+        if sg_is_lit(lhs) and sg_is_lit(rhs) { return true }
+    }
+    if str_starts_with(c, "str_eq(") and str_ends_with(c, ")") {
+        inner := str_slice(c, 7, str_len(c) - 1)
+        cm := sg_top_comma(inner)
+        if cm > 0 {
+            a := str_trim(str_slice(inner, 0, cm))
+            b := str_trim(str_slice(inner, cm + 1, str_len(inner)))
+            if str_eq(a, b) or (sg_is_lit(a) and sg_is_lit(b)) { return true }
+        }
+    }
+    return false
+}
+
+// Literal operand: signed int/float or a plain string literal.
+fn sg_is_lit(s: str) -> bool {
+    if str_len(s) >= 2 and str_starts_with(s, "\"") and str_ends_with(s, "\"") { return str_find_byte(str_slice(s, 1, str_len(s) - 1), 34, 0) < 0 }
+    mut t := if str_starts_with(s, "-") { str_slice(s, 1, str_len(s)) } else { s }
+    dot := str_find_byte(t, 46, 0)
+    if dot > 0 { return sg_is_int_lit(str_slice(t, 0, dot)) and sg_is_int_lit(str_slice(t, dot + 1, str_len(t))) }
+    return sg_is_int_lit(t)
+}
+
+fn sg_top_comma(s: str) -> i64 {
+    mut depth := 0
+    mut in_s := false
+    mut i := 0
+    while i < str_len(s) {
+        b := str_byte(s, i)
+        if in_s {
+            if b == 92 { i += 1 } else if b == 34 { in_s = false }
+        } else if b == 34 { in_s = true } else if b == 40 or b == 91 { depth += 1 } else if b == 41 or b == 93 { depth -= 1 } else if b == 44 and depth == 0 { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Number of independent failure oracles in a positive test (asserts, guarded non-zero exits, test-kit suites).
+fn sg_oracle_count(src: str) -> i64 {
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        line := svec_get(lines, i)
+        if not sg_is_comment_line(line) {
+            t := str_trim(sg_code_only(line))
+            if str_contains(t, "assert(") or str_contains(t, "assert_") or str_contains(t, "_t_assert(") { n += 1 }
+            if str_contains(t, "suite_finish(") or str_contains(t, "exit_process(") or str_contains(t, "panic(") { n += 1 }
+            if sg_is_test_attr(t) { n += 1 }
+            rp := str_find(t, "return ", 0)
+            if rp >= 0 {
+                rest := str_trim(str_slice(t, rp + 7, str_len(t)))
+                if str_len(rest) > 0 {
+                    b := str_byte(rest, 0)
+                    if b == 45 or (sg_is_digit(b) and b != 48) or str_starts_with(rest, "err(") { n += 1 }
+                }
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// SG05 + SG07 source findings for a positive test.
+fn sg_scan_pass_source(path: str, src: str, mut fz: StrVec) {
+    sg_scan_block_disabled_tests(path, src, mut fz)
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    has_main := sg_has_top_main(src)
+    mut tests := svec_new(16, 512)
+    mut i := 0
+    while i < svec_len(lines) {
+        line := svec_get(lines, i)
+        t := str_trim(line)
+        ln := i + 1
+        if str_starts_with(t, "//") {
+            after := str_trim(str_slice(t, 2, str_len(t)))
+            if sg_is_test_attr(after) { sg_emit(mut fz, "SG05", f"{path}:{ln}", "commented-out @test (disabled test)") }
+        } else {
+            if str_starts_with(t, "@skip") or str_starts_with(t, "@ignore") or str_starts_with(t, "@disabled") {
+                sg_emit(mut fz, "SG05", f"{path}:{ln}", "skip/ignore decorator on a test")
+            }
+            ct := sg_code_only(t)
+            mut ap := str_find(ct, "assert(", 0)
+            while ap >= 0 {
+                if ap == 0 or not sg_is_ident(str_byte(ct, ap - 1)) {
+                    cond := sg_assert_cond(sg_call_arg(t, ap + 6))
+                    if sg_is_tautology_line(cond, t) { sg_emit(mut fz, "SG05", f"{path}:{ln}", f"tautological assert({cond})") }
+                }
+                ap = str_find(ct, "assert(", ap + 7)
+            }
+            if sg_is_test_attr(t) {
+                // test fn name: `@test fn name(` on the same line, else `fn name(` on the next line
+                mut decl := t
+                if str_find(t, "fn ", 0) < 0 and i + 1 < svec_len(lines) { decl = str_trim(svec_get(lines, i + 1)) }
+                fp := str_find(decl, "fn ", 0)
+                if fp >= 0 {
+                    op := str_find(decl, "(", fp)
+                    if op > fp + 3 { svec_push(mut tests, str_trim(str_slice(decl, fp + 3, op))) }
+                }
+            }
+        }
+        i += 1
+    }
+    if svec_len(tests) == 0 and not has_main and not sg_has_script_body(lines) {
+        sg_emit(mut fz, "SG07", path, "no `fn main`, no @test and no top-level script body: nothing executes")
+    }
+    if has_main {
+        mut k := 0
+        while k < svec_len(tests) {
+            nm := "" + svec_get(tests, k)
+            if not sg_has_call_in_code(src, nm, true) {
+                sg_emit(mut fz, "SG07", path, f"@test fn {nm} is never called from main: `vync run` never executes it")
+            }
+            k += 1
+        }
+    }
+    if sg_oracle_count(src) == 0 and not sg_has_external_oracle(src) {
+        sg_emit(mut fz, "SG06", path, "no oracle (assert / @test / non-zero exit guard): output is never verified")
+    }
+    svec_free(move tests)
+    svec_free(move lines)
+}
+
+// Script-mode files execute column-0 statements (`name := ...`, `println(...)`).
+fn sg_has_script_body(lines: StrVec) -> bool {
+    mut i := 0
+    while i < svec_len(lines) {
+        l := svec_get(lines, i)
+        if str_len(l) > 0 and str_byte(l, 0) != 32 and str_byte(l, 0) != 9 and not str_starts_with(l, "//") {
+            cl := sg_code_only(l)
+            if str_contains(cl, " := ") or str_starts_with(cl, "println(") or str_starts_with(cl, "assert(") or str_starts_with(cl, "mut ") or str_starts_with(cl, "var ") or str_starts_with(cl, "for ") or str_starts_with(cl, "while ") or str_starts_with(cl, "if ") {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn sg_has_script_body_src(src: str) -> bool {
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    ok := sg_has_script_body(lines)
+    svec_free(move lines)
+    return ok
+}
+
+// The only accepted external oracle: a GPU kernel test whose header (first 12 lines) names the CI `spirv-val` gate,
+// which compiles every `@gpu*` file in tests/pass to SPIR-V and validates it.
+fn sg_has_external_oracle(src: str) -> bool {
+    head := sg_head_lines(src, 12)
+    return str_contains(head, "// ORACLE: spirv-val") and str_contains(src, "\n@gpu")
+}
+
+// Self-equality of a non-literal expression (`x == x`) is a legal NaN probe ONLY when the line says `// nan-check`.
+// Literal tautologies (`true`, `1 == 1`, `1.5 == 1.5`, `3 > 2`, `"a" == "a"`, `x <= x`, `str_eq(s, s)`) are never legal.
+fn sg_is_tautology_line(cond: str, line: str) -> bool {
+    if not sg_is_tautology(cond) { return false }
+    if not str_contains(line, "// nan-check") { return true }
+    c := str_trim(cond)
+    op := sg_cmp_op(c)
+    if op <= 0 or op % 4 != 2 { return true }
+    pos := op / 4
+    if str_byte(c, pos) != 61 { return true }
+    lhs := str_trim(str_slice(c, 0, pos))
+    rhs := str_trim(str_slice(c, pos + 2, str_len(c)))
+    if str_len(lhs) == 0 or not str_eq(lhs, rhs) or sg_is_lit(lhs) { return true }
+    return false
+}
+
+// ───────────────────────── naming / layout / docs ─────────────────────────
+
+fn sg_is_snake_vyn(name: str) -> bool {
+    n := str_len(name)
+    if n < 5 or not str_ends_with(name, ".vyn") { return false }
+    mut j := 0
+    while j < n - 4 {
+        b := str_byte(name, j)
+        if not ((b >= 97 and b <= 122) or sg_is_digit(b) or b == 95) { return false }
+        j += 1
+    }
+    return str_byte(name, 0) != 95
+}
+
+fn sg_prefix(name: str) -> str {
+    us := str_find_byte(name, 95, 0)
+    if us <= 0 { return str_slice(name, 0, str_len(name) - 4) }
+    return str_slice(name, 0, us)
+}
+
+// `name` must start with `<token>_` for some registered token (multi-segment tokens like `frame_arena` allowed).
+fn sg_prefix_ok(registry: str, name: str) -> bool {
+    mut p := 1
+    while p < str_len(registry) {
+        sp := str_find_byte(registry, 32, p)
+        if sp < 0 { break }
+        if sp > p and str_starts_with(name, str_slice(registry, p, sp) + "_") { return true }
+        p = sp + 1
+    }
+    return false
+}
+
+// Prefix registry = backticked tokens on the `- Standard domain prefixes:` line of tests/README.md.
+fn sg_prefix_registry(readme: str) -> str {
+    key := "Standard domain prefixes:"
+    st := str_find(readme, key, 0)
+    if st < 0 { return " " }
+    nl := str_find_byte(readme, 10, st)
+    en := if nl < 0 { str_len(readme) } else { nl }
+    line := str_slice(readme, st, en)
+    mut out := " "
+    mut p := str_find_byte(line, 96, 0)
+    while p >= 0 {
+        q := str_find_byte(line, 96, p + 1)
+        if q < 0 { break }
+        out = out + str_slice(line, p + 1, q) + " "
+        p = str_find_byte(line, 96, q + 1)
+    }
+    return out
+}
+
+fn sg_scan_layout(root: str, sub: str, registry: str, mut seen: StrMap, mut fz: StrVec) {
+    dir := sg_join(root, "tests/" + sub)
+    if not fs_is_dir(dir) {
+        sg_emit(mut fz, "SG01", "tests/" + sub, "missing test directory")
+        return
+    }
+    mut names := fs_list_dir(dir)
+    svec_sort(names)
+    mut i := 0
+    while i < svec_len(names) {
+        nm := "" + svec_get(names, i)
+        rel := "tests/" + sub + "/" + nm
+        p := path_join(dir, nm)
+        if fs_is_dir(p) {
+            sg_emit(mut fz, "SG01", rel, "sub-directory inside a test root is silently skipped by every runner")
+        } else if not str_ends_with(nm, ".vyn") {
+            sg_emit(mut fz, "SG01", rel, "non-.vyn file in a test root (move to tests/fixtures/)")
+        } else {
+            if not sg_is_snake_vyn(nm) { sg_emit(mut fz, "SG02", rel, "name must be lowercase snake_case `<domain>_<case>.vyn`") }
+            if not sg_prefix_ok(registry, nm) { sg_emit(mut fz, "SG02", rel, f"domain prefix `{sg_prefix(nm)}` is not registered in tests/README.md") }
+            src := fs_read_text(p) or ""
+            h := sha256_str(str_replace(src, "\r", ""))
+            if smap_has(seen, h) {
+                sg_emit(mut fz, "SG03", rel, "byte-identical duplicate of " + smap_get_str(seen, h, "?"))
+            } else {
+                smap_set_str(mut seen, h, rel)
+            }
+        }
+        i += 1
+    }
+    svec_free(move names)
+}
+
+// Number in the second table cell of the tests/README.md row for `dir/`. -1 when absent.
+fn sg_readme_count(readme: str, dir: str) -> i64 {
+    st := str_find(readme, "| [`" + dir + "/`]", 0)
+    if st < 0 { return -1 }
+    c1 := str_find(readme, "| ", st + 4)
+    if c1 < 0 { return -1 }
+    c2 := str_find(readme, " |", c1 + 2)
+    if c2 < 0 { return -1 }
+    return parse_i64(str_replace(str_trim(str_slice(readme, c1 + 2, c2)), ",", "")) or -1
+}
+
+// Every `<N><anchor>` claim in `text` must equal `want`.
+fn sg_claims(doc: str, text: str, anchor: str, want: i64, mut fz: StrVec) {
+    mut p := str_find(text, anchor, 0)
+    while p >= 0 {
+        got := sg_int_before(text, p)
+        if got >= 0 and got != want { sg_emit(mut fz, "SG09", doc, f"claims {got} for `{anchor}` but the tree has {want}") }
+        p = str_find(text, anchor, p + str_len(anchor))
+    }
+}
+
+fn sg_scan_docs(root: str, max_code: i64, mut fz: StrVec) {
+    readme := fs_read_text(sg_join(root, "tests/README.md")) or ""
+    if str_len(readme) == 0 {
+        sg_emit(mut fz, "SG09", "tests/README.md", "missing")
+        return
+    }
+    mut dirs := svec_new(8, 128)
+    svec_push(mut dirs, "pass")
+    svec_push(mut dirs, "fail_compile")
+    svec_push(mut dirs, "wasm")
+    svec_push(mut dirs, "audit")
+    svec_push(mut dirs, "fixtures")
+    mut i := 0
+    while i < svec_len(dirs) {
+        d := svec_get(dirs, i)
+        want := sg_count_files(sg_join(root, "tests/" + d))
+        got := sg_readme_count(readme, d)
+        if want >= 0 and got != want { sg_emit(mut fz, "SG09", "tests/README.md", f"`{d}/` row says {got}, directory holds {want} files") }
+        i += 1
+    }
+    svec_free(move dirs)
+    rng := str_find(readme, "`E0001`", 0)
+    if rng >= 0 {
+        hi_end := if rng + 20 < str_len(readme) { rng + 20 } else { str_len(readme) }
+        hi := sg_codes_in(str_slice(readme, rng + 7, hi_end))
+        if sg_set_size(hi) > 0 and sg_code_num(sg_first_code(hi)) < max_code {
+            sg_emit(mut fz, "SG09", "tests/README.md", f"error-code range ends at {sg_first_code(hi)} but tests expect E0{max_code}")
+        }
+    }
+    pass_n := sg_count_vyn(sg_join(root, "tests/pass"))
+    fail_n := sg_count_vyn(sg_join(root, "tests/fail_compile"))
+    core_n := sg_count_vyn(sg_join(root, "std"))
+    py_n := sg_count_vyn(sg_join(root, "std/py"))
+    mut docs := svec_new(4, 128)
+    svec_push(mut docs, "AGENTS.md")
+    svec_push(mut docs, "README.md")
+    svec_push(mut docs, "CONTRIBUTING.md")
+    svec_push(mut docs, "tests/README.md")
+    mut d := 0
+    while d < svec_len(docs) {
+        dn := svec_get(docs, d)
+        txt := fs_read_text(sg_join(root, dn)) or ""
+        if str_len(txt) > 0 {
+            sg_claims(dn, txt, "` core `std/*.vyn`", core_n, mut fz)
+            sg_claims(dn, txt, "` `std/py/*.vyn`", py_n, mut fz)
+            sg_claims(dn, txt, " native pure-Vyn stdlib modules", core_n + py_n, mut fz)
+            sg_claims(dn, txt, "%20pure--Vyn%20modules", core_n + py_n, mut fz)
+            sg_claims(dn, txt, " Modules](", core_n + py_n, mut fz)
+            sg_claims(dn, txt, "` modules (`", core_n + py_n, mut fz)
+            sg_claims(dn, txt, "` standard library modules", core_n + py_n, mut fz)
+            sg_claims(dn, txt, " negative fail_compile", fail_n, mut fz)
+            sg_claims(dn, txt, " positive runtime tests", pass_n, mut fz)
+            er := str_find(txt, "E0001..", 0)
+            if er >= 0 and max_code > 0 {
+                er_end := if er + 16 < str_len(txt) { er + 16 } else { str_len(txt) }
+                ehi := sg_codes_in(str_slice(txt, er + 7, er_end))
+                if sg_set_size(ehi) > 0 and sg_code_num(sg_first_code(ehi)) < max_code {
+                    sg_emit(mut fz, "SG09", dn, f"error-code range ends at {sg_first_code(ehi)} but tests expect E0{max_code}")
+                }
+            }
+        }
+        d += 1
+    }
+    svec_free(move docs)
+}
+
+fn sg_count_vyn(dir: str) -> i64 {
+    mut v := sg_files_in(dir, ".vyn")
+    n := svec_len(v)
+    svec_free(move v)
+    return n
+}
+
+// SG04: merge-conflict and lazy-truncation markers in any source file.
+fn sg_marker_problem(line: str) -> str {
+    if str_starts_with(line, "<<<<<<< ") or str_starts_with(line, ">>>>>>> ") or str_eq(line, "=======") or str_eq(line, "<<<<<<<") or str_eq(line, ">>>>>>>") {
+        return "merge-conflict marker"
+    }
+    t := str_to_lower(str_trim(line))
+    if str_starts_with(t, "//") {
+        body := str_trim(str_slice(t, 2, str_len(t)))
+        if str_starts_with(body, "...") {
+            rest := str_trim(str_slice(body, 3, str_len(body)))
+            if str_starts_with(rest, "existing") or str_starts_with(rest, "rest of") or str_starts_with(rest, "unchanged") or str_starts_with(rest, "same as") or str_starts_with(rest, "remaining") or str_starts_with(rest, "omitted") {
+                return "lazy truncation marker (code was elided, not written)"
+            }
+        }
+    }
+    return ""
+}
+
+fn sg_scan_markers(root: str, mut fz: StrVec) {
+    mut files := svec_new(1024, 65536)
+    mut roots := svec_new(8, 128)
+    svec_push(mut roots, "compiler")
+    svec_push(mut roots, "std")
+    svec_push(mut roots, "tools")
+    svec_push(mut roots, "tests")
+    svec_push(mut roots, "examples")
+    mut r := 0
+    while r < svec_len(roots) {
+        sg_walk_vyn(sg_join(root, svec_get(roots, r)), 0, mut files)
+        r += 1
+    }
+    svec_free(move roots)
+    mut i := 0
+    while i < svec_len(files) {
+        fp := "" + svec_get(files, i)
+        src := fs_read_text(fp) or ""
+        if str_contains(src, "<<<<<<<") or str_contains(src, ">>>>>>>") or str_contains(src, "=======") or str_contains(src, "...") {
+            mut lines := sg_split_lines(src)
+            mut k := 0
+            while k < svec_len(lines) {
+                why := sg_marker_problem(svec_get(lines, k))
+                if str_len(why) > 0 { sg_emit(mut fz, "SG04", f"{fp}:{k + 1}", why) }
+                k += 1
+            }
+            svec_free(move lines)
+        }
+        i += 1
+    }
+    svec_free(move files)
+}
+
+// ───────────────────────── test-suite scan (SG01..SG11) ─────────────────────────
+
+fn sg_scan_tests(root: str, vync: str, mut snaps: StrMap, mut fz: StrVec) -> i64 {
+    readme := fs_read_text(sg_join(root, "tests/README.md")) or ""
+    registry := sg_prefix_registry(readme)
+    if str_len(str_trim(registry)) == 0 { sg_emit(mut fz, "SG02", "tests/README.md", "no `Standard domain prefixes:` registry line") }
+    mut seen := smap_new(1024)
+    sg_scan_layout(root, "pass", registry, mut seen, mut fz)
+    sg_scan_layout(root, "fail_compile", registry, mut seen, mut fz)
+    smap_free(move seen)
+
+    // Positive tests: source rules + `check --json` must be clean.
+    pdir := sg_join(root, "tests/pass")
+    mut pfiles := sg_files_in(pdir, ".vyn")
+    mut i := 0
+    while i < svec_len(pfiles) {
+        nm := "" + svec_get(pfiles, i)
+        fp := path_join(pdir, nm)
+        src := fs_read_text(fp) or ""
+        sg_scan_pass_source("tests/pass/" + nm, src, mut fz)
+        sg_scan_vacuous_tests("tests/pass/" + nm, src, mut fz)
+        sg_scan_hatch_reasons("tests/pass/" + nm, src, mut fz)
+        res := sg_run_check(vync, fp)
+        if res.timed_out or res.exit_code != 0 or not sg_json_ok(res.stdout, true) {
+            sg_emit(mut fz, "SG11", "tests/pass/" + nm, f"`check --json` rejects a positive test (rc={res.exit_code}){sg_json_codes(res.stdout)}")
+        }
+        i += 1
+    }
+    if svec_len(pfiles) == 0 { sg_emit(mut fz, "SG11", "tests/pass", "empty positive suite") }
+    svec_free(move pfiles)
+
+    // Negative tests: declaration + exact diagnostic contract.
+    fdir := sg_join(root, "tests/fail_compile")
+    mut ffiles := sg_files_in(fdir, ".vyn")
+    mut max_code := 0
+    mut j := 0
+    while j < svec_len(ffiles) {
+        nm := "" + svec_get(ffiles, j)
+        fp := path_join(fdir, nm)
+        rel := "tests/fail_compile/" + nm
+        src := fs_read_text(fp) or ""
+        sg_scan_hatch_reasons(rel, src, mut fz)
+        prob := sg_expect_problem(nm, src)
+        if str_len(prob) > 0 {
+            sg_emit(mut fz, "SG08", rel, prob)
+        } else {
+            primary := sg_primary(nm, src)
+            declared := sg_declared(nm, src)
+            cn := sg_code_num(primary)
+            if cn > max_code { max_code = cn }
+            res := sg_run_check(vync, fp)
+            smap_set_str(mut snaps, nm, sg_diag_snapshot(res.stdout))
+            why := sg_neg_verdict(res.exit_code, res.timed_out, res.stdout + res.stderr, primary, declared, sg_header_codes(src, "ALL"))
+            if str_len(why) > 0 { sg_emit(mut fz, "SG10", rel, why) }
+        }
+        j += 1
+    }
+    if svec_len(ffiles) == 0 { sg_emit(mut fz, "SG10", "tests/fail_compile", "empty negative suite") }
+    svec_free(move ffiles)
+    return max_code
+}
+
+fn sg_run_check(vync: str, fp: str) -> SubprocResult {
+    mut argv := svec_new(4, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "check")
+    svec_push(mut argv, "--json")
+    svec_push(mut argv, fp)
+    res := sg_run(argv, 60000)
+    svec_free(move argv)
+    return res
+}
+
+// SG12: every stdlib module must compile when imported ALONE (stub `use std::m`),
+// and every tool / example program must check as a root file.
+fn sg_scan_standalone(root: str, vync: str, tmp: str, mut fz: StrVec) {
+    mut dirs := svec_new(8, 128)
+    svec_push(mut dirs, "std")
+    svec_push(mut dirs, "std/py")
+    svec_push(mut dirs, "tools")
+    svec_push(mut dirs, "examples")
+    mut d := 0
+    while d < svec_len(dirs) {
+        rel_dir := "" + svec_get(dirs, d)
+        dir := sg_join(root, rel_dir)
+        is_std := str_starts_with(rel_dir, "std")
+        mut files := sg_files_in(dir, ".vyn")
+        mut i := 0
+        while i < svec_len(files) {
+            nm := "" + svec_get(files, i)
+            fp := path_join(dir, nm)
+            mut target := fp
+            if is_std {
+                stem := str_slice(nm, 0, str_len(nm) - 4)
+                modp := if str_eq(rel_dir, "std/py") { "std::py::" + stem } else { "std::" + stem }
+                target = path_join(tmp, "sg_stub_" + str_replace(modp, "::", "_") + ".vyn")
+                if not fs_write_text(target, "use " + modp + "\n\nfn main() -> i32 {\n    return 0\n}\n") {
+                    sg_emit(mut fz, "SG12", fp, "cannot write standalone check stub (fail-closed)")
+                    i += 1
+                    continue
+                }
+            }
+            res := sg_run_check(vync, target)
+            if is_std { sys_fs_remove(target) }
+            if res.timed_out or res.exit_code != 0 or not sg_json_ok(res.stdout, true) {
+                sg_emit(mut fz, "SG12", fp, f"does not compile standalone (rc={res.exit_code}){sg_json_codes(res.stdout)}")
+            }
+            i += 1
+        }
+        svec_free(move files)
+        d += 1
+    }
+    svec_free(move dirs)
+    res := sg_run_check(vync, sg_join(root, "compiler/main.vyn"))
+    if res.exit_code != 0 { sg_emit(mut fz, "SG12", "compiler/main.vyn", f"compiler does not check (rc={res.exit_code}){sg_json_codes(res.stdout)}") }
+}
+
+// ───────────────────────── git ratchets (SG20..SG24) ─────────────────────────
+
+fn sg_git(root: str, a: str, b: str, c: str, d: str) -> SubprocResult {
+    mut argv := svec_new(8, 512)
+    svec_push(mut argv, "git")
+    svec_push(mut argv, "-C")
+    svec_push(mut argv, if str_len(root) == 0 { "." } else { root })
+    svec_push(mut argv, a)
+    if str_len(b) > 0 { svec_push(mut argv, b) }
+    if str_len(c) > 0 { svec_push(mut argv, c) }
+    if str_len(d) > 0 { svec_push(mut argv, d) }
+    res := sg_run(argv, 60000)
+    svec_free(move argv)
+    return res
+}
+
+// Lines of a workflow that invoke a verification step.
+fn sg_gate_lines(yml: str) -> i64 {
+    mut lines := sg_split_lines(yml)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        t := str_trim(svec_get(lines, i))
+        if not str_starts_with(t, "#") and not str_starts_with(t, "- name:") and not str_starts_with(t, "name:") {
+            if str_contains(t, " check ") or str_contains(t, " build ") or str_contains(t, " test ") or str_contains(t, " run ") or str_contains(t, "spirv-val") or str_contains(t, "verify_gate") or str_contains(t, "strict_gate") or str_contains(t, "alive_check") or str_contains(t, "codesign -v") or str_contains(t, "node ") {
+                n += 1
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// Raw numeric codegen slot accesses: `ibuf_get(state, 12)`, `ibuf_set(cg.state, 7, ...)`.
+fn sg_magic_slots(src: str) -> i64 {
+    n_src := str_len(src)
+    mut n := 0
+    mut p := str_find(src, "ibuf_", 0)
+    while p >= 0 {
+        q := p + 5
+        if q + 4 <= n_src and (str_starts_with(str_slice(src, q, q + 4), "get(") or str_starts_with(str_slice(src, q, q + 4), "set(")) {
+            mut k := q + 4
+            while k < n_src and str_byte(src, k) == 32 { k += 1 }
+            if k + 3 <= n_src and str_eq(str_slice(src, k, k + 3), "cg.") { k += 3 }
+            if k + 5 <= n_src and str_eq(str_slice(src, k, k + 5), "state") {
+                k += 5
+                while k < n_src and str_byte(src, k) == 32 { k += 1 }
+                if k < n_src and str_byte(src, k) == 44 {
+                    k += 1
+                    while k < n_src and str_byte(src, k) == 32 { k += 1 }
+                    if k < n_src and sg_is_digit(str_byte(src, k)) { n += 1 }
+                }
+            }
+        }
+        p = str_find(src, "ibuf_", p + 5)
+    }
+    return n
+}
+
+// Every construct that relaxes a test contract counts as one hatch (uniform 12-line header window).
+fn sg_hatches(src: str) -> i64 {
+    head := sg_head_lines(src, 12)
+    mut n := sg_count_sub(head, "NONDET_OUTPUT") + sg_count_sub(head, "// ORACLE:") + sg_count_sub(src, "// nan-check")
+    n += sg_set_size(sg_header_codes(src, "ALSO"))
+    return n
+}
+
+fn sg_count_sub(s: str, needle: str) -> i64 {
+    mut n := 0
+    mut p := str_find(s, needle, 0)
+    while p >= 0 {
+        n += 1
+        p = str_find(s, needle, p + str_len(needle))
+    }
+    return n
+}
+
+// Counts `needle` occurrences in real code only (ignores `//` and `/* */` comments and string literals).
+fn sg_count_code_sub(src: str, needle: str) -> i64 {
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        n += sg_count_sub(sg_code_only(svec_get(lines, i)), needle)
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// Commit trailer line `KEY <reason, >=10 chars>` at line start (never matches prose mentions like `without GATE-CHANGE:`).
+fn sg_has_trailer(log_body: str, key: str) -> bool {
+    mut lines := sg_split_lines(log_body)
+    mut found := false
+    mut i := 0
+    while i < svec_len(lines) {
+        t := str_trim(svec_get(lines, i))
+        if str_starts_with(t, key) {
+            reason := str_trim(str_slice(t, str_len(key), str_len(t)))
+            if str_len(reason) >= 10 {
+                found = true
+                break
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return found
+}
+
+fn sg_is_lock_path(p: str) -> bool {
+    return str_eq(p, "tests/fail_compile.lock") or (str_starts_with(p, "tests/pass.") and str_ends_with(p, ".lock"))
+}
+
+fn sg_show(root: str, base: str, path: str) -> str {
+    res := sg_git(root, "show", base + ":" + path, "", "")
+    if res.exit_code != 0 { return "" }
+    return res.stdout
+}
+
+fn sg_scan_git(root: str, base: str, mut fz: StrVec) {
+    rv := sg_git(root, "rev-parse", "--verify", base + "^{commit}", "")
+    if rv.exit_code != 0 {
+        sg_emit(mut fz, "SG20", base, "ratchet base is not a commit (fail-closed)")
+        return
+    }
+    lg := sg_git(root, "log", "--format=%B", base + "..HEAD", "")
+    allow_test_removal := sg_has_trailer(lg.stdout, "TEST-REMOVAL:")
+    allow_gate_change := sg_has_trailer(lg.stdout, "GATE-CHANGE:")
+    df := sg_git(root, "diff", "--name-status", "-M", base)
+    if df.exit_code != 0 or df.timed_out {
+        sg_emit(mut fz, "SG20", base, "git diff failed (fail-closed)")
+        return
+    }
+    // Untracked files are ratcheted exactly like added ones: a new test cannot hide by never being `git add`ed.
+    ur := sg_git(root, "ls-files", "--others", "--exclude-standard", "")
+    if ur.exit_code != 0 or ur.timed_out {
+        sg_emit(mut fz, "SG20", base, "git ls-files failed (fail-closed)")
+        return
+    }
+    mut untracked := sg_split_lines(ur.stdout)
+    mut status := df.stdout
+    mut ui := 0
+    while ui < svec_len(untracked) {
+        up := "" + svec_get(untracked, ui)
+        if str_len(up) > 0 { status = status + "A\t" + up + "\n" }
+        ui += 1
+    }
+    sg_scan_added_lines(root, base, untracked, mut fz)
+    svec_free(move untracked)
+    mut lines := sg_split_lines(status)
+    mut touched_compiler := false
+    mut touched_bin_win := false
+    mut touched_bin_lnx := false
+    mut touched_bin_mac := false
+    mut gate_before := 0
+    mut gate_after := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        ln := svec_get(lines, i)
+        t1 := str_find_byte(ln, 9, 0)
+        if t1 > 0 {
+            st := str_slice(ln, 0, 1)
+            t2 := str_find_byte(ln, 9, t1 + 1)
+            old := if t2 > 0 { str_slice(ln, t1 + 1, t2) } else { str_slice(ln, t1 + 1, str_len(ln)) }
+            cur := if t2 > 0 { str_slice(ln, t2 + 1, str_len(ln)) } else { old }
+            if str_starts_with(old, "compiler/") or str_starts_with(cur, "compiler/") { touched_compiler = true }
+            if str_eq(cur, "bin/vync.exe") { touched_bin_win = true }
+            if str_eq(cur, "bin/vync-linux-x64") { touched_bin_lnx = true }
+            if str_eq(cur, "bin/vync-macos-arm64") { touched_bin_mac = true }
+            // SG20: deleted / relocated tests
+            if str_starts_with(old, "tests/") {
+                if str_eq(st, "D") and not allow_test_removal {
+                    sg_emit(mut fz, "SG20", old, "test deleted without a `TEST-REMOVAL: <reason>` commit trailer")
+                }
+                if str_eq(st, "R") {
+                    if str_starts_with(old, "tests/fail_compile/") and not str_starts_with(cur, "tests/fail_compile/") {
+                        sg_emit(mut fz, "SG20", old, "negative test moved out of tests/fail_compile/ -> " + cur)
+                    } else if not str_starts_with(cur, "tests/") and not allow_test_removal {
+                        sg_emit(mut fz, "SG20", old, "test moved out of tests/ without `TEST-REMOVAL:`")
+                    }
+                }
+            }
+            // SG25: escape hatches (NONDET_OUTPUT, ORACLE:, nan-check, EXPECT_ALSO) may only grow with `GATE-CHANGE:`
+            if not str_eq(st, "D") and not allow_gate_change and str_starts_with(cur, "tests/") and str_ends_with(cur, ".vyn") {
+                prev := if str_eq(st, "A") { "" } else { sg_show(root, base, old) }
+                now_src := fs_read_text(sg_join(root, cur)) or ""
+                hb := sg_hatches(prev)
+                ha := sg_hatches(now_src)
+                if ha > hb { sg_emit(mut fz, "SG25", cur, f"escape hatches grew {hb} -> {ha} (NONDET_OUTPUT / ORACLE: / nan-check / EXPECT_ALSO) without `GATE-CHANGE:`") }
+            }
+            // SG21: oracle ratchet on modified positive tests
+            if (str_eq(st, "M") or str_eq(st, "R")) and str_starts_with(old, "tests/pass/") and str_starts_with(cur, "tests/pass/") and not allow_test_removal {
+                before := sg_oracle_count(sg_show(root, base, old))
+                after_src := fs_read_text(sg_join(root, cur)) or ""
+                after := sg_oracle_count(after_src)
+                if after < before { sg_emit(mut fz, "SG21", cur, f"oracle count dropped {before} -> {after} (weakened test)") }
+            }
+            // SG22: CI gate ratchet (.yml and .yaml workflows)
+            if str_starts_with(old, ".github/workflows/") and (str_ends_with(old, ".yml") or str_ends_with(old, ".yaml")) {
+                gate_before += sg_gate_lines(sg_show(root, base, old))
+                if not str_eq(st, "D") and str_starts_with(cur, ".github/workflows/") {
+                    gate_after += sg_gate_lines(fs_read_text(sg_join(root, cur)) or "")
+                }
+            }
+            // SG22: the quarantine baseline may only shrink; the gate itself may not lose checks
+            if str_eq(old, "tools/strict_gate.baseline") or str_eq(cur, "tools/strict_gate.baseline") {
+                mut eb := sg_baseline_entries(if str_eq(st, "A") { "" } else { sg_show(root, base, old) })
+                mut ea := sg_baseline_entries(if str_eq(st, "D") or not str_eq(cur, "tools/strict_gate.baseline") { "" } else { fs_read_text(sg_join(root, cur)) or "" })
+                if svec_len(ea) > svec_len(eb) and not allow_gate_change {
+                    sg_emit(mut fz, "SG22", "tools/strict_gate.baseline", f"quarantine grew {svec_len(eb)} -> {svec_len(ea)} without a `GATE-CHANGE: <reason>` trailer")
+                }
+                svec_free(move eb)
+                svec_free(move ea)
+            }
+            if str_eq(old, "tools/strict_gate.vyn") and not allow_gate_change {
+                cb := sg_count_code_sub(sg_show(root, base, old), "sg_emit(")
+                ca := if str_eq(st, "D") or not str_eq(cur, "tools/strict_gate.vyn") { 0 } else { sg_count_code_sub(fs_read_text(sg_join(root, cur)) or "", "sg_emit(") }
+                if ca < cb { sg_emit(mut fz, "SG22", "tools/strict_gate.vyn", f"gate check sites dropped {cb} -> {ca} without `GATE-CHANGE:`") }
+            }
+            // SG27: golden locks may only gain entries; renaming, dropping or re-blessing a locked value needs a trailer
+            if (sg_is_lock_path(old) or sg_is_lock_path(cur)) and not str_eq(st, "A") {
+                lock_name := if sg_is_lock_path(old) { old } else { cur }
+                after_lock := if str_eq(st, "D") or not str_eq(cur, lock_name) { "" } else { fs_read_text(sg_join(root, cur)) or "" }
+                sg_lock_ratchet(lock_name, sg_show(root, base, old), after_lock, allow_gate_change, allow_test_removal, mut fz)
+            }
+            // SG24: magic codegen slot ratchet
+            if str_starts_with(cur, "compiler/") and str_ends_with(cur, ".vyn") and not str_eq(st, "D") {
+                was := if str_eq(st, "A") { 0 } else { sg_magic_slots(sg_show(root, base, old)) }
+                now := sg_magic_slots(fs_read_text(sg_join(root, cur)) or "")
+                if now > was { sg_emit(mut fz, "SG24", cur, f"raw numeric `state` slot accesses grew {was} -> {now}; use a named slot constant") }
+            }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    if gate_after < gate_before and not allow_gate_change {
+        sg_emit(mut fz, "SG22", ".github/workflows", f"CI verification steps dropped {gate_before} -> {gate_after} without a `GATE-CHANGE: <reason>` trailer")
+    }
+    if touched_compiler and (not touched_bin_win or not touched_bin_lnx or not touched_bin_mac) {
+        sg_emit(mut fz, "SG23", "bin/", "compiler/ changed but bin/vync.exe, bin/vync-linux-x64, and bin/vync-macos-arm64 were not all rebuilt")
+    }
+}
+
+// ───────────────────────── execution differential (SG30) ─────────────────────────
+
+fn sg_exe_name(dir: str, stem: str) -> str {
+    if str_eq(sys_env_get("OS"), "Windows_NT") { return path_join(dir, stem + ".exe") }
+    return path_join(dir, stem)
+}
+
+fn sg_build_run(vync: str, src_path: str, exe: str, opt: str, shield: bool) -> SubprocResult {
+    mut argv := svec_new(8, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "build")
+    svec_push(mut argv, src_path)
+    svec_push(mut argv, opt)
+    if shield { svec_push(mut argv, "--shield") }
+    svec_push(mut argv, "-o")
+    svec_push(mut argv, exe)
+    b := sg_run(argv, 300000)
+    svec_free(move argv)
+    if b.exit_code != 0 { return b }
+    mut rv := svec_new(2, 512)
+    svec_push(mut rv, exe)
+    r := sg_run(rv, 120000)
+    svec_free(move rv)
+    sys_fs_remove(exe)
+    return r
+}
+
+fn sg_test_count(out: str) -> i64 {
+    key := "functions passed:"
+    p := str_find(out, key, 0)
+    if p < 0 { return -1 }
+    mut k := p + str_len(key)
+    while k < str_len(out) and not sg_is_digit(str_byte(out, k)) and k < p + str_len(key) + 6 { k += 1 }
+    mut e := k
+    while e < str_len(out) and sg_is_digit(str_byte(out, e)) { e += 1 }
+    if e == k { return -1 }
+    return parse_i64(str_slice(out, k, e)) or -1
+}
+
+// Masks ONLY durations (`709 us`, `2.72ms`, `1074us/f`, `12 ns`) so every other byte of stdout is still
+// compared across -O0 / -O3 / -O3 --shield. A unit glued to a letter (`100 users`, `5 msgs`) is not a duration.
+fn sg_unit_len(s: str, k: i64) -> i64 {
+    n := str_len(s)
+    mut q := k
+    if q < n and str_byte(s, q) == 32 { q += 1 }
+    if q + 2 > n { return 0 }
+    b0 := str_byte(s, q)
+    b1 := str_byte(s, q + 1)
+    mut ul := 0
+    if (b0 == 117 or b0 == 109 or b0 == 110) and b1 == 115 { ul = 2 }
+    if b0 == 194 and b1 == 181 and q + 2 < n and str_byte(s, q + 2) == 115 { ul = 3 }
+    if ul == 0 { return 0 }
+    e := q + ul
+    if e < n {
+        c := str_byte(s, e)
+        if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) { return 0 }
+    }
+    return e - k
+}
+
+fn sg_norm_timing(s: str) -> str {
+    n := str_len(s)
+    mut out := ""
+    mut last := 0
+    mut i := 0
+    while i < n {
+        if sg_is_digit(str_byte(s, i)) {
+            mut j := i
+            while j < n and (sg_is_digit(str_byte(s, j)) or ((str_byte(s, j) == 46 or str_byte(s, j) == 44) and j + 1 < n and sg_is_digit(str_byte(s, j + 1)))) { j += 1 }
+            if sg_unit_len(s, j) > 0 {
+                out = out + str_slice(s, last, i) + "#"
+                last = j
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return out + str_slice(s, last, n)
+}
+
+fn sg_scan_exec(root: str, vync: str, tmp: str, mut outs: StrMap, mut fz: StrVec) {
+    pdir := sg_join(root, "tests/pass")
+    mut files := sg_files_in(pdir, ".vyn")
+    mut i := 0
+    while i < svec_len(files) {
+        nm := "" + svec_get(files, i)
+        fp := path_join(pdir, nm)
+        rel := "tests/pass/" + nm
+        src := fs_read_text(fp) or ""
+        stem := str_slice(nm, 0, str_len(nm) - 4)
+        nondet := str_contains(sg_head_lines(src, 12), "NONDET_OUTPUT")
+        has_main := sg_has_top_main(src)
+        decl := sg_count_decorators(src)
+        is_script := not has_main and decl == 0 and sg_has_script_body_src(src)
+        if has_main or is_script {
+            r0 := sg_build_run(vync, fp, sg_exe_name(tmp, stem + "_o0"), "-O0", false)
+            r3 := sg_build_run(vync, fp, sg_exe_name(tmp, stem + "_o3"), "-O3", false)
+            rs := sg_build_run(vync, fp, sg_exe_name(tmp, stem + "_o3s"), "-O3", true)
+            if r0.timed_out or r3.timed_out or rs.timed_out or r0.exit_code != 0 or r3.exit_code != 0 or rs.exit_code != 0 {
+                sg_emit(mut fz, "SG30", rel, f"exit codes -O0={r0.exit_code} -O3={r3.exit_code} -O3--shield={rs.exit_code} (all must be 0, no timeout)")
+            } else if not nondet and (not str_eq(sg_norm_timing(r0.stdout), sg_norm_timing(r3.stdout)) or not str_eq(sg_norm_timing(r0.stdout), sg_norm_timing(rs.stdout))) {
+                sg_emit(mut fz, "SG30", rel, "stdout differs between -O0 / -O3 / -O3 --shield (miscompile or undeclared NONDET_OUTPUT)")
+            } else if not nondet {
+                // SG29 golden: one changed byte of normalised stdout is a behaviour change
+                smap_set_str(mut outs, nm, sha256_str(sg_norm_golden(r0.stdout)))
+            }
+        }
+        if decl > 0 {
+            mut argv := svec_new(4, 512)
+            svec_push(mut argv, vync)
+            svec_push(mut argv, "test")
+            svec_push(mut argv, fp)
+            t := sg_run(argv, 300000)
+            svec_free(move argv)
+            got := sg_test_count(t.stdout)
+            if t.timed_out or t.exit_code != 0 or got != decl {
+                sg_emit(mut fz, "SG30", rel, f"`vync test` rc={t.exit_code} ran {got} of {decl} declared @test fns")
+            }
+        }
+        i += 1
+    }
+    svec_free(move files)
+}
+
+fn sg_count_decorators(src: str) -> i64 {
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        if sg_is_test_attr(str_trim(svec_get(lines, i))) { n += 1 }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// ───────────────────────── reproducible binaries (SG31) ─────────────────────────
+
+fn sg_file_sha(p: str) -> str {
+    b := fs_read_file(p) or return ""
+    h := sha256_bytes(b)
+    buf_free(move b)
+    return h
+}
+
+fn sg_repro_one(vync: str, tmp: str, entry: str, target: str, shared: bool, committed: str, mut fz: StrVec) {
+    out := path_join(tmp, "repro_" + target + (if shared { "_dll" } else { "" }))
+    mut argv := svec_new(10, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "build")
+    svec_push(mut argv, entry)
+    if shared { svec_push(mut argv, "--shared") }
+    if not str_eq(target, "host") {
+        svec_push(mut argv, "--target")
+        svec_push(mut argv, target)
+    }
+    svec_push(mut argv, "-Os")
+    svec_push(mut argv, "-o")
+    svec_push(mut argv, out)
+    r := sg_run(argv, 900000)
+    svec_free(move argv)
+    if r.timed_out or r.exit_code != 0 {
+        sg_emit(mut fz, "SG31", committed, f"rebuild failed rc={r.exit_code}")
+        return
+    }
+    a := sg_file_sha(out)
+    b := sg_file_sha(committed)
+    sys_fs_remove(out)
+    if str_len(a) == 0 or not str_eq(a, b) { sg_emit(mut fz, "SG31", committed, f"committed binary is not reproducible from source (rebuilt {a} != committed {b})") }
+}
+
+// ───────────────────────── main ─────────────────────────
+
+// ───────────────────────── impossible-mode hardening ─────────────────────────
+
+// Code view of one line: string/char-literal contents & inline `/* ... */` blanked to spaces (length preserved), `//` cut off.
+// Text inside "..." or '...' or comments can never count as an oracle, an assert, or a constant condition.
+fn sg_code_only(line: str) -> str {
+    n := str_len(line)
+    mut b := buf_new(n + 8)
+    mut in_s := 0
+    mut in_blk := false
+    mut i := 0
+    while i < n {
+        c := str_byte(line, i)
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(line, i + 1) == 47 {
+                buf_push(b, 32)
+                buf_push(b, 32)
+                in_blk = false
+                i += 2
+                continue
+            }
+            buf_push(b, 32)
+        } else if in_s != 0 {
+            if c == 92 and i + 1 < n {
+                buf_push(b, 32)
+                buf_push(b, 32)
+                i += 2
+                continue
+            }
+            if c == in_s {
+                in_s = 0
+                buf_push(b, c)
+            } else {
+                buf_push(b, 32)
+            }
+        } else if c == 34 or c == 39 {
+            in_s = c
+            buf_push(b, c)
+        } else if c == 47 and i + 1 < n and str_byte(line, i + 1) == 47 {
+            break
+        } else if c == 47 and i + 1 < n and str_byte(line, i + 1) == 42 {
+            buf_push(b, 32)
+            buf_push(b, 32)
+            in_blk = true
+            i += 2
+            continue
+        } else {
+            buf_push(b, c)
+        }
+        i += 1
+    }
+    return buf_to_owned_str(move b)
+}
+
+// First top-level comparison operator in `c`: returns `pos * 4 + oplen`, -1 when none.
+fn sg_cmp_op(c: str) -> i64 {
+    mut depth := 0
+    mut in_s := false
+    mut i := 0
+    n := str_len(c)
+    while i < n {
+        b := str_byte(c, i)
+        if in_s {
+            if b == 92 { i += 1 } else if b == 34 { in_s = false }
+        } else if b == 34 {
+            in_s = true
+        } else if b == 40 or b == 91 {
+            depth += 1
+        } else if b == 41 or b == 93 {
+            depth -= 1
+        } else if depth == 0 and i + 1 < n and str_byte(c, i + 1) == 61 and (b == 61 or b == 33 or b == 60 or b == 62) {
+            return i * 4 + 2
+        } else if depth == 0 and (b == 60 or b == 62) and (i + 1 >= n or str_byte(c, i + 1) != b) and (i == 0 or str_byte(c, i - 1) != b) {
+            return i * 4 + 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Words that mark unpaid debt; assembled at runtime so this file never trips its own scan.
+fn sg_debt_word(t: str) -> str {
+    mut words := svec_new(4, 64)
+    svec_push(mut words, "TO" + "DO")
+    svec_push(mut words, "FIX" + "ME")
+    svec_push(mut words, "HA" + "CK")
+    svec_push(mut words, "XX" + "X")
+    mut i := 0
+    while i < svec_len(words) {
+        w := "" + svec_get(words, i)
+        mut p := str_find(t, w, 0)
+        while p >= 0 {
+            pre := p == 0 or not sg_is_ident(str_byte(t, p - 1))
+            post := p + str_len(w) >= str_len(t) or not sg_is_ident(str_byte(t, p + str_len(w)))
+            if pre and post {
+                svec_free(move words)
+                return w
+            }
+            p = str_find(t, w, p + 1)
+        }
+        i += 1
+    }
+    svec_free(move words)
+    return ""
+}
+
+// Body `{...}` of the first block opening at or after `from` ("" when unbalanced).
+fn sg_fn_body(src: str, from: i64) -> str {
+    ob := str_find_byte(src, 123, from)
+    if ob < 0 { return "" }
+    n := str_len(src)
+    mut depth := 0
+    mut in_s := 0
+    mut in_blk := false
+    mut i := ob
+    while i < n {
+        c := str_byte(src, i)
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(src, i + 1) == 47 {
+                in_blk = false
+                i += 2
+                continue
+            }
+        } else if in_s != 0 {
+            if c == 92 { i += 1 } else if c == in_s { in_s = 0 }
+        } else if c == 34 or c == 39 {
+            in_s = c
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 47 {
+            nl := str_find_byte(src, 10, i)
+            if nl < 0 { return "" }
+            i = nl - 1
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 42 {
+            in_blk = true
+            i += 2
+            continue
+        } else if c == 123 {
+            depth += 1
+        } else if c == 125 {
+            depth -= 1
+            if depth == 0 { return str_slice(src, ob, i + 1) }
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Hard failure oracles only (asserts, forced exits, suite verdicts) — `return 1` in a helper is a value, not an oracle.
+fn sg_assert_family(src: str) -> i64 {
+    clean := sg_strip_block_comments(src)
+    mut lines := sg_split_lines(clean)
+    mut n := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        t := sg_code_only(svec_get(lines, i))
+        if str_contains(t, "assert(") or str_contains(t, "assert_") or str_contains(t, "exit_process(") or str_contains(t, "panic(") or str_contains(t, "suite_finish(") { n += 1 }
+        i += 1
+    }
+    svec_free(move lines)
+    return n
+}
+
+// A `return <expr>` whose value is not the literal 0: the verdict depends on computed state.
+fn sg_has_value_return(body: str) -> bool {
+    clean := sg_strip_block_comments(body)
+    mut lines := sg_split_lines(clean)
+    mut i := 0
+    while i < svec_len(lines) {
+        t := sg_code_only(svec_get(lines, i))
+        mut p := str_find(t, "return ", 0)
+        while p >= 0 {
+            if p == 0 or not sg_is_ident(str_byte(t, p - 1)) {
+                mut rest := str_trim(str_slice(t, p + 7, str_len(t)))
+                while str_ends_with(rest, "}") or str_ends_with(rest, ";") { rest = str_trim(str_slice(rest, 0, str_len(rest) - 1)) }
+                if str_len(rest) > 0 and not str_eq(rest, "0") and not str_eq(rest, "0 as i64") and not str_eq(rest, "0 as i32") {
+                    svec_free(move lines)
+                    return true
+                }
+            }
+            p = str_find(t, "return ", p + 7)
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    return false
+}
+
+// Names of fns in `src` that (transitively, 4 rounds) reach a hard oracle.
+fn sg_oracle_fns(src: str) -> str {
+    clean := sg_strip_block_comments(src)
+    mut names := svec_new(64, 4096)
+    mut bodies := svec_new(64, str_len(clean) + 64)
+    mut p := str_find(clean, "fn ", 0)
+    while p >= 0 {
+        if p == 0 or str_byte(clean, p - 1) == 10 or str_byte(clean, p - 1) == 32 {
+            op := str_find_byte(clean, 40, p)
+            nl := str_find_byte(clean, 10, p)
+            if op > p + 3 and (nl < 0 or op < nl) {
+                nm := str_trim(str_slice(clean, p + 3, op))
+                br := str_find_byte(nm, 91, 0)
+                svec_push(mut names, if br > 0 { str_slice(nm, 0, br) } else { nm })
+                svec_push(mut bodies, sg_fn_body(clean, op))
+            }
+        }
+        p = str_find(clean, "fn ", p + 3)
+    }
+    mut set := " "
+    mut round := 0
+    while round < 4 {
+        mut k := 0
+        while k < svec_len(names) {
+            nm := "" + svec_get(names, k)
+            if not str_contains(set, " " + nm + " ") {
+                body := "" + svec_get(bodies, k)
+                mut hit := sg_assert_family(body) > 0
+                if not hit {
+                    mut q := 1
+                    while q < str_len(set) and not hit {
+                        sp := str_find_byte(set, 32, q)
+                        if sp < 0 { break }
+                        if sp > q and sg_has_call_in_code(body, str_slice(set, q, sp), false) { hit = true }
+                        q = sp + 1
+                    }
+                }
+                if hit { set = set + nm + " " }
+            }
+            k += 1
+        }
+        round += 1
+    }
+    svec_free(move names)
+    svec_free(move bodies)
+    return set
+}
+
+// SG07: every @test body must be able to fail: hard oracle, computed return, or a call into an oracle fn.
+fn sg_scan_vacuous_tests(path: str, src: str, mut fz: StrVec) {
+    clean := sg_strip_block_comments(src)
+    if not str_contains(clean, "@test") { return }
+    ofns := sg_oracle_fns(clean)
+    mut p := str_find(clean, "@test", 0)
+    while p >= 0 {
+        end_at := p + 5
+        tok_ok := end_at == str_len(clean) or not sg_is_ident(str_byte(clean, end_at))
+        line_head := str_trim(str_slice(clean, if p == 0 { 0 } else { sg_line_start(clean, p) }, p))
+        if tok_ok and str_len(line_head) == 0 {
+            fp := str_find(clean, "fn ", p)
+            op := if fp < 0 { -1 } else { str_find_byte(clean, 40, fp) }
+            if op > fp + 3 {
+                nm := str_trim(str_slice(clean, fp + 3, op))
+                body := sg_fn_body(clean, op)
+                mut ok := sg_assert_family(body) > 0 or sg_has_value_return(body)
+                if not ok {
+                    mut q := 1
+                    while q < str_len(ofns) and not ok {
+                        sp := str_find_byte(ofns, 32, q)
+                        if sp < 0 { break }
+                        if sp > q and sg_has_call_in_code(body, str_slice(ofns, q, sp), false) { ok = true }
+                        q = sp + 1
+                    }
+                }
+                if not ok { sg_emit(mut fz, "SG07", path, f"@test fn {nm} cannot fail: no assert, no computed return, no call into an asserting fn") }
+            }
+        }
+        p = str_find(clean, "@test", p + 5)
+    }
+}
+
+// Alphabetic words of >= 2 letters (E-codes excluded): a reason, not a code list.
+fn sg_word_count(s: str) -> i64 {
+    mut n := 0
+    mut i := 0
+    while i < str_len(s) {
+        if sg_code_at(s, i) {
+            i += 5
+            continue
+        }
+        mut j := i
+        while j < str_len(s) and ((str_byte(s, j) >= 97 and str_byte(s, j) <= 122) or (str_byte(s, j) >= 65 and str_byte(s, j) <= 90)) { j += 1 }
+        if j - i >= 2 { n += 1 }
+        i = if j > i { j } else { i + 1 }
+    }
+    return n
+}
+
+fn sg_line_start(src: str, p: i64) -> i64 {
+    mut i := p - 1
+    while i >= 0 and str_byte(src, i) != 10 { i -= 1 }
+    return i + 1
+}
+
+// Text after `key` on the same line, trimmed ("" when absent).
+fn sg_after_key(line: str, key: str) -> str {
+    k := str_find(line, key, 0)
+    if k < 0 { return "" }
+    return str_trim(str_slice(line, k + str_len(key), str_len(line)))
+}
+
+// SG16: every escape hatch carries a written reason on its own line.
+fn sg_scan_hatch_reasons(path: str, src: str, mut fz: StrVec) {
+    mut lines := sg_split_lines(src)
+    mut i := 0
+    while i < svec_len(lines) {
+        l := "" + svec_get(lines, i)
+        ln := i + 1
+        if i < 12 and str_contains(l, "NONDET_OUTPUT") {
+            r := sg_after_key(l, "NONDET_OUTPUT")
+            if not str_starts_with(r, ":") or str_len(str_trim(str_slice(r, 1, str_len(r)))) < 20 {
+                sg_emit(mut fz, "SG16", f"{path}:{ln}", "NONDET_OUTPUT needs `: <reason, >=20 chars>` naming what varies and what still gates")
+            }
+        }
+        if i < 12 and str_contains(l, "// ORACLE:") and str_len(sg_after_key(l, "// ORACLE:")) < 20 {
+            sg_emit(mut fz, "SG16", f"{path}:{ln}", "`// ORACLE:` needs the external gate and why (>=20 chars)")
+        }
+        if str_contains(l, "// nan-check") {
+            r := sg_after_key(l, "// nan-check")
+            if not str_starts_with(r, ":") or str_len(str_trim(str_slice(r, 1, str_len(r)))) < 10 {
+                sg_emit(mut fz, "SG16", f"{path}:{ln}", "`// nan-check` needs `: <reason>`")
+            }
+        }
+        if i < 8 and sg_is_comment_line(l) and str_contains(l, "EXPECT_ALSO") {
+            if sg_word_count(sg_after_key(l, "EXPECT_ALSO")) < 4 { sg_emit(mut fz, "SG16", f"{path}:{ln}", "EXPECT_ALSO needs a reason after the codes: `// EXPECT_ALSO: E0401 - <why this cascade is by design>`") }
+        }
+        i += 1
+    }
+    svec_free(move lines)
+}
+
+// `E0301@4:5 E0412@6:1`: code + exact line:column of every diagnostic, in emission order.
+fn sg_diag_snapshot(out: str) -> str {
+    key := "\"code\":\""
+    n := str_len(out)
+    mut res := ""
+    mut pos := str_find(out, key, 0)
+    while pos >= 0 {
+        st := pos + str_len(key)
+        nxt := str_find(out, key, st)
+        lim := if nxt < 0 { n } else { nxt }
+        if st + 5 <= n and sg_code_at(out, st) {
+            seg := str_slice(out, st, lim)
+            code := str_slice(out, st, st + 5)
+            lnv := sg_json_int(seg, "\"line\":")
+            clv := sg_json_int(seg, "\"column\":")
+            if str_len(res) > 0 { res = res + " " }
+            res = res + code + f"@{lnv}:{clv}"
+        }
+        pos = nxt
+    }
+    // never an empty lock value (a trailing TAB would trip SG26)
+    return if str_len(res) == 0 { "(none)" } else { res }
+}
+
+fn sg_json_int(seg: str, key: str) -> i64 {
+    k := str_find(seg, key, 0)
+    if k < 0 { return -1 }
+    mut e := k + str_len(key)
+    st := e
+    while e < str_len(seg) and sg_is_digit(str_byte(seg, e)) { e += 1 }
+    if e == st { return -1 }
+    return parse_i64(str_slice(seg, st, e)) or -1
+}
+
+// Lock files: `# comment` lines + `name<TAB>value` entries, sorted by name.
+fn sg_lock_parse(text: str, mut m: StrMap) {
+    mut lines := sg_split_lines(text)
+    mut i := 0
+    while i < svec_len(lines) {
+        l := "" + svec_get(lines, i)
+        tb := str_find_byte(l, 9, 0)
+        if tb > 0 and not str_starts_with(l, "#") { smap_set_str(mut m, str_slice(l, 0, tb), str_slice(l, tb + 1, str_len(l))) }
+        i += 1
+    }
+    svec_free(move lines)
+}
+
+fn sg_lock_render(header: str, snap: StrMap) -> str {
+    mut keys := smap_keys(snap)
+    svec_sort(keys)
+    mut out := header
+    mut i := 0
+    while i < svec_len(keys) {
+        k := "" + svec_get(keys, i)
+        out = out + k + "\t" + smap_get_str(snap, k, "") + "\n"
+        i += 1
+    }
+    svec_free(move keys)
+    return out
+}
+
+fn sg_lock_step(id: str, lock_path: str, header: str, snap: StrMap, bless: bool, mut fz: StrVec) {
+    if bless {
+        if fs_write_text(lock_path, sg_lock_render(header, snap)) { println(f"[STRICT GATE] blessed {lock_path}") } else { sg_emit(mut fz, id, lock_path, "cannot write lock (fail-closed)") }
+        return
+    }
+    sg_check_lock(id, lock_path, fs_read_text(lock_path) or "", snap, mut fz)
+}
+
+// Every snapshot must equal its locked value; no entry may be missing or stale.
+fn sg_check_lock(id: str, lock_path: str, lock_text: str, snap: StrMap, mut fz: StrVec) {
+    if str_len(lock_text) == 0 {
+        sg_emit(mut fz, id, lock_path, "golden lock missing: run with `--bless` and commit it (fail-closed)")
+        return
+    }
+    mut lock := smap_new(1024)
+    sg_lock_parse(lock_text, mut lock)
+    mut keys := smap_keys(snap)
+    svec_sort(keys)
+    mut i := 0
+    while i < svec_len(keys) {
+        k := "" + svec_get(keys, i)
+        now := smap_get_str(snap, k, "")
+        if not smap_has(lock, k) {
+            sg_emit(mut fz, id, k, "not in " + lock_path + ": bless it in the same change that adds the test")
+        } else if not str_eq(smap_get_str(lock, k, ""), now) {
+            sg_emit(mut fz, id, k, "snapshot changed: locked `" + smap_get_str(lock, k, "") + "` now `" + now + "`")
+        }
+        i += 1
+    }
+    svec_free(move keys)
+    mut lk := smap_keys(lock)
+    svec_sort(lk)
+    mut j := 0
+    while j < svec_len(lk) {
+        k := "" + svec_get(lk, j)
+        if not smap_has(snap, k) { sg_emit(mut fz, id, k, "stale entry in " + lock_path + " (test no longer exists)") }
+        j += 1
+    }
+    svec_free(move lk)
+    smap_free(move lock)
+}
+
+// SG27: a modified lock may only ADD entries; changing or dropping a locked value needs a trailer.
+fn sg_lock_ratchet(path: str, before: str, after: str, allow_change: bool, allow_removal: bool, mut fz: StrVec) {
+    mut b := smap_new(1024)
+    mut a := smap_new(1024)
+    sg_lock_parse(before, mut b)
+    sg_lock_parse(after, mut a)
+    mut keys := smap_keys(b)
+    svec_sort(keys)
+    mut i := 0
+    while i < svec_len(keys) {
+        k := "" + svec_get(keys, i)
+        if not smap_has(a, k) {
+            if not allow_removal { sg_emit(mut fz, "SG27", path, "locked entry `" + k + "` dropped without `TEST-REMOVAL:`") }
+        } else if not str_eq(smap_get_str(a, k, ""), smap_get_str(b, k, "")) and not allow_change {
+            sg_emit(mut fz, "SG27", path, "locked snapshot `" + k + "` re-blessed without `GATE-CHANGE: <why the new behaviour is correct>`")
+        }
+        i += 1
+    }
+    svec_free(move keys)
+    smap_free(move a)
+    smap_free(move b)
+}
+
+// SG26: hygiene of every ADDED line (and every line of untracked files): no trailing whitespace, no tabs
+// in .vyn, no new debt markers in compiler/std/tools.
+fn sg_added_line_problem(path: str, line: str) -> str {
+    mut t := line
+    if str_ends_with(t, "\r") { t = str_slice(t, 0, str_len(t) - 1) }
+    is_src := str_ends_with(path, ".vyn")
+    is_txt := is_src or str_ends_with(path, ".md") or str_ends_with(path, ".yml") or str_ends_with(path, ".lock") or str_ends_with(path, ".baseline")
+    if not is_txt { return "" }
+    if str_len(t) > 0 {
+        lb := str_byte(t, str_len(t) - 1)
+        if lb == 32 or lb == 9 { return "trailing whitespace" }
+    }
+    if is_src and str_find_byte(t, 9, 0) >= 0 { return "tab character (indent with spaces)" }
+    if is_src and (str_starts_with(path, "compiler/") or str_starts_with(path, "std/") or str_starts_with(path, "tools/")) {
+        w := sg_debt_word(t)
+        if str_len(w) > 0 { return "new `" + w + "` debt marker: fix it now or track it outside the code" }
+    }
+    return ""
+}
+
+fn sg_scan_added_lines(root: str, base: str, untracked: StrVec, mut fz: StrVec) {
+    df := sg_git(root, "diff", "-U0", "--no-color", base)
+    if df.exit_code != 0 or df.timed_out or str_len(df.stdout) >= 8388000 {
+        sg_emit(mut fz, "SG26", base, "added-line diff failed or was truncated (fail-closed)")
+        return
+    }
+    mut lines := sg_split_lines(df.stdout)
+    mut cur := ""
+    mut nl := 0
+    mut i := 0
+    while i < svec_len(lines) {
+        l := "" + svec_get(lines, i)
+        if str_starts_with(l, "diff --git ") {
+            cur = ""
+        } else if str_starts_with(l, "+++ ") {
+            cur = if str_starts_with(l, "+++ b/") { str_slice(l, 6, str_len(l)) } else { "" }
+        } else if str_starts_with(l, "@@ ") {
+            pl := str_find(l, " +", 0)
+            if pl > 0 {
+                mut e := pl + 2
+                while e < str_len(l) and sg_is_digit(str_byte(l, e)) { e += 1 }
+                nl = parse_i64(str_slice(l, pl + 2, e)) or 0
+            }
+        } else if str_starts_with(l, "+") and str_len(cur) > 0 {
+            why := sg_added_line_problem(cur, str_slice(l, 1, str_len(l)))
+            if str_len(why) > 0 { sg_emit(mut fz, "SG26", f"{cur}:{nl}", why) }
+            nl += 1
+        }
+        i += 1
+    }
+    svec_free(move lines)
+    mut u := 0
+    while u < svec_len(untracked) {
+        up := "" + svec_get(untracked, u)
+        src := fs_read_text(sg_join(root, up)) or ""
+        mut ul := sg_split_lines(src)
+        mut k := 0
+        while k < svec_len(ul) {
+            why := sg_added_line_problem(up, svec_get(ul, k))
+            if str_len(why) > 0 { sg_emit(mut fz, "SG26", f"{up}:{k + 1}", why) }
+            k += 1
+        }
+        svec_free(move ul)
+        u += 1
+    }
+}
+
+// Golden stdout normalisation: durations + machine-specific absolute paths.
+fn sg_norm_golden(s: str) -> str {
+    mut t := sg_norm_timing(s)
+    cwd := sys_cwd()
+    if str_len(cwd) > 3 {
+        t = str_replace(t, cwd, "<ROOT>")
+        t = str_replace(t, str_replace(cwd, "\\", "/"), "<ROOT>")
+        t = str_replace(t, str_replace(cwd, "/", "\\"), "<ROOT>")
+    }
+    tmpd := sys_env_get("TEMP")
+    if str_len(tmpd) > 3 {
+        t = str_replace(t, tmpd, "<TMP>")
+        t = str_replace(t, str_replace(tmpd, "\\", "/"), "<TMP>")
+    }
+    return t
+}
+
+fn sg_target_tag() -> str {
+    if str_eq(sys_env_get("OS"), "Windows_NT") { return "win-x64" }
+    if str_contains(sys_env_get("OSTYPE"), "darwin") { return "macos-arm64" }
+    return "linux-x64"
+}
+
+// SG32: the gate's own self-tests run inside every gate run; a weakened gate cannot pass itself.
+fn sg_selftest(vync: str, mut fz: StrVec) {
+    gsrc := fs_read_text("tools/strict_gate.vyn") or ""
+    want := sg_count_decorators(gsrc)
+    mut argv := svec_new(4, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "test")
+    svec_push(mut argv, "tools/strict_gate.vyn")
+    r := sg_run(argv, 600000)
+    svec_free(move argv)
+    got := sg_test_count(r.stdout)
+    if r.timed_out or r.exit_code != 0 or got != want or want < 11 {
+        sg_emit(mut fz, "SG32", "tools/strict_gate.vyn", f"gate self-tests failed: rc={r.exit_code}, ran {got} of {want} (floor 11)")
+    }
+}
+
+// ───────────────────────── quarantine baseline (SG00) ─────────────────────────
+// `tools/strict_gate.baseline`: one `SGnn <loc> | <reason + tracking ref>` per line. A listed finding is
+// reported as KNOWN instead of failing; an entry that no longer reproduces FAILS (delete it); growth of the
+// file is a SG22 ratchet violation unless the commit carries `GATE-CHANGE:`. It may only shrink.
+
+fn sg_baseline_path() -> str { return "tools/strict_gate.baseline" }
+
+fn sg_finding_key(f: str) -> str {
+    p := str_find(f, " :: ", 0)
+    if p < 0 { return f }
+    return str_slice(f, 0, p)
+}
+
+fn sg_baseline_entries(text: str) -> StrVec {
+    mut out := svec_new(16, 1024)
+    mut lines := sg_split_lines(text)
+    mut i := 0
+    while i < svec_len(lines) {
+        t := str_trim(svec_get(lines, i))
+        if str_len(t) > 0 and not str_starts_with(t, "#") { svec_push(mut out, t) }
+        i += 1
+    }
+    svec_free(move lines)
+    return out
+}
+
+fn sg_entry_key(e: str) -> str {
+    bar := str_find(e, " | ", 0)
+    if bar < 0 { return str_trim(e) }
+    return str_trim(str_slice(e, 0, bar))
+}
+
+// Copies non-baselined findings into `out`; returns the number of KNOWN (baselined) findings.
+fn sg_apply_baseline(fz: StrVec, text: str, mut out: StrVec) -> i64 {
+    mut ents := sg_baseline_entries(text)
+    mut used := smap_new(64)
+    mut known := 0
+    mut i := 0
+    while i < svec_len(fz) {
+        f := "" + svec_get(fz, i)
+        key := sg_finding_key(f)
+        mut hit := false
+        mut j := 0
+        while j < svec_len(ents) {
+            ek := sg_entry_key(svec_get(ents, j))
+            if str_eq(ek, key) {
+                hit = true
+                smap_set_i64(mut used, ek, 1)
+            }
+            j += 1
+        }
+        if hit {
+            known += 1
+            println("  KNOWN " + f)
+        } else {
+            svec_push(mut out, f)
+        }
+        i += 1
+    }
+    mut m := 0
+    while m < svec_len(ents) {
+        e := "" + svec_get(ents, m)
+        bar := str_find(e, " | ", 0)
+        if bar < 0 or str_len(str_trim(str_slice(e, bar + 3, str_len(e)))) < 12 {
+            sg_emit(mut out, "SG00", sg_baseline_path(), "entry without a written reason + tracking ref: " + e)
+        } else if not smap_has(used, sg_entry_key(e)) {
+            sg_emit(mut out, "SG00", sg_baseline_path(), "stale entry (no longer reproduces) - delete it: " + sg_entry_key(e))
+        }
+        m += 1
+    }
+    smap_free(move used)
+    svec_free(move ents)
+    return known
+}
+
+// Per-process scratch dir OUTSIDE the repo (zero build garbage in the tree).
+fn sg_tmp_dir(tag: str) -> str {
+    mut base := sys_env_get("TEMP")
+    if str_len(base) == 0 { base = sys_env_get("TMPDIR") }
+    if str_len(base) == 0 { base = "/tmp" }
+    return path_join(base, f"vyn_strict_gate_{tag}_{sys_pid()}")
+}
+
+fn sg_default_vync() -> str {
+    if str_eq(sys_env_get("OS"), "Windows_NT") { return "bin/vync.exe" }
+    if fs_is_file("bin/vync-macos-arm64") and str_contains(sys_env_get("OSTYPE"), "darwin") { return "bin/vync-macos-arm64" }
+    return "bin/vync-linux-x64"
+}
+
+fn main() -> i32 {
+    mut vync := sg_default_vync()
+    mut base := "HEAD"
+    mut do_exec := false
+    mut do_repro := false
+    mut do_git := true
+    mut do_bless := false
+    mut ai := 1
+    while ai < args_count() {
+        a := "" + args_get(ai)
+        if str_starts_with(a, "--vync=") {
+            vync = str_slice(a, 7, str_len(a))
+        } else if str_starts_with(a, "--base=") {
+            base = str_slice(a, 7, str_len(a))
+        } else if str_eq(a, "--exec") {
+            do_exec = true
+        } else if str_eq(a, "--repro") {
+            do_repro = true
+        } else if str_eq(a, "--no-git") {
+            do_git = false
+        } else if str_eq(a, "--bless") {
+            do_bless = true
+        } else {
+            println(f"[STRICT GATE] unknown flag `{a}` (fail-closed)")
+            return 2
+        }
+        ai += 1
+    }
+    if not fs_is_file(vync) {
+        println(f"[STRICT GATE] compiler `{vync}` not found (fail-closed)")
+        return 2
+    }
+    t0 := clock_ns()
+    mut fz := svec_new(256, 65536)
+    tmp := sg_tmp_dir("main")
+    if not fs_mkdir_all(tmp) {
+        println(f"[STRICT GATE] cannot create temp dir `{tmp}` (fail-closed)")
+        return 2
+    }
+    mut snaps := smap_new(1024)
+    max_code := sg_scan_tests("", vync, mut snaps, mut fz)
+    sg_lock_step("SG28", "tests/fail_compile.lock", "# SG28 golden: exact diagnostics (code@line:col, emission order) of every negative test.\n# Regenerate ONLY via `vync run tools/strict_gate.vyn -- --bless`; a changed value needs `GATE-CHANGE:` (SG27).\n", snaps, do_bless, mut fz)
+    smap_free(move snaps)
+    sg_scan_docs("", max_code, mut fz)
+    sg_scan_markers("", mut fz)
+    sg_scan_standalone("", vync, tmp, mut fz)
+    if do_git { sg_scan_git("", base, mut fz) }
+    if do_exec {
+        mut outs := smap_new(1024)
+        sg_scan_exec("", vync, tmp, mut outs, mut fz)
+        sg_lock_step("SG29", "tests/pass." + sg_target_tag() + ".lock", "# SG29 golden: sha256 of normalised -O0 stdout of every deterministic positive test (" + sg_target_tag() + ").\n# Regenerate ONLY via `-- --exec --bless`; a changed value needs `GATE-CHANGE:` (SG27).\n", outs, do_bless, mut fz)
+        smap_free(move outs)
+    }
+    sg_selftest(vync, mut fz)
+    if do_repro {
+        if str_eq(sys_env_get("OS"), "Windows_NT") {
+            sg_repro_one(vync, tmp, "compiler/main.vyn", "host", false, "bin/vync.exe", mut fz)
+            sg_repro_one(vync, tmp, "compiler/jit/dll_api.vyn", "host", true, "bin/vync_jit.dll", mut fz)
+        }
+        sg_repro_one(vync, tmp, "compiler/main.vyn", "linux-x64", false, "bin/vync-linux-x64", mut fz)
+        sg_repro_one(vync, tmp, "compiler/main.vyn", "macos-arm64", false, "bin/vync-macos-arm64", mut fz)
+    }
+    shutil_rmtree(tmp, 8)
+    mut fin := svec_new(256, 65536)
+    known := sg_apply_baseline(fz, fs_read_text(sg_baseline_path()) or "", mut fin)
+    svec_free(move fz)
+    mut i := 0
+    while i < svec_len(fin) {
+        println("  " + svec_get(fin, i))
+        i += 1
+    }
+    el := (clock_ns() - t0) / 1000000
+    total := svec_len(fin)
+    mut ids := ""
+    mut k := 0
+    while k <= 32 {
+        id := if k < 10 { f"SG0{k}" } else { f"SG{k}" }
+        c := sg_count_id(fin, id)
+        if c > 0 { ids = ids + f" {id}={c}" }
+        k += 1
+    }
+    println(f"[STRICT GATE] findings={total}{ids} | known(baselined)={known} | exec={do_exec} repro={do_repro} git={do_git} base={base} | {el} ms")
+    svec_free(move fin)
+    if total > 0 { return 1 }
+    return 0
+}
+
+// ───────────────────────── self-tests: `vync test tools/strict_gate.vyn` ─────────────────────────
+// Mutation fixtures: every rule must FIRE on its planted violation and stay SILENT on the clean twin.
+// Each @test returns its number of failed cases (0 = pass) and prints every failing case id.
+
+fn sgt(cond: bool, id: i64) -> i64 {
+    if cond { return 0 }
+    println(f"    [SELFTEST] case {id} FAILED")
+    return 1
+}
+
+fn sgt_has(fz: StrVec, id: str, needle: str) -> bool {
+    mut i := 0
+    while i < svec_len(fz) {
+        f := svec_get(fz, i)
+        if str_starts_with(f, id + " ") and str_contains(f, needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn sgt_parent(p: str) -> str {
+    mut i := str_len(p) - 1
+    while i > 0 {
+        b := str_byte(p, i)
+        if b == 47 or b == 92 { return str_slice(p, 0, i) }
+        i -= 1
+    }
+    return ""
+}
+
+fn sgt_write(root: str, rel: str, content: str) -> bool {
+    p := path_join(root, rel)
+    fs_mkdir_all(sgt_parent(p))
+    return fs_write_text(p, content)
+}
+
+fn sgt_git(root: str, spec: str) -> i64 {
+    mut argv := svec_new(24, 2048)
+    svec_push(mut argv, "git")
+    svec_push(mut argv, "-C")
+    svec_push(mut argv, root)
+    svec_push(mut argv, "-c")
+    svec_push(mut argv, "user.name=strict-gate-selftest")
+    svec_push(mut argv, "-c")
+    svec_push(mut argv, "user.email=selftest@example.invalid")
+    svec_push(mut argv, "-c")
+    svec_push(mut argv, "commit.gpgsign=false")
+    mut p := 0
+    while p <= str_len(spec) {
+        q := str_find_byte(spec, 124, p)
+        e := if q < 0 { str_len(spec) } else { q }
+        svec_push(mut argv, str_slice(spec, p, e))
+        if q < 0 { break }
+        p = q + 1
+    }
+    r := sg_run(argv, 60000)
+    svec_free(move argv)
+    return r.exit_code
+}
+
+fn sgt_imm(tag: str) -> str {
+    return "// " + tag + "\nfn main() -> i32 {\n    x := 10\n    x = 20\n    return x\n}\n"
+}
+
+@test
+fn test_sg_expectations() -> i64 {
+    mut bad := 0
+    bad += sgt(str_eq(sg_suffix_code("sec_x_e0201.vyn"), "E0201"), 101)
+    bad += sgt(str_eq(sg_suffix_code("sec_x_E0201.vyn"), ""), 102)
+    bad += sgt(str_eq(sg_suffix_code("sec_x_e201.vyn"), ""), 103)
+    bad += sgt(str_eq(sg_suffix_code("secxe0201.vyn"), ""), 104)
+    bad += sgt(str_eq(sg_suffix_code("sec_x_e02011.vyn"), ""), 105)
+    bad += sgt(str_eq(sg_suffix_code("sec_x_e0201.vyn.bak"), ""), 106)
+    bad += sgt(str_eq(sg_header_codes("// EXPECT_ERR: E0301\nfn main() {}\n", "ERR"), " E0301 "), 107)
+    bad += sgt(str_eq(sg_header_codes("// EXPECT_FAIL: E0717 - arity (cf. E0716)\n", "ERR"), " E0717 E0716 "), 108)
+    bad += sgt(str_eq(sg_header_codes("//\n//\n//\n//\n//\n//\n// EXPECT_ERR: E0301\n", "ERR"), " "), 109)
+    bad += sgt(str_eq(sg_header_codes("x := \"EXPECT_ERR: E0001\"\n", "ERR"), " "), 110)
+    bad += sgt(str_eq(sg_header_codes("// EXPECT_ALSO: E0401 E0402\n// EXPECT_ERR: E0502\n", "ALSO"), " E0401 E0402 "), 111)
+    bad += sgt(str_eq(sg_header_codes("// EXPECT_ALSO: E0401\n// EXPECT_ERR: E0502\n", "ERR"), " E0502 "), 112)
+    bad += sgt(str_eq(sg_header_codes("// EXPECT_ALL: E0801 E0808\n", "ALL"), " E0801 E0808 "), 113)
+    bad += sgt(str_contains(sg_expect_problem("sema_x.vyn", "fn main() {}\n"), "no expected code"), 114)
+    bad += sgt(str_contains(sg_expect_problem("gpu_x_e0409.vyn", "// EXPECT_ERR: E0610\n"), "disagrees"), 115)
+    bad += sgt(str_contains(sg_expect_problem("sec_x_e0502.vyn", "// EXPECT_ALSO: E0020\n"), "parse"), 116)
+    bad += sgt(str_contains(sg_expect_problem("sec_x_e0502.vyn", "// EXPECT_ALL: E0010\n"), "parse"), 117)
+    bad += sgt(str_contains(sg_expect_problem("borrow_x_e0208.vyn", "// Fail-compile E0206: stale\n"), "stale"), 118)
+    bad += sgt(str_eq(sg_expect_problem("drop_x_e0806.vyn", "// Must fail with E0806 (rustc E0382)\n"), ""), 119)
+    bad += sgt(str_eq(sg_expect_problem("sec_x_e0502.vyn", "// EXPECT_ERR: E0502\n// EXPECT_ALSO: E0401\n// cascade E0401 is declared\n"), ""), 120)
+    bad += sgt(str_eq(sg_primary("sec_x_e0502.vyn", "fn main() {}\n"), "E0502"), 121)
+    bad += sgt(str_eq(sg_primary("sec_x.vyn", "// EXPECT_ERR: E0301\n"), "E0301"), 122)
+    d := sg_declared("sec_x_e0502.vyn", "// EXPECT_ALSO: E0401\n// EXPECT_ALL: E0808\n")
+    bad += sgt(sg_set_has(d, "E0502") and sg_set_has(d, "E0401") and sg_set_has(d, "E0808") and not sg_set_has(d, "E0020"), 123)
+    return bad
+}
+
+@test
+fn test_sg_json_and_verdicts() -> i64 {
+    mut bad := 0
+    j1 := "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0717\",\"message\":\"see \\\"code\\\":\\\"E0999\\\" and E0123\"},{\"code\":\"E0403\"}]}"
+    bad += sgt(str_eq(sg_json_codes(j1), " E0717 E0403 "), 201)
+    bad += sgt(sg_json_ok(j1, false) and not sg_json_ok(j1, true), 202)
+    bad += sgt(sg_json_ok("noise\n{\"ok\":true,\"diagnostics\":[]}", true), 203)
+    bad += sgt(not sg_json_ok("[OK] verified E0201..E0216", true), 204)
+    ok1 := "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0301\"}]}"
+    bad += sgt(str_eq(sg_neg_verdict(1, false, ok1, "E0301", " E0301 ", " "), ""), 205)
+    bad += sgt(str_starts_with(sg_neg_verdict(0, false, "{\"ok\":true}", "E0301", " E0301 ", " "), "UNEXPECTED_PASS"), 206)
+    bad += sgt(str_starts_with(sg_neg_verdict(101, false, ok1, "E0301", " E0301 ", " "), "COMPILER_CRASH"), 207)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, true, ok1, "E0301", " E0301 ", " "), "TIMEOUT"), 208)
+    bad += sgt(str_starts_with(sg_neg_verdict(3, false, ok1, "E0301", " E0301 ", " "), "COMPILER_CRASH"), 209)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, ok1 + "\nStack backtrace:\n  #0 lex", "E0301", " E0301 ", " "), "COMPILER_CRASH"), 210)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, "[SAFETY ERROR E0301] error[E0301]", "E0301", " E0301 ", " "), "NO_JSON"), 211)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, "{\"ok\":false,\"diagnostics\":[]}", "E0301", " E0301 ", " "), "NO_DIAGNOSTICS"), 212)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0401\"}]}", "E0301", " E0301 ", " "), "MISSING_EXPECTED"), 213)
+    two := "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0606\"},{\"code\":\"E0601\"}]}"
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, two, "E0601", " E0601 ", " "), "FIRST_DIAGNOSTIC"), 214)
+    bad += sgt(str_eq(sg_neg_verdict(1, false, two, "E0601", " E0601 E0606 ", " "), ""), 215)
+    tl := "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0601\"},{\"code\":\"E0412\"}]}"
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, tl, "E0601", " E0601 ", " "), "UNDECLARED_DIAGNOSTIC E0412"), 216)
+    pz := "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0301\"},{\"code\":\"E0020\"}]}"
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, pz, "E0301", " E0301 E0020 ", " "), "INCIDENTAL_PARSE_ERROR"), 217)
+    bad += sgt(str_eq(sg_neg_verdict(1, false, "{\"ok\":false,\"diagnostics\":[{\"code\":\"E0020\"}]}", "E0020", " E0020 ", " "), ""), 218)
+    bad += sgt(str_starts_with(sg_neg_verdict(1, false, ok1, "E0301", " E0301 E0808 ", " E0808 "), "MISSING_REQUIRED E0808"), 219)
+    return bad
+}
+
+@test
+fn test_sg_tautology_and_oracles() -> i64 {
+    mut bad := 0
+    bad += sgt(sg_is_tautology_line("true", "assert(true)"), 301)
+    bad += sgt(sg_is_tautology_line("not false", "assert(not false)"), 302)
+    bad += sgt(sg_is_tautology_line("1 == 1", "assert(1 == 1)"), 303)
+    bad += sgt(sg_is_tautology_line("x == x", "assert(x == x)"), 304)
+    bad += sgt(sg_is_tautology_line("buf.len ==  buf.len", "assert(buf.len ==  buf.len)"), 305)
+    bad += sgt(not sg_is_tautology_line("x == x", "assert(x == x) // nan-check: NaN probe"), 306)
+    bad += sgt(sg_is_tautology_line("true", "assert(true) // nan-check"), 307)
+    bad += sgt(sg_is_tautology_line("2 == 2", "assert(2 == 2) // nan-check"), 308)
+    bad += sgt(not sg_is_tautology_line("a == b", "assert(a == b)"), 309)
+    bad += sgt(not sg_is_tautology_line("x != x", "assert(x != x)"), 310)
+    bad += sgt(not sg_is_tautology_line("n == 1", "assert(n == 1)"), 311)
+    bad += sgt(str_eq(sg_assert_cond(sg_call_arg("assert(x == x, \"same)\")", 6)), "x == x"), 312)
+    bad += sgt(str_eq(sg_assert_cond(sg_call_arg("assert(f(\")\", g(1, 2)) == 3)", 6)), "f(\")\", g(1, 2)) == 3"), 313)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    println(\"hi\")\n    return 0\n}\n") == 0, 314)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    // assert(x == 1)\n    return 0\n}\n") == 0, 315)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    if x != 3 { return 1 }\n    return 0\n}\n") == 1, 316)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    if broken { return -1 }\n    return 0\n}\n") == 1, 317)
+    bad += sgt(sg_oracle_count("fn f() -> i64 ! i64 {\n    return err(5)\n}\n") == 1, 318)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    assert(a == 1)\n    assert_eq_i64(s, a, 1)\n    return suite_finish(s)\n}\n") == 3, 319)
+    return bad
+}
+
+@test
+fn test_sg_pass_source_rules() -> i64 {
+    mut bad := 0
+    mut fz := svec_new(16, 4096)
+    sg_scan_pass_source("t/a.vyn", "fn main() -> i32 {\n    // @test fn old() -> i64 { return 0 }\n    assert(true)\n    return 0\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG05", "t/a.vyn:2") and sgt_has(fz, "SG05", "t/a.vyn:3"), 401)
+    sg_scan_pass_source("t/b.vyn", "@skip\n@test\nfn t_b() -> i64 {\n    return 0\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG05", "t/b.vyn:1"), 402)
+    sg_scan_pass_source("t/c.vyn", "@test fn t_orphan() -> i64 {\n    return 0\n}\n@test fn t_wired() -> i64 {\n    return 0\n}\nfn main() -> i32 {\n    assert(t_wired() == 0)\n    return 0\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG07", "t_orphan") and not sgt_has(fz, "SG07", "t_wired"), 403)
+    sg_scan_pass_source("t/d.vyn", "fn helper() -> i64 {\n    return 1\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG07", "t/d.vyn"), 404)
+    sg_scan_pass_source("t/e.vyn", "use std.{str}\nname := \"x\"\nassert(str_len(name) == 1)\n", mut fz)
+    bad += sgt(not sgt_has(fz, "SG07", "t/e.vyn") and not sgt_has(fz, "SG06", "t/e.vyn"), 405)
+    sg_scan_pass_source("t/f.vyn", "fn main() -> i32 {\n    println(\"PHASE_OK\")\n    return 0\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG06", "t/f.vyn"), 406)
+    sg_scan_pass_source("t/g.vyn", "// ORACLE: spirv-val (CI)\n@gpu_kernel\nfn k(n: i64) {\n    _ := n\n}\nfn main() -> i32 {\n    k(1)\n    return 0\n}\n", mut fz)
+    bad += sgt(not sgt_has(fz, "SG06", "t/g.vyn"), 407)
+    sg_scan_pass_source("t/h.vyn", "// ORACLE: spirv-val (CI)\nfn main() -> i32 {\n    return 0\n}\n", mut fz)
+    bad += sgt(sgt_has(fz, "SG06", "t/h.vyn"), 408)
+    sg_scan_pass_source("t/i.vyn", "@test\nfn t_i() -> i64 {\n    x := 3\n    assert(x == 3)\n    return 0\n}\n", mut fz)
+    bad += sgt(not sgt_has(fz, "SG05", "t/i.vyn") and not sgt_has(fz, "SG06", "t/i.vyn") and not sgt_has(fz, "SG07", "t/i.vyn"), 409)
+    svec_free(move fz)
+    return bad
+}
+
+@test
+fn test_sg_naming_markers_docs() -> i64 {
+    mut bad := 0
+    bad += sgt(sg_is_snake_vyn("sec_taint_e0502.vyn"), 501)
+    bad += sgt(not sg_is_snake_vyn("Sec_taint.vyn") and not sg_is_snake_vyn("_x.vyn") and not sg_is_snake_vyn("a-b.vyn") and not sg_is_snake_vyn("a.txt"), 502)
+    reg := sg_prefix_registry("x\n- Standard domain prefixes: `ai`, `frame_arena`, `sec`.\ny `zz`\n")
+    bad += sgt(str_eq(reg, " ai frame_arena sec "), 503)
+    bad += sgt(sg_prefix_ok(reg, "sec_x.vyn") and sg_prefix_ok(reg, "frame_arena_x.vyn"), 504)
+    bad += sgt(not sg_prefix_ok(reg, "frame_x.vyn") and not sg_prefix_ok(reg, "secx.vyn") and not sg_prefix_ok(reg, "zz_x.vyn") and not sg_prefix_ok(reg, "ai.vyn"), 505)
+    bad += sgt(str_len(sg_marker_problem("<<<<<<< HEAD")) > 0 and str_len(sg_marker_problem("=======")) > 0 and str_len(sg_marker_problem(">>>>>>> feat/x")) > 0, 506)
+    bad += sgt(str_len(sg_marker_problem("    // ... existing code ...")) > 0 and str_len(sg_marker_problem("// ...rest of function")) > 0 and str_len(sg_marker_problem("  // ... Unchanged")) > 0, 507)
+    bad += sgt(str_len(sg_marker_problem("// ... note: see above")) == 0 and str_len(sg_marker_problem("x := a ... b")) == 0 and str_len(sg_marker_problem("// ======= banner")) == 0, 508)
+    rd := "| [`pass/`](pass/) | 12 | x |\n| [`fail_compile/`](fail_compile/) | 1,234 | y |\n"
+    bad += sgt(sg_readme_count(rd, "pass") == 12 and sg_readme_count(rd, "fail_compile") == 1234 and sg_readme_count(rd, "wasm") == -1, 509)
+    bad += sgt(sg_int_before("has `303` modules", 9) == 303 and sg_int_before("x modules", 1) == -1, 510)
+    mut fz := svec_new(8, 1024)
+    sg_claims("D.md", "a `290` modules (`230` core b; c `303` modules (`243` core", "` modules (`", 303, mut fz)
+    bad += sgt(sg_count_id(fz, "SG09") == 1 and sgt_has(fz, "SG09", "claims 290"), 511)
+    svec_free(move fz)
+    return bad
+}
+
+@test
+fn test_sg_ratchet_counters_and_baseline() -> i64 {
+    mut bad := 0
+    yml := "# run vync check here\n- name: build all\n  run: |\n    ./bin/vync.exe check compiler/main.vyn\n    \"$v\" build x.vyn -o y\n    node tests/wasm/run.mjs\n    echo done\n"
+    bad += sgt(sg_gate_lines(yml) == 3, 601)
+    src := "ibuf_get(state, 5)\nibuf_set(cg.state, 12, x)\nibuf_get( state ,  7)\nibuf_get(state, idx)\nibuf_get(statex, 1)\nibuf_get(st, 3)\n"
+    bad += sgt(sg_magic_slots(src) == 3, 602)
+    bad += sgt(sg_test_count("[TEST] a ... PASS\n[PASS] All Vyn @test functions passed:  6\n") == 6, 603)
+    bad += sgt(sg_test_count("[TEST] a ... FAIL (code=1)\n") == -1, 604)
+    bad += sgt(sg_count_sub("sg_emit(a) sg_emit(b) xsg_emit(", "sg_emit(") == 3, 605)
+    bad += sgt(str_eq(sg_norm_timing("fib35=2.72ms | T 709 us | 1074us/f"), "fib35=#ms | T # us | #us/f"), 611)
+    bad += sgt(str_eq(sg_norm_timing("100 users, 5 msgs, x=12, 3 nsamples"), "100 users, 5 msgs, x=12, 3 nsamples"), 612)
+    bad += sgt(str_eq(sg_norm_timing("checksum=1274999424 in 24 ms"), "checksum=1274999424 in # ms"), 613)
+    bad += sgt(str_eq(sg_norm_timing("sum=7 in 5 ms"), sg_norm_timing("sum=7 in 91 ms")) and not str_eq(sg_norm_timing("sum=7 in 5 ms"), sg_norm_timing("sum=8 in 5 ms")), 614)
+    mut fz := svec_new(8, 1024)
+    sg_emit(mut fz, "SG12", "std/a.vyn", "crash")
+    sg_emit(mut fz, "SG10", "tests/fail_compile/b.vyn", "MISSING_EXPECTED")
+    bl := "# comment\nSG12 std/a.vyn | lexer crash, tracked in ISSUE-1\nSG04 gone.vyn | fixed long ago, tracked ISSUE-2\nSG11 noreason.vyn\n"
+    mut out := svec_new(8, 1024)
+    known := sg_apply_baseline(fz, bl, mut out)
+    bad += sgt(known == 1, 606)
+    bad += sgt(sgt_has(out, "SG10", "b.vyn") and not sgt_has(out, "SG12", "std/a.vyn"), 607)
+    bad += sgt(sgt_has(out, "SG00", "stale entry") and sgt_has(out, "SG00", "SG04 gone.vyn"), 608)
+    bad += sgt(sgt_has(out, "SG00", "without a written reason"), 609)
+    bad += sgt(svec_len(out) == 3, 610)
+    svec_free(move out)
+    svec_free(move fz)
+    return bad
+}
+
+// End-to-end against the REAL compiler: a dirty fixture repo must yield exactly the planted findings,
+// and its clean twin must yield none (no false positives).
+@test
+fn test_sg_fixture_repo_end_to_end() -> i64 {
+    mut bad := 0
+    vync := sg_default_vync()
+    good_pass := "fn main() -> i32 {\n    x := 2\n    assert(x + 1 == 3)\n    return 0\n}\n"
+    reg := "- Standard domain prefixes: `ok`.\n"
+    rng := "| x | `E0001`–`E0838` |\n"
+
+    dirty := sg_tmp_dir("selftest_dirty")
+    shutil_rmtree(dirty, 8)
+    sgt_write(dirty, "tests/README.md", "| [`pass/`](pass/) | 6 | a |\n| [`fail_compile/`](fail_compile/) | 99 | b |\n" + rng + reg)
+    sgt_write(dirty, "tests/pass/ok_good.vyn", good_pass)
+    sgt_write(dirty, "tests/pass/ok_dup.vyn", good_pass)
+    sgt_write(dirty, "tests/pass/ok_print_only.vyn", "fn main() -> i32 {\n    println(\"hi\")\n    return 0\n}\n")
+    sgt_write(dirty, "tests/pass/ok_type_error.vyn", "fn main() -> i32 {\n    let x: i32 = true;\n    assert(x == 1)\n    return 0\n}\n")
+    sgt_write(dirty, "tests/pass/zz_unregistered.vyn", "// zz\n" + good_pass)
+    sgt_write(dirty, "tests/pass/notes.txt", "not a test\n")
+    sgt_write(dirty, "tests/pass/sub/ok_hidden.vyn", good_pass)
+    sgt_write(dirty, "tests/fail_compile/ok_good_e0301.vyn", sgt_imm("good"))
+    sgt_write(dirty, "tests/fail_compile/ok_wrong_code_e0401.vyn", sgt_imm("wrong code"))
+    sgt_write(dirty, "tests/fail_compile/ok_compiles.vyn", "// EXPECT_ERR: E0301\nfn main() -> i32 {\n    return 0\n}\n")
+    sgt_write(dirty, "tests/fail_compile/ok_undeclared.vyn", sgt_imm("nothing declared"))
+    sgt_write(dirty, "tests/fail_compile/ok_parse_noise_e0301.vyn", "// parse noise\nfn main() -> i32 {\n    x := 10\n    x = 20\n    y := (\n    return x\n}\n")
+    sgt_write(dirty, "compiler/m.vyn", "fn f() {\n<<<<<<< HEAD\n    // ... existing code\n}\n")
+    mut fz := svec_new(32, 8192)
+    mut dsn := smap_new(64)
+    mx := sg_scan_tests(dirty, vync, mut dsn, mut fz)
+    smap_free(move dsn)
+    sg_scan_docs(dirty, mx, mut fz)
+    sg_scan_markers(dirty, mut fz)
+    bad += sgt(sg_count_id(fz, "SG01") == 2, 701)
+    bad += sgt(sg_count_id(fz, "SG02") == 1 and sgt_has(fz, "SG02", "zz_unregistered"), 702)
+    bad += sgt(sg_count_id(fz, "SG03") == 1, 703)
+    bad += sgt(sg_count_id(fz, "SG04") == 2, 704)
+    bad += sgt(sg_count_id(fz, "SG05") == 0 and sg_count_id(fz, "SG07") == 0, 705)
+    bad += sgt(sg_count_id(fz, "SG06") == 1 and sgt_has(fz, "SG06", "ok_print_only"), 706)
+    bad += sgt(sg_count_id(fz, "SG08") == 1 and sgt_has(fz, "SG08", "ok_undeclared"), 707)
+    bad += sgt(sg_count_id(fz, "SG09") == 1 and sgt_has(fz, "SG09", "says 99"), 708)
+    bad += sgt(sgt_has(fz, "SG10", "ok_wrong_code_e0401.vyn :: MISSING_EXPECTED"), 709)
+    bad += sgt(sgt_has(fz, "SG10", "ok_compiles.vyn :: UNEXPECTED_PASS"), 710)
+    bad += sgt(sgt_has(fz, "SG10", "ok_parse_noise_e0301.vyn"), 711)
+    bad += sgt(sg_count_id(fz, "SG10") == 3, 712)
+    bad += sgt(sg_count_id(fz, "SG11") == 1 and sgt_has(fz, "SG11", "ok_type_error"), 713)
+    bad += sgt(svec_len(fz) == 13, 714)
+    if bad > 0 {
+        mut i := 0
+        while i < svec_len(fz) {
+            println("    [SELFTEST dirty] " + svec_get(fz, i))
+            i += 1
+        }
+    }
+    svec_free(move fz)
+    shutil_rmtree(dirty, 8)
+
+    clean := sg_tmp_dir("selftest_clean")
+    shutil_rmtree(clean, 8)
+    sgt_write(clean, "tests/README.md", "| [`pass/`](pass/) | 1 | a |\n| [`fail_compile/`](fail_compile/) | 1 | b |\n" + rng + reg)
+    sgt_write(clean, "tests/pass/ok_good.vyn", good_pass)
+    sgt_write(clean, "tests/fail_compile/ok_good_e0301.vyn", sgt_imm("good"))
+    sgt_write(clean, "compiler/m.vyn", "fn f() -> i64 {\n    // ... note: plain comment\n    return 1\n}\n")
+    mut cz := svec_new(8, 2048)
+    mut csn := smap_new(64)
+    cm := sg_scan_tests(clean, vync, mut csn, mut cz)
+    bad += sgt(str_eq(smap_get_str(csn, "ok_good_e0301.vyn", ""), "E0301@4:5"), 716)
+    smap_free(move csn)
+    sg_scan_docs(clean, cm, mut cz)
+    sg_scan_markers(clean, mut cz)
+    bad += sgt(svec_len(cz) == 0, 715)
+    mut k := 0
+    while k < svec_len(cz) {
+        println("    [SELFTEST clean] " + svec_get(cz, k))
+        k += 1
+    }
+    svec_free(move cz)
+    shutil_rmtree(clean, 8)
+    return bad
+}
+
+// End-to-end git ratchet on a throw-away repository: deletions, relocation of negative tests,
+// weakened asserts, dropped CI steps, quarantine growth, unsynced compiler and new magic slots.
+@test
+fn test_sg_git_ratchet_end_to_end() -> i64 {
+    mut bad := 0
+    root := sg_tmp_dir("selftest_git")
+    shutil_rmtree(root, 16)
+    sgt_write(root, "tests/pass/a_t.vyn", "fn main() -> i32 {\n    assert(f() == 1)\n    assert(g() == 2)\n    assert(h() == 3)\n    return 0\n}\n")
+    sgt_write(root, "tests/fail_compile/a_e0301.vyn", "// a\nfn main() -> i32 {\n    x := 1\n    x = 2\n    return x\n}\n")
+    sgt_write(root, "tests/fail_compile/b_e0301.vyn", "// b relocated\nfn main() -> i32 {\n    yy := 1\n    yy = 2\n    return yy\n}\n")
+    sgt_write(root, "tests/fail_compile/c_e0301.vyn", "// c\nfn main() -> i32 {\n    zz := 1\n    zz = 2\n    return zz\n}\n")
+    sgt_write(root, ".github/workflows/ci.yml", "    ./v check a\n    ./v build b\n    ./v test c\n")
+    sgt_write(root, "compiler/x.vyn", "fn f() {\n    _ := ibuf_get(state, 1)\n}\n")
+    sgt_write(root, "tools/strict_gate.baseline", "SG12 std/a.vyn | tracked crash ISSUE-1 reason\n")
+    bad += sgt(sgt_git(root, "init|-q") == 0, 801)
+    bad += sgt(sgt_git(root, "add|-A") == 0 and sgt_git(root, "commit|-q|-m|base") == 0, 802)
+
+    sys_fs_remove(path_join(root, "tests/fail_compile/a_e0301.vyn"))
+    bad += sgt(sgt_git(root, "mv|tests/fail_compile/b_e0301.vyn|tests/pass/b_relocated.vyn") == 0, 803)
+    sgt_write(root, "tests/pass/a_t.vyn", "// NONDET_OUTPUT: hatch\nfn main() -> i32 {\n    assert(f() == 1)\n    return 0\n}\n")
+    sgt_write(root, "tests/fail_compile/c_e0301.vyn", "// EXPECT_ALSO: E0401\n// c\nfn main() -> i32 {\n    zz := 1\n    zz = 2\n    return zz\n}\n")
+    sgt_write(root, ".github/workflows/ci.yml", "    ./v check a\n")
+    sgt_write(root, "compiler/x.vyn", "fn f() {\n    _ := ibuf_get(state, 1)\n    ibuf_set(state, 2, 0)\n}\n")
+    sgt_write(root, "tools/strict_gate.baseline", "SG12 std/a.vyn | tracked crash ISSUE-1 reason\nSG10 x.vyn | hide a new failure for now\n")
+
+    mut fz := svec_new(16, 4096)
+    sg_scan_git(root, "HEAD", mut fz)
+    bad += sgt(sg_count_id(fz, "SG20") == 2 and sgt_has(fz, "SG20", "a_e0301.vyn :: test deleted") and sgt_has(fz, "SG20", "moved out of tests/fail_compile"), 804)
+    bad += sgt(sg_count_id(fz, "SG21") == 1 and sgt_has(fz, "SG21", "3 -> 1"), 805)
+    bad += sgt(sg_count_id(fz, "SG22") == 2 and sgt_has(fz, "SG22", "3 -> 1") and sgt_has(fz, "SG22", "quarantine grew 1 -> 2"), 806)
+    bad += sgt(sg_count_id(fz, "SG23") == 1, 807)
+    bad += sgt(sg_count_id(fz, "SG24") == 1 and sgt_has(fz, "SG24", "1 -> 2"), 808)
+    bad += sgt(sg_count_id(fz, "SG25") == 2 and sgt_has(fz, "SG25", "a_t.vyn") and sgt_has(fz, "SG25", "c_e0301.vyn"), 814)
+    if bad > 0 {
+        mut i := 0
+        while i < svec_len(fz) {
+            println("    [SELFTEST git] " + svec_get(fz, i))
+            i += 1
+        }
+    }
+    svec_free(move fz)
+
+    // Trailers legitimise deletion / weakening / gate change — but NEVER relocating a negative test,
+    // never an unsynced compiler, never new magic slots.
+    bad += sgt(sgt_git(root, "add|-A") == 0 and sgt_git(root, "commit|-q|-m|mutate|-m|TEST-REMOVAL: selftest fixture|-m|GATE-CHANGE: selftest fixture") == 0, 809)
+    mut tz := svec_new(16, 4096)
+    sg_scan_git(root, "HEAD~1", mut tz)
+    bad += sgt(sg_count_id(tz, "SG20") == 1 and sgt_has(tz, "SG20", "moved out of tests/fail_compile"), 810)
+    bad += sgt(sg_count_id(tz, "SG21") == 0 and sg_count_id(tz, "SG22") == 0 and sg_count_id(tz, "SG25") == 0, 811)
+    bad += sgt(sg_count_id(tz, "SG23") == 1 and sg_count_id(tz, "SG24") == 1, 812)
+    svec_free(move tz)
+
+    mut ez := svec_new(4, 1024)
+    sg_scan_git(root, "no_such_ref_strict_gate", mut ez)
+    bad += sgt(sg_count_id(ez, "SG20") == 1 and sgt_has(ez, "SG20", "fail-closed"), 813)
+    svec_free(move ez)
+    shutil_rmtree(root, 16)
+    return bad
+}
+
+@test
+fn test_sg_impossible_source_rules() -> i64 {
+    mut bad := 0
+    bad += sgt(str_eq(sg_code_only("x(\"a//b\") // c"), "x(\"    \") "), 901)
+    bad += sgt(not str_contains(sg_code_only("println(\"assert(ok)\")"), "assert("), 902)
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    println(\"assert(ok) return 1\")\n    return 0\n}\n") == 0, 903)
+    bad += sgt(sg_is_tautology("3 > 2") and sg_is_tautology("-1 < 0") and sg_is_tautology("1.5 == 1.5"), 904)
+    bad += sgt(sg_is_tautology("\"a\" == \"a\"") and sg_is_tautology("str_eq(s, s)") and sg_is_tautology("x <= x"), 905)
+    bad += sgt(not sg_is_tautology("x < x") and not sg_is_tautology("n >= 1") and not sg_is_tautology("f(a == a) > 0"), 906)
+    bad += sgt(sg_cmp_op("a(b == c) < d") == 10 * 4 + 1 and sg_cmp_op("f(x)") < 0, 907)
+    // vacuous @test bodies (SG07) vs bodies that can fail directly, by value, or through an asserting helper
+    mut vz := svec_new(8, 4096)
+    sg_scan_vacuous_tests("t.vyn", "@test\nfn t_a() -> i64 {\n    x := 1 + 1\n    return 0\n}\n@test\nfn t_b() -> i64 {\n    return check()\n}\n@test fn t_c() -> i64 {\n    outer()\n    return 0\n}\nfn outer() {\n    helper()\n}\nfn helper() {\n    assert(g() == 2)\n}\n// @test fn t_dead() -> i64 { return 0 }\n", mut vz)
+    bad += sgt(sg_count_id(vz, "SG07") == 1 and sgt_has(vz, "SG07", "t_a cannot fail"), 908)
+    svec_free(move vz)
+    // escape hatches need a written reason (SG16)
+    mut hz := svec_new(8, 4096)
+    sg_scan_hatch_reasons("p.vyn", "// NONDET_OUTPUT\nfn main() -> i32 {\n    assert(x != x) // nan-check\n    return 0\n}\n", mut hz)
+    sg_scan_hatch_reasons("q.vyn", "// NONDET_OUTPUT: scheduler timing varies between runs\n// EXPECT_ALSO: E0401\n", mut hz)
+    sg_scan_hatch_reasons("r.vyn", "// EXPECT_ALSO: E0401 - cascade from the rejected cast\n", mut hz)
+    sg_scan_hatch_reasons("s.vyn", "// NONDET_OUTPUT: varies\n", mut hz)
+    bad += sgt(sg_count_id(hz, "SG16") == 4 and sgt_has(hz, "SG16", "s.vyn:1") and sgt_has(hz, "SG16", "p.vyn:1") and sgt_has(hz, "SG16", "p.vyn:3") and sgt_has(hz, "SG16", "q.vyn:2"), 909)
+    svec_free(move hz)
+    bad += sgt(sg_word_count("E0401 - a b cc dd") == 2 and sg_word_count("E0401 E0402") == 0, 910)
+    return bad
+}
+
+@test
+fn test_sg_locks_and_hygiene() -> i64 {
+    mut bad := 0
+    bad += sgt(str_eq(sg_diag_snapshot("{\"diagnostics\":[{\"code\":\"E0301\",\"line\":4,\"column\":5},{\"code\":\"E0412\",\"line\":6,\"column\":1}]}"), "E0301@4:5 E0412@6:1"), 1001)
+    mut snap := smap_new(16)
+    smap_set_str(mut snap, "a", "X")
+    smap_set_str(mut snap, "b", "Z")
+    smap_set_str(mut snap, "c", "W")
+    mut lz := svec_new(8, 4096)
+    sg_check_lock("SG28", "t.lock", "# h\na\tX\nb\tY\nd\tQ\n", snap, mut lz)
+    bad += sgt(svec_len(lz) == 3 and sgt_has(lz, "SG28", "b :: snapshot changed: locked `Y` now `Z`") and sgt_has(lz, "SG28", "c :: not in") and sgt_has(lz, "SG28", "d :: stale entry"), 1002)
+    sg_check_lock("SG28", "t.lock", "", snap, mut lz)
+    bad += sgt(svec_len(lz) == 4 and sgt_has(lz, "SG28", "golden lock missing"), 1003)
+    bad += sgt(str_eq(sg_lock_render("# h\n", snap), "# h\na\tX\nb\tZ\nc\tW\n"), 1004)
+    svec_free(move lz)
+    smap_free(move snap)
+    mut rz := svec_new(8, 4096)
+    sg_lock_ratchet("t.lock", "a\t1\nb\t2\n", "a\t1\nb\t3\nc\t4\n", false, false, mut rz)
+    sg_lock_ratchet("t.lock", "a\t1\nb\t2\n", "a\t1\nb\t3\n", true, false, mut rz)
+    sg_lock_ratchet("t.lock", "a\t1\nb\t2\n", "a\t1\n", true, false, mut rz)
+    sg_lock_ratchet("t.lock", "a\t1\nb\t2\n", "a\t1\n", false, true, mut rz)
+    bad += sgt(svec_len(rz) == 2 and sgt_has(rz, "SG27", "re-blessed") and sgt_has(rz, "SG27", "dropped without"), 1005)
+    svec_free(move rz)
+    debt := "// " + "TO" + "DO later"
+    bad += sgt(str_eq(sg_added_line_problem("a.vyn", "x := 1 "), "trailing whitespace") and str_eq(sg_added_line_problem("a.vyn", "\tx := 1"), "tab character (indent with spaces)"), 1006)
+    bad += sgt(str_contains(sg_added_line_problem("compiler/a.vyn", debt), "debt marker") and str_len(sg_added_line_problem("tests/pass/a.vyn", debt)) == 0, 1007)
+    bad += sgt(str_len(sg_added_line_problem("a.vyn", "x := 1\r")) == 0 and str_len(sg_added_line_problem("bin/a.exe", "x ")) == 0 and str_len(sg_added_line_problem("compiler/a.vyn", "TODOS := 1")) == 0, 1008)
+    bad += sgt(str_eq(sg_norm_golden("at " + sys_cwd() + " in 12 ms"), "at <ROOT> in # ms"), 1009)
+
+    // end-to-end: untracked files are ratcheted, added lines are hygiene-checked, locks only grow
+    root := sg_tmp_dir("selftest_lock")
+    shutil_rmtree(root, 16)
+    sgt_write(root, "tests/fail_compile.lock", "# h\na_e0301.vyn\tE0301@4:5\n")
+    sgt_write(root, "tests/pass/a_t.vyn", "fn main() -> i32 {\n    assert(f() == 1)\n    return 0\n}\n")
+    bad += sgt(sgt_git(root, "init|-q") == 0 and sgt_git(root, "add|-A") == 0 and sgt_git(root, "commit|-q|-m|base") == 0, 1010)
+    sgt_write(root, "tests/fail_compile.lock", "# h\na_e0301.vyn\tE0301@5:5\n")
+    sgt_write(root, "tests/pass/a_t.vyn", "fn main() -> i32 {\n    assert(f() == 1) \n    return 0\n}\n")
+    sgt_write(root, "tests/pass/new_t.vyn", "// NONDET_OUTPUT: scheduler timing varies between runs\nfn main() -> i32 {\n\tassert(g() == 2)\n    return 0\n}\n")
+    mut gz := svec_new(16, 4096)
+    sg_scan_git(root, "HEAD", mut gz)
+    bad += sgt(sg_count_id(gz, "SG27") == 1 and sgt_has(gz, "SG27", "re-blessed"), 1011)
+    bad += sgt(sg_count_id(gz, "SG26") == 2 and sgt_has(gz, "SG26", "a_t.vyn:2 :: trailing") and sgt_has(gz, "SG26", "new_t.vyn:3 :: tab"), 1012)
+    bad += sgt(sg_count_id(gz, "SG25") == 1 and sgt_has(gz, "SG25", "new_t.vyn"), 1013)
+    svec_free(move gz)
+    shutil_rmtree(root, 16)
+    return bad
+}
+
+@test
+fn test_sg_deep_hardening_regressions() -> i64 {
+    mut bad := 0
+    // G3: sg_has_top_main ignores `fn main(` inside block comments, strings, char literals, and nested blocks
+    bad += sgt(not sg_has_top_main("/*\nfn main() -> i32 { return 0 }\n*/\n@test fn t() -> i64 { return 1 }\n"), 1101)
+    bad += sgt(not sg_has_top_main("fn helper() {\n    s := \"\nfn main() -> i32 { return 0 }\"\n}\n"), 1102)
+    bad += sgt(sg_has_top_main("/* comment */\npub fn main () -> i32 {\n    return 0\n}\n"), 1103)
+    // G4: sg_code_only handles char literal `'"'` and inline `/* ... */` without blanking following asserts
+    bad += sgt(str_contains(sg_code_only("if b == '\"' { assert(true) }"), "assert("), 1104)
+    bad += sgt(not str_contains(sg_code_only("/* assert(x == 1) */ x := 1"), "assert("), 1105)
+    // G4: block comments cannot fake oracles or silently disable `@test`
+    bad += sgt(sg_oracle_count("fn main() -> i32 {\n    /* assert(x == 1) */\n    return 0\n}\n") == 0, 1106)
+    mut bcz := svec_new(8, 2048)
+    sg_scan_pass_source("t/blk.vyn", "fn main() -> i32 {\n    /* @test fn hidden() -> i64 { return 0 } */\n    return 0\n}\n", mut bcz)
+    bad += sgt(sgt_has(bcz, "SG05", "t/blk.vyn:2") and sgt_has(bcz, "SG06", "t/blk.vyn"), 1107)
+    svec_free(move bcz)
+    // G5: `// nan-check` ONLY exempts non-literal `expr == expr`, never `3 > 2`, `1.5 == 1.5`, `"a" == "a"`, `x <= x`, `str_eq(s, s)`
+    bad += sgt(sg_is_tautology_line("3 > 2", "assert(3 > 2) // nan-check: bogus"), 1108)
+    bad += sgt(sg_is_tautology_line("1.5 == 1.5", "assert(1.5 == 1.5) // nan-check: bogus"), 1109)
+    bad += sgt(sg_is_tautology_line("\"a\" == \"a\"", "assert(\"a\" == \"a\") // nan-check: bogus"), 1110)
+    bad += sgt(sg_is_tautology_line("x <= x", "assert(x <= x) // nan-check: bogus"), 1111)
+    bad += sgt(sg_is_tautology_line("str_eq(s, s)", "assert(str_eq(s, s)) // nan-check: bogus"), 1112)
+    bad += sgt(not sg_is_tautology_line("fr.opacity == fr.opacity", "assert(fr.opacity == fr.opacity) // nan-check: float NaN"), 1113)
+    // G6: commented-out `@test` call or partial name match cannot satisfy SG07
+    mut ccz := svec_new(8, 2048)
+    sg_scan_pass_source("t/cm.vyn", "@test fn t_only() -> i64 { assert(g() == 1); return 0 }\nfn main() -> i32 {\n    // t_only()\n    println(\"t_only()\")\n    return 0\n}\n", mut ccz)
+    bad += sgt(sgt_has(ccz, "SG07", "t_only"), 1114)
+    svec_free(move ccz)
+    mut vcz := svec_new(8, 2048)
+    sg_scan_vacuous_tests("t/vac.vyn", "fn helper() { assert(g() == 1) }\n@test fn t_fake() -> i64 {\n    // helper()\n    not_helper()\n    return 0\n}\n", mut vcz)
+    bad += sgt(sgt_has(vcz, "SG07", "t_fake cannot fail"), 1115)
+    svec_free(move vcz)
+    // G7: bounds-safe slices on short/truncated inputs
+    bad += sgt(str_eq(sg_diag_snapshot("{\"code\":\"E01"), "(none)") and sg_magic_slots("ibuf_get") == 0, 1116)
+    // G8: commit trailers require line start + >=10-char reason; `sg_count_code_sub` ignores comments
+    bad += sgt(not sg_has_trailer("fix without GATE-CHANGE: prose mention\n", "GATE-CHANGE:"), 1117)
+    bad += sgt(not sg_has_trailer("GATE-CHANGE: short\n", "GATE-CHANGE:"), 1118)
+    bad += sgt(sg_has_trailer("feat: gate\n\nGATE-CHANGE: real documented reason\n", "GATE-CHANGE:"), 1119)
+    bad += sgt(sg_count_code_sub("sg_emit(a)\n// sg_emit(b)\n/* sg_emit(c) */\n", "sg_emit(") == 1, 1120)
+    // G9/G10: script-mode `var` top-level body detected; `@test_foo` not counted as `@test`
+    bad += sgt(sg_has_script_body_src("use std::str\nvar total = 0\nassert(total == 0)\n"), 1121)
+    bad += sgt(sg_count_decorators("@test_helper\nfn h() {}\n@test\nfn real_t() -> i64 { return 1 }\n") == 1, 1122)
+    // G15: uniform 12-line header window blocks line-13 NONDET_OUTPUT bypass
+    pad12 := "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// NONDET_OUTPUT\n"
+    bad += sgt(not str_contains(sg_head_lines(pad12, 12), "NONDET_OUTPUT") and sg_hatches(pad12) == 0, 1123)
+    return bad
+}
