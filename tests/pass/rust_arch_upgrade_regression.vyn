@@ -1,0 +1,193 @@
+// Regression suite locking the Rust-layered compiler architecture & bottleneck upgrades:
+// 1. std::no_alloc_core -> std::alloc -> std::safe_sync canonical layering & fixed atomic ordering
+// 2. Macro expanding to capturing closure & list literal (pre-sema derive_macro -> polyglot_lower order)
+// 3. Concrete multi-instantiation generic trait impls (`impl Tag for Wrap2[i64]` + `Wrap2[f64]`)
+// 4. ZST `@repr(C)` struct `dyn Trait` dispatch & `sizeof_type == 0`
+// 5. MIR `for i in 0..buf_len(b)` RCE + e-graph shift-merge/reassoc + `mir_vec` map2
+// 6. Coroutine `async fn` with nested await-free `if`/`while`/`for` blocks (0 state burn)
+
+use std::no_alloc_core
+use std::alloc
+use std::safe_sync
+
+macro make_scaled_closure(base) {
+    |x: i64| -> i64 { return x * 3 + base }
+}
+
+macro make_triple_list(a, b, c) {
+    [a, b, c]
+}
+
+interface TagCode {
+    fn tag_code(self) -> i64
+}
+
+struct Wrap2[T] {
+    val: T
+}
+
+impl TagCode for Wrap2[i64] {
+    fn tag_code(self) -> i64 {
+        return 100 + self.val
+    }
+}
+
+impl TagCode for Wrap2[f64] {
+    fn tag_code(self) -> i64 {
+        return 200 + (self.val as i64)
+    }
+}
+
+@repr(C)
+struct ZeroMarker {}
+
+impl TagCode for ZeroMarker {
+    fn tag_code(self) -> i64 {
+        return 777
+    }
+}
+
+fn dispatch_tag(t: dyn TagCode) -> i64 {
+    return t.tag_code()
+}
+
+fn mir_rce_and_egraph_kernel(b: ByteBuf, x: i64) -> i64 {
+    mut acc := 0
+    for i in 0..buf_len(b) {
+        acc += buf_get(b, i)
+    }
+    sh := (x << 2) << 3
+    re := (x +% 5) +% 7
+    return acc + sh + re
+}
+
+fn mir_vec_map2_kernel(dst: IntBuf, a: IntBuf, b: IntBuf, n: i64) -> i64 {
+    mut i := 0
+    while i < n {
+        ibuf_set(dst, i, ibuf_get(a, i) + ibuf_get(b, i))
+        i += 1
+    }
+    mut sum := 0
+    mut j := 0
+    while j < n {
+        sum += ibuf_get(dst, j)
+        j += 1
+    }
+    return sum
+}
+
+async fn coro_inline_cf(limit: i64) -> i64 {
+    mut acc := 0
+    // Await-free loops and branches stay inline in state 0 (zero extra coroutine states)
+    if limit > 0 {
+        mut k := 1
+        while k <= limit {
+            acc += k
+            k += 1
+        }
+    }
+    bonus := await (acc * 2)
+    mut extra := 0
+    for j in 0..4 {
+        if (j & 1) == 0 {
+            extra += j + 1
+        }
+    }
+    return bonus + extra
+}
+
+fn main() -> i32 {
+    // 1. Canonical core/alloc/sync ordering & hardened guards
+    assert(ord_relaxed() == 0 and ord_acquire() == 1 and ord_release() == 2 and ord_acq_rel() == 3 and ord_seq_cst() == 4)
+    assert(core_align_up(13, 8) == 16)
+    assert(core_align_up(13, 3) == 0)
+    assert(core_align_up(-5, 8) == 0)
+
+    mut ai := safe_atomic_i64_new(10)
+    ai.store(25, ord_seq_cst())
+    assert(ai.load(ord_acquire()) == 25)
+    ai.store(40, ord_release())
+    assert(ai.load(ord_relaxed()) == 40)
+    assert(ai.fetch_add(2, ord_acq_rel()) == 40)
+    assert(ai.load(ord_seq_cst()) == 42)
+
+    mut ab := safe_atomic_bool_new(false)
+    ab.store(true, ord_seq_cst())
+    assert(ab.load(ord_acquire()))
+    ab.store(false, ord_release())
+    assert(not ab.load(ord_relaxed()))
+
+    mut rw := rwlock_i64_new(55)
+    if true {
+        rg := rw.read()
+        assert(rg.get() == 55)
+    }
+    if true {
+        mut wg := rw.write()
+        wg.set(88)
+        assert(wg.get() == 88)
+    }
+
+    mut oc := once_cell_i64_new()
+    assert(not oc.is_init())
+    assert(oc.set(999))
+    assert(not oc.set(111))
+    assert(oc.get_or_default(-1) == 999)
+
+    mut bx := boxed_i64_new(314)
+    assert(bx.get() == 314)
+    bx.set(271)
+    assert(bx.get() == 271)
+
+    // 2. Macro expanding to capturing closure and list literal
+    bias := 7
+    f_cl := make_scaled_closure!(bias)
+    assert(f_cl(5) == 22)
+    lst := make_triple_list!(10, 20, 30)
+    assert(ibuf_len(lst) == 3 and ibuf_get(lst, 0) + ibuf_get(lst, 1) + ibuf_get(lst, 2) == 60)
+    buf_free(move lst)
+
+    // 3. Concrete multi-instantiation generic trait impls
+    wi := Wrap2[i64](val = 23)
+    wf := Wrap2[f64](val = 45.0)
+    assert(wi.tag_code() == 123)
+    assert(wf.tag_code() == 245)
+
+    // 4. ZST `@repr(C)` dyn Trait dispatch & sizeof == 0
+    assert(sizeof_type[ZeroMarker]() == 0)
+    zm := ZeroMarker()
+    assert(dispatch_tag(zm as dyn TagCode) == 777)
+
+    // 5. MIR RCE (`for i in 0..buf_len(b)`), e-graph shift-merge/reassoc & `mir_vec` map2
+    mut bb := buf_new(16)
+    mut bi := 0
+    while bi < 10 {
+        buf_push(bb, bi + 1)
+        bi += 1
+    }
+    // sum(1..10)=55, (3<<5)=96, (3+12)=15 -> 166
+    assert(mir_rce_and_egraph_kernel(bb, 3) == 166)
+    buf_free(move bb)
+
+    va := ibuf_new(16); vb := ibuf_new(16); vd := ibuf_new(16)
+    mut vi := 0
+    while vi < 12 {
+        ibuf_push(va, vi * 2)
+        ibuf_push(vb, vi + 5)
+        ibuf_push(vd, 0)
+        vi += 1
+    }
+    // sum_{i=0..11}(3*i + 5) = 3*66 + 60 = 258
+    assert(mir_vec_map2_kernel(vd, va, vb, 12) == 258)
+    buf_free(move va); buf_free(move vb); buf_free(move vd)
+
+    // 6. Coroutine with await-free inline loops & conditionals (only 1 await yield!)
+    mut cf := ax_sm_new_coro_inline_cf(5)
+    assert(ax_sm_poll_coro_inline_cf(mut cf) == 0)
+    assert(ax_sm_poll_coro_inline_cf(mut cf) == 1)
+    // acc=15, bonus=30, extra=(0+1)+(2+1)=4 -> 34
+    assert(cf.__result == 34)
+
+    println("RUST_ARCH_UPGRADE_REGRESSION_PASS")
+    return 0
+}

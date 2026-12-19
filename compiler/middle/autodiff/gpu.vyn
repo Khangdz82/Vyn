@@ -1,0 +1,2652 @@
+// Vyn v1.2 Self-Hosted Compiler - GPU Auto-Diff Codegen (`compiler/middle/autodiff_gpu.vyn`)
+// Direct Zero-NVCC NVIDIA PTX 6.4 (`sm_52+`) & Khronos SPIR-V 1.6 (`GLCompute`, `GLSL.std.450`)
+// compilers for `@gpu_kernel` functions with first-class `dual_f32`, 1-pass 4-lane SDF `vec4`
+// gradients (`f__grad3`), branchless warp-divergence-free math, and bounded helper inlining.
+
+use compiler::frontend::ast
+use compiler::sema::driver
+
+// ============================================================================
+// 1. Shared Utilities: Bit-Exact f64 -> f32 Conversion & Safe Identifier Emit
+// ============================================================================
+
+fn ad_gpu_f64_bits_to_f32_bits(bits: i64) -> i64 {
+    sign := ushr64(bits, 63) & 1
+    exp := ushr64(bits, 52) & 0x7FF
+    mant := bits & 0xFFFFFFFFFFFFF
+    if exp == 0 {
+        return sign << 31
+    }
+    if exp == 0x7FF {
+        if mant == 0 { return (sign << 31) | 0x7F800000 }
+        return (sign << 31) | 0x7FC00000
+    }
+    mut e32 := exp - 896
+    if e32 >= 255 {
+        return (sign << 31) | 0x7F800000
+    }
+    if e32 <= 0 {
+        if e32 > -24 {
+            full := (1 << 52) | mant
+            sh := 29 + (1 - e32)
+            m_sub := ushr64(full, sh)
+            return (sign << 31) | (m_sub & 0x7FFFFF)
+        }
+        return sign << 31
+    }
+    mut m23 := ushr64(mant, 29)
+    rem := mant & 0x1FFFFFFF
+    if rem > 0x10000000 or (rem == 0x10000000 and (m23 & 1) != 0) {
+        m23 += 1
+        if m23 >= 0x800000 {
+            m23 = 0
+            e32 += 1
+            if e32 >= 255 { return (sign << 31) | 0x7F800000 }
+        }
+    }
+    return (sign << 31) | ((e32 & 0xFF) << 23) | (m23 & 0x7FFFFF)
+}
+
+fn gpu_is_ident_byte(b: i64) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+}
+
+fn gpu_push_safe_ident(out: ByteBuf, pool: ByteBuf, soff: i64, slen: i64) {
+    if slen <= 0 { buf_push_str(out, "vyn_k"); return }
+    b0 := buf_get(pool, soff)
+    if b0 >= 48 and b0 <= 57 { buf_push(out, 95) }
+    mut i := 0
+    while i < slen {
+        b := buf_get(pool, soff + i)
+        if gpu_is_ident_byte(b) { buf_push(out, b) } else { buf_push(out, 95) }
+        i += 1
+    }
+}
+
+fn gpu_push_i64(out: ByteBuf, val_in: i64) {
+    if val_in == 0 { buf_push(out, 48); return }
+    if val_in == (1 << 63) { buf_push_str(out, "-9223372036854775808"); return }
+    mut v := val_in
+    if v < 0 { buf_push(out, 45); v = 0 - v }
+    tmp := ibuf_new(24)
+    while v > 0 {
+        ibuf_push(tmp, 48 + (v % 10))
+        v = v / 10
+    }
+    mut i := ibuf_len(tmp) - 1
+    while i >= 0 {
+        buf_push(out, ibuf_get(tmp, i))
+        i -= 1
+    }
+    buf_free(move tmp)
+}
+
+fn gpu_push_hex8(out: ByteBuf, v32: i64) {
+    mut s := 28
+    while s >= 0 {
+        nib := ushr64(v32, s) & 15
+        if nib < 10 { buf_push(out, 48 + nib) } else { buf_push(out, 55 + nib) }
+        s -= 4
+    }
+}
+
+// Inspects AST param typespec to classify GPU ABI kind:
+//   0 = i64/u64 (pointer or 64-bit int), 1 = i32/u32, 2 = f32, 3 = f64, 4 = dual_f32
+fn gpu_param_abi_kind(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, fnid: i64, pidx: i64) -> i64 {
+    poff := ast_get(nodes, fnid, 3)
+    pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+    if pidx < 0 or pidx >= pcnt { return 0 }
+    pn := ibuf_get(extra, poff + pidx)
+    tn := ast_get(nodes, pn, 4)
+    if tn <= 0 or ast_kind(nodes, tn) != nk_ty_named() { return 0 }
+    ts := ast_get(nodes, tn, 1); tl := ast_get(nodes, tn, 2)
+    if pool_str_eq_lit(pool, ts, tl, "i32") or pool_str_eq_lit(pool, ts, tl, "u32") { return 1 }
+    if pool_str_eq_lit(pool, ts, tl, "f32") { return 2 }
+    if pool_str_eq_lit(pool, ts, tl, "f64") or pool_str_eq_lit(pool, ts, tl, "float") { return 3 }
+    if pool_str_eq_lit(pool, ts, tl, "dual_f32") { return 4 }
+    return 0
+}
+
+// Scans a `@gpu_kernel` body to detect whether parameter `pidx` is dereferenced by `ptr_*` intrinsics:
+//   0 = scalar, 1 = f32 pointer, 2 = dual_f32 pointer, 3 = i64 pointer
+fn gpu_scan_param_ptr_use_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, psoff: i64, pslen: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 64 { return 0 }
+    k := ast_kind(nodes, enid)
+    if k == nk_call() {
+        cs := ast_get(nodes, enid, 1); cl := ast_get(nodes, enid, 2)
+        aoff := ast_get(nodes, enid, 3); acnt := ast_get(nodes, enid, 4)
+        if acnt >= 2 {
+            a0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+            if a0 > 0 and ast_kind(nodes, a0) == nk_ident() and ast_get(nodes, a0, 2) == pslen and pool_str_eq2(pool, ast_get(nodes, a0, 1), pslen, psoff) {
+                if pool_str_eq_lit(pool, cs, cl, "ptr_read_dual_f32") or pool_str_eq_lit(pool, cs, cl, "ptr_write_dual_f32") { return 2 }
+                if pool_str_eq_lit(pool, cs, cl, "ptr_read_f32") or pool_str_eq_lit(pool, cs, cl, "ptr_write_f32") { return 1 }
+                if pool_str_eq_lit(pool, cs, cl, "ptr_read_i64") or pool_str_eq_lit(pool, cs, cl, "ptr_write_i64") { return 3 }
+            }
+        }
+        mut i := 0
+        while i < acnt {
+            r := gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, ibuf_get(extra, aoff + i), 4), psoff, pslen, depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+        return 0
+    }
+    if k == nk_unary() { return gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, enid, 2), psoff, pslen, depth + 1) }
+    if k == nk_binary() {
+        r1 := gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, enid, 2), psoff, pslen, depth + 1)
+        if r1 != 0 { return r1 }
+        return gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, enid, 3), psoff, pslen, depth + 1)
+    }
+    if k == nk_cast() or k == nk_field() { return gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, enid, 1), psoff, pslen, depth + 1) }
+    if k == nk_unsafe_block() { return gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, enid, 1), psoff, pslen, depth + 1) }
+    if k == nk_if_expr() {
+        r1 := gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, enid, 1), psoff, pslen, depth + 1)
+        if r1 != 0 { return r1 }
+        r2 := gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, enid, 2), psoff, pslen, depth + 1)
+        if r2 != 0 { return r2 }
+        eb := ast_get(nodes, enid, 3)
+        if eb > 0 {
+            if ast_kind(nodes, eb) == nk_if_expr() { return gpu_scan_param_ptr_use_expr(pool, nodes, extra, eb, psoff, pslen, depth + 1) }
+            return gpu_scan_param_ptr_use_block(pool, nodes, extra, eb, psoff, pslen, depth + 1)
+        }
+    }
+    return 0
+}
+
+fn gpu_scan_param_ptr_use_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, bnid: i64, psoff: i64, pslen: i64, depth: i64) -> i64 {
+    if bnid <= 0 or depth > 64 or ast_kind(nodes, bnid) != nk_block() { return 0 }
+    off := ast_get(nodes, bnid, 1); cnt := ast_get(nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        st := ibuf_get(extra, off + i)
+        sk := ast_kind(nodes, st)
+        mut r := 0
+        if sk == nk_var_decl() { r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, st, 5), psoff, pslen, depth + 1) }
+        else if sk == nk_assign() {
+            r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, st, 2), psoff, pslen, depth + 1)
+            if r == 0 { r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, st, 3), psoff, pslen, depth + 1) }
+        } else if sk == nk_expr_stmt() or sk == nk_return() {
+            r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, st, 1), psoff, pslen, depth + 1)
+        } else if sk == nk_if() {
+            mut cur_if := st
+            mut hops := 0
+            while r == 0 and cur_if > 0 and ast_kind(nodes, cur_if) == nk_if() and hops < 64 {
+                r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, cur_if, 1), psoff, pslen, depth + 1)
+                if r == 0 { r = gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, cur_if, 2), psoff, pslen, depth + 1) }
+                eb := ast_get(nodes, cur_if, 3)
+                if r == 0 and eb > 0 {
+                    if ast_kind(nodes, eb) == nk_if() { cur_if = eb }
+                    else { r = gpu_scan_param_ptr_use_block(pool, nodes, extra, eb, psoff, pslen, depth + 1); cur_if = 0 }
+                } else { cur_if = 0 }
+                hops += 1
+            }
+        } else if sk == nk_while() {
+            r = gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, st, 1), psoff, pslen, depth + 1)
+            if r == 0 { r = gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, st, 2), psoff, pslen, depth + 1) }
+        } else if sk == nk_for_range() {
+            r = gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, st, 5), psoff, pslen, depth + 1)
+        } else if sk == nk_unsafe_block() {
+            r = gpu_scan_param_ptr_use_block(pool, nodes, extra, ast_get(nodes, st, 1), psoff, pslen, depth + 1)
+        } else if sk == nk_block() {
+            r = gpu_scan_param_ptr_use_block(pool, nodes, extra, st, psoff, pslen, depth + 1)
+        }
+        if r != 0 { return r }
+        i += 1
+    }
+    if ast_get(nodes, bnid, 3) > 0 {
+        return gpu_scan_param_ptr_use_expr(pool, nodes, extra, ast_get(nodes, bnid, 3), psoff, pslen, depth + 1)
+    }
+    return 0
+}
+
+// Value kinds shared between PTX and SPIR-V emitters
+fn gvk_unit() -> i64 { return 0 }
+fn gvk_i64() -> i64  { return 1 }
+fn gvk_f32() -> i64  { return 2 }
+fn gvk_dual() -> i64 { return 3 }
+fn gvk_vec3() -> i64 { return 4 }
+fn gvk_vec4() -> i64 { return 5 }
+fn gvk_pred() -> i64 { return 6 }
+
+// ============================================================================
+// 2. Real NVIDIA PTX 6.4 (`sm_52+`) `@gpu_kernel` Compiler with Hardware SFU Auto-Diff
+// ============================================================================
+// `PtxCtx`:
+//   `state`: [0]=n_pred, [1]=n_r32, [2]=n_rd64, [3]=n_f32, [4]=n_lbl, [5]=ret_lbl, [6]=ret_vid, [7]=call_depth, [8]=brk_lbl, [9]=cont_lbl
+//   `vals`:  5 words per val_id: [kind, r0, r1, r2, r3]
+//   `vars`:  8 words per var: [soff, slen, scope_id, kind, r0, r1, r2, r3]
+
+struct PtxCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    sym: IntBuf
+    body: ByteBuf
+    state: IntBuf
+    vals: IntBuf
+    vars: IntBuf
+}
+
+fn ptx_new_p(c: PtxCtx) -> i64  { id := ibuf_get(c.state, 0); ibuf_set(c.state, 0, id + 1); return id }
+fn ptx_new_r(c: PtxCtx) -> i64  { id := ibuf_get(c.state, 1); ibuf_set(c.state, 1, id + 1); return id }
+fn ptx_new_rd(c: PtxCtx) -> i64 { id := ibuf_get(c.state, 2); ibuf_set(c.state, 2, id + 1); return id }
+fn ptx_new_f(c: PtxCtx) -> i64  { id := ibuf_get(c.state, 3); ibuf_set(c.state, 3, id + 1); return id }
+fn ptx_new_lbl(c: PtxCtx) -> i64 { id := ibuf_get(c.state, 4); ibuf_set(c.state, 4, id + 1); return id }
+
+fn ptx_push_val(c: PtxCtx, kind: i64, r0: i64, r1: i64, r2: i64, r3: i64) -> i64 {
+    if ibuf_len(c.vals) >= 32750 { return 0 }
+    vid := ibuf_len(c.vals) / 5
+    ibuf_push(c.vals, kind); ibuf_push(c.vals, r0); ibuf_push(c.vals, r1); ibuf_push(c.vals, r2); ibuf_push(c.vals, r3)
+    return vid
+}
+
+fn ptx_vk(c: PtxCtx, vid: i64) -> i64 { return ibuf_get(c.vals, vid * 5) }
+fn ptx_vr(c: PtxCtx, vid: i64, lane: i64) -> i64 { return ibuf_get(c.vals, vid * 5 + 1 + lane) }
+
+fn ptx_emit_f(out: ByteBuf, id: i64)  { buf_push_str(out, "%f"); gpu_push_i64(out, id) }
+fn ptx_emit_rd(out: ByteBuf, id: i64) { buf_push_str(out, "%rd"); gpu_push_i64(out, id) }
+fn ptx_emit_r(out: ByteBuf, id: i64)  { buf_push_str(out, "%r"); gpu_push_i64(out, id) }
+fn ptx_emit_p(out: ByteBuf, id: i64)  { buf_push_str(out, "%p"); gpu_push_i64(out, id) }
+
+fn ptx_emit_lbl_ref(out: ByteBuf, lid: i64) { buf_push_str(out, "$L__ax_"); gpu_push_i64(out, lid) }
+fn ptx_emit_lbl_def(out: ByteBuf, lid: i64) { ptx_emit_lbl_ref(out, lid); buf_push_str(out, ":\n") }
+
+fn ptx_const_f32(c: PtxCtx, f32_bits: i64) -> i64 {
+    r := ptx_new_f(c)
+    buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r); buf_push_str(c.body, ", 0f"); gpu_push_hex8(c.body, f32_bits); buf_push_str(c.body, ";\n")
+    return r
+}
+
+fn ptx_const_i64(c: PtxCtx, val: i64) -> i64 {
+    r := ptx_new_rd(c)
+    buf_push_str(c.body, "    mov.s64 "); ptx_emit_rd(c.body, r); buf_push_str(c.body, ", "); gpu_push_i64(c.body, val); buf_push_str(c.body, ";\n")
+    return r
+}
+
+fn ptx_f_unop(c: PtxCtx, insn: str, a: i64) -> i64 {
+    d := ptx_new_f(c)
+    buf_push_str(c.body, "    "); buf_push_str(c.body, insn); buf_push_str(c.body, " "); ptx_emit_f(c.body, d); buf_push_str(c.body, ", "); ptx_emit_f(c.body, a); buf_push_str(c.body, ";\n")
+    return d
+}
+
+fn ptx_f_binop(c: PtxCtx, insn: str, a: i64, b: i64) -> i64 {
+    d := ptx_new_f(c)
+    buf_push_str(c.body, "    "); buf_push_str(c.body, insn); buf_push_str(c.body, " "); ptx_emit_f(c.body, d); buf_push_str(c.body, ", "); ptx_emit_f(c.body, a); buf_push_str(c.body, ", "); ptx_emit_f(c.body, b); buf_push_str(c.body, ";\n")
+    return d
+}
+
+fn ptx_f_fma(c: PtxCtx, a: i64, b: i64, d_add: i64) -> i64 {
+    d := ptx_new_f(c)
+    buf_push_str(c.body, "    fma.rn.f32 "); ptx_emit_f(c.body, d); buf_push_str(c.body, ", "); ptx_emit_f(c.body, a); buf_push_str(c.body, ", "); ptx_emit_f(c.body, b); buf_push_str(c.body, ", "); ptx_emit_f(c.body, d_add); buf_push_str(c.body, ";\n")
+    return d
+}
+
+fn ptx_f_cmp(c: PtxCtx, cmp: str, a: i64, b: i64) -> i64 {
+    p := ptx_new_p(c)
+    buf_push_str(c.body, "    setp."); buf_push_str(c.body, cmp); buf_push_str(c.body, ".f32 "); ptx_emit_p(c.body, p); buf_push_str(c.body, ", "); ptx_emit_f(c.body, a); buf_push_str(c.body, ", "); ptx_emit_f(c.body, b); buf_push_str(c.body, ";\n")
+    return p
+}
+
+fn ptx_f_selp(c: PtxCtx, t_reg: i64, f_reg: i64, pred: i64) -> i64 {
+    d := ptx_new_f(c)
+    buf_push_str(c.body, "    selp.f32 "); ptx_emit_f(c.body, d); buf_push_str(c.body, ", "); ptx_emit_f(c.body, t_reg); buf_push_str(c.body, ", "); ptx_emit_f(c.body, f_reg); buf_push_str(c.body, ", "); ptx_emit_p(c.body, pred); buf_push_str(c.body, ";\n")
+    return d
+}
+
+fn ptx_as_f32_reg(c: PtxCtx, vid: i64) -> i64 {
+    k := ptx_vk(c, vid)
+    if k == gvk_f32() or k == gvk_dual() or k == gvk_vec3() or k == gvk_vec4() { return ptx_vr(c, vid, 0) }
+    if k == gvk_i64() {
+        r := ptx_new_f(c)
+        buf_push_str(c.body, "    cvt.rn.f32.s64 "); ptx_emit_f(c.body, r); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+        return r
+    }
+    return ptx_const_f32(c, 0)
+}
+
+fn ptx_as_dual_vid(c: PtxCtx, vid: i64) -> i64 {
+    if ptx_vk(c, vid) == gvk_dual() { return vid }
+    fv := ptx_as_f32_reg(c, vid)
+    fz := ptx_const_f32(c, 0)
+    return ptx_push_val(c, gvk_dual(), fv, fz, 0, 0)
+}
+
+fn ptx_as_v4_vid(c: PtxCtx, vid: i64) -> i64 {
+    if ptx_vk(c, vid) == gvk_vec4() { return vid }
+    fv := ptx_as_f32_reg(c, vid)
+    fz := ptx_const_f32(c, 0)
+    return ptx_push_val(c, gvk_vec4(), fv, fz, fz, fz)
+}
+
+fn ptx_as_pred_reg(c: PtxCtx, vid: i64) -> i64 {
+    if ptx_vk(c, vid) == gvk_pred() { return ptx_vr(c, vid, 0) }
+    p := ptx_new_p(c)
+    if ptx_vk(c, vid) == gvk_i64() {
+        buf_push_str(c.body, "    setp.ne.s64 "); ptx_emit_p(c.body, p); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ", 0;\n")
+    } else {
+        fz := ptx_const_f32(c, 0)
+        buf_push_str(c.body, "    setp.ne.f32 "); ptx_emit_p(c.body, p); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_as_f32_reg(c, vid)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, fz); buf_push_str(c.body, ";\n")
+    }
+    return p
+}
+
+fn ptx_var_find(c: PtxCtx, soff: i64, slen: i64, min_base: i64) -> i64 {
+    cnt := ibuf_len(c.vars) / 8
+    mut i := cnt - 1
+    while i >= min_base {
+        b := i * 8
+        if ibuf_get(c.vars, b + 1) == slen and pool_str_eq2(c.pool, ibuf_get(c.vars, b), slen, soff) {
+            return b
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn ptx_var_push_copy(c: PtxCtx, soff: i64, slen: i64, vid: i64) -> i64 {
+    k := ptx_vk(c, vid)
+    mut r0 := 0; mut r1 := 0; mut r2 := 0; mut r3 := 0
+    if k == gvk_i64() {
+        r0 = ptx_new_rd(c)
+        buf_push_str(c.body, "    mov.s64 "); ptx_emit_rd(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+    } else if k == gvk_f32() {
+        r0 = ptx_new_f(c)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+    } else if k == gvk_dual() {
+        r0 = ptx_new_f(c); r1 = ptx_new_f(c)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r1); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 1)); buf_push_str(c.body, ";\n")
+    } else if k == gvk_vec3() {
+        r0 = ptx_new_f(c); r1 = ptx_new_f(c); r2 = ptx_new_f(c)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r1); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 1)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r2); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 2)); buf_push_str(c.body, ";\n")
+    } else if k == gvk_vec4() {
+        r0 = ptx_new_f(c); r1 = ptx_new_f(c); r2 = ptx_new_f(c); r3 = ptx_new_f(c)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r1); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 1)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r2); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 2)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, r3); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, vid, 3)); buf_push_str(c.body, ";\n")
+    } else if k == gvk_pred() {
+        r0 = ptx_new_p(c)
+        buf_push_str(c.body, "    mov.pred "); ptx_emit_p(c.body, r0); buf_push_str(c.body, ", "); ptx_emit_p(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+    }
+    if ibuf_len(c.vars) >= 8160 { return 0 }
+    b := ibuf_len(c.vars)
+    ibuf_push(c.vars, soff); ibuf_push(c.vars, slen); ibuf_push(c.vars, 0); ibuf_push(c.vars, k)
+    ibuf_push(c.vars, r0); ibuf_push(c.vars, r1); ibuf_push(c.vars, r2); ibuf_push(c.vars, r3)
+    return b
+}
+
+fn ptx_copy_val_into(c: PtxCtx, dst_vid: i64, src_vid: i64) {
+    dk := ptx_vk(c, dst_vid)
+    if dk == gvk_i64() {
+        buf_push_str(c.body, "    mov.s64 "); ptx_emit_rd(c.body, ptx_vr(c, dst_vid, 0)); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, src_vid, 0)); buf_push_str(c.body, ";\n")
+    } else if dk == gvk_f32() {
+        s0 := ptx_as_f32_reg(c, src_vid)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 0)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, s0); buf_push_str(c.body, ";\n")
+    } else if dk == gvk_dual() {
+        sd := ptx_as_dual_vid(c, src_vid)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 0)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sd, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 1)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sd, 1)); buf_push_str(c.body, ";\n")
+    } else if dk == gvk_vec3() {
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 0)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, src_vid, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 1)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, src_vid, 1)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 2)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, src_vid, 2)); buf_push_str(c.body, ";\n")
+    } else if dk == gvk_vec4() {
+        sv := ptx_as_v4_vid(c, src_vid)
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 0)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sv, 0)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 1)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sv, 1)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 2)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sv, 2)); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, ptx_vr(c, dst_vid, 3)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, sv, 3)); buf_push_str(c.body, ";\n")
+    }
+}
+
+// PTX Hardware SFU scalar transcendentals (all branchless!)
+fn ptx_sfu_exp(c: PtxCtx, x: i64) -> i64 {
+    log2e := ptx_const_f32(c, 0x3FB8AA3B) // 1.44269504f
+    c_hi := ptx_const_f32(c, 0x42A00000)  // 80.0f
+    c_lo := ptx_const_f32(c, 0xC2A00000)  // -80.0f
+    xc := ptx_f_binop(c, "max.f32", c_lo, ptx_f_binop(c, "min.f32", c_hi, x))
+    return ptx_f_unop(c, "ex2.approx.f32", ptx_f_binop(c, "mul.f32", xc, log2e))
+}
+
+fn ptx_sfu_ln(c: PtxCtx, x: i64) -> i64 {
+    ln2 := ptx_const_f32(c, 0x3F317218)   // 0.69314718f
+    eps := ptx_const_f32(c, 0x0DA24260)   // 1e-30f
+    xs := ptx_f_binop(c, "max.f32", x, eps)
+    return ptx_f_binop(c, "mul.f32", ptx_f_unop(c, "lg2.approx.f32", xs), ln2)
+}
+
+fn ptx_sfu_atan(c: PtxCtx, x: i64) -> i64 {
+    // Minimax rational atan on |x| <= 1 with pi/2 - atan(1/|x|) range reduction (< 1e-5 f32 error)
+    ax := ptx_f_unop(c, "abs.f32", x)
+    one := ptx_const_f32(c, 0x3F800000)
+    p_gt := ptx_f_cmp(c, "gt", ax, one)
+    inv := ptx_f_binop(c, "div.rn.f32", one, ptx_f_binop(c, "max.f32", ax, one))
+    u := ptx_f_selp(c, inv, ax, p_gt)
+    u2 := ptx_f_binop(c, "mul.f32", u, u)
+    // Poly: u * (0.999866 + u2 * (-0.3302995 + u2 * (0.180141 + u2 * (-0.085133 + u2 * 0.0208351))))
+    mut p := ptx_const_f32(c, 0x3CAAB109) // 0.0208351
+    p = ptx_f_fma(c, p, u2, ptx_const_f32(c, 0xBDAE5C45)) // -0.085133
+    p = ptx_f_fma(c, p, u2, ptx_const_f32(c, 0x3E387544)) // 0.180141
+    p = ptx_f_fma(c, p, u2, ptx_const_f32(c, 0xBEA91D7B)) // -0.3302995
+    p = ptx_f_fma(c, p, u2, ptx_const_f32(c, 0x3F7FF739)) // 0.999866
+    res_u := ptx_f_binop(c, "mul.f32", u, p)
+    half_pi := ptx_const_f32(c, 0x3FC90FDB)
+    res_pos := ptx_f_selp(c, ptx_f_binop(c, "sub.f32", half_pi, res_u), res_u, p_gt)
+    z := ptx_const_f32(c, 0)
+    p_neg := ptx_f_cmp(c, "lt", x, z)
+    return ptx_f_selp(c, ptx_f_unop(c, "neg.f32", res_pos), res_pos, p_neg)
+}
+
+fn ptx_sfu_tanh(c: PtxCtx, x: i64) -> i64 {
+    c10 := ptx_const_f32(c, 0x41200000); cm10 := ptx_const_f32(c, 0xC1200000)
+    xc := ptx_f_binop(c, "max.f32", cm10, ptx_f_binop(c, "min.f32", c10, x))
+    two := ptx_const_f32(c, 0x40000000); one := ptx_const_f32(c, 0x3F800000)
+    e2 := ptx_sfu_exp(c, ptx_f_binop(c, "mul.f32", two, xc))
+    return ptx_f_binop(c, "div.rn.f32", ptx_f_binop(c, "sub.f32", e2, one), ptx_f_binop(c, "add.f32", e2, one))
+}
+
+// PTX Dual (`dual_f32`) binary arithmetic & comparisons
+fn ptx_emit_dual_binop(c: PtxCtx, op: i64, lvid: i64, rvid: i64) -> i64 {
+    ld := ptx_as_dual_vid(c, lvid); rd := ptx_as_dual_vid(c, rvid)
+    va := ptx_vr(c, ld, 0); da := ptx_vr(c, ld, 1)
+    vb := ptx_vr(c, rd, 0); db := ptx_vr(c, rd, 1)
+    if op >= op_eq() and op <= op_gte() {
+        mut cmp := "eq"
+        if op == op_neq() { cmp = "neu" }
+        else if op == op_lt() { cmp = "lt" }
+        else if op == op_lte() { cmp = "le" }
+        else if op == op_gt() { cmp = "gt" }
+        else if op == op_gte() { cmp = "ge" }
+        return ptx_push_val(c, gvk_pred(), ptx_f_cmp(c, cmp, va, vb), 0, 0, 0)
+    }
+    if op == op_add() or op == op_wrap_add() {
+        return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "add.f32", va, vb), ptx_f_binop(c, "add.f32", da, db), 0, 0)
+    }
+    if op == op_sub() or op == op_wrap_sub() {
+        return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "sub.f32", va, vb), ptx_f_binop(c, "sub.f32", da, db), 0, 0)
+    }
+    if op == op_mul() or op == op_wrap_mul() {
+        // Scalar fastpath when one side is scalar (`gvk_f32`/`gvk_i64`)!
+        if ptx_vk(c, rvid) != gvk_dual() {
+            return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "mul.f32", va, vb), ptx_f_binop(c, "mul.f32", da, vb), 0, 0)
+        }
+        if ptx_vk(c, lvid) != gvk_dual() {
+            return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "mul.f32", va, vb), ptx_f_binop(c, "mul.f32", va, db), 0, 0)
+        }
+        v := ptx_f_binop(c, "mul.f32", va, vb)
+        d := ptx_f_fma(c, va, db, ptx_f_binop(c, "mul.f32", da, vb))
+        return ptx_push_val(c, gvk_dual(), v, d, 0, 0)
+    }
+    // Division: overflow-free quotient rule `q = va/vb; dq = (da - q*db)/vb`
+    if ptx_vk(c, rvid) != gvk_dual() {
+        return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "div.rn.f32", va, vb), ptx_f_binop(c, "div.rn.f32", da, vb), 0, 0)
+    }
+    q := ptx_f_binop(c, "div.rn.f32", va, vb)
+    num := ptx_f_binop(c, "sub.f32", da, ptx_f_binop(c, "mul.f32", q, db))
+    dq := ptx_f_binop(c, "div.rn.f32", num, vb)
+    return ptx_push_val(c, gvk_dual(), q, dq, 0, 0)
+}
+
+fn gpu_merge_kind(a: i64, b: i64) -> i64 {
+    if a == b { return a }
+    if a == gvk_unit() { return b }
+    if b == gvk_unit() { return a }
+    if a == gvk_vec4() or b == gvk_vec4() { return gvk_vec4() }
+    if a == gvk_vec3() or b == gvk_vec3() { return gvk_vec3() }
+    if a == gvk_dual() or b == gvk_dual() { return gvk_dual() }
+    if a == gvk_f32() or b == gvk_f32() { return gvk_f32() }
+    if a == gvk_i64() or b == gvk_i64() { return gvk_i64() }
+    return a
+}
+
+fn ptx_emit_block_val(c: PtxCtx, bnid: i64, var_min: i64, depth: i64) -> i64 {
+    if bnid <= 0 or depth > 128 { return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    if ast_kind(c.nodes, bnid) != nk_block() { return ptx_emit_expr(c, bnid, var_min, depth + 1) }
+    saved_v := ibuf_len(c.vars)
+    off := ast_get(c.nodes, bnid, 1); cnt := ast_get(c.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        ptx_emit_stmt(c, ibuf_get(c.extra, off + i), var_min, depth + 1)
+        i += 1
+    }
+    tail := ast_get(c.nodes, bnid, 3)
+    res := if tail > 0 { ptx_emit_expr(c, tail, var_min, depth + 1) } else { ptx_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    ibuf_truncate(c.vars, saved_v)
+    return res
+}
+
+fn ptx_store_if_branch(c: PtxCtx, vid: i64, r_i: i64, r_p: i64, f0: i64, f1: i64, f2: i64, f3: i64) {
+    vk := ptx_vk(c, vid)
+    zf := ptx_const_f32(c, 0)
+    if vk == gvk_pred() {
+        buf_push_str(c.body, "    mov.pred "); ptx_emit_p(c.body, r_p); buf_push_str(c.body, ", "); ptx_emit_p(c.body, ptx_as_pred_reg(c, vid)); buf_push_str(c.body, ";\n")
+        return
+    }
+    if vk == gvk_i64() {
+        buf_push_str(c.body, "    mov.s64 "); ptx_emit_rd(c.body, r_i); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, vid, 0)); buf_push_str(c.body, ";\n")
+    }
+    if vk == gvk_i64() or vk == gvk_f32() or vk == gvk_dual() or vk == gvk_vec3() or vk == gvk_vec4() {
+        v0 := if vk == gvk_i64() { ptx_as_f32_reg(c, vid) } else { ptx_vr(c, vid, 0) }
+        v1 := if vk == gvk_dual() or vk == gvk_vec3() or vk == gvk_vec4() { ptx_vr(c, vid, 1) } else { zf }
+        v2 := if vk == gvk_vec3() or vk == gvk_vec4() { ptx_vr(c, vid, 2) } else { zf }
+        v3 := if vk == gvk_vec4() { ptx_vr(c, vid, 3) } else { zf }
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, f0); buf_push_str(c.body, ", "); ptx_emit_f(c.body, v0); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, f1); buf_push_str(c.body, ", "); ptx_emit_f(c.body, v1); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, f2); buf_push_str(c.body, ", "); ptx_emit_f(c.body, v2); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    mov.f32 "); ptx_emit_f(c.body, f3); buf_push_str(c.body, ", "); ptx_emit_f(c.body, v3); buf_push_str(c.body, ";\n")
+    }
+}
+
+fn ptx_emit_vec_binop(c: PtxCtx, op: i64, lv: i64, rv: i64, is_v4: bool) -> i64 {
+    vk := if is_v4 { gvk_vec4() } else { gvk_vec3() }
+    lk := ptx_vk(c, lv); rk := ptx_vk(c, rv)
+    mut ax := 0; mut ay := 0; mut az := 0; mut aw := 0
+    if lk == vk {
+        ax = ptx_vr(c, lv, 0); ay = ptx_vr(c, lv, 1); az = ptx_vr(c, lv, 2); aw = if is_v4 { ptx_vr(c, lv, 3) } else { 0 }
+    } else {
+        sc := ptx_as_f32_reg(c, lv); ax = sc; ay = sc; az = sc; aw = sc
+    }
+    mut bx := 0; mut by := 0; mut bz := 0; mut bw := 0
+    if rk == vk {
+        bx = ptx_vr(c, rv, 0); by = ptx_vr(c, rv, 1); bz = ptx_vr(c, rv, 2); bw = if is_v4 { ptx_vr(c, rv, 3) } else { 0 }
+    } else {
+        sc := ptx_as_f32_reg(c, rv); bx = sc; by = sc; bz = sc; bw = sc
+    }
+    if op == op_eq() or op == op_neq() {
+        p0 := ptx_f_cmp(c, "eq", ax, bx); p1 := ptx_f_cmp(c, "eq", ay, by); p2 := ptx_f_cmp(c, "eq", az, bz)
+        mut peq := ptx_new_p(c)
+        buf_push_str(c.body, "    and.pred "); ptx_emit_p(c.body, peq); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p0); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p1); buf_push_str(c.body, ";\n")
+        peq2 := ptx_new_p(c)
+        buf_push_str(c.body, "    and.pred "); ptx_emit_p(c.body, peq2); buf_push_str(c.body, ", "); ptx_emit_p(c.body, peq); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p2); buf_push_str(c.body, ";\n")
+        peq = peq2
+        if is_v4 {
+            p3 := ptx_f_cmp(c, "eq", aw, bw); peq3 := ptx_new_p(c)
+            buf_push_str(c.body, "    and.pred "); ptx_emit_p(c.body, peq3); buf_push_str(c.body, ", "); ptx_emit_p(c.body, peq); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p3); buf_push_str(c.body, ";\n")
+            peq = peq3
+        }
+        if op == op_neq() {
+            pn := ptx_new_p(c)
+            buf_push_str(c.body, "    not.pred "); ptx_emit_p(c.body, pn); buf_push_str(c.body, ", "); ptx_emit_p(c.body, peq); buf_push_str(c.body, ";\n")
+            peq = pn
+        }
+        return ptx_push_val(c, gvk_pred(), peq, 0, 0, 0)
+    }
+    insn := if op == op_add() { "add.f32" } else if op == op_sub() { "sub.f32" } else if op == op_div() { "div.rn.f32" } else { "mul.f32" }
+    rx := ptx_f_binop(c, insn, ax, bx); ry := ptx_f_binop(c, insn, ay, by); rz := ptx_f_binop(c, insn, az, bz)
+    rw := if is_v4 { ptx_f_binop(c, insn, aw, bw) } else { 0 }
+    return ptx_push_val(c, vk, rx, ry, rz, rw)
+}
+
+fn ptx_emit_d4_scale_deriv(c: PtxCtx, v_out: i64, a_vid: i64, k_reg: i64) -> i64 {
+    return ptx_push_val(c, gvk_vec4(), v_out, ptx_f_binop(c, "mul.f32", ptx_vr(c, a_vid, 1), k_reg), ptx_f_binop(c, "mul.f32", ptx_vr(c, a_vid, 2), k_reg), ptx_f_binop(c, "mul.f32", ptx_vr(c, a_vid, 3), k_reg))
+}
+
+fn ptx_emit_expr(c: PtxCtx, enid: i64, var_min: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 128 { return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    k := ast_kind(c.nodes, enid)
+
+    if k == nk_int() { return ptx_push_val(c, gvk_i64(), ptx_const_i64(c, ast_get(c.nodes, enid, 1)), 0, 0, 0) }
+    if k == nk_bool() { return ptx_push_val(c, gvk_i64(), ptx_const_i64(c, ast_get(c.nodes, enid, 1)), 0, 0, 0) }
+    if k == nk_float() {
+        fb := ad_gpu_f64_bits_to_f32_bits(ast_get(c.nodes, enid, 1))
+        return ptx_push_val(c, gvk_f32(), ptx_const_f32(c, fb), 0, 0, 0)
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(c.nodes, enid, 1); slen := ast_get(c.nodes, enid, 2)
+        vb := ptx_var_find(c, soff, slen, var_min)
+        if vb >= 0 {
+            return ptx_push_val(c, ibuf_get(c.vars, vb + 3), ibuf_get(c.vars, vb + 4), ibuf_get(c.vars, vb + 5), ibuf_get(c.vars, vb + 6), ibuf_get(c.vars, vb + 7))
+        }
+        cb := ct_find_global_const(c.pool, c.sym, soff, slen)
+        if cb >= 0 {
+            cty := ibuf_get(c.sym, cb + 2); cv := ibuf_get(c.sym, cb + 3)
+            if cty == ty_float() { return ptx_push_val(c, gvk_f32(), ptx_const_f32(c, ad_gpu_f64_bits_to_f32_bits(cv)), 0, 0, 0) }
+            return ptx_push_val(c, gvk_i64(), ptx_const_i64(c, cv), 0, 0, 0)
+        }
+        return ptx_push_val(c, gvk_i64(), ptx_const_i64(c, 0), 0, 0, 0)
+    }
+    if k == nk_unsafe_block() {
+        return ptx_emit_block_val(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+    }
+    if k == nk_block() {
+        return ptx_emit_block_val(c, enid, var_min, depth + 1)
+    }
+    if k == nk_unary() {
+        uop := ast_get(c.nodes, enid, 1)
+        sv := ptx_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1)
+        sk := ptx_vk(c, sv)
+        if uop == uop_not() {
+            sp := ptx_as_pred_reg(c, sv); dp := ptx_new_p(c)
+            buf_push_str(c.body, "    not.pred "); ptx_emit_p(c.body, dp); buf_push_str(c.body, ", "); ptx_emit_p(c.body, sp); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_pred(), dp, 0, 0, 0)
+        }
+        if sk == gvk_f32() { return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 0)), 0, 0, 0) }
+        if sk == gvk_dual() { return ptx_push_val(c, gvk_dual(), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 0)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 1)), 0, 0) }
+        if sk == gvk_vec3() { return ptx_push_val(c, gvk_vec3(), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 0)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 1)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 2)), 0) }
+        if sk == gvk_vec4() { return ptx_push_val(c, gvk_vec4(), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 0)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 1)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 2)), ptx_f_unop(c, "neg.f32", ptx_vr(c, sv, 3))) }
+        d := ptx_new_rd(c)
+        buf_push_str(c.body, "    neg.s64 "); ptx_emit_rd(c.body, d); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, sv, 0)); buf_push_str(c.body, ";\n")
+        return ptx_push_val(c, gvk_i64(), d, 0, 0, 0)
+    }
+    if k == nk_field() {
+        bv := ptx_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+        fs := ast_get(c.nodes, enid, 2); fl := ast_get(c.nodes, enid, 3)
+        bk := ptx_vk(c, bv)
+        if bk == gvk_dual() {
+            if pool_str_eq_lit(c.pool, fs, fl, "val") or pool_str_eq_lit(c.pool, fs, fl, "v") { return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 0), 0, 0, 0) }
+            return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 1), 0, 0, 0)
+        }
+        if bk == gvk_vec3() or bk == gvk_vec4() {
+            if pool_str_eq_lit(c.pool, fs, fl, "x") { return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 0), 0, 0, 0) }
+            if pool_str_eq_lit(c.pool, fs, fl, "y") { return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 1), 0, 0, 0) }
+            if pool_str_eq_lit(c.pool, fs, fl, "z") { return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 2), 0, 0, 0) }
+            return ptx_push_val(c, gvk_f32(), ptx_vr(c, bv, 3), 0, 0, 0)
+        }
+        return bv
+    }
+    if k == nk_cast() {
+        sv := ptx_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+        ibuf_set(c.sym, 13, ast_get(c.nodes, enid, 2))
+        dt := resolve_typespec(c.pool, c.nodes, c.extra, c.sym)
+        if dt == ty_dual_f32() { return ptx_as_dual_vid(c, sv) }
+        if dt == ty_float() { return ptx_push_val(c, gvk_f32(), ptx_as_f32_reg(c, sv), 0, 0, 0) }
+        if dt == ty_int() and ptx_vk(c, sv) != gvk_i64() {
+            rd := ptx_new_rd(c)
+            buf_push_str(c.body, "    cvt.rzi.s64.f32 "); ptx_emit_rd(c.body, rd); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_as_f32_reg(c, sv)); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_i64(), rd, 0, 0, 0)
+        }
+        return sv
+    }
+    if k == nk_if_expr() {
+        cv := ptx_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+        cp := ptx_as_pred_reg(c, cv)
+        l_else := ptx_new_lbl(c); l_end := ptx_new_lbl(c)
+        r_i := ptx_new_rd(c); r_p := ptx_new_p(c)
+        f0 := ptx_new_f(c); f1 := ptx_new_f(c); f2 := ptx_new_f(c); f3 := ptx_new_f(c)
+        buf_push_str(c.body, "    @!"); ptx_emit_p(c.body, cp); buf_push_str(c.body, " bra "); ptx_emit_lbl_ref(c.body, l_else); buf_push_str(c.body, ";\n")
+        tb := ast_get(c.nodes, enid, 2)
+        tv := ptx_emit_block_val(c, tb, var_min, depth + 1)
+        tk := ptx_vk(c, tv)
+        ptx_store_if_branch(c, tv, r_i, r_p, f0, f1, f2, f3)
+        buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, l_end); buf_push_str(c.body, ";\n")
+        ptx_emit_lbl_def(c.body, l_else)
+        eb := ast_get(c.nodes, enid, 3)
+        mut ek := gvk_unit()
+        if eb > 0 {
+            ev := if ast_kind(c.nodes, eb) == nk_if_expr() { ptx_emit_expr(c, eb, var_min, depth + 1) } else { ptx_emit_block_val(c, eb, var_min, depth + 1) }
+            ek = ptx_vk(c, ev)
+            ptx_store_if_branch(c, ev, r_i, r_p, f0, f1, f2, f3)
+        }
+        ptx_emit_lbl_def(c.body, l_end)
+        fk := gpu_merge_kind(tk, ek)
+        if fk == gvk_i64() { return ptx_push_val(c, gvk_i64(), r_i, 0, 0, 0) }
+        if fk == gvk_pred() { return ptx_push_val(c, gvk_pred(), r_p, 0, 0, 0) }
+        if fk == gvk_f32() { return ptx_push_val(c, gvk_f32(), f0, 0, 0, 0) }
+        if fk == gvk_dual() { return ptx_push_val(c, gvk_dual(), f0, f1, 0, 0) }
+        if fk == gvk_vec3() { return ptx_push_val(c, gvk_vec3(), f0, f1, f2, 0) }
+        if fk == gvk_vec4() { return ptx_push_val(c, gvk_vec4(), f0, f1, f2, f3) }
+        return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0)
+    }
+    if k == nk_binary() {
+        op := ast_get(c.nodes, enid, 1)
+        if op == op_and() or op == op_or() {
+            lv := ptx_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1)
+            lp := ptx_as_pred_reg(c, lv); dp := ptx_new_p(c); l_end := ptx_new_lbl(c)
+            buf_push_str(c.body, "    mov.pred "); ptx_emit_p(c.body, dp); buf_push_str(c.body, ", "); ptx_emit_p(c.body, lp); buf_push_str(c.body, ";\n")
+            buf_push_str(c.body, if op == op_and() { "    @!" } else { "    @" }); ptx_emit_p(c.body, lp); buf_push_str(c.body, " bra "); ptx_emit_lbl_ref(c.body, l_end); buf_push_str(c.body, ";\n")
+            rv := ptx_emit_expr(c, ast_get(c.nodes, enid, 3), var_min, depth + 1)
+            rp := ptx_as_pred_reg(c, rv)
+            buf_push_str(c.body, "    mov.pred "); ptx_emit_p(c.body, dp); buf_push_str(c.body, ", "); ptx_emit_p(c.body, rp); buf_push_str(c.body, ";\n")
+            ptx_emit_lbl_def(c.body, l_end)
+            return ptx_push_val(c, gvk_pred(), dp, 0, 0, 0)
+        }
+        lv := ptx_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1)
+        rv := ptx_emit_expr(c, ast_get(c.nodes, enid, 3), var_min, depth + 1)
+        lk := ptx_vk(c, lv); rk := ptx_vk(c, rv)
+        if lk == gvk_dual() or rk == gvk_dual() {
+            return ptx_emit_dual_binop(c, op, lv, rv)
+        }
+        if lk == gvk_vec4() or rk == gvk_vec4() {
+            return ptx_emit_vec_binop(c, op, lv, rv, true)
+        }
+        if lk == gvk_vec3() or rk == gvk_vec3() {
+            return ptx_emit_vec_binop(c, op, lv, rv, false)
+        }
+        if lk == gvk_f32() or rk == gvk_f32() {
+            fa := ptx_as_f32_reg(c, lv); fb := ptx_as_f32_reg(c, rv)
+            if op >= op_eq() and op <= op_gte() {
+                mut cmp := "eq"
+                if op == op_neq() { cmp = "neu" }
+                else if op == op_lt() { cmp = "lt" }
+                else if op == op_lte() { cmp = "le" }
+                else if op == op_gt() { cmp = "gt" }
+                else if op == op_gte() { cmp = "ge" }
+                return ptx_push_val(c, gvk_pred(), ptx_f_cmp(c, cmp, fa, fb), 0, 0, 0)
+            }
+            if op == op_add() or op == op_wrap_add() { return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "add.f32", fa, fb), 0, 0, 0) }
+            if op == op_sub() or op == op_wrap_sub() { return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "sub.f32", fa, fb), 0, 0, 0) }
+            if op == op_mul() or op == op_wrap_mul() { return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "mul.f32", fa, fb), 0, 0, 0) }
+            return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "div.rn.f32", fa, fb), 0, 0, 0)
+        }
+        // Integer 64-bit ops
+        la := ptx_vr(c, lv, 0); rb := ptx_vr(c, rv, 0)
+        if op >= op_eq() and op <= op_gte() {
+            p := ptx_new_p(c)
+            mut cmp := "eq"
+            if op == op_neq() { cmp = "ne" }
+            else if op == op_lt() { cmp = "lt" }
+            else if op == op_lte() { cmp = "le" }
+            else if op == op_gt() { cmp = "gt" }
+            else if op == op_gte() { cmp = "ge" }
+            buf_push_str(c.body, "    setp."); buf_push_str(c.body, cmp); buf_push_str(c.body, ".s64 "); ptx_emit_p(c.body, p); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, la); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, rb); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_pred(), p, 0, 0, 0)
+        }
+        d := ptx_new_rd(c)
+        mut iop := "add.s64"
+        if op == op_sub() or op == op_wrap_sub() { iop = "sub.s64" }
+        else if op == op_mul() or op == op_wrap_mul() { iop = "mul.lo.s64" }
+        else if op == op_div() { iop = "div.s64" }
+        else if op == op_mod() { iop = "rem.s64" }
+        else if op == op_bit_and() { iop = "and.b64" }
+        else if op == op_bit_or() { iop = "or.b64" }
+        else if op == op_bit_xor() { iop = "xor.b64" }
+        else if op == op_shl() {
+            rsh := ptx_new_r(c)
+            buf_push_str(c.body, "    cvt.u32.u64 "); ptx_emit_r(c.body, rsh); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, rb); buf_push_str(c.body, ";\n")
+            buf_push_str(c.body, "    shl.b64 "); ptx_emit_rd(c.body, d); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, la); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rsh); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_i64(), d, 0, 0, 0)
+        } else if op == op_shr() {
+            rsh := ptx_new_r(c)
+            buf_push_str(c.body, "    cvt.u32.u64 "); ptx_emit_r(c.body, rsh); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, rb); buf_push_str(c.body, ";\n")
+            buf_push_str(c.body, "    shr.s64 "); ptx_emit_rd(c.body, d); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, la); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rsh); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_i64(), d, 0, 0, 0)
+        }
+        buf_push_str(c.body, "    "); buf_push_str(c.body, iop); buf_push_str(c.body, " "); ptx_emit_rd(c.body, d); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, la); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, rb); buf_push_str(c.body, ";\n")
+        return ptx_push_val(c, gvk_i64(), d, 0, 0, 0)
+    }
+    if k == nk_call() {
+        return ptx_emit_call(c, enid, var_min, depth)
+    }
+    return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0)
+}
+
+fn ptx_emit_call(c: PtxCtx, enid: i64, var_min: i64, depth: i64) -> i64 {
+    cs := ast_get(c.nodes, enid, 1); cl := ast_get(c.nodes, enid, 2)
+    aoff := ast_get(c.nodes, enid, 3); acnt := ast_get(c.nodes, enid, 4)
+
+    // 1. Thread indexing intrinsics
+    if acnt == 0 {
+        if pool_str_eq_lit(c.pool, cs, cl, "gpu_global_id") {
+            rc := ptx_new_r(c); rn := ptx_new_r(c); rt := ptx_new_r(c); rg := ptx_new_r(c); rd := ptx_new_rd(c)
+            buf_push_str(c.body, "    mov.u32 "); ptx_emit_r(c.body, rc); buf_push_str(c.body, ", %ctaid.x;\n")
+            buf_push_str(c.body, "    mov.u32 "); ptx_emit_r(c.body, rn); buf_push_str(c.body, ", %ntid.x;\n")
+            buf_push_str(c.body, "    mov.u32 "); ptx_emit_r(c.body, rt); buf_push_str(c.body, ", %tid.x;\n")
+            buf_push_str(c.body, "    mad.lo.u32 "); ptx_emit_r(c.body, rg); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rc); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rn); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rt); buf_push_str(c.body, ";\n")
+            buf_push_str(c.body, "    cvt.u64.u32 "); ptx_emit_rd(c.body, rd); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rg); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_i64(), rd, 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "gpu_thread_x") or pool_str_eq_lit(c.pool, cs, cl, "gpu_block_x") or pool_str_eq_lit(c.pool, cs, cl, "gpu_block_dim_x") {
+            rt := ptx_new_r(c); rd := ptx_new_rd(c)
+            sr := if pool_str_eq_lit(c.pool, cs, cl, "gpu_thread_x") { "%tid.x" } else if pool_str_eq_lit(c.pool, cs, cl, "gpu_block_x") { "%ctaid.x" } else { "%ntid.x" }
+            buf_push_str(c.body, "    mov.u32 "); ptx_emit_r(c.body, rt); buf_push_str(c.body, ", "); buf_push_str(c.body, sr); buf_push_str(c.body, ";\n")
+            buf_push_str(c.body, "    cvt.u64.u32 "); ptx_emit_rd(c.body, rd); buf_push_str(c.body, ", "); ptx_emit_r(c.body, rt); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_i64(), rd, 0, 0, 0)
+        }
+    }
+
+    // Evaluate all arguments first
+    avids := ibuf_new(acnt + 2)
+    mut i := 0
+    while i < acnt {
+        ibuf_push(avids, ptx_emit_expr(c, ast_get(c.nodes, ibuf_get(c.extra, aoff + i), 4), var_min, depth + 1))
+        i += 1
+    }
+    a0 := if acnt >= 1 { ibuf_get(avids, 0) } else { 0 }
+    a1 := if acnt >= 2 { ibuf_get(avids, 1) } else { 0 }
+    a2 := if acnt >= 3 { ibuf_get(avids, 2) } else { 0 }
+    a3 := if acnt >= 4 { ibuf_get(avids, 3) } else { 0 }
+
+    // 2. Global memory load/store intrinsics (`ptr_read_f32`, `ptr_write_f32`, `ptr_read_dual_f32`, `ptr_write_dual_f32`)
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "ptr_read_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_read_dual_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_read_i64")) {
+        buf_free(move avids)
+        is_d := pool_str_eq_lit(c.pool, cs, cl, "ptr_read_dual_f32")
+        is_i := pool_str_eq_lit(c.pool, cs, cl, "ptr_read_i64")
+        roff := ptx_new_rd(c); raddr := ptx_new_rd(c)
+        sh := if is_d or is_i { "3" } else { "2" }
+        buf_push_str(c.body, "    shl.b64 "); ptx_emit_rd(c.body, roff); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, a1, 0)); buf_push_str(c.body, ", "); buf_push_str(c.body, sh); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    add.s64 "); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, a0, 0)); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, roff); buf_push_str(c.body, ";\n")
+        if is_d {
+            fv := ptx_new_f(c); fd := ptx_new_f(c)
+            buf_push_str(c.body, "    ld.global.v2.f32 {"); ptx_emit_f(c.body, fv); buf_push_str(c.body, ", "); ptx_emit_f(c.body, fd); buf_push_str(c.body, "}, ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "];\n")
+            return ptx_push_val(c, gvk_dual(), fv, fd, 0, 0)
+        }
+        if is_i {
+            rv := ptx_new_rd(c)
+            buf_push_str(c.body, "    ld.global.s64 "); ptx_emit_rd(c.body, rv); buf_push_str(c.body, ", ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "];\n")
+            return ptx_push_val(c, gvk_i64(), rv, 0, 0, 0)
+        }
+        fv := ptx_new_f(c)
+        buf_push_str(c.body, "    ld.global.f32 "); ptx_emit_f(c.body, fv); buf_push_str(c.body, ", ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "];\n")
+        return ptx_push_val(c, gvk_f32(), fv, 0, 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "ptr_write_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_write_dual_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_write_i64")) {
+        buf_free(move avids)
+        is_d := pool_str_eq_lit(c.pool, cs, cl, "ptr_write_dual_f32")
+        is_i := pool_str_eq_lit(c.pool, cs, cl, "ptr_write_i64")
+        roff := ptx_new_rd(c); raddr := ptx_new_rd(c)
+        sh := if is_d or is_i { "3" } else { "2" }
+        buf_push_str(c.body, "    shl.b64 "); ptx_emit_rd(c.body, roff); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, a1, 0)); buf_push_str(c.body, ", "); buf_push_str(c.body, sh); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    add.s64 "); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, a0, 0)); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, roff); buf_push_str(c.body, ";\n")
+        if is_d {
+            dd := ptx_as_dual_vid(c, a2)
+            buf_push_str(c.body, "    st.global.v2.f32 ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "], {"); ptx_emit_f(c.body, ptx_vr(c, dd, 0)); buf_push_str(c.body, ", "); ptx_emit_f(c.body, ptx_vr(c, dd, 1)); buf_push_str(c.body, "};\n")
+        } else if is_i {
+            buf_push_str(c.body, "    st.global.s64 ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "], "); ptx_emit_rd(c.body, ptx_vr(c, a2, 0)); buf_push_str(c.body, ";\n")
+        } else {
+            fv := ptx_as_f32_reg(c, a2)
+            buf_push_str(c.body, "    st.global.f32 ["); ptx_emit_rd(c.body, raddr); buf_push_str(c.body, "], "); ptx_emit_f(c.body, fv); buf_push_str(c.body, ";\n")
+        }
+        return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0)
+    }
+
+    // 3. `dual_f32` constructors & accessors
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_f32") and acnt == 2 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_dual(), ptx_as_f32_reg(c, a0), ptx_as_f32_reg(c, a1), 0, 0)
+    }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_var") and acnt == 1 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_dual(), ptx_as_f32_reg(c, a0), ptx_const_f32(c, 0x3F800000), 0, 0)
+    }
+    if (pool_str_eq_lit(c.pool, cs, cl, "dual_const") or pool_str_eq_lit(c.pool, cs, cl, "__ax_to_dual")) and acnt == 1 {
+        buf_free(move avids)
+        return ptx_as_dual_vid(c, a0)
+    }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_val") and acnt == 1 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_f32(), ptx_vr(c, ptx_as_dual_vid(c, a0), 0), 0, 0, 0)
+    }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_deriv") and acnt == 1 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_f32(), ptx_vr(c, ptx_as_dual_vid(c, a0), 1), 0, 0, 0)
+    }
+    if pool_str_eq_lit(c.pool, cs, cl, "vec3_new") and acnt == 3 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_vec3(), ptx_as_f32_reg(c, a0), ptx_as_f32_reg(c, a1), ptx_as_f32_reg(c, a2), 0)
+    }
+    if pool_str_eq_lit(c.pool, cs, cl, "vec4_new") and acnt == 4 {
+        buf_free(move avids)
+        return ptx_push_val(c, gvk_vec4(), ptx_as_f32_reg(c, a0), ptx_as_f32_reg(c, a1), ptx_as_f32_reg(c, a2), ptx_as_f32_reg(c, a3))
+    }
+
+    // 4. Hardware SFU `dual_*` / `__ax_dual_*` transcendental & composite math (ZERO divergence!)
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_sqrt") or (pool_str_eq_lit(c.pool, cs, cl, "sqrt_f64") and ptx_vk(c, a0) == gvk_dual()) or (pool_str_eq_lit(c.pool, cs, cl, "sqrt_f32") and ptx_vk(c, a0) == gvk_dual())) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        z := ptx_const_f32(c, 0); eps := ptx_const_f32(c, 0x0DA24260)
+        p_pos := ptx_f_cmp(c, "gt", v, z)
+        s := ptx_f_unop(c, "sqrt.rn.f32", ptx_f_binop(c, "max.f32", v, eps))
+        ds := ptx_f_binop(c, "div.rn.f32", dv, ptx_f_binop(c, "add.f32", s, s))
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, s, z, p_pos), ptx_f_selp(c, ds, z, p_pos), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_abs") or (pool_str_eq_lit(c.pool, cs, cl, "abs_f64") and ptx_vk(c, a0) == gvk_dual()) or (pool_str_eq_lit(c.pool, cs, cl, "abs_f32") and ptx_vk(c, a0) == gvk_dual())) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        z := ptx_const_f32(c, 0)
+        p_gt := ptx_f_cmp(c, "gt", v, z); p_lt := ptx_f_cmp(c, "lt", v, z)
+        av := ptx_f_unop(c, "abs.f32", v)
+        nd := ptx_f_selp(c, ptx_f_unop(c, "neg.f32", dv), z, p_lt)
+        return ptx_push_val(c, gvk_dual(), av, ptx_f_selp(c, dv, nd, p_gt), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_sin") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_sin")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        sv := ptx_f_unop(c, "sin.approx.f32", v); cv := ptx_f_unop(c, "cos.approx.f32", v)
+        return ptx_push_val(c, gvk_dual(), sv, ptx_f_binop(c, "mul.f32", cv, dv), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_cos") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_cos")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        cv := ptx_f_unop(c, "cos.approx.f32", v); nsv := ptx_f_unop(c, "neg.f32", ptx_f_unop(c, "sin.approx.f32", v))
+        return ptx_push_val(c, gvk_dual(), cv, ptx_f_binop(c, "mul.f32", nsv, dv), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_tan") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_tan")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        sv := ptx_f_unop(c, "sin.approx.f32", v); cv := ptx_f_unop(c, "cos.approx.f32", v)
+        eps := ptx_const_f32(c, 0x358637BD); neps := ptx_const_f32(c, 0xB58637BD); z := ptx_const_f32(c, 0)
+        p_sm := ptx_f_cmp(c, "lt", ptx_f_unop(c, "abs.f32", cv), eps)
+        cs_safe := ptx_f_selp(c, ptx_f_selp(c, neps, eps, ptx_f_cmp(c, "lt", cv, z)), cv, p_sm)
+        return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "div.rn.f32", sv, cs_safe), ptx_f_binop(c, "div.rn.f32", dv, ptx_f_binop(c, "mul.f32", cs_safe, cs_safe)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_exp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_exp")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); ev := ptx_sfu_exp(c, ptx_vr(c, d, 0))
+        return ptx_push_val(c, gvk_dual(), ev, ptx_f_binop(c, "mul.f32", ev, ptx_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_ln") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_ln")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        eps := ptx_const_f32(c, 0x0DA24260); z := ptx_const_f32(c, 0)
+        p_ok := ptx_f_cmp(c, "gt", v, eps)
+        lv := ptx_sfu_ln(c, v); dl := ptx_f_binop(c, "div.rn.f32", dv, ptx_f_binop(c, "max.f32", v, eps))
+        return ptx_push_val(c, gvk_dual(), lv, ptx_f_selp(c, dl, z, p_ok), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_atan") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_atan")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0); dv := ptx_vr(c, d, 1)
+        one := ptx_const_f32(c, 0x3F800000)
+        return ptx_push_val(c, gvk_dual(), ptx_sfu_atan(c, v), ptx_f_binop(c, "div.rn.f32", dv, ptx_f_fma(c, v, v, one)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_tanh") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_tanh")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); t := ptx_sfu_tanh(c, ptx_vr(c, d, 0))
+        one := ptx_const_f32(c, 0x3F800000)
+        k := ptx_f_binop(c, "sub.f32", one, ptx_f_binop(c, "mul.f32", t, t))
+        return ptx_push_val(c, gvk_dual(), t, ptx_f_binop(c, "mul.f32", k, ptx_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_floor") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_floor")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0)
+        return ptx_push_val(c, gvk_dual(), ptx_f_unop(c, "cvt.rmi.f32.f32", ptx_vr(c, d, 0)), ptx_const_f32(c, 0), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_fract") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_fract")) {
+        buf_free(move avids)
+        d := ptx_as_dual_vid(c, a0); v := ptx_vr(c, d, 0)
+        fl := ptx_f_unop(c, "cvt.rmi.f32.f32", v)
+        return ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "sub.f32", v, fl), ptx_vr(c, d, 1), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_min") or pool_str_eq_lit(c.pool, cs, cl, "dual_max")) {
+        buf_free(move avids)
+        da := ptx_as_dual_vid(c, a0); db := ptx_as_dual_vid(c, a1)
+        p := ptx_f_cmp(c, if pool_str_eq_lit(c.pool, cs, cl, "dual_max") { "ge" } else { "le" }, ptx_vr(c, da, 0), ptx_vr(c, db, 0))
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, ptx_vr(c, da, 0), ptx_vr(c, db, 0), p), ptx_f_selp(c, ptx_vr(c, da, 1), ptx_vr(c, db, 1), p), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_step") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_step")) {
+        buf_free(move avids)
+        ea := ptx_as_f32_reg(c, a0); xv := ptx_as_f32_reg(c, a1)
+        p := ptx_f_cmp(c, "ge", xv, ea)
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, ptx_const_f32(c, 0x3F800000), ptx_const_f32(c, 0), p), ptx_const_f32(c, 0), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_pow") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_pow")) {
+        buf_free(move avids)
+        da := ptx_as_dual_vid(c, a0); db := ptx_as_dual_vid(c, a1)
+        va := ptx_vr(c, da, 0); d_a := ptx_vr(c, da, 1); vb := ptx_vr(c, db, 0); d_b := ptx_vr(c, db, 1)
+        z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000); eps := ptx_const_f32(c, 0x0DA24260)
+        p_pos := ptx_f_cmp(c, "gt", va, z); p_b0 := ptx_f_cmp(c, "eq", vb, z)
+        lna := ptx_sfu_ln(c, va); pv := ptx_sfu_exp(c, ptx_f_binop(c, "mul.f32", vb, lna))
+        dp := ptx_f_binop(c, "mul.f32", pv, ptx_f_fma(c, d_b, lna, ptx_f_binop(c, "div.rn.f32", ptx_f_binop(c, "mul.f32", vb, d_a), ptx_f_binop(c, "max.f32", va, eps))))
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, pv, ptx_f_selp(c, one, z, p_b0), p_pos), ptx_f_selp(c, dp, z, p_pos), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_clamp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_clamp")) {
+        buf_free(move avids)
+        dx := ptx_as_dual_vid(c, a0); dlo := ptx_as_dual_vid(c, a1); dhi := ptx_as_dual_vid(c, a2)
+        p1 := ptx_f_cmp(c, "ge", ptx_vr(c, dx, 0), ptx_vr(c, dlo, 0))
+        mv := ptx_f_selp(c, ptx_vr(c, dx, 0), ptx_vr(c, dlo, 0), p1); md := ptx_f_selp(c, ptx_vr(c, dx, 1), ptx_vr(c, dlo, 1), p1)
+        p2 := ptx_f_cmp(c, "le", mv, ptx_vr(c, dhi, 0))
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, mv, ptx_vr(c, dhi, 0), p2), ptx_f_selp(c, md, ptx_vr(c, dhi, 1), p2), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_mix") or pool_str_eq_lit(c.pool, cs, cl, "dual_lerp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_mix")) {
+        buf_free(move avids)
+        da := ptx_as_dual_vid(c, a0); db := ptx_as_dual_vid(c, a1); dt := ptx_as_dual_vid(c, a2)
+        return ptx_emit_dual_binop(c, op_add(), da, ptx_emit_dual_binop(c, op_mul(), ptx_emit_dual_binop(c, op_sub(), db, da), dt))
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_smoothstep") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_smoothstep")) {
+        buf_free(move avids)
+        de0 := ptx_as_dual_vid(c, a0); de1 := ptx_as_dual_vid(c, a1); dx := ptx_as_dual_vid(c, a2)
+        dd := ptx_emit_dual_binop(c, op_sub(), de1, de0)
+        z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000); eps := ptx_const_f32(c, 0x358637BD)
+        ddv := ptx_vr(c, dd, 0)
+        p_ok := ptx_f_cmp(c, "gt", ptx_f_unop(c, "abs.f32", ddv), eps)
+        dd_safe := ptx_push_val(c, gvk_dual(), ptx_f_selp(c, ddv, one, p_ok), ptx_vr(c, dd, 1), 0, 0)
+        u_raw := ptx_emit_dual_binop(c, op_div(), ptx_emit_dual_binop(c, op_sub(), dx, de0), dd_safe)
+        p1 := ptx_f_cmp(c, "ge", ptx_vr(c, u_raw, 0), z); u1v := ptx_f_selp(c, ptx_vr(c, u_raw, 0), z, p1); u1d := ptx_f_selp(c, ptx_vr(c, u_raw, 1), z, p1)
+        p2 := ptx_f_cmp(c, "le", u1v, one); uv := ptx_f_selp(c, u1v, one, p2); ud := ptx_f_selp(c, u1d, z, p2)
+        u := ptx_push_val(c, gvk_dual(), uv, ud, 0, 0)
+        c3 := ptx_push_val(c, gvk_f32(), ptx_const_f32(c, 0x40400000), 0, 0, 0)
+        c2 := ptx_push_val(c, gvk_f32(), ptx_const_f32(c, 0x40000000), 0, 0, 0)
+        sm := ptx_emit_dual_binop(c, op_mul(), ptx_emit_dual_binop(c, op_mul(), u, u), ptx_emit_dual_binop(c, op_sub(), c3, ptx_emit_dual_binop(c, op_mul(), u, c2)))
+        st_v := ptx_f_selp(c, one, z, ptx_f_cmp(c, "ge", ptx_vr(c, dx, 0), ptx_vr(c, de0, 0)))
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, ptx_vr(c, sm, 0), st_v, p_ok), ptx_f_selp(c, ptx_vr(c, sm, 1), z, p_ok), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_smin") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_smin")) {
+        buf_free(move avids)
+        da := ptx_as_dual_vid(c, a0); db := ptx_as_dual_vid(c, a1); dk := ptx_as_dual_vid(c, a2)
+        // C1-exact smooth-min: when k > 1e-6 and |a-b| < k: (a+b)*0.5 - k*0.25 - (a-b)^2/(4*k)
+        diff := ptx_emit_dual_binop(c, op_sub(), da, db)
+        eps := ptx_const_f32(c, 0x358637BD); kv := ptx_vr(c, dk, 0)
+        ks := ptx_push_val(c, gvk_dual(), ptx_f_binop(c, "max.f32", kv, eps), ptx_vr(c, dk, 1), 0, 0)
+        c_half := ptx_push_val(c, gvk_f32(), ptx_const_f32(c, 0x3F000000), 0, 0, 0)
+        c_qtr  := ptx_push_val(c, gvk_f32(), ptx_const_f32(c, 0x3E800000), 0, 0, 0)
+        c_four := ptx_push_val(c, gvk_f32(), ptx_const_f32(c, 0x40800000), 0, 0, 0)
+        sm := ptx_emit_dual_binop(c, op_sub(), ptx_emit_dual_binop(c, op_sub(), ptx_emit_dual_binop(c, op_mul(), ptx_emit_dual_binop(c, op_add(), da, db), c_half), ptx_emit_dual_binop(c, op_mul(), ks, c_qtr)), ptx_emit_dual_binop(c, op_div(), ptx_emit_dual_binop(c, op_mul(), diff, diff), ptx_emit_dual_binop(c, op_mul(), ks, c_four)))
+        p_min := ptx_f_cmp(c, "le", ptx_vr(c, da, 0), ptx_vr(c, db, 0))
+        mv := ptx_f_selp(c, ptx_vr(c, da, 0), ptx_vr(c, db, 0), p_min); md := ptx_f_selp(c, ptx_vr(c, da, 1), ptx_vr(c, db, 1), p_min)
+        p_in := ptx_f_cmp(c, "lt", ptx_f_unop(c, "abs.f32", ptx_vr(c, diff, 0)), kv)
+        p_k := ptx_f_cmp(c, "gt", kv, eps)
+        p_use := ptx_new_p(c)
+        buf_push_str(c.body, "    and.pred "); ptx_emit_p(c.body, p_use); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p_in); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p_k); buf_push_str(c.body, ";\n")
+        return ptx_push_val(c, gvk_dual(), ptx_f_selp(c, ptx_vr(c, sm, 0), mv, p_use), ptx_f_selp(c, ptx_vr(c, sm, 1), md, p_use), 0, 0)
+    }
+
+    // 5. Hardware SFU 1-Pass 4-Lane 3D SDF Gradient (`__ax_d4_*`) intrinsics (1 transcendental eval -> 3 partials!)
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_const") { buf_free(move avids); return ptx_as_v4_vid(c, a0) }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_neg") {
+        buf_free(move avids); v := ptx_as_v4_vid(c, a0)
+        return ptx_push_val(c, gvk_vec4(), ptx_f_unop(c, "neg.f32", ptx_vr(c, v, 0)), ptx_f_unop(c, "neg.f32", ptx_vr(c, v, 1)), ptx_f_unop(c, "neg.f32", ptx_vr(c, v, 2)), ptx_f_unop(c, "neg.f32", ptx_vr(c, v, 3)))
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_add") or pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sub")) {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); b := ptx_as_v4_vid(c, a1)
+        op_s := if pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_add") { "add.f32" } else { "sub.f32" }
+        return ptx_push_val(c, gvk_vec4(), ptx_f_binop(c, op_s, ptx_vr(c, a, 0), ptx_vr(c, b, 0)), ptx_f_binop(c, op_s, ptx_vr(c, a, 1), ptx_vr(c, b, 1)), ptx_f_binop(c, op_s, ptx_vr(c, a, 2), ptx_vr(c, b, 2)), ptx_f_binop(c, op_s, ptx_vr(c, a, 3), ptx_vr(c, b, 3)))
+    }
+    if acnt == 2 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_mul") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); b := ptx_as_v4_vid(c, a1)
+        ax := ptx_vr(c, a, 0); bx := ptx_vr(c, b, 0)
+        return ptx_push_val(c, gvk_vec4(), ptx_f_binop(c, "mul.f32", ax, bx), ptx_f_fma(c, ax, ptx_vr(c, b, 1), ptx_f_binop(c, "mul.f32", ptx_vr(c, a, 1), bx)), ptx_f_fma(c, ax, ptx_vr(c, b, 2), ptx_f_binop(c, "mul.f32", ptx_vr(c, a, 2), bx)), ptx_f_fma(c, ax, ptx_vr(c, b, 3), ptx_f_binop(c, "mul.f32", ptx_vr(c, a, 3), bx)))
+    }
+    if acnt == 2 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_div") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); b := ptx_as_v4_vid(c, a1)
+        bx := ptx_vr(c, b, 0); q := ptx_f_binop(c, "div.rn.f32", ptx_vr(c, a, 0), bx)
+        inv := ptx_f_binop(c, "div.rn.f32", ptx_const_f32(c, 0x3F800000), bx)
+        d1 := ptx_f_binop(c, "mul.f32", ptx_f_binop(c, "sub.f32", ptx_vr(c, a, 1), ptx_f_binop(c, "mul.f32", q, ptx_vr(c, b, 1))), inv)
+        d2 := ptx_f_binop(c, "mul.f32", ptx_f_binop(c, "sub.f32", ptx_vr(c, a, 2), ptx_f_binop(c, "mul.f32", q, ptx_vr(c, b, 2))), inv)
+        d3 := ptx_f_binop(c, "mul.f32", ptx_f_binop(c, "sub.f32", ptx_vr(c, a, 3), ptx_f_binop(c, "mul.f32", q, ptx_vr(c, b, 3))), inv)
+        return ptx_push_val(c, gvk_vec4(), q, d1, d2, d3)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sqrt") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); v := ptx_vr(c, a, 0)
+        z := ptx_const_f32(c, 0); eps := ptx_const_f32(c, 0x0DA24260); p := ptx_f_cmp(c, "gt", v, z)
+        s := ptx_f_unop(c, "sqrt.rn.f32", ptx_f_binop(c, "max.f32", v, eps))
+        k := ptx_f_selp(c, ptx_f_binop(c, "div.rn.f32", ptx_const_f32(c, 0x3F000000), s), z, p)
+        return ptx_emit_d4_scale_deriv(c, ptx_f_selp(c, s, z, p), a, k)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_abs") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); v := ptx_vr(c, a, 0)
+        z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000); mone := ptx_const_f32(c, 0xBF800000)
+        k := ptx_f_selp(c, one, ptx_f_selp(c, mone, z, ptx_f_cmp(c, "lt", v, z)), ptx_f_cmp(c, "gt", v, z))
+        return ptx_emit_d4_scale_deriv(c, ptx_f_unop(c, "abs.f32", v), a, k)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sin") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); v := ptx_vr(c, a, 0)
+        return ptx_emit_d4_scale_deriv(c, ptx_f_unop(c, "sin.approx.f32", v), a, ptx_f_unop(c, "cos.approx.f32", v))
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_cos") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); v := ptx_vr(c, a, 0)
+        return ptx_emit_d4_scale_deriv(c, ptx_f_unop(c, "cos.approx.f32", v), a, ptx_f_unop(c, "neg.f32", ptx_f_unop(c, "sin.approx.f32", v)))
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_exp") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0)
+        vc := ptx_f_binop(c, "min.f32", ptx_f_binop(c, "max.f32", ptx_vr(c, a, 0), ptx_const_f32(c, 0xC2A00000)), ptx_const_f32(c, 0x42A00000))
+        ev := ptx_sfu_exp(c, vc)
+        return ptx_emit_d4_scale_deriv(c, ev, a, ev)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_ln") {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); v := ptx_vr(c, a, 0)
+        eps := ptx_const_f32(c, 0x0DA24260); z := ptx_const_f32(c, 0); p := ptx_f_cmp(c, "gt", v, eps)
+        k := ptx_f_selp(c, ptx_f_binop(c, "div.rn.f32", ptx_const_f32(c, 0x3F800000), ptx_f_binop(c, "max.f32", v, eps)), z, p)
+        return ptx_emit_d4_scale_deriv(c, ptx_sfu_ln(c, v), a, k)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_normal") {
+        buf_free(move avids); g := ptx_as_v4_vid(c, a0)
+        nx := ptx_vr(c, g, 1); ny := ptx_vr(c, g, 2); nz := ptx_vr(c, g, 3)
+        l2 := ptx_f_fma(c, nx, nx, ptx_f_fma(c, ny, ny, ptx_f_binop(c, "mul.f32", nz, nz)))
+        eps := ptx_const_f32(c, 0x2B8CBCCC) // 1e-12f
+        p := ptx_f_cmp(c, "gt", l2, eps)
+        inv := ptx_f_binop(c, "div.rn.f32", ptx_const_f32(c, 0x3F800000), ptx_f_unop(c, "sqrt.rn.f32", ptx_f_binop(c, "max.f32", l2, eps)))
+        z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000)
+        return ptx_push_val(c, gvk_vec3(), ptx_f_selp(c, ptx_f_binop(c, "mul.f32", nx, inv), z, p), ptx_f_selp(c, ptx_f_binop(c, "mul.f32", ny, inv), one, p), ptx_f_selp(c, ptx_f_binop(c, "mul.f32", nz, inv), z, p), 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_min") or pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_max")) {
+        buf_free(move avids); a := ptx_as_v4_vid(c, a0); b := ptx_as_v4_vid(c, a1)
+        p := ptx_f_cmp(c, if pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_max") { "ge" } else { "le" }, ptx_vr(c, a, 0), ptx_vr(c, b, 0))
+        return ptx_push_val(c, gvk_vec4(), ptx_f_selp(c, ptx_vr(c, a, 0), ptx_vr(c, b, 0), p), ptx_f_selp(c, ptx_vr(c, a, 1), ptx_vr(c, b, 1), p), ptx_f_selp(c, ptx_vr(c, a, 2), ptx_vr(c, b, 2), p), ptx_f_selp(c, ptx_vr(c, a, 3), ptx_vr(c, b, 3), p))
+    }
+
+    // 6. Hardware SFU scalar `*_f32` / `__ax_f32_*` / `sqrt_f64` / `abs_f64`
+    if acnt == 1 {
+        fa := ptx_as_f32_reg(c, a0)
+        if pool_str_eq_lit(c.pool, cs, cl, "sqrt_f32") or pool_str_eq_lit(c.pool, cs, cl, "sqrt_f64") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "sqrt.rn.f32", fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "abs_f32") or pool_str_eq_lit(c.pool, cs, cl, "abs_f64") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "abs.f32", fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "sin_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_sin") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "sin.approx.f32", fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "cos_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_cos") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "cos.approx.f32", fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "tan_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_tan") {
+            buf_free(move avids)
+            sv := ptx_f_unop(c, "sin.approx.f32", fa); cv := ptx_f_unop(c, "cos.approx.f32", fa)
+            eps := ptx_const_f32(c, 0x358637BD); neps := ptx_const_f32(c, 0xB58637BD); z := ptx_const_f32(c, 0)
+            cs_safe := ptx_f_selp(c, ptx_f_selp(c, neps, eps, ptx_f_cmp(c, "lt", cv, z)), cv, ptx_f_cmp(c, "lt", ptx_f_unop(c, "abs.f32", cv), eps))
+            return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "div.rn.f32", sv, cs_safe), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "exp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_exp") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_sfu_exp(c, fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "ln_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_ln") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_sfu_ln(c, fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "atan_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_atan") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_sfu_atan(c, fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "tanh_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_tanh") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_sfu_tanh(c, fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "floor_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_floor") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_unop(c, "cvt.rmi.f32.f32", fa), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "fract_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_fract") {
+            buf_free(move avids)
+            return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "sub.f32", fa, ptx_f_unop(c, "cvt.rmi.f32.f32", fa)), 0, 0, 0)
+        }
+    }
+    if acnt == 2 {
+        fa := ptx_as_f32_reg(c, a0); fb := ptx_as_f32_reg(c, a1)
+        if pool_str_eq_lit(c.pool, cs, cl, "min_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_min") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "min.f32", fa, fb), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "max_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_max") { buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "max.f32", fa, fb), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "pow_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_pow") {
+            buf_free(move avids)
+            z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000)
+            pv := ptx_sfu_exp(c, ptx_f_binop(c, "mul.f32", fb, ptx_sfu_ln(c, fa)))
+            return ptx_push_val(c, gvk_f32(), ptx_f_selp(c, pv, ptx_f_selp(c, one, z, ptx_f_cmp(c, "eq", fb, z)), ptx_f_cmp(c, "gt", fa, z)), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "step_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_step") {
+            buf_free(move avids)
+            return ptx_push_val(c, gvk_f32(), ptx_f_selp(c, ptx_const_f32(c, 0x3F800000), ptx_const_f32(c, 0), ptx_f_cmp(c, "ge", fb, fa)), 0, 0, 0)
+        }
+    }
+    if acnt == 3 {
+        fa := ptx_as_f32_reg(c, a0); fb := ptx_as_f32_reg(c, a1); fc := ptx_as_f32_reg(c, a2)
+        if pool_str_eq_lit(c.pool, cs, cl, "clamp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_clamp") {
+            buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_binop(c, "min.f32", ptx_f_binop(c, "max.f32", fa, fb), fc), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "mix_f32") or pool_str_eq_lit(c.pool, cs, cl, "lerp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_mix") {
+            buf_free(move avids); return ptx_push_val(c, gvk_f32(), ptx_f_fma(c, ptx_f_binop(c, "sub.f32", fb, fa), fc, fa), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "smoothstep_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_smoothstep") {
+            buf_free(move avids)
+            z := ptx_const_f32(c, 0); one := ptx_const_f32(c, 0x3F800000); eps := ptx_const_f32(c, 0x358637BD)
+            dd := ptx_f_binop(c, "sub.f32", fb, fa)
+            p_ok := ptx_f_cmp(c, "gt", ptx_f_unop(c, "abs.f32", dd), eps)
+            u := ptx_f_binop(c, "min.f32", one, ptx_f_binop(c, "max.f32", z, ptx_f_binop(c, "div.rn.f32", ptx_f_binop(c, "sub.f32", fc, fa), ptx_f_selp(c, dd, one, p_ok))))
+            sm := ptx_f_binop(c, "mul.f32", ptx_f_binop(c, "mul.f32", u, u), ptx_f_binop(c, "sub.f32", ptx_const_f32(c, 0x40400000), ptx_f_binop(c, "mul.f32", u, ptx_const_f32(c, 0x40000000))))
+            return ptx_push_val(c, gvk_f32(), ptx_f_selp(c, sm, ptx_f_selp(c, one, z, ptx_f_cmp(c, "ge", fc, fa)), p_ok), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "smin_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_smin") {
+            buf_free(move avids)
+            eps := ptx_const_f32(c, 0x358637BD); ks := ptx_f_binop(c, "max.f32", fc, eps)
+            diff := ptx_f_binop(c, "sub.f32", fa, fb)
+            sm := ptx_f_binop(c, "sub.f32", ptx_f_binop(c, "sub.f32", ptx_f_binop(c, "mul.f32", ptx_f_binop(c, "add.f32", fa, fb), ptx_const_f32(c, 0x3F000000)), ptx_f_binop(c, "mul.f32", ks, ptx_const_f32(c, 0x3E800000))), ptx_f_binop(c, "div.rn.f32", ptx_f_binop(c, "mul.f32", diff, diff), ptx_f_binop(c, "mul.f32", ks, ptx_const_f32(c, 0x40800000))))
+            p_in := ptx_f_cmp(c, "lt", ptx_f_unop(c, "abs.f32", diff), fc); p_k := ptx_f_cmp(c, "gt", fc, eps); pu := ptx_new_p(c)
+            buf_push_str(c.body, "    and.pred "); ptx_emit_p(c.body, pu); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p_in); buf_push_str(c.body, ", "); ptx_emit_p(c.body, p_k); buf_push_str(c.body, ";\n")
+            return ptx_push_val(c, gvk_f32(), ptx_f_selp(c, sm, ptx_f_binop(c, "min.f32", fa, fb), pu), 0, 0, 0)
+        }
+    }
+
+    // 7. On-the-fly bounded inlining of user/synthesized pure helpers (`f__dual`, `f__grad3`, `f__grad3_v4`, `__ax_d4_*`, helpers)!
+    fidx := find_fn_idx(c.pool, c.sym, cs, cl)
+    cdepth := ibuf_get(c.state, 7)
+    if fidx >= 0 and cdepth < 16 {
+        fo := ibuf_get(c.sym, 7) + fidx * 10
+        fnid := ibuf_get(c.sym, fo + 2)
+        p_base := ibuf_get(c.sym, fo + 3); p_cnt := ibuf_get(c.sym, fo + 4)
+        ret_ty := ibuf_get(c.sym, fo + 5)
+        fbody := ast_get(c.nodes, fnid, 6) & 0xFFFFFFFF
+        if fbody > 0 {
+            saved_vars := ibuf_len(c.vars)
+            new_min := saved_vars / 8
+            mut pi := 0
+            while pi < p_cnt and pi < acnt {
+                po := p_base + pi * 6
+                pty := ibuf_get(c.sym, po + 3)
+                mut av := ibuf_get(avids, pi)
+                if pty == ty_dual_f32() { av = ptx_as_dual_vid(c, av) }
+                else if pty == ty_vec4() { av = ptx_as_v4_vid(c, av) }
+                else if pty == ty_float() and ptx_vk(c, av) != gvk_f32() { av = ptx_push_val(c, gvk_f32(), ptx_as_f32_reg(c, av), 0, 0, 0) }
+                _b := ptx_var_push_copy(c, ibuf_get(c.sym, po), ibuf_get(c.sym, po + 1), av)
+                pi += 1
+            }
+            buf_free(move avids)
+
+            mut rk := gvk_unit(); mut rr0 := 0; mut rr1 := 0; mut rr2 := 0; mut rr3 := 0
+            if ret_ty == ty_dual_f32() { rk = gvk_dual(); rr0 = ptx_new_f(c); rr1 = ptx_new_f(c) }
+            else if ret_ty == ty_vec4() { rk = gvk_vec4(); rr0 = ptx_new_f(c); rr1 = ptx_new_f(c); rr2 = ptx_new_f(c); rr3 = ptx_new_f(c) }
+            else if ret_ty == ty_vec3() { rk = gvk_vec3(); rr0 = ptx_new_f(c); rr1 = ptx_new_f(c); rr2 = ptx_new_f(c) }
+            else if ret_ty == ty_float() { rk = gvk_f32(); rr0 = ptx_new_f(c) }
+            else if ret_ty == ty_int() or ret_ty == ty_bool() { rk = gvk_i64(); rr0 = ptx_new_rd(c) }
+            rvid := ptx_push_val(c, rk, rr0, rr1, rr2, rr3)
+
+            old_rlbl := ibuf_get(c.state, 5); old_rvid := ibuf_get(c.state, 6)
+            old_brk := ibuf_get(c.state, 8); old_cont := ibuf_get(c.state, 9)
+            my_rlbl := ptx_new_lbl(c)
+            ibuf_set(c.state, 5, my_rlbl); ibuf_set(c.state, 6, rvid); ibuf_set(c.state, 7, cdepth + 1); ibuf_set(c.state, 8, 0); ibuf_set(c.state, 9, 0)
+            ftail := ptx_emit_block_val(c, fbody, new_min, depth + 1)
+            if ast_get(c.nodes, fbody, 3) > 0 and rk != gvk_unit() {
+                ptx_copy_val_into(c, rvid, ftail)
+            }
+            ptx_emit_lbl_def(c.body, my_rlbl)
+            ibuf_set(c.state, 5, old_rlbl); ibuf_set(c.state, 6, old_rvid); ibuf_set(c.state, 7, cdepth); ibuf_set(c.state, 8, old_brk); ibuf_set(c.state, 9, old_cont)
+            ibuf_truncate(c.vars, saved_vars)
+            return rvid
+        }
+    }
+    buf_free(move avids)
+    return ptx_push_val(c, gvk_unit(), 0, 0, 0, 0)
+}
+
+fn ptx_emit_stmt(c: PtxCtx, snid: i64, var_min: i64, depth: i64) {
+    if snid <= 0 or depth > 128 { return }
+    k := ast_kind(c.nodes, snid)
+    if k == nk_unsafe_block() { ptx_emit_block(c, ast_get(c.nodes, snid, 1), var_min, depth + 1); return }
+    if k == nk_block() { ptx_emit_block(c, snid, var_min, depth + 1); return }
+    if k == nk_expr_stmt() { _v := ptx_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1); return }
+    if k == nk_var_decl() {
+        vs := ast_get(c.nodes, snid, 1); vl := ast_get(c.nodes, snid, 2)
+        tn := ast_get(c.nodes, snid, 4); ie := ast_get(c.nodes, snid, 5)
+        mut iv := ptx_emit_expr(c, ie, var_min, depth + 1)
+        if tn > 0 {
+            ibuf_set(c.sym, 13, tn)
+            dt := resolve_typespec(c.pool, c.nodes, c.extra, c.sym)
+            if dt == ty_dual_f32() { iv = ptx_as_dual_vid(c, iv) }
+            else if dt == ty_vec4() { iv = ptx_as_v4_vid(c, iv) }
+            else if dt == ty_float() and ptx_vk(c, iv) != gvk_f32() { iv = ptx_push_val(c, gvk_f32(), ptx_as_f32_reg(c, iv), 0, 0, 0) }
+        }
+        _b := ptx_var_push_copy(c, vs, vl, iv)
+        return
+    }
+    if k == nk_assign() {
+        aop := ast_get(c.nodes, snid, 1); tgt := ast_get(c.nodes, snid, 2); rhs := ast_get(c.nodes, snid, 3)
+        if ast_kind(c.nodes, tgt) == nk_ident() {
+            vb := ptx_var_find(c, ast_get(c.nodes, tgt, 1), ast_get(c.nodes, tgt, 2), var_min)
+            if vb >= 0 {
+                lvid := ptx_push_val(c, ibuf_get(c.vars, vb + 3), ibuf_get(c.vars, vb + 4), ibuf_get(c.vars, vb + 5), ibuf_get(c.vars, vb + 6), ibuf_get(c.vars, vb + 7))
+                mut rvid := ptx_emit_expr(c, rhs, var_min, depth + 1)
+                if aop != aop_eq() {
+                    mut bop := op_add()
+                    if aop == aop_sub() { bop = op_sub() }
+                    else if aop == aop_mul() { bop = op_mul() }
+                    else if aop == aop_div() { bop = op_div() }
+                    lk := ptx_vk(c, lvid)
+                    if lk == gvk_dual() { rvid = ptx_emit_dual_binop(c, bop, lvid, rvid) }
+                    else if lk == gvk_vec4() { rvid = ptx_emit_vec_binop(c, bop, lvid, rvid, true) }
+                    else if lk == gvk_vec3() { rvid = ptx_emit_vec_binop(c, bop, lvid, rvid, false) }
+                    else if lk == gvk_f32() {
+                        insn := if bop == op_add() { "add.f32" } else if bop == op_sub() { "sub.f32" } else if bop == op_mul() { "mul.f32" } else { "div.rn.f32" }
+                        rvid = ptx_push_val(c, gvk_f32(), ptx_f_binop(c, insn, ptx_vr(c, lvid, 0), ptx_as_f32_reg(c, rvid)), 0, 0, 0)
+                    } else if lk == gvk_i64() {
+                        d := ptx_new_rd(c)
+                        insn := if bop == op_add() { "add.s64" } else if bop == op_sub() { "sub.s64" } else if bop == op_mul() { "mul.lo.s64" } else { "div.s64" }
+                        buf_push_str(c.body, "    "); buf_push_str(c.body, insn); buf_push_str(c.body, " "); ptx_emit_rd(c.body, d); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, lvid, 0)); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, rvid, 0)); buf_push_str(c.body, ";\n")
+                        rvid = ptx_push_val(c, gvk_i64(), d, 0, 0, 0)
+                    }
+                }
+                ptx_copy_val_into(c, lvid, rvid)
+            }
+        }
+        return
+    }
+    if k == nk_return() {
+        rv := ast_get(c.nodes, snid, 1)
+        rlbl := ibuf_get(c.state, 5); rvid := ibuf_get(c.state, 6)
+        if rv > 0 and rvid > 0 {
+            ev := ptx_emit_expr(c, rv, var_min, depth + 1)
+            ptx_copy_val_into(c, rvid, ev)
+        }
+        if rlbl > 0 {
+            buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, rlbl); buf_push_str(c.body, ";\n")
+        } else {
+            buf_push_str(c.body, "    ret;\n")
+        }
+        return
+    }
+    if k == nk_if() {
+        cv := ptx_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1)
+        cp := ptx_as_pred_reg(c, cv)
+        eb := ast_get(c.nodes, snid, 3)
+        l_else := ptx_new_lbl(c); l_end := if eb > 0 { ptx_new_lbl(c) } else { l_else }
+        buf_push_str(c.body, "    @!"); ptx_emit_p(c.body, cp); buf_push_str(c.body, " bra "); ptx_emit_lbl_ref(c.body, l_else); buf_push_str(c.body, ";\n")
+        ptx_emit_block(c, ast_get(c.nodes, snid, 2), var_min, depth + 1)
+        if eb > 0 {
+            buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, l_end); buf_push_str(c.body, ";\n")
+            ptx_emit_lbl_def(c.body, l_else)
+            if ast_kind(c.nodes, eb) == nk_if() { ptx_emit_stmt(c, eb, var_min, depth + 1) }
+            else { ptx_emit_block(c, eb, var_min, depth + 1) }
+        }
+        ptx_emit_lbl_def(c.body, l_end)
+        return
+    }
+    if k == nk_while() {
+        l_hdr := ptx_new_lbl(c); l_end := ptx_new_lbl(c)
+        ob := ibuf_get(c.state, 8); oc := ibuf_get(c.state, 9)
+        ibuf_set(c.state, 8, l_end); ibuf_set(c.state, 9, l_hdr)
+        ptx_emit_lbl_def(c.body, l_hdr)
+        cv := ptx_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1)
+        cp := ptx_as_pred_reg(c, cv)
+        buf_push_str(c.body, "    @!"); ptx_emit_p(c.body, cp); buf_push_str(c.body, " bra "); ptx_emit_lbl_ref(c.body, l_end); buf_push_str(c.body, ";\n")
+        ptx_emit_block(c, ast_get(c.nodes, snid, 2), var_min, depth + 1)
+        buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, l_hdr); buf_push_str(c.body, ";\n")
+        ptx_emit_lbl_def(c.body, l_end)
+        ibuf_set(c.state, 8, ob); ibuf_set(c.state, 9, oc)
+        return
+    }
+    if k == nk_for_range() {
+        saved_v := ibuf_len(c.vars)
+        sv := ptx_emit_expr(c, ast_get(c.nodes, snid, 3), var_min, depth + 1)
+        ev := ptx_emit_expr(c, ast_get(c.nodes, snid, 4), var_min, depth + 1)
+        ib := ptx_var_push_copy(c, ast_get(c.nodes, snid, 1), ast_get(c.nodes, snid, 2), sv)
+        ir := ibuf_get(c.vars, ib + 4)
+        er := ptx_new_rd(c)
+        buf_push_str(c.body, "    mov.s64 "); ptx_emit_rd(c.body, er); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ptx_vr(c, ev, 0)); buf_push_str(c.body, ";\n")
+        l_hdr := ptx_new_lbl(c); l_inc := ptx_new_lbl(c); l_end := ptx_new_lbl(c)
+        ob := ibuf_get(c.state, 8); oc := ibuf_get(c.state, 9)
+        ibuf_set(c.state, 8, l_end); ibuf_set(c.state, 9, l_inc)
+        ptx_emit_lbl_def(c.body, l_hdr)
+        p := ptx_new_p(c)
+        buf_push_str(c.body, "    setp.ge.s64 "); ptx_emit_p(c.body, p); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ir); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, er); buf_push_str(c.body, ";\n")
+        buf_push_str(c.body, "    @"); ptx_emit_p(c.body, p); buf_push_str(c.body, " bra "); ptx_emit_lbl_ref(c.body, l_end); buf_push_str(c.body, ";\n")
+        ptx_emit_block(c, ast_get(c.nodes, snid, 5), var_min, depth + 1)
+        ptx_emit_lbl_def(c.body, l_inc)
+        buf_push_str(c.body, "    add.s64 "); ptx_emit_rd(c.body, ir); buf_push_str(c.body, ", "); ptx_emit_rd(c.body, ir); buf_push_str(c.body, ", 1;\n")
+        buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, l_hdr); buf_push_str(c.body, ";\n")
+        ptx_emit_lbl_def(c.body, l_end)
+        ibuf_set(c.state, 8, ob); ibuf_set(c.state, 9, oc)
+        ibuf_truncate(c.vars, saved_v)
+        return
+    }
+    if k == nk_break() and ibuf_get(c.state, 8) > 0 {
+        buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, ibuf_get(c.state, 8)); buf_push_str(c.body, ";\n")
+    } else if k == nk_continue() and ibuf_get(c.state, 9) > 0 {
+        buf_push_str(c.body, "    bra "); ptx_emit_lbl_ref(c.body, ibuf_get(c.state, 9)); buf_push_str(c.body, ";\n")
+    }
+}
+
+fn ptx_emit_block(c: PtxCtx, bnid: i64, var_min: i64, depth: i64) {
+    if bnid <= 0 or depth > 128 or ast_kind(c.nodes, bnid) != nk_block() { return }
+    saved_v := ibuf_len(c.vars)
+    off := ast_get(c.nodes, bnid, 1); cnt := ast_get(c.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        ptx_emit_stmt(c, ibuf_get(c.extra, off + i), var_min, depth + 1)
+        i += 1
+    }
+    ibuf_truncate(c.vars, saved_v)
+}
+
+fn gpu_compile_ptx_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fi: i64, ptx_out: ByteBuf) {
+    fo := ibuf_get(sym, 7) + fi * 10
+    k_soff := ibuf_get(sym, fo); k_slen := ibuf_get(sym, fo + 1)
+    fnid := ibuf_get(sym, fo + 2)
+    p_base := ibuf_get(sym, fo + 3); p_cnt := ibuf_get(sym, fo + 4)
+    fbody := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+
+    mut tile_m := 256; mut tile_n := 1; mut tile_k := 1; mut stages := 0
+    moff := ushr64(ast_get(nodes, fnid, 4), 16)
+    if moff > 0 {
+        tm := ibuf_get(extra, moff + 2); tn := ibuf_get(extra, moff + 3); tk := ibuf_get(extra, moff + 4)
+        st := ibuf_get(extra, moff + 5); wg := ibuf_get(extra, moff + 6)
+        if wg > 0 { tile_m = wg }
+        else if tm > 0 { tile_m = tm; if tn > 0 { tile_n = tn }; if tk > 0 { tile_k = tk } }
+        stages = st
+    }
+
+    body_buf := buf_new(262144)
+    state := ibuf_new(16)
+    ibuf_push(state, 1); ibuf_push(state, 1); ibuf_push(state, 1); ibuf_push(state, 1); ibuf_push(state, 1)
+    ibuf_push(state, 0); ibuf_push(state, 0); ibuf_push(state, 0); ibuf_push(state, 0); ibuf_push(state, 0)
+    vals := ibuf_new(32768); vars := ibuf_new(8192)
+    ctx := PtxCtx(pool = pool, nodes = nodes, extra = extra, sym = sym, body = body_buf, state = state, vals = vals, vars = vars)
+
+    // Header & parameter signature
+    buf_push_str(ptx_out, "// Schedule: tile=("); gpu_push_i64(ptx_out, tile_m); buf_push_str(ptx_out, ", "); gpu_push_i64(ptx_out, tile_n); buf_push_str(ptx_out, ", "); gpu_push_i64(ptx_out, tile_k); buf_push_str(ptx_out, "), pipeline_stages="); gpu_push_i64(ptx_out, stages)
+    buf_push_str(ptx_out, "\n.visible .entry ")
+    gpu_push_safe_ident(ptx_out, pool, k_soff, k_slen)
+    buf_push_str(ptx_out, "(\n")
+
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        ps := ibuf_get(sym, po); pl := ibuf_get(sym, po + 1)
+        ak := gpu_param_abi_kind(pool, nodes, extra, fnid, pi)
+        buf_push_str(ptx_out, "    .param ")
+        if ak == 1 { buf_push_str(ptx_out, ".u32 param_") }
+        else if ak == 2 { buf_push_str(ptx_out, ".f32 param_") }
+        else if ak == 3 { buf_push_str(ptx_out, ".f64 param_") }
+        else if ak == 4 { buf_push_str(ptx_out, ".b64 param_") }
+        else { buf_push_str(ptx_out, ".u64 param_") }
+        gpu_push_safe_ident(ptx_out, pool, ps, pl)
+        if pi + 1 < p_cnt { buf_push_str(ptx_out, ",\n") } else { buf_push_str(ptx_out, "\n") }
+
+        // Load param into virtual register & bind local variable
+        if ak == 1 {
+            r32 := ptx_new_r(ctx); rd := ptx_new_rd(ctx)
+            buf_push_str(body_buf, "    ld.param.u32 "); ptx_emit_r(body_buf, r32); buf_push_str(body_buf, ", [param_"); gpu_push_safe_ident(body_buf, pool, ps, pl); buf_push_str(body_buf, "];\n")
+            buf_push_str(body_buf, "    cvt.s64.s32 "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ", "); ptx_emit_r(body_buf, r32); buf_push_str(body_buf, ";\n")
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, 0); ibuf_push(vars, gvk_i64()); ibuf_push(vars, rd); ibuf_push(vars, 0); ibuf_push(vars, 0); ibuf_push(vars, 0)
+        } else if ak == 2 {
+            rf := ptx_new_f(ctx)
+            buf_push_str(body_buf, "    ld.param.f32 "); ptx_emit_f(body_buf, rf); buf_push_str(body_buf, ", [param_"); gpu_push_safe_ident(body_buf, pool, ps, pl); buf_push_str(body_buf, "];\n")
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, 0); ibuf_push(vars, gvk_f32()); ibuf_push(vars, rf); ibuf_push(vars, 0); ibuf_push(vars, 0); ibuf_push(vars, 0)
+        } else if ak == 3 {
+            rd := ptx_new_rd(ctx); rf := ptx_new_f(ctx)
+            buf_push_str(body_buf, "    ld.param.b64 "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ", [param_"); gpu_push_safe_ident(body_buf, pool, ps, pl); buf_push_str(body_buf, "];\n")
+            buf_push_str(body_buf, "    cvt.rn.f32.f64 "); ptx_emit_f(body_buf, rf); buf_push_str(body_buf, ", "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ";\n")
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, 0); ibuf_push(vars, gvk_f32()); ibuf_push(vars, rf); ibuf_push(vars, 0); ibuf_push(vars, 0); ibuf_push(vars, 0)
+        } else if ak == 4 {
+            rd := ptx_new_rd(ctx); fv := ptx_new_f(ctx); fd := ptx_new_f(ctx)
+            buf_push_str(body_buf, "    ld.param.b64 "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ", [param_"); gpu_push_safe_ident(body_buf, pool, ps, pl); buf_push_str(body_buf, "];\n")
+            buf_push_str(body_buf, "    mov.b64 {"); ptx_emit_f(body_buf, fv); buf_push_str(body_buf, ", "); ptx_emit_f(body_buf, fd); buf_push_str(body_buf, "}, "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ";\n")
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, 0); ibuf_push(vars, gvk_dual()); ibuf_push(vars, fv); ibuf_push(vars, fd); ibuf_push(vars, 0); ibuf_push(vars, 0)
+        } else {
+            rd := ptx_new_rd(ctx)
+            buf_push_str(body_buf, "    ld.param.u64 "); ptx_emit_rd(body_buf, rd); buf_push_str(body_buf, ", [param_"); gpu_push_safe_ident(body_buf, pool, ps, pl); buf_push_str(body_buf, "];\n")
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, 0); ibuf_push(vars, gvk_i64()); ibuf_push(vars, rd); ibuf_push(vars, 0); ibuf_push(vars, 0); ibuf_push(vars, 0)
+        }
+        pi += 1
+    }
+
+    if fbody > 0 {
+        ptx_emit_block(ctx, fbody, 0, 0)
+    }
+    buf_push_str(body_buf, "    ret;\n")
+
+    buf_push_str(ptx_out, ")\n.maxntid "); gpu_push_i64(ptx_out, tile_m); buf_push_str(ptx_out, ", "); gpu_push_i64(ptx_out, tile_n); buf_push_str(ptx_out, ", 1\n{\n")
+    buf_push_str(ptx_out, "    .reg .pred %p<"); gpu_push_i64(ptx_out, ibuf_get(state, 0) + 1); buf_push_str(ptx_out, ">;\n")
+    buf_push_str(ptx_out, "    .reg .b32  %r<"); gpu_push_i64(ptx_out, ibuf_get(state, 1) + 1); buf_push_str(ptx_out, ">;\n")
+    buf_push_str(ptx_out, "    .reg .b64  %rd<"); gpu_push_i64(ptx_out, ibuf_get(state, 2) + 1); buf_push_str(ptx_out, ">;\n")
+    buf_push_str(ptx_out, "    .reg .f32  %f<"); gpu_push_i64(ptx_out, ibuf_get(state, 3) + 1); buf_push_str(ptx_out, ">;\n\n")
+    mut bi := 0
+    blen := buf_len(body_buf)
+    while bi < blen { buf_push(ptx_out, buf_get(body_buf, bi)); bi += 1 }
+    buf_push_str(ptx_out, "}\n\n")
+
+    buf_free(move vars); buf_free(move vals); buf_free(move state); buf_free(move body_buf)
+}
+
+// ============================================================================
+// 3. Real Khronos SPIR-V 1.6 (`GLCompute` + `GLSL.std.450`) `@gpu_kernel` Compiler
+// ============================================================================
+// Fixed base IDs (1..24):
+//   %1  = OpExtInstImport "GLSL.std.450"
+//   %2  = OpTypeVoid
+//   %3  = OpTypeFunction %2
+//   %4  = OpTypeBool
+//   %5  = OpTypeInt 32 0 (u32)
+//   %6  = OpTypeInt 32 1 (i32)
+//   %7  = OpTypeFloat 32 (f32)
+//   %8  = OpTypeVector %7 2 (vec2 = dual_f32 SSBO element)
+//   %9  = OpTypeVector %5 3 (v3u32)
+//   %10 = OpTypePointer Input %9
+//   %11 = OpVariable %10 Input (gl_GlobalInvocationID)
+//   %12 = OpTypePointer Input %5
+//   %13 = OpTypePointer Function %6 (ptr fn i32)
+//   %14 = OpTypePointer Function %7 (ptr fn f32)
+//   %15 = OpTypeRuntimeArray %7 (f32[])
+//   %16 = OpTypeStruct %15 (SSBO f32 Block)
+//   %17 = OpTypePointer StorageBuffer %16
+//   %18 = OpTypePointer StorageBuffer %7
+//   %19 = OpTypeRuntimeArray %8 (vec2[])
+//   %20 = OpTypeStruct %19 (SSBO dual_f32 Block)
+//   %21 = OpTypePointer StorageBuffer %20
+//   %22 = OpTypePointer StorageBuffer %8
+//   %23 = Kernel Function ID
+//   %24 = Entry OpLabel ID
+//   Next free ID starts at 25!
+
+struct SpvCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    sym: IntBuf
+    types_sec: ByteBuf
+    fvars_sec: ByteBuf
+    body_sec: ByteBuf
+    state: IntBuf   // [0]=next_id, [1]=c_u32_0, [2]=c_i32_0, [3]=c_i32_1, [4]=c_f32_0, [5]=c_f32_1, [6]=call_depth, [7]=ret_var_vid, [8]=ret_lbl, [9]=brk_lbl, [10]=cont_lbl, [11]=term_flag
+    consts: IntBuf  // 3 words each: [ty_id, bits32, res_id]
+    vals: IntBuf    // 5 words each: [kind, id0, id1, id2, id3]
+    vars: IntBuf    // 8 words each: [soff, slen, is_ssbo(0=fnvar,1=f32ssbo,2=dualssbo), kind, id0, id1, id2, id3]
+}
+
+fn sw_u32(b: ByteBuf, w: i64) { buf_push_u32(b, w) }
+fn sw_op(b: ByteBuf, wc: i64, op: i64) { buf_push_u32(b, ((wc & 0xFFFF) << 16) | (op & 0xFFFF)) }
+
+fn sw_push_str(b: ByteBuf, s: str) {
+    n := str_len(s)
+    mut i := 0
+    while i < n { buf_push(b, str_byte(s, i)); i += 1 }
+    buf_push(b, 0)
+    mut pad := (n + 1) & 3
+    while pad != 0 and pad < 4 { buf_push(b, 0); pad += 1 }
+}
+
+fn sw_push_pool_safe_str(b: ByteBuf, pool: ByteBuf, soff: i64, slen: i64) {
+    mut i := 0
+    while i < slen {
+        ch := buf_get(pool, soff + i)
+        if gpu_is_ident_byte(ch) { buf_push(b, ch) } else { buf_push(b, 95) }
+        i += 1
+    }
+    buf_push(b, 0)
+    mut pad := (slen + 1) & 3
+    while pad != 0 and pad < 4 { buf_push(b, 0); pad += 1 }
+}
+
+fn sw_str_words(n: i64) -> i64 { return (n + 4) / 4 }
+
+fn spv_id(c: SpvCtx) -> i64 { id := ibuf_get(c.state, 0); ibuf_set(c.state, 0, id + 1); return id }
+
+fn spv_push_val(c: SpvCtx, k: i64, r0: i64, r1: i64, r2: i64, r3: i64) -> i64 {
+    if ibuf_len(c.vals) >= 32750 { return 0 }
+    vid := ibuf_len(c.vals) / 5
+    ibuf_push(c.vals, k); ibuf_push(c.vals, r0); ibuf_push(c.vals, r1); ibuf_push(c.vals, r2); ibuf_push(c.vals, r3)
+    return vid
+}
+fn spv_vk(c: SpvCtx, vid: i64) -> i64 { return ibuf_get(c.vals, vid * 5) }
+fn spv_vr(c: SpvCtx, vid: i64, lane: i64) -> i64 { return ibuf_get(c.vals, vid * 5 + 1 + lane) }
+
+fn spv_const(c: SpvCtx, ty_id: i64, bits32: i64) -> i64 {
+    b32 := bits32 & 0xFFFFFFFF
+    cnt := ibuf_len(c.consts) / 3
+    mut i := 0
+    while i < cnt {
+        o := i * 3
+        if ibuf_get(c.consts, o) == ty_id and ibuf_get(c.consts, o + 1) == b32 {
+            return ibuf_get(c.consts, o + 2)
+        }
+        i += 1
+    }
+    id := spv_id(c)
+    sw_op(c.types_sec, 4, 43); sw_u32(c.types_sec, ty_id); sw_u32(c.types_sec, id); sw_u32(c.types_sec, b32)
+    if ibuf_len(c.consts) < 8180 {
+        ibuf_push(c.consts, ty_id); ibuf_push(c.consts, b32); ibuf_push(c.consts, id)
+    }
+    return id
+}
+
+fn spv_cf32(c: SpvCtx, bits32: i64) -> i64 { return spv_const(c, 7, bits32) }
+fn spv_ci32(c: SpvCtx, v: i64) -> i64 { return spv_const(c, 6, v) }
+fn spv_cu32(c: SpvCtx, v: i64) -> i64 { return spv_const(c, 5, v) }
+
+fn spv_unop(c: SpvCtx, op: i64, ty: i64, a: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 4, op); sw_u32(c.body_sec, ty); sw_u32(c.body_sec, id); sw_u32(c.body_sec, a); return id
+}
+fn spv_binop(c: SpvCtx, op: i64, ty: i64, a: i64, b: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 5, op); sw_u32(c.body_sec, ty); sw_u32(c.body_sec, id); sw_u32(c.body_sec, a); sw_u32(c.body_sec, b); return id
+}
+fn spv_glsl1(c: SpvCtx, ext_op: i64, a: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 6, 12); sw_u32(c.body_sec, 7); sw_u32(c.body_sec, id); sw_u32(c.body_sec, 1); sw_u32(c.body_sec, ext_op); sw_u32(c.body_sec, a); return id
+}
+fn spv_glsl2(c: SpvCtx, ext_op: i64, a: i64, b: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 7, 12); sw_u32(c.body_sec, 7); sw_u32(c.body_sec, id); sw_u32(c.body_sec, 1); sw_u32(c.body_sec, ext_op); sw_u32(c.body_sec, a); sw_u32(c.body_sec, b); return id
+}
+fn spv_select_f32(c: SpvCtx, cond: i64, tv: i64, fv: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 6, 169); sw_u32(c.body_sec, 7); sw_u32(c.body_sec, id); sw_u32(c.body_sec, cond); sw_u32(c.body_sec, tv); sw_u32(c.body_sec, fv); return id
+}
+fn spv_select_i32(c: SpvCtx, cond: i64, tv: i64, fv: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 6, 169); sw_u32(c.body_sec, 6); sw_u32(c.body_sec, id); sw_u32(c.body_sec, cond); sw_u32(c.body_sec, tv); sw_u32(c.body_sec, fv); return id
+}
+
+fn spv_alloc_fnvar(c: SpvCtx, ptr_ty: i64) -> i64 {
+    id := spv_id(c); sw_op(c.fvars_sec, 4, 59); sw_u32(c.fvars_sec, ptr_ty); sw_u32(c.fvars_sec, id); sw_u32(c.fvars_sec, 7); return id
+}
+fn spv_load(c: SpvCtx, ty: i64, ptr_id: i64) -> i64 {
+    id := spv_id(c); sw_op(c.body_sec, 4, 61); sw_u32(c.body_sec, ty); sw_u32(c.body_sec, id); sw_u32(c.body_sec, ptr_id); return id
+}
+fn spv_store(c: SpvCtx, ptr_id: i64, val_id: i64) {
+    sw_op(c.body_sec, 3, 62); sw_u32(c.body_sec, ptr_id); sw_u32(c.body_sec, val_id)
+}
+
+fn spv_as_f32(c: SpvCtx, vid: i64) -> i64 {
+    k := spv_vk(c, vid)
+    if k == gvk_f32() or k == gvk_dual() or k == gvk_vec3() or k == gvk_vec4() { return spv_vr(c, vid, 0) }
+    if k == gvk_i64() { return spv_unop(c, 111, 7, spv_vr(c, vid, 0)) } // OpConvertSToF
+    return spv_cf32(c, 0)
+}
+fn spv_as_dual(c: SpvCtx, vid: i64) -> i64 {
+    if spv_vk(c, vid) == gvk_dual() { return vid }
+    return spv_push_val(c, gvk_dual(), spv_as_f32(c, vid), spv_cf32(c, 0), 0, 0)
+}
+fn spv_as_v4(c: SpvCtx, vid: i64) -> i64 {
+    if spv_vk(c, vid) == gvk_vec4() { return vid }
+    z := spv_cf32(c, 0)
+    return spv_push_val(c, gvk_vec4(), spv_as_f32(c, vid), z, z, z)
+}
+fn spv_as_bool(c: SpvCtx, vid: i64) -> i64 {
+    if spv_vk(c, vid) == gvk_pred() { return spv_vr(c, vid, 0) }
+    if spv_vk(c, vid) == gvk_i64() { return spv_binop(c, 171, 4, spv_vr(c, vid, 0), spv_ci32(c, 0)) }
+    return spv_binop(c, 183, 4, spv_as_f32(c, vid), spv_cf32(c, 0))
+}
+
+fn spv_var_find(c: SpvCtx, soff: i64, slen: i64, min_base: i64) -> i64 {
+    cnt := ibuf_len(c.vars) / 8
+    mut i := cnt - 1
+    while i >= min_base {
+        b := i * 8
+        if ibuf_get(c.vars, b + 1) == slen and pool_str_eq2(c.pool, ibuf_get(c.vars, b), slen, soff) { return b }
+        i -= 1
+    }
+    return -1
+}
+
+fn spv_store_to_var_slots(c: SpvCtx, k: i64, p0: i64, p1: i64, p2: i64, p3: i64, svid: i64) {
+    if k == gvk_i64() { spv_store(c, p0, spv_vr(c, svid, 0)) }
+    else if k == gvk_f32() { spv_store(c, p0, spv_as_f32(c, svid)) }
+    else if k == gvk_dual() {
+        sd := spv_as_dual(c, svid); spv_store(c, p0, spv_vr(c, sd, 0)); spv_store(c, p1, spv_vr(c, sd, 1))
+    } else if k == gvk_vec3() {
+        spv_store(c, p0, spv_vr(c, svid, 0)); spv_store(c, p1, spv_vr(c, svid, 1)); spv_store(c, p2, spv_vr(c, svid, 2))
+    } else if k == gvk_vec4() {
+        sv := spv_as_v4(c, svid)
+        spv_store(c, p0, spv_vr(c, sv, 0)); spv_store(c, p1, spv_vr(c, sv, 1)); spv_store(c, p2, spv_vr(c, sv, 2)); spv_store(c, p3, spv_vr(c, sv, 3))
+    }
+}
+
+fn spv_var_push_init(c: SpvCtx, soff: i64, slen: i64, svid: i64) -> i64 {
+    k := spv_vk(c, svid)
+    mut p0 := 0; mut p1 := 0; mut p2 := 0; mut p3 := 0
+    if k == gvk_i64() { p0 = spv_alloc_fnvar(c, 13) }
+    else if k == gvk_f32() { p0 = spv_alloc_fnvar(c, 14) }
+    else if k == gvk_dual() { p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14) }
+    else if k == gvk_vec3() { p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14); p2 = spv_alloc_fnvar(c, 14) }
+    else if k == gvk_vec4() { p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14); p2 = spv_alloc_fnvar(c, 14); p3 = spv_alloc_fnvar(c, 14) }
+    spv_store_to_var_slots(c, k, p0, p1, p2, p3, svid)
+    if ibuf_len(c.vars) >= 8160 { return 0 }
+    b := ibuf_len(c.vars)
+    ibuf_push(c.vars, soff); ibuf_push(c.vars, slen); ibuf_push(c.vars, 0); ibuf_push(c.vars, k)
+    ibuf_push(c.vars, p0); ibuf_push(c.vars, p1); ibuf_push(c.vars, p2); ibuf_push(c.vars, p3)
+    return b
+}
+
+fn spv_load_var_slots(c: SpvCtx, k: i64, p0: i64, p1: i64, p2: i64, p3: i64) -> i64 {
+    if k == gvk_i64() { return spv_push_val(c, gvk_i64(), spv_load(c, 6, p0), 0, 0, 0) }
+    if k == gvk_f32() { return spv_push_val(c, gvk_f32(), spv_load(c, 7, p0), 0, 0, 0) }
+    if k == gvk_dual() { return spv_push_val(c, gvk_dual(), spv_load(c, 7, p0), spv_load(c, 7, p1), 0, 0) }
+    if k == gvk_vec3() { return spv_push_val(c, gvk_vec3(), spv_load(c, 7, p0), spv_load(c, 7, p1), spv_load(c, 7, p2), 0) }
+    if k == gvk_vec4() { return spv_push_val(c, gvk_vec4(), spv_load(c, 7, p0), spv_load(c, 7, p1), spv_load(c, 7, p2), spv_load(c, 7, p3)) }
+    return spv_push_val(c, gvk_unit(), 0, 0, 0, 0)
+}
+
+fn spv_emit_dual_binop(c: SpvCtx, op: i64, lv: i64, rv: i64) -> i64 {
+    ld := spv_as_dual(c, lv); rd := spv_as_dual(c, rv)
+    va := spv_vr(c, ld, 0); da := spv_vr(c, ld, 1); vb := spv_vr(c, rd, 0); db := spv_vr(c, rd, 1)
+    if op >= op_eq() and op <= op_gte() {
+        mut sop := 180
+        if op == op_neq() { sop = 183 } else if op == op_lt() { sop = 184 } else if op == op_lte() { sop = 188 }
+        else if op == op_gt() { sop = 186 } else if op == op_gte() { sop = 190 }
+        return spv_push_val(c, gvk_pred(), spv_binop(c, sop, 4, va, vb), 0, 0, 0)
+    }
+    if op == op_add() or op == op_wrap_add() { return spv_push_val(c, gvk_dual(), spv_binop(c, 129, 7, va, vb), spv_binop(c, 129, 7, da, db), 0, 0) }
+    if op == op_sub() or op == op_wrap_sub() { return spv_push_val(c, gvk_dual(), spv_binop(c, 131, 7, va, vb), spv_binop(c, 131, 7, da, db), 0, 0) }
+    if op == op_mul() or op == op_wrap_mul() {
+        if spv_vk(c, rv) != gvk_dual() { return spv_push_val(c, gvk_dual(), spv_binop(c, 133, 7, va, vb), spv_binop(c, 133, 7, da, vb), 0, 0) }
+        if spv_vk(c, lv) != gvk_dual() { return spv_push_val(c, gvk_dual(), spv_binop(c, 133, 7, va, vb), spv_binop(c, 133, 7, va, db), 0, 0) }
+        return spv_push_val(c, gvk_dual(), spv_binop(c, 133, 7, va, vb), spv_binop(c, 129, 7, spv_binop(c, 133, 7, va, db), spv_binop(c, 133, 7, da, vb)), 0, 0)
+    }
+    if spv_vk(c, rv) != gvk_dual() { return spv_push_val(c, gvk_dual(), spv_binop(c, 136, 7, va, vb), spv_binop(c, 136, 7, da, vb), 0, 0) }
+    q := spv_binop(c, 136, 7, va, vb)
+    dq := spv_binop(c, 136, 7, spv_binop(c, 131, 7, da, spv_binop(c, 133, 7, q, db)), vb)
+    return spv_push_val(c, gvk_dual(), q, dq, 0, 0)
+}
+
+fn spv_emit_block_val(c: SpvCtx, bnid: i64, var_min: i64, depth: i64) -> i64 {
+    if bnid <= 0 or depth > 128 { return spv_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    if ast_kind(c.nodes, bnid) != nk_block() { return spv_emit_expr(c, bnid, var_min, depth + 1) }
+    saved_v := ibuf_len(c.vars)
+    off := ast_get(c.nodes, bnid, 1); cnt := ast_get(c.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt and ibuf_get(c.state, 11) == 0 {
+        spv_emit_stmt(c, ibuf_get(c.extra, off + i), var_min, depth + 1)
+        i += 1
+    }
+    tail := ast_get(c.nodes, bnid, 3)
+    res := if tail > 0 and ibuf_get(c.state, 11) == 0 { spv_emit_expr(c, tail, var_min, depth + 1) } else { spv_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    ibuf_truncate(c.vars, saved_v)
+    return res
+}
+
+fn spv_store_if_branch(c: SpvCtx, vid: i64, p0_i: i64, p0_f: i64, p1_f: i64, p2_f: i64, p3_f: i64) {
+    vk := spv_vk(c, vid)
+    zf := spv_cf32(c, 0)
+    if vk == gvk_pred() {
+        spv_store(c, p0_i, spv_select_i32(c, spv_as_bool(c, vid), spv_ci32(c, 1), spv_ci32(c, 0)))
+        return
+    }
+    if vk == gvk_i64() { spv_store(c, p0_i, spv_vr(c, vid, 0)) }
+    if vk == gvk_i64() or vk == gvk_f32() or vk == gvk_dual() or vk == gvk_vec3() or vk == gvk_vec4() {
+        v0 := if vk == gvk_i64() { spv_as_f32(c, vid) } else { spv_vr(c, vid, 0) }
+        v1 := if vk == gvk_dual() or vk == gvk_vec3() or vk == gvk_vec4() { spv_vr(c, vid, 1) } else { zf }
+        v2 := if vk == gvk_vec3() or vk == gvk_vec4() { spv_vr(c, vid, 2) } else { zf }
+        v3 := if vk == gvk_vec4() { spv_vr(c, vid, 3) } else { zf }
+        spv_store(c, p0_f, v0); spv_store(c, p1_f, v1); spv_store(c, p2_f, v2); spv_store(c, p3_f, v3)
+    }
+}
+
+fn spv_emit_vec_binop(c: SpvCtx, op: i64, lv: i64, rv: i64, is_v4: bool) -> i64 {
+    vk := if is_v4 { gvk_vec4() } else { gvk_vec3() }
+    lk := spv_vk(c, lv); rk := spv_vk(c, rv)
+    mut ax := 0; mut ay := 0; mut az := 0; mut aw := 0
+    if lk == vk {
+        ax = spv_vr(c, lv, 0); ay = spv_vr(c, lv, 1); az = spv_vr(c, lv, 2); aw = if is_v4 { spv_vr(c, lv, 3) } else { 0 }
+    } else {
+        sc := spv_as_f32(c, lv); ax = sc; ay = sc; az = sc; aw = sc
+    }
+    mut bx := 0; mut by := 0; mut bz := 0; mut bw := 0
+    if rk == vk {
+        bx = spv_vr(c, rv, 0); by = spv_vr(c, rv, 1); bz = spv_vr(c, rv, 2); bw = if is_v4 { spv_vr(c, rv, 3) } else { 0 }
+    } else {
+        sc := spv_as_f32(c, rv); bx = sc; by = sc; bz = sc; bw = sc
+    }
+    if op == op_eq() or op == op_neq() {
+        mut peq := spv_binop(c, 167, 4, spv_binop(c, 180, 4, ax, bx), spv_binop(c, 180, 4, ay, by))
+        peq = spv_binop(c, 167, 4, peq, spv_binop(c, 180, 4, az, bz))
+        if is_v4 { peq = spv_binop(c, 167, 4, peq, spv_binop(c, 180, 4, aw, bw)) }
+        if op == op_neq() { peq = spv_unop(c, 168, 4, peq) }
+        return spv_push_val(c, gvk_pred(), peq, 0, 0, 0)
+    }
+    sop := if op == op_add() { 129 } else if op == op_sub() { 131 } else if op == op_div() { 136 } else { 133 }
+    rx := spv_binop(c, sop, 7, ax, bx); ry := spv_binop(c, sop, 7, ay, by); rz := spv_binop(c, sop, 7, az, bz)
+    rw := if is_v4 { spv_binop(c, sop, 7, aw, bw) } else { 0 }
+    return spv_push_val(c, vk, rx, ry, rz, rw)
+}
+
+fn spv_d4_scale(c: SpvCtx, v_out: i64, a: i64, k: i64) -> i64 {
+    return spv_push_val(c, gvk_vec4(), v_out, spv_binop(c, 133, 7, spv_vr(c, a, 1), k), spv_binop(c, 133, 7, spv_vr(c, a, 2), k), spv_binop(c, 133, 7, spv_vr(c, a, 3), k))
+}
+
+fn spv_emit_expr(c: SpvCtx, enid: i64, var_min: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 128 { return spv_push_val(c, gvk_unit(), 0, 0, 0, 0) }
+    k := ast_kind(c.nodes, enid)
+
+    if k == nk_int() or k == nk_bool() { return spv_push_val(c, gvk_i64(), spv_ci32(c, ast_get(c.nodes, enid, 1)), 0, 0, 0) }
+    if k == nk_float() { return spv_push_val(c, gvk_f32(), spv_cf32(c, ad_gpu_f64_bits_to_f32_bits(ast_get(c.nodes, enid, 1))), 0, 0, 0) }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(c.nodes, enid, 1); slen := ast_get(c.nodes, enid, 2)
+        vb := spv_var_find(c, soff, slen, var_min)
+        if vb >= 0 {
+            is_sb := ibuf_get(c.vars, vb + 2)
+            if is_sb != 0 {
+                // SSBO handle passed to ptr_read_*/ptr_write_*
+                return spv_push_val(c, gvk_i64(), ibuf_get(c.vars, vb + 4), is_sb, 0, 0)
+            }
+            return spv_load_var_slots(c, ibuf_get(c.vars, vb + 3), ibuf_get(c.vars, vb + 4), ibuf_get(c.vars, vb + 5), ibuf_get(c.vars, vb + 6), ibuf_get(c.vars, vb + 7))
+        }
+        cb := ct_find_global_const(c.pool, c.sym, soff, slen)
+        if cb >= 0 {
+            if ibuf_get(c.sym, cb + 2) == ty_float() { return spv_push_val(c, gvk_f32(), spv_cf32(c, ad_gpu_f64_bits_to_f32_bits(ibuf_get(c.sym, cb + 3))), 0, 0, 0) }
+            return spv_push_val(c, gvk_i64(), spv_ci32(c, ibuf_get(c.sym, cb + 3)), 0, 0, 0)
+        }
+        return spv_push_val(c, gvk_i64(), spv_ci32(c, 0), 0, 0, 0)
+    }
+    if k == nk_unsafe_block() {
+        return spv_emit_block_val(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+    }
+    if k == nk_block() {
+        return spv_emit_block_val(c, enid, var_min, depth + 1)
+    }
+    if k == nk_unary() {
+        uop := ast_get(c.nodes, enid, 1); sv := spv_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1); sk := spv_vk(c, sv)
+        if uop == uop_not() { return spv_push_val(c, gvk_pred(), spv_unop(c, 168, 4, spv_as_bool(c, sv)), 0, 0, 0) }
+        if sk == gvk_f32() { return spv_push_val(c, gvk_f32(), spv_unop(c, 127, 7, spv_vr(c, sv, 0)), 0, 0, 0) }
+        if sk == gvk_dual() { return spv_push_val(c, gvk_dual(), spv_unop(c, 127, 7, spv_vr(c, sv, 0)), spv_unop(c, 127, 7, spv_vr(c, sv, 1)), 0, 0) }
+        if sk == gvk_vec3() { return spv_push_val(c, gvk_vec3(), spv_unop(c, 127, 7, spv_vr(c, sv, 0)), spv_unop(c, 127, 7, spv_vr(c, sv, 1)), spv_unop(c, 127, 7, spv_vr(c, sv, 2)), 0) }
+        if sk == gvk_vec4() { return spv_push_val(c, gvk_vec4(), spv_unop(c, 127, 7, spv_vr(c, sv, 0)), spv_unop(c, 127, 7, spv_vr(c, sv, 1)), spv_unop(c, 127, 7, spv_vr(c, sv, 2)), spv_unop(c, 127, 7, spv_vr(c, sv, 3))) }
+        return spv_push_val(c, gvk_i64(), spv_unop(c, 126, 6, spv_vr(c, sv, 0)), 0, 0, 0)
+    }
+    if k == nk_field() {
+        bv := spv_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+        fs := ast_get(c.nodes, enid, 2); fl := ast_get(c.nodes, enid, 3); bk := spv_vk(c, bv)
+        if bk == gvk_dual() {
+            if pool_str_eq_lit(c.pool, fs, fl, "val") or pool_str_eq_lit(c.pool, fs, fl, "v") { return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 0), 0, 0, 0) }
+            return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 1), 0, 0, 0)
+        }
+        if bk == gvk_vec3() or bk == gvk_vec4() {
+            if pool_str_eq_lit(c.pool, fs, fl, "x") { return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 0), 0, 0, 0) }
+            if pool_str_eq_lit(c.pool, fs, fl, "y") { return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 1), 0, 0, 0) }
+            if pool_str_eq_lit(c.pool, fs, fl, "z") { return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 2), 0, 0, 0) }
+            return spv_push_val(c, gvk_f32(), spv_vr(c, bv, 3), 0, 0, 0)
+        }
+        return bv
+    }
+    if k == nk_cast() {
+        sv := spv_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1)
+        ibuf_set(c.sym, 13, ast_get(c.nodes, enid, 2)); dt := resolve_typespec(c.pool, c.nodes, c.extra, c.sym)
+        if dt == ty_dual_f32() { return spv_as_dual(c, sv) }
+        if dt == ty_float() { return spv_push_val(c, gvk_f32(), spv_as_f32(c, sv), 0, 0, 0) }
+        if dt == ty_int() and spv_vk(c, sv) != gvk_i64() { return spv_push_val(c, gvk_i64(), spv_unop(c, 110, 6, spv_as_f32(c, sv)), 0, 0, 0) }
+        return sv
+    }
+    if k == nk_if_expr() {
+        cb := spv_as_bool(c, spv_emit_expr(c, ast_get(c.nodes, enid, 1), var_min, depth + 1))
+        tb := ast_get(c.nodes, enid, 2); eb := ast_get(c.nodes, enid, 3)
+        // Compute branchlessly when simple or via SelectionMerge + Function var
+        l_then := spv_id(c); l_else := spv_id(c); l_merge := spv_id(c)
+        // Allocate temporary storage slots (up to 4 f32s + 1 i32)
+        p0_f := spv_alloc_fnvar(c, 14); p1_f := spv_alloc_fnvar(c, 14); p2_f := spv_alloc_fnvar(c, 14); p3_f := spv_alloc_fnvar(c, 14)
+        p0_i := spv_alloc_fnvar(c, 13)
+        sw_op(c.body_sec, 3, 247); sw_u32(c.body_sec, l_merge); sw_u32(c.body_sec, 0)
+        sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, cb); sw_u32(c.body_sec, l_then); sw_u32(c.body_sec, l_else)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_then)
+        ibuf_set(c.state, 11, 0)
+        tv := spv_emit_block_val(c, tb, var_min, depth + 1)
+        tk := spv_vk(c, tv)
+        if ibuf_get(c.state, 11) == 0 {
+            spv_store_if_branch(c, tv, p0_i, p0_f, p1_f, p2_f, p3_f)
+            sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_merge)
+        }
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_else)
+        ibuf_set(c.state, 11, 0)
+        mut ek := gvk_unit()
+        if eb > 0 {
+            ev := if ast_kind(c.nodes, eb) == nk_if_expr() { spv_emit_expr(c, eb, var_min, depth + 1) } else { spv_emit_block_val(c, eb, var_min, depth + 1) }
+            ek = spv_vk(c, ev)
+            if ibuf_get(c.state, 11) == 0 {
+                spv_store_if_branch(c, ev, p0_i, p0_f, p1_f, p2_f, p3_f)
+            }
+        }
+        if ibuf_get(c.state, 11) == 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_merge) }
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_merge)
+        ibuf_set(c.state, 11, 0)
+        fk := gpu_merge_kind(tk, ek)
+        if fk == gvk_i64() { return spv_load_var_slots(c, gvk_i64(), p0_i, 0, 0, 0) }
+        if fk == gvk_pred() { return spv_push_val(c, gvk_pred(), spv_binop(c, 171, 4, spv_load(c, 6, p0_i), spv_ci32(c, 0)), 0, 0, 0) }
+        return spv_load_var_slots(c, fk, p0_f, p1_f, p2_f, p3_f)
+    }
+    if k == nk_binary() {
+        op := ast_get(c.nodes, enid, 1)
+        if op == op_and() or op == op_or() {
+            lv := spv_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1)
+            lb := spv_as_bool(c, lv)
+            tmp_p := spv_alloc_fnvar(c, 13)
+            init_i := spv_id(c)
+            sw_op(c.body_sec, 6, 169); sw_u32(c.body_sec, 6); sw_u32(c.body_sec, init_i); sw_u32(c.body_sec, lb); sw_u32(c.body_sec, spv_ci32(c, 1)); sw_u32(c.body_sec, spv_ci32(c, 0))
+            spv_store(c, tmp_p, init_i)
+            l_rhs := spv_id(c); l_end := spv_id(c)
+            sw_op(c.body_sec, 3, 247); sw_u32(c.body_sec, l_end); sw_u32(c.body_sec, 0)
+            sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, lb)
+            if op == op_and() { sw_u32(c.body_sec, l_rhs); sw_u32(c.body_sec, l_end) }
+            else { sw_u32(c.body_sec, l_end); sw_u32(c.body_sec, l_rhs) }
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_rhs)
+            rv := spv_emit_expr(c, ast_get(c.nodes, enid, 3), var_min, depth + 1)
+            rb := spv_as_bool(c, rv)
+            rhs_i := spv_id(c)
+            sw_op(c.body_sec, 6, 169); sw_u32(c.body_sec, 6); sw_u32(c.body_sec, rhs_i); sw_u32(c.body_sec, rb); sw_u32(c.body_sec, spv_ci32(c, 1)); sw_u32(c.body_sec, spv_ci32(c, 0))
+            spv_store(c, tmp_p, rhs_i)
+            sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_end)
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_end)
+            return spv_push_val(c, gvk_pred(), spv_binop(c, 171, 4, spv_load(c, 6, tmp_p), spv_ci32(c, 0)), 0, 0, 0)
+        }
+        lv := spv_emit_expr(c, ast_get(c.nodes, enid, 2), var_min, depth + 1)
+        rv := spv_emit_expr(c, ast_get(c.nodes, enid, 3), var_min, depth + 1)
+        lk := spv_vk(c, lv); rk := spv_vk(c, rv)
+        if lk == gvk_dual() or rk == gvk_dual() { return spv_emit_dual_binop(c, op, lv, rv) }
+        if lk == gvk_vec4() or rk == gvk_vec4() {
+            return spv_emit_vec_binop(c, op, lv, rv, true)
+        }
+        if lk == gvk_vec3() or rk == gvk_vec3() {
+            return spv_emit_vec_binop(c, op, lv, rv, false)
+        }
+        if lk == gvk_f32() or rk == gvk_f32() {
+            fa := spv_as_f32(c, lv); fb := spv_as_f32(c, rv)
+            if op >= op_eq() and op <= op_gte() {
+                mut sop := 180
+                if op == op_neq() { sop = 183 } else if op == op_lt() { sop = 184 } else if op == op_lte() { sop = 188 }
+                else if op == op_gt() { sop = 186 } else if op == op_gte() { sop = 190 }
+                return spv_push_val(c, gvk_pred(), spv_binop(c, sop, 4, fa, fb), 0, 0, 0)
+            }
+            sop := if op == op_add() or op == op_wrap_add() { 129 } else if op == op_sub() or op == op_wrap_sub() { 131 } else if op == op_mul() or op == op_wrap_mul() { 133 } else { 136 }
+            return spv_push_val(c, gvk_f32(), spv_binop(c, sop, 7, fa, fb), 0, 0, 0)
+        }
+        la := spv_vr(c, lv, 0); rb := spv_vr(c, rv, 0)
+        if op >= op_eq() and op <= op_gte() {
+            mut sop := 170
+            if op == op_neq() { sop = 171 } else if op == op_lt() { sop = 177 } else if op == op_lte() { sop = 179 }
+            else if op == op_gt() { sop = 173 } else if op == op_gte() { sop = 175 }
+            return spv_push_val(c, gvk_pred(), spv_binop(c, sop, 4, la, rb), 0, 0, 0)
+        }
+        mut iop := 128
+        if op == op_sub() or op == op_wrap_sub() { iop = 130 }
+        else if op == op_mul() or op == op_wrap_mul() { iop = 132 }
+        else if op == op_div() { iop = 135 }
+        else if op == op_mod() { iop = 139 }
+        else if op == op_bit_and() { iop = 199 }
+        else if op == op_bit_or() { iop = 197 }
+        else if op == op_bit_xor() { iop = 198 }
+        else if op == op_shl() { iop = 196 }
+        else if op == op_shr() { iop = 195 }
+        return spv_push_val(c, gvk_i64(), spv_binop(c, iop, 6, la, rb), 0, 0, 0)
+    }
+    if k == nk_call() { return spv_emit_call(c, enid, var_min, depth) }
+    return spv_push_val(c, gvk_unit(), 0, 0, 0, 0)
+}
+
+fn spv_emit_call(c: SpvCtx, enid: i64, var_min: i64, depth: i64) -> i64 {
+    cs := ast_get(c.nodes, enid, 1); cl := ast_get(c.nodes, enid, 2)
+    aoff := ast_get(c.nodes, enid, 3); acnt := ast_get(c.nodes, enid, 4)
+
+    if acnt == 0 {
+        mut bi_var := 0
+        if pool_str_eq_lit(c.pool, cs, cl, "gpu_global_id") { bi_var = 11 }
+        else if pool_str_eq_lit(c.pool, cs, cl, "gpu_thread_x") { bi_var = 30 }
+        else if pool_str_eq_lit(c.pool, cs, cl, "gpu_block_x") { bi_var = 31 }
+        else if pool_str_eq_lit(c.pool, cs, cl, "gpu_block_dim_x") {
+            return spv_push_val(c, gvk_i64(), spv_ci32(c, ibuf_get(c.state, 12)), 0, 0, 0)
+        }
+        if bi_var != 0 {
+            ac_id := spv_id(c); u_id := spv_id(c); i_id := spv_id(c)
+            sw_op(c.body_sec, 5, 65); sw_u32(c.body_sec, 12); sw_u32(c.body_sec, ac_id); sw_u32(c.body_sec, bi_var); sw_u32(c.body_sec, spv_cu32(c, 0))
+            sw_op(c.body_sec, 4, 61); sw_u32(c.body_sec, 5); sw_u32(c.body_sec, u_id); sw_u32(c.body_sec, ac_id)
+            sw_op(c.body_sec, 4, 124); sw_u32(c.body_sec, 6); sw_u32(c.body_sec, i_id); sw_u32(c.body_sec, u_id) // OpBitcast u32->i32
+            return spv_push_val(c, gvk_i64(), i_id, 0, 0, 0)
+        }
+    }
+
+    avids := ibuf_new(acnt + 2)
+    mut i := 0
+    while i < acnt {
+        ibuf_push(avids, spv_emit_expr(c, ast_get(c.nodes, ibuf_get(c.extra, aoff + i), 4), var_min, depth + 1))
+        i += 1
+    }
+    a0 := if acnt >= 1 { ibuf_get(avids, 0) } else { 0 }
+    a1 := if acnt >= 2 { ibuf_get(avids, 1) } else { 0 }
+    a2 := if acnt >= 3 { ibuf_get(avids, 2) } else { 0 }
+    a3 := if acnt >= 4 { ibuf_get(avids, 3) } else { 0 }
+
+    // SSBO reads & writes (`ptr_read_f32`, `ptr_write_f32`, `ptr_read_dual_f32`, `ptr_write_dual_f32`, `ptr_read_i64`, `ptr_write_i64`)
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "ptr_read_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_read_dual_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_read_i64")) {
+        buf_free(move avids)
+        sb_var := spv_vr(c, a0, 0); idx_i := spv_vr(c, a1, 0)
+        is_d := pool_str_eq_lit(c.pool, cs, cl, "ptr_read_dual_f32")
+        is_i := pool_str_eq_lit(c.pool, cs, cl, "ptr_read_i64")
+        ac_id := spv_id(c)
+        el_pty := if is_d { 22 } else if is_i { 29 } else { 18 }
+        sw_op(c.body_sec, 6, 65); sw_u32(c.body_sec, el_pty); sw_u32(c.body_sec, ac_id); sw_u32(c.body_sec, sb_var); sw_u32(c.body_sec, spv_cu32(c, 0)); sw_u32(c.body_sec, idx_i)
+        if is_d {
+            v2 := spv_load(c, 8, ac_id)
+            ev := spv_id(c); ed := spv_id(c)
+            sw_op(c.body_sec, 5, 81); sw_u32(c.body_sec, 7); sw_u32(c.body_sec, ev); sw_u32(c.body_sec, v2); sw_u32(c.body_sec, 0)
+            sw_op(c.body_sec, 5, 81); sw_u32(c.body_sec, 7); sw_u32(c.body_sec, ed); sw_u32(c.body_sec, v2); sw_u32(c.body_sec, 1)
+            return spv_push_val(c, gvk_dual(), ev, ed, 0, 0)
+        }
+        if is_i {
+            return spv_push_val(c, gvk_i64(), spv_load(c, 6, ac_id), 0, 0, 0)
+        }
+        return spv_push_val(c, gvk_f32(), spv_load(c, 7, ac_id), 0, 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "ptr_write_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_write_dual_f32") or pool_str_eq_lit(c.pool, cs, cl, "ptr_write_i64")) {
+        buf_free(move avids)
+        sb_var := spv_vr(c, a0, 0); idx_i := spv_vr(c, a1, 0)
+        is_d := pool_str_eq_lit(c.pool, cs, cl, "ptr_write_dual_f32")
+        is_i := pool_str_eq_lit(c.pool, cs, cl, "ptr_write_i64")
+        ac_id := spv_id(c)
+        el_pty := if is_d { 22 } else if is_i { 29 } else { 18 }
+        sw_op(c.body_sec, 6, 65); sw_u32(c.body_sec, el_pty); sw_u32(c.body_sec, ac_id); sw_u32(c.body_sec, sb_var); sw_u32(c.body_sec, spv_cu32(c, 0)); sw_u32(c.body_sec, idx_i)
+        if is_d {
+            dd := spv_as_dual(c, a2); v2 := spv_id(c)
+            sw_op(c.body_sec, 5, 80); sw_u32(c.body_sec, 8); sw_u32(c.body_sec, v2); sw_u32(c.body_sec, spv_vr(c, dd, 0)); sw_u32(c.body_sec, spv_vr(c, dd, 1))
+            spv_store(c, ac_id, v2)
+        } else if is_i {
+            spv_store(c, ac_id, spv_vr(c, a2, 0))
+        } else {
+            spv_store(c, ac_id, spv_as_f32(c, a2))
+        }
+        return spv_push_val(c, gvk_unit(), 0, 0, 0, 0)
+    }
+
+    // Constructors & accessors
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_f32") and acnt == 2 { buf_free(move avids); return spv_push_val(c, gvk_dual(), spv_as_f32(c, a0), spv_as_f32(c, a1), 0, 0) }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_var") and acnt == 1 { buf_free(move avids); return spv_push_val(c, gvk_dual(), spv_as_f32(c, a0), spv_cf32(c, 0x3F800000), 0, 0) }
+    if (pool_str_eq_lit(c.pool, cs, cl, "dual_const") or pool_str_eq_lit(c.pool, cs, cl, "__ax_to_dual")) and acnt == 1 { buf_free(move avids); return spv_as_dual(c, a0) }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_val") and acnt == 1 { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_vr(c, spv_as_dual(c, a0), 0), 0, 0, 0) }
+    if pool_str_eq_lit(c.pool, cs, cl, "dual_deriv") and acnt == 1 { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_vr(c, spv_as_dual(c, a0), 1), 0, 0, 0) }
+    if pool_str_eq_lit(c.pool, cs, cl, "vec3_new") and acnt == 3 { buf_free(move avids); return spv_push_val(c, gvk_vec3(), spv_as_f32(c, a0), spv_as_f32(c, a1), spv_as_f32(c, a2), 0) }
+    if pool_str_eq_lit(c.pool, cs, cl, "vec4_new") and acnt == 4 { buf_free(move avids); return spv_push_val(c, gvk_vec4(), spv_as_f32(c, a0), spv_as_f32(c, a1), spv_as_f32(c, a2), spv_as_f32(c, a3)) }
+
+    // GLSL.std.450 `dual_*` / `__ax_dual_*` exact analytical derivatives
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_sqrt") or (pool_str_eq_lit(c.pool, cs, cl, "sqrt_f64") and spv_vk(c, a0) == gvk_dual()) or (pool_str_eq_lit(c.pool, cs, cl, "sqrt_f32") and spv_vk(c, a0) == gvk_dual())) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0); dv := spv_vr(c, d, 1)
+        z := spv_cf32(c, 0); eps := spv_cf32(c, 0x0DA24260); p := spv_binop(c, 186, 4, v, z)
+        s := spv_glsl1(c, 31, spv_glsl2(c, 40, v, eps))
+        ds := spv_binop(c, 136, 7, dv, spv_binop(c, 129, 7, s, s))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, p, s, z), spv_select_f32(c, p, ds, z), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_abs") or (pool_str_eq_lit(c.pool, cs, cl, "abs_f64") and spv_vk(c, a0) == gvk_dual()) or (pool_str_eq_lit(c.pool, cs, cl, "abs_f32") and spv_vk(c, a0) == gvk_dual())) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0); dv := spv_vr(c, d, 1)
+        z := spv_cf32(c, 0); p_gt := spv_binop(c, 186, 4, v, z); p_lt := spv_binop(c, 184, 4, v, z)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 4, v), spv_select_f32(c, p_gt, dv, spv_select_f32(c, p_lt, spv_unop(c, 127, 7, dv), z)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_sin") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_sin")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 13, v), spv_binop(c, 133, 7, spv_glsl1(c, 14, v), spv_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_cos") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_cos")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 14, v), spv_binop(c, 133, 7, spv_unop(c, 127, 7, spv_glsl1(c, 13, v)), spv_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_tan") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_tan")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0); dv := spv_vr(c, d, 1)
+        sv := spv_glsl1(c, 13, v); cv := spv_glsl1(c, 14, v)
+        eps := spv_cf32(c, 0x358637BD); neps := spv_cf32(c, 0xB58637BD); z := spv_cf32(c, 0)
+        cs_safe := spv_select_f32(c, spv_binop(c, 184, 4, spv_glsl1(c, 4, cv), eps), spv_select_f32(c, spv_binop(c, 184, 4, cv, z), neps, eps), cv)
+        return spv_push_val(c, gvk_dual(), spv_binop(c, 136, 7, sv, cs_safe), spv_binop(c, 136, 7, dv, spv_binop(c, 133, 7, cs_safe, cs_safe)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_exp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_exp")) {
+        buf_free(move avids); d := spv_as_dual(c, a0)
+        xc := spv_glsl2(c, 40, spv_cf32(c, 0xC2A00000), spv_glsl2(c, 37, spv_cf32(c, 0x42A00000), spv_vr(c, d, 0)))
+        ev := spv_glsl1(c, 27, xc)
+        return spv_push_val(c, gvk_dual(), ev, spv_binop(c, 133, 7, ev, spv_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_ln") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_ln")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0)
+        eps := spv_cf32(c, 0x0DA24260); z := spv_cf32(c, 0); vs := spv_glsl2(c, 40, v, eps)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 28, vs), spv_select_f32(c, spv_binop(c, 186, 4, v, eps), spv_binop(c, 136, 7, spv_vr(c, d, 1), vs), z), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_atan") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_atan")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); v := spv_vr(c, d, 0)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 18, v), spv_binop(c, 136, 7, spv_vr(c, d, 1), spv_binop(c, 129, 7, spv_cf32(c, 0x3F800000), spv_binop(c, 133, 7, v, v))), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_tanh") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_tanh")) {
+        buf_free(move avids); d := spv_as_dual(c, a0); t := spv_glsl1(c, 21, spv_vr(c, d, 0))
+        return spv_push_val(c, gvk_dual(), t, spv_binop(c, 133, 7, spv_binop(c, 131, 7, spv_cf32(c, 0x3F800000), spv_binop(c, 133, 7, t, t)), spv_vr(c, d, 1)), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_floor") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_floor")) {
+        buf_free(move avids); d := spv_as_dual(c, a0)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 8, spv_vr(c, d, 0)), spv_cf32(c, 0), 0, 0)
+    }
+    if acnt == 1 and (pool_str_eq_lit(c.pool, cs, cl, "dual_fract") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_fract")) {
+        buf_free(move avids); d := spv_as_dual(c, a0)
+        return spv_push_val(c, gvk_dual(), spv_glsl1(c, 10, spv_vr(c, d, 0)), spv_vr(c, d, 1), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_min") or pool_str_eq_lit(c.pool, cs, cl, "dual_max")) {
+        buf_free(move avids); da := spv_as_dual(c, a0); db := spv_as_dual(c, a1)
+        p := spv_binop(c, if pool_str_eq_lit(c.pool, cs, cl, "dual_max") { 190 } else { 188 }, 4, spv_vr(c, da, 0), spv_vr(c, db, 0))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, p, spv_vr(c, da, 0), spv_vr(c, db, 0)), spv_select_f32(c, p, spv_vr(c, da, 1), spv_vr(c, db, 1)), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_step") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_step")) {
+        buf_free(move avids)
+        return spv_push_val(c, gvk_dual(), spv_glsl2(c, 48, spv_as_f32(c, a0), spv_as_f32(c, a1)), spv_cf32(c, 0), 0, 0)
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "dual_pow") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_pow")) {
+        buf_free(move avids); da := spv_as_dual(c, a0); db := spv_as_dual(c, a1)
+        va := spv_vr(c, da, 0); d_a := spv_vr(c, da, 1); vb := spv_vr(c, db, 0); d_b := spv_vr(c, db, 1)
+        z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000); eps := spv_cf32(c, 0x0DA24260)
+        p_pos := spv_binop(c, 186, 4, va, z); p_b0 := spv_binop(c, 180, 4, vb, z)
+        vs := spv_glsl2(c, 40, va, eps); lna := spv_glsl1(c, 28, vs)
+        xc := spv_glsl2(c, 40, spv_cf32(c, 0xC2A00000), spv_glsl2(c, 37, spv_cf32(c, 0x42A00000), spv_binop(c, 133, 7, vb, lna)))
+        pv := spv_glsl1(c, 27, xc)
+        dp := spv_binop(c, 133, 7, pv, spv_binop(c, 129, 7, spv_binop(c, 133, 7, d_b, lna), spv_binop(c, 136, 7, spv_binop(c, 133, 7, vb, d_a), vs)))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, p_pos, pv, spv_select_f32(c, p_b0, one, z)), spv_select_f32(c, p_pos, dp, z), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_clamp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_clamp")) {
+        buf_free(move avids); dx := spv_as_dual(c, a0); dlo := spv_as_dual(c, a1); dhi := spv_as_dual(c, a2)
+        p1 := spv_binop(c, 190, 4, spv_vr(c, dx, 0), spv_vr(c, dlo, 0))
+        mv := spv_select_f32(c, p1, spv_vr(c, dx, 0), spv_vr(c, dlo, 0)); md := spv_select_f32(c, p1, spv_vr(c, dx, 1), spv_vr(c, dlo, 1))
+        p2 := spv_binop(c, 188, 4, mv, spv_vr(c, dhi, 0))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, p2, mv, spv_vr(c, dhi, 0)), spv_select_f32(c, p2, md, spv_vr(c, dhi, 1)), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_mix") or pool_str_eq_lit(c.pool, cs, cl, "dual_lerp") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_mix")) {
+        buf_free(move avids); da := spv_as_dual(c, a0); db := spv_as_dual(c, a1); dt := spv_as_dual(c, a2)
+        return spv_emit_dual_binop(c, op_add(), da, spv_emit_dual_binop(c, op_mul(), spv_emit_dual_binop(c, op_sub(), db, da), dt))
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_smoothstep") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_smoothstep")) {
+        buf_free(move avids); de0 := spv_as_dual(c, a0); de1 := spv_as_dual(c, a1); dx := spv_as_dual(c, a2)
+        dd := spv_emit_dual_binop(c, op_sub(), de1, de0)
+        z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000); eps := spv_cf32(c, 0x358637BD)
+        ddv := spv_vr(c, dd, 0); p_ok := spv_binop(c, 186, 4, spv_glsl1(c, 4, ddv), eps)
+        dd_safe := spv_push_val(c, gvk_dual(), spv_select_f32(c, p_ok, ddv, one), spv_vr(c, dd, 1), 0, 0)
+        u_raw := spv_emit_dual_binop(c, op_div(), spv_emit_dual_binop(c, op_sub(), dx, de0), dd_safe)
+        p1 := spv_binop(c, 190, 4, spv_vr(c, u_raw, 0), z); u1v := spv_select_f32(c, p1, spv_vr(c, u_raw, 0), z); u1d := spv_select_f32(c, p1, spv_vr(c, u_raw, 1), z)
+        p2 := spv_binop(c, 188, 4, u1v, one); uv := spv_select_f32(c, p2, u1v, one); ud := spv_select_f32(c, p2, u1d, z)
+        u := spv_push_val(c, gvk_dual(), uv, ud, 0, 0)
+        c3 := spv_push_val(c, gvk_f32(), spv_cf32(c, 0x40400000), 0, 0, 0); c2 := spv_push_val(c, gvk_f32(), spv_cf32(c, 0x40000000), 0, 0, 0)
+        sm := spv_emit_dual_binop(c, op_mul(), spv_emit_dual_binop(c, op_mul(), u, u), spv_emit_dual_binop(c, op_sub(), c3, spv_emit_dual_binop(c, op_mul(), u, c2)))
+        st_v := spv_glsl2(c, 48, spv_vr(c, de0, 0), spv_vr(c, dx, 0))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, p_ok, spv_vr(c, sm, 0), st_v), spv_select_f32(c, p_ok, spv_vr(c, sm, 1), z), 0, 0)
+    }
+    if acnt == 3 and (pool_str_eq_lit(c.pool, cs, cl, "dual_smin") or pool_str_eq_lit(c.pool, cs, cl, "__ax_dual_smin")) {
+        buf_free(move avids); da := spv_as_dual(c, a0); db := spv_as_dual(c, a1); dk := spv_as_dual(c, a2)
+        diff := spv_emit_dual_binop(c, op_sub(), da, db); eps := spv_cf32(c, 0x358637BD); kv := spv_vr(c, dk, 0)
+        ks := spv_push_val(c, gvk_dual(), spv_glsl2(c, 40, kv, eps), spv_vr(c, dk, 1), 0, 0)
+        ch := spv_push_val(c, gvk_f32(), spv_cf32(c, 0x3F000000), 0, 0, 0); cq := spv_push_val(c, gvk_f32(), spv_cf32(c, 0x3E800000), 0, 0, 0); c4 := spv_push_val(c, gvk_f32(), spv_cf32(c, 0x40800000), 0, 0, 0)
+        sm := spv_emit_dual_binop(c, op_sub(), spv_emit_dual_binop(c, op_sub(), spv_emit_dual_binop(c, op_mul(), spv_emit_dual_binop(c, op_add(), da, db), ch), spv_emit_dual_binop(c, op_mul(), ks, cq)), spv_emit_dual_binop(c, op_div(), spv_emit_dual_binop(c, op_mul(), diff, diff), spv_emit_dual_binop(c, op_mul(), ks, c4)))
+        pm := spv_binop(c, 188, 4, spv_vr(c, da, 0), spv_vr(c, db, 0))
+        mv := spv_select_f32(c, pm, spv_vr(c, da, 0), spv_vr(c, db, 0)); md := spv_select_f32(c, pm, spv_vr(c, da, 1), spv_vr(c, db, 1))
+        pu := spv_binop(c, 167, 4, spv_binop(c, 184, 4, spv_glsl1(c, 4, spv_vr(c, diff, 0)), kv), spv_binop(c, 186, 4, kv, eps))
+        return spv_push_val(c, gvk_dual(), spv_select_f32(c, pu, spv_vr(c, sm, 0), mv), spv_select_f32(c, pu, spv_vr(c, sm, 1), md), 0, 0)
+    }
+
+    // 4-lane 1-pass SDF `grad3` GLSL.std.450 intrinsics
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_const") { buf_free(move avids); return spv_as_v4(c, a0) }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_neg") {
+        buf_free(move avids); a := spv_as_v4(c, a0)
+        return spv_push_val(c, gvk_vec4(), spv_unop(c, 127, 7, spv_vr(c, a, 0)), spv_unop(c, 127, 7, spv_vr(c, a, 1)), spv_unop(c, 127, 7, spv_vr(c, a, 2)), spv_unop(c, 127, 7, spv_vr(c, a, 3)))
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_add") or pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sub")) {
+        buf_free(move avids); a := spv_as_v4(c, a0); b := spv_as_v4(c, a1)
+        sop := if pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_add") { 129 } else { 131 }
+        return spv_push_val(c, gvk_vec4(), spv_binop(c, sop, 7, spv_vr(c, a, 0), spv_vr(c, b, 0)), spv_binop(c, sop, 7, spv_vr(c, a, 1), spv_vr(c, b, 1)), spv_binop(c, sop, 7, spv_vr(c, a, 2), spv_vr(c, b, 2)), spv_binop(c, sop, 7, spv_vr(c, a, 3), spv_vr(c, b, 3)))
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_abs") {
+        buf_free(move avids); a := spv_as_v4(c, a0); v := spv_vr(c, a, 0)
+        z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000); mone := spv_cf32(c, 0xBF800000)
+        k := spv_select_f32(c, spv_binop(c, 186, 4, v, z), one, spv_select_f32(c, spv_binop(c, 184, 4, v, z), mone, z))
+        return spv_d4_scale(c, spv_glsl1(c, 4, v), a, k)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_exp") {
+        buf_free(move avids); a := spv_as_v4(c, a0)
+        vc := spv_glsl2(c, 37, spv_glsl2(c, 40, spv_vr(c, a, 0), spv_cf32(c, 0xC2A00000)), spv_cf32(c, 0x42A00000))
+        ev := spv_glsl1(c, 27, vc)
+        return spv_d4_scale(c, ev, a, ev)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_ln") {
+        buf_free(move avids); a := spv_as_v4(c, a0); v := spv_vr(c, a, 0)
+        eps := spv_cf32(c, 0x0DA24260); z := spv_cf32(c, 0); vs := spv_glsl2(c, 40, v, eps)
+        return spv_d4_scale(c, spv_glsl1(c, 28, vs), a, spv_select_f32(c, spv_binop(c, 186, 4, v, eps), spv_binop(c, 136, 7, spv_cf32(c, 0x3F800000), vs), z))
+    }
+    if acnt == 2 and (pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_min") or pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_max")) {
+        buf_free(move avids); a := spv_as_v4(c, a0); b := spv_as_v4(c, a1)
+        p := spv_binop(c, if pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_max") { 190 } else { 188 }, 4, spv_vr(c, a, 0), spv_vr(c, b, 0))
+        return spv_push_val(c, gvk_vec4(), spv_select_f32(c, p, spv_vr(c, a, 0), spv_vr(c, b, 0)), spv_select_f32(c, p, spv_vr(c, a, 1), spv_vr(c, b, 1)), spv_select_f32(c, p, spv_vr(c, a, 2), spv_vr(c, b, 2)), spv_select_f32(c, p, spv_vr(c, a, 3), spv_vr(c, b, 3)))
+    }
+    if acnt == 2 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_mul") {
+        buf_free(move avids); a := spv_as_v4(c, a0); b := spv_as_v4(c, a1); ax := spv_vr(c, a, 0); bx := spv_vr(c, b, 0)
+        return spv_push_val(c, gvk_vec4(), spv_binop(c, 133, 7, ax, bx), spv_binop(c, 129, 7, spv_binop(c, 133, 7, ax, spv_vr(c, b, 1)), spv_binop(c, 133, 7, spv_vr(c, a, 1), bx)), spv_binop(c, 129, 7, spv_binop(c, 133, 7, ax, spv_vr(c, b, 2)), spv_binop(c, 133, 7, spv_vr(c, a, 2), bx)), spv_binop(c, 129, 7, spv_binop(c, 133, 7, ax, spv_vr(c, b, 3)), spv_binop(c, 133, 7, spv_vr(c, a, 3), bx)))
+    }
+    if acnt == 2 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_div") {
+        buf_free(move avids); a := spv_as_v4(c, a0); b := spv_as_v4(c, a1); bx := spv_vr(c, b, 0)
+        q := spv_binop(c, 136, 7, spv_vr(c, a, 0), bx); inv := spv_binop(c, 136, 7, spv_cf32(c, 0x3F800000), bx)
+        d1 := spv_binop(c, 133, 7, spv_binop(c, 131, 7, spv_vr(c, a, 1), spv_binop(c, 133, 7, q, spv_vr(c, b, 1))), inv)
+        d2 := spv_binop(c, 133, 7, spv_binop(c, 131, 7, spv_vr(c, a, 2), spv_binop(c, 133, 7, q, spv_vr(c, b, 2))), inv)
+        d3 := spv_binop(c, 133, 7, spv_binop(c, 131, 7, spv_vr(c, a, 3), spv_binop(c, 133, 7, q, spv_vr(c, b, 3))), inv)
+        return spv_push_val(c, gvk_vec4(), q, d1, d2, d3)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sqrt") {
+        buf_free(move avids); a := spv_as_v4(c, a0); v := spv_vr(c, a, 0)
+        z := spv_cf32(c, 0); eps := spv_cf32(c, 0x0DA24260); p := spv_binop(c, 186, 4, v, z)
+        s := spv_glsl1(c, 31, spv_glsl2(c, 40, v, eps))
+        k := spv_select_f32(c, p, spv_binop(c, 136, 7, spv_cf32(c, 0x3F000000), s), z)
+        return spv_d4_scale(c, spv_select_f32(c, p, s, z), a, k)
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_sin") {
+        buf_free(move avids); a := spv_as_v4(c, a0); v := spv_vr(c, a, 0)
+        return spv_d4_scale(c, spv_glsl1(c, 13, v), a, spv_glsl1(c, 14, v))
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_cos") {
+        buf_free(move avids); a := spv_as_v4(c, a0); v := spv_vr(c, a, 0)
+        return spv_d4_scale(c, spv_glsl1(c, 14, v), a, spv_unop(c, 127, 7, spv_glsl1(c, 13, v)))
+    }
+    if acnt == 1 and pool_str_eq_lit(c.pool, cs, cl, "__ax_d4_normal") {
+        buf_free(move avids); g := spv_as_v4(c, a0); nx := spv_vr(c, g, 1); ny := spv_vr(c, g, 2); nz := spv_vr(c, g, 3)
+        l2 := spv_binop(c, 129, 7, spv_binop(c, 133, 7, nx, nx), spv_binop(c, 129, 7, spv_binop(c, 133, 7, ny, ny), spv_binop(c, 133, 7, nz, nz)))
+        eps := spv_cf32(c, 0x2B8CBCCC); p := spv_binop(c, 186, 4, l2, eps)
+        inv := spv_binop(c, 136, 7, spv_cf32(c, 0x3F800000), spv_glsl1(c, 31, spv_glsl2(c, 40, l2, eps)))
+        z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000)
+        return spv_push_val(c, gvk_vec3(), spv_select_f32(c, p, spv_binop(c, 133, 7, nx, inv), z), spv_select_f32(c, p, spv_binop(c, 133, 7, ny, inv), one), spv_select_f32(c, p, spv_binop(c, 133, 7, nz, inv), z), 0)
+    }
+
+    // Scalar GLSL.std.450 math (convert via `spv_as_f32` ONLY after matching name — never emit OpConvertSToF on SSBO ptrs!)
+    if acnt == 1 {
+        if pool_str_eq_lit(c.pool, cs, cl, "sqrt_f32") or pool_str_eq_lit(c.pool, cs, cl, "sqrt_f64") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 31, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "abs_f32") or pool_str_eq_lit(c.pool, cs, cl, "abs_f64") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 4, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "sin_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_sin") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 13, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "cos_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_cos") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 14, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "tan_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_tan") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 15, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "exp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_exp") { buf_free(move avids); fa := spv_as_f32(c, a0); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 27, spv_glsl2(c, 40, spv_cf32(c, 0xC2A00000), spv_glsl2(c, 37, spv_cf32(c, 0x42A00000), fa))), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "ln_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_ln") { buf_free(move avids); fa := spv_as_f32(c, a0); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 28, spv_glsl2(c, 40, fa, spv_cf32(c, 0x0DA24260))), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "atan_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_atan") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 18, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "tanh_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_tanh") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 21, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "floor_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_floor") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 8, spv_as_f32(c, a0)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "fract_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_fract") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl1(c, 10, spv_as_f32(c, a0)), 0, 0, 0) }
+    }
+    if acnt == 2 {
+        if pool_str_eq_lit(c.pool, cs, cl, "min_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_min") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl2(c, 37, spv_as_f32(c, a0), spv_as_f32(c, a1)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "max_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_max") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl2(c, 40, spv_as_f32(c, a0), spv_as_f32(c, a1)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "step_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_step") { buf_free(move avids); return spv_push_val(c, gvk_f32(), spv_glsl2(c, 48, spv_as_f32(c, a0), spv_as_f32(c, a1)), 0, 0, 0) }
+        if pool_str_eq_lit(c.pool, cs, cl, "pow_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_pow") {
+            buf_free(move avids); fa := spv_as_f32(c, a0); fb := spv_as_f32(c, a1); z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000)
+            lna := spv_glsl1(c, 28, spv_glsl2(c, 40, fa, spv_cf32(c, 0x0DA24260)))
+            pv := spv_glsl1(c, 27, spv_glsl2(c, 40, spv_cf32(c, 0xC2A00000), spv_glsl2(c, 37, spv_cf32(c, 0x42A00000), spv_binop(c, 133, 7, fb, lna))))
+            return spv_push_val(c, gvk_f32(), spv_select_f32(c, spv_binop(c, 186, 4, fa, z), pv, spv_select_f32(c, spv_binop(c, 180, 4, fb, z), one, z)), 0, 0, 0)
+        }
+    }
+    if acnt == 3 {
+        if pool_str_eq_lit(c.pool, cs, cl, "clamp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_clamp") {
+            buf_free(move avids); fa := spv_as_f32(c, a0); fb := spv_as_f32(c, a1); fc := spv_as_f32(c, a2)
+            return spv_push_val(c, gvk_f32(), spv_glsl2(c, 37, spv_glsl2(c, 40, fa, fb), fc), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "mix_f32") or pool_str_eq_lit(c.pool, cs, cl, "lerp_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_mix") {
+            buf_free(move avids); fa := spv_as_f32(c, a0); fb := spv_as_f32(c, a1); fc := spv_as_f32(c, a2)
+            return spv_push_val(c, gvk_f32(), spv_binop(c, 129, 7, fa, spv_binop(c, 133, 7, spv_binop(c, 131, 7, fb, fa), fc)), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "smoothstep_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_smoothstep") {
+            buf_free(move avids); fa := spv_as_f32(c, a0); fb := spv_as_f32(c, a1); fc := spv_as_f32(c, a2)
+            z := spv_cf32(c, 0); one := spv_cf32(c, 0x3F800000); eps := spv_cf32(c, 0x358637BD)
+            dd := spv_binop(c, 131, 7, fb, fa); p_ok := spv_binop(c, 186, 4, spv_glsl1(c, 4, dd), eps)
+            u := spv_glsl2(c, 37, one, spv_glsl2(c, 40, z, spv_binop(c, 136, 7, spv_binop(c, 131, 7, fc, fa), spv_select_f32(c, p_ok, dd, one))))
+            sm := spv_binop(c, 133, 7, spv_binop(c, 133, 7, u, u), spv_binop(c, 131, 7, spv_cf32(c, 0x40400000), spv_binop(c, 133, 7, u, spv_cf32(c, 0x40000000))))
+            return spv_push_val(c, gvk_f32(), spv_select_f32(c, p_ok, sm, spv_glsl2(c, 48, fa, fc)), 0, 0, 0)
+        }
+        if pool_str_eq_lit(c.pool, cs, cl, "smin_f32") or pool_str_eq_lit(c.pool, cs, cl, "__ax_f32_smin") {
+            buf_free(move avids); fa := spv_as_f32(c, a0); fb := spv_as_f32(c, a1); fc := spv_as_f32(c, a2)
+            eps := spv_cf32(c, 0x358637BD); ks := spv_glsl2(c, 40, fc, eps)
+            diff := spv_binop(c, 131, 7, fa, fb)
+            sm := spv_binop(c, 131, 7, spv_binop(c, 131, 7, spv_binop(c, 133, 7, spv_binop(c, 129, 7, fa, fb), spv_cf32(c, 0x3F000000)), spv_binop(c, 133, 7, ks, spv_cf32(c, 0x3E800000))), spv_binop(c, 136, 7, spv_binop(c, 133, 7, diff, diff), spv_binop(c, 133, 7, ks, spv_cf32(c, 0x40800000))))
+            pu := spv_binop(c, 167, 4, spv_binop(c, 184, 4, spv_glsl1(c, 4, diff), fc), spv_binop(c, 186, 4, fc, eps))
+            return spv_push_val(c, gvk_f32(), spv_select_f32(c, pu, sm, spv_glsl2(c, 37, fa, fb)), 0, 0, 0)
+        }
+    }
+
+    // Bounded on-the-fly inlining of user/autodiff helper functions (`f__dual`, `f__grad3`, `f__grad3_v4`, helpers)
+    fidx := find_fn_idx(c.pool, c.sym, cs, cl)
+    cdepth := ibuf_get(c.state, 6)
+    if fidx >= 0 and cdepth < 16 {
+        fo := ibuf_get(c.sym, 7) + fidx * 10
+        fnid := ibuf_get(c.sym, fo + 2)
+        p_base := ibuf_get(c.sym, fo + 3); p_cnt := ibuf_get(c.sym, fo + 4)
+        ret_ty := ibuf_get(c.sym, fo + 5)
+        fbody := ast_get(c.nodes, fnid, 6) & 0xFFFFFFFF
+        if fbody > 0 {
+            saved_v := ibuf_len(c.vars); new_min := saved_v / 8
+            mut pi := 0
+            while pi < p_cnt and pi < acnt {
+                po := p_base + pi * 6; pty := ibuf_get(c.sym, po + 3)
+                ae_p := ast_get(c.nodes, ibuf_get(c.extra, aoff + pi), 4)
+                mut passed_sb := false
+                if ae_p > 0 and ast_kind(c.nodes, ae_p) == nk_ident() {
+                    vb_sb := spv_var_find(c, ast_get(c.nodes, ae_p, 1), ast_get(c.nodes, ae_p, 2), var_min)
+                    if vb_sb >= 0 and ibuf_get(c.vars, vb_sb + 2) != 0 {
+                        // Forward SSBO variable handle directly without emitting invalid `OpStore` into Function i32 var!
+                        ibuf_push(c.vars, ibuf_get(c.sym, po)); ibuf_push(c.vars, ibuf_get(c.sym, po + 1))
+                        ibuf_push(c.vars, ibuf_get(c.vars, vb_sb + 2)); ibuf_push(c.vars, gvk_i64())
+                        ibuf_push(c.vars, ibuf_get(c.vars, vb_sb + 4)); ibuf_push(c.vars, 0); ibuf_push(c.vars, 0); ibuf_push(c.vars, 0)
+                        passed_sb = true
+                    }
+                }
+                if not passed_sb {
+                    mut av := ibuf_get(avids, pi)
+                    if pty == ty_dual_f32() { av = spv_as_dual(c, av) }
+                    else if pty == ty_vec4() { av = spv_as_v4(c, av) }
+                    else if pty == ty_float() and spv_vk(c, av) != gvk_f32() { av = spv_push_val(c, gvk_f32(), spv_as_f32(c, av), 0, 0, 0) }
+                    _b := spv_var_push_init(c, ibuf_get(c.sym, po), ibuf_get(c.sym, po + 1), av)
+                }
+                pi += 1
+            }
+            buf_free(move avids)
+
+            mut rk := gvk_unit(); mut p0 := 0; mut p1 := 0; mut p2 := 0; mut p3 := 0
+            if ret_ty == ty_dual_f32() { rk = gvk_dual(); p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14) }
+            else if ret_ty == ty_vec4() { rk = gvk_vec4(); p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14); p2 = spv_alloc_fnvar(c, 14); p3 = spv_alloc_fnvar(c, 14) }
+            else if ret_ty == ty_vec3() { rk = gvk_vec3(); p0 = spv_alloc_fnvar(c, 14); p1 = spv_alloc_fnvar(c, 14); p2 = spv_alloc_fnvar(c, 14) }
+            else if ret_ty == ty_float() { rk = gvk_f32(); p0 = spv_alloc_fnvar(c, 14) }
+            else if ret_ty == ty_int() or ret_ty == ty_bool() { rk = gvk_i64(); p0 = spv_alloc_fnvar(c, 13) }
+            rvar_vid := spv_push_val(c, rk, p0, p1, p2, p3)
+            old_rv := ibuf_get(c.state, 7); old_rl := ibuf_get(c.state, 8); old_tf := ibuf_get(c.state, 11)
+            old_brk := ibuf_get(c.state, 9); old_cont := ibuf_get(c.state, 10)
+            // Single-iteration structured OpLoopMerge wrapper makes early `return` from nested `if` 100% Khronos SPIR-V §2.11.1 valid!
+            ran_p := spv_alloc_fnvar(c, 13)
+            spv_store(c, ran_p, spv_ci32(c, 0))
+            l_hdr := spv_id(c); l_body := spv_id(c); l_cont := spv_id(c); my_rl := spv_id(c)
+            sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_hdr)
+            cb_run := spv_binop(c, 170, 4, spv_load(c, 6, ran_p), spv_ci32(c, 0))
+            sw_op(c.body_sec, 4, 246); sw_u32(c.body_sec, my_rl); sw_u32(c.body_sec, l_cont); sw_u32(c.body_sec, 0)
+            sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, cb_run); sw_u32(c.body_sec, l_body); sw_u32(c.body_sec, my_rl)
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_body)
+            spv_store(c, ran_p, spv_ci32(c, 1))
+            ibuf_set(c.state, 7, rvar_vid); ibuf_set(c.state, 8, my_rl); ibuf_set(c.state, 9, 0); ibuf_set(c.state, 10, 0); ibuf_set(c.state, 6, cdepth + 1); ibuf_set(c.state, 11, 0)
+            ftail_s := spv_emit_block_val(c, fbody, new_min, depth + 1)
+            if ibuf_get(c.state, 11) == 0 {
+                if ast_get(c.nodes, fbody, 3) > 0 and rk != gvk_unit() {
+                    spv_store_to_var_slots(c, rk, p0, p1, p2, p3, ftail_s)
+                }
+                sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_cont)
+            }
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_cont)
+            sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, my_rl)
+            ibuf_set(c.state, 7, old_rv); ibuf_set(c.state, 8, old_rl); ibuf_set(c.state, 9, old_brk); ibuf_set(c.state, 10, old_cont); ibuf_set(c.state, 6, cdepth); ibuf_set(c.state, 11, old_tf)
+            ibuf_truncate(c.vars, saved_v)
+            return spv_load_var_slots(c, rk, p0, p1, p2, p3)
+        }
+    }
+    buf_free(move avids)
+    return spv_push_val(c, gvk_unit(), 0, 0, 0, 0)
+}
+
+fn spv_emit_stmt(c: SpvCtx, snid: i64, var_min: i64, depth: i64) {
+    if snid <= 0 or depth > 128 or ibuf_get(c.state, 11) != 0 { return }
+    k := ast_kind(c.nodes, snid)
+    if k == nk_unsafe_block() { spv_emit_block(c, ast_get(c.nodes, snid, 1), var_min, depth + 1); return }
+    if k == nk_block() { spv_emit_block(c, snid, var_min, depth + 1); return }
+    if k == nk_expr_stmt() { _v := spv_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1); return }
+    if k == nk_var_decl() {
+        vs := ast_get(c.nodes, snid, 1); vl := ast_get(c.nodes, snid, 2); tn := ast_get(c.nodes, snid, 4)
+        mut iv := spv_emit_expr(c, ast_get(c.nodes, snid, 5), var_min, depth + 1)
+        if tn > 0 {
+            ibuf_set(c.sym, 13, tn); dt := resolve_typespec(c.pool, c.nodes, c.extra, c.sym)
+            if dt == ty_dual_f32() { iv = spv_as_dual(c, iv) }
+            else if dt == ty_vec4() { iv = spv_as_v4(c, iv) }
+            else if dt == ty_float() and spv_vk(c, iv) != gvk_f32() { iv = spv_push_val(c, gvk_f32(), spv_as_f32(c, iv), 0, 0, 0) }
+        }
+        _b := spv_var_push_init(c, vs, vl, iv)
+        return
+    }
+    if k == nk_assign() {
+        aop := ast_get(c.nodes, snid, 1); tgt := ast_get(c.nodes, snid, 2); rhs := ast_get(c.nodes, snid, 3)
+        if ast_kind(c.nodes, tgt) == nk_ident() {
+            vb := spv_var_find(c, ast_get(c.nodes, tgt, 1), ast_get(c.nodes, tgt, 2), var_min)
+            if vb >= 0 and ibuf_get(c.vars, vb + 2) == 0 {
+                vk := ibuf_get(c.vars, vb + 3)
+                p0 := ibuf_get(c.vars, vb + 4); p1 := ibuf_get(c.vars, vb + 5); p2 := ibuf_get(c.vars, vb + 6); p3 := ibuf_get(c.vars, vb + 7)
+                mut rv := spv_emit_expr(c, rhs, var_min, depth + 1)
+                if aop != aop_eq() {
+                    lv := spv_load_var_slots(c, vk, p0, p1, p2, p3)
+                    mut bop := op_add()
+                    if aop == aop_sub() { bop = op_sub() } else if aop == aop_mul() { bop = op_mul() } else if aop == aop_div() { bop = op_div() }
+                    if vk == gvk_dual() { rv = spv_emit_dual_binop(c, bop, lv, rv) }
+                    else if vk == gvk_vec4() { rv = spv_emit_vec_binop(c, bop, lv, rv, true) }
+                    else if vk == gvk_vec3() { rv = spv_emit_vec_binop(c, bop, lv, rv, false) }
+                    else if vk == gvk_f32() {
+                        sop := if bop == op_add() { 129 } else if bop == op_sub() { 131 } else if bop == op_mul() { 133 } else { 136 }
+                        rv = spv_push_val(c, gvk_f32(), spv_binop(c, sop, 7, spv_vr(c, lv, 0), spv_as_f32(c, rv)), 0, 0, 0)
+                    } else if vk == gvk_i64() {
+                        iop := if bop == op_add() { 128 } else if bop == op_sub() { 130 } else if bop == op_mul() { 132 } else { 135 }
+                        rv = spv_push_val(c, gvk_i64(), spv_binop(c, iop, 6, spv_vr(c, lv, 0), spv_vr(c, rv, 0)), 0, 0, 0)
+                    }
+                }
+                spv_store_to_var_slots(c, vk, p0, p1, p2, p3, rv)
+            }
+        }
+        return
+    }
+    if k == nk_return() {
+        rv := ast_get(c.nodes, snid, 1); rvar := ibuf_get(c.state, 7); rlbl := ibuf_get(c.state, 8)
+        if rv > 0 and rvar > 0 {
+            ev := spv_emit_expr(c, rv, var_min, depth + 1)
+            spv_store_to_var_slots(c, spv_vk(c, rvar), spv_vr(c, rvar, 0), spv_vr(c, rvar, 1), spv_vr(c, rvar, 2), spv_vr(c, rvar, 3), ev)
+        }
+        if rlbl > 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, rlbl) }
+        else        { sw_op(c.body_sec, 1, 253) } // OpReturn
+        ibuf_set(c.state, 11, 1)
+        return
+    }
+    if k == nk_if() {
+        cb := spv_as_bool(c, spv_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1))
+        eb := ast_get(c.nodes, snid, 3)
+        l_then := spv_id(c); l_merge := spv_id(c); l_else := if eb > 0 { spv_id(c) } else { l_merge }
+        sw_op(c.body_sec, 3, 247); sw_u32(c.body_sec, l_merge); sw_u32(c.body_sec, 0) // OpSelectionMerge
+        sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, cb); sw_u32(c.body_sec, l_then); sw_u32(c.body_sec, l_else)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_then)
+        ibuf_set(c.state, 11, 0)
+        spv_emit_block(c, ast_get(c.nodes, snid, 2), var_min, depth + 1)
+        if ibuf_get(c.state, 11) == 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_merge) }
+        if eb > 0 {
+            sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_else)
+            ibuf_set(c.state, 11, 0)
+            if ast_kind(c.nodes, eb) == nk_if() { spv_emit_stmt(c, eb, var_min, depth + 1) }
+            else { spv_emit_block(c, eb, var_min, depth + 1) }
+            if ibuf_get(c.state, 11) == 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_merge) }
+        }
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_merge)
+        ibuf_set(c.state, 11, 0)
+        return
+    }
+    if k == nk_for_range() {
+        saved_v := ibuf_len(c.vars)
+        sv := spv_emit_expr(c, ast_get(c.nodes, snid, 3), var_min, depth + 1)
+        ev := spv_emit_expr(c, ast_get(c.nodes, snid, 4), var_min, depth + 1)
+        ib := spv_var_push_init(c, ast_get(c.nodes, snid, 1), ast_get(c.nodes, snid, 2), sv)
+        ip := ibuf_get(c.vars, ib + 4)
+        er := spv_vr(c, ev, 0)
+        l_hdr := spv_id(c); l_body := spv_id(c); l_cont := spv_id(c); l_merge := spv_id(c)
+        ob := ibuf_get(c.state, 9); oc := ibuf_get(c.state, 10)
+        ibuf_set(c.state, 9, l_merge); ibuf_set(c.state, 10, l_cont)
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_hdr)
+        iv := spv_load(c, 6, ip)
+        cb := spv_binop(c, 177, 4, iv, er) // OpSLessThan
+        sw_op(c.body_sec, 4, 246); sw_u32(c.body_sec, l_merge); sw_u32(c.body_sec, l_cont); sw_u32(c.body_sec, 0)
+        sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, cb); sw_u32(c.body_sec, l_body); sw_u32(c.body_sec, l_merge)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_body)
+        ibuf_set(c.state, 11, 0)
+        spv_emit_block(c, ast_get(c.nodes, snid, 5), var_min, depth + 1)
+        if ibuf_get(c.state, 11) == 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_cont) }
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_cont)
+        spv_store(c, ip, spv_binop(c, 128, 6, spv_load(c, 6, ip), spv_ci32(c, 1)))
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_merge)
+        ibuf_set(c.state, 9, ob); ibuf_set(c.state, 10, oc); ibuf_set(c.state, 11, 0)
+        ibuf_truncate(c.vars, saved_v)
+        return
+    }
+    if k == nk_while() {
+        l_hdr := spv_id(c); l_body := spv_id(c); l_cont := spv_id(c); l_merge := spv_id(c)
+        ob := ibuf_get(c.state, 9); oc := ibuf_get(c.state, 10)
+        ibuf_set(c.state, 9, l_merge); ibuf_set(c.state, 10, l_cont)
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_hdr)
+        cb := spv_as_bool(c, spv_emit_expr(c, ast_get(c.nodes, snid, 1), var_min, depth + 1))
+        sw_op(c.body_sec, 4, 246); sw_u32(c.body_sec, l_merge); sw_u32(c.body_sec, l_cont); sw_u32(c.body_sec, 0) // OpLoopMerge
+        sw_op(c.body_sec, 4, 250); sw_u32(c.body_sec, cb); sw_u32(c.body_sec, l_body); sw_u32(c.body_sec, l_merge)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_body)
+        ibuf_set(c.state, 11, 0)
+        spv_emit_block(c, ast_get(c.nodes, snid, 2), var_min, depth + 1)
+        if ibuf_get(c.state, 11) == 0 { sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_cont) }
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_cont)
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, l_hdr)
+        sw_op(c.body_sec, 2, 248); sw_u32(c.body_sec, l_merge)
+        ibuf_set(c.state, 9, ob); ibuf_set(c.state, 10, oc); ibuf_set(c.state, 11, 0)
+        return
+    }
+    if k == nk_break() and ibuf_get(c.state, 9) > 0 {
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, ibuf_get(c.state, 9))
+        ibuf_set(c.state, 11, 1)
+    } else if k == nk_continue() and ibuf_get(c.state, 10) > 0 {
+        sw_op(c.body_sec, 2, 249); sw_u32(c.body_sec, ibuf_get(c.state, 10))
+        ibuf_set(c.state, 11, 1)
+    }
+}
+
+fn spv_emit_block(c: SpvCtx, bnid: i64, var_min: i64, depth: i64) {
+    if bnid <= 0 or depth > 128 or ast_kind(c.nodes, bnid) != nk_block() { return }
+    saved_v := ibuf_len(c.vars)
+    off := ast_get(c.nodes, bnid, 1); cnt := ast_get(c.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt and ibuf_get(c.state, 11) == 0 {
+        spv_emit_stmt(c, ibuf_get(c.extra, off + i), var_min, depth + 1)
+        i += 1
+    }
+    ibuf_truncate(c.vars, saved_v)
+}
+
+fn gpu_compile_spirv_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fi: i64, spv_out: ByteBuf) -> i64 {
+    fo := ibuf_get(sym, 7) + fi * 10
+    k_soff := ibuf_get(sym, fo); k_slen := ibuf_get(sym, fo + 1)
+    fnid := ibuf_get(sym, fo + 2)
+    p_base := ibuf_get(sym, fo + 3); p_cnt := ibuf_get(sym, fo + 4)
+    fbody := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+
+    mut local_x := 256; mut local_y := 1
+    moff := ushr64(ast_get(nodes, fnid, 4), 16)
+    if moff > 0 {
+        tm := ibuf_get(extra, moff + 2); tn := ibuf_get(extra, moff + 3); wg := ibuf_get(extra, moff + 6)
+        if wg > 0 { local_x = wg } else if tm > 0 { local_x = tm; if tn > 0 { local_y = tn } }
+    }
+
+    decor_sec := buf_new(16384); types_sec := buf_new(32768); fvars_sec := buf_new(16384); body_sec := buf_new(262144)
+    state := ibuf_new(16)
+    ibuf_push(state, 32) // next_id starts at 32 (%23=OpFunction, %24=EntryLabel, %26..%29=i32 SSBO, %30=LocalId, %31=WorkgroupId)
+    mut zi := 1; while zi < 12 { ibuf_push(state, 0); zi += 1 }
+    ibuf_push(state, local_x) // state[12] = local_x (gpu_block_dim_x)
+    consts := ibuf_new(8192); vals := ibuf_new(32768); vars := ibuf_new(8192)
+    iface_vars := ibuf_new(128)
+    ibuf_push(iface_vars, 11) // %11 = gl_GlobalInvocationID
+    ibuf_push(iface_vars, 30) // %30 = gl_LocalInvocationID
+    ibuf_push(iface_vars, 31) // %31 = gl_WorkGroupID
+
+    ctx := SpvCtx(pool = pool, nodes = nodes, extra = extra, sym = sym, types_sec = types_sec, fvars_sec = fvars_sec, body_sec = body_sec, state = state, consts = consts, vals = vals, vars = vars)
+
+    // Base Decorations (%11 GlobalId, %30 LocalId, %31 WorkgroupId, %15/%19/%26 ArrayStride, %16/%20/%27 Block + Offset 0)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 11); sw_u32(decor_sec, 11); sw_u32(decor_sec, 28)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 30); sw_u32(decor_sec, 11); sw_u32(decor_sec, 27)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 31); sw_u32(decor_sec, 11); sw_u32(decor_sec, 26)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 15); sw_u32(decor_sec, 6);  sw_u32(decor_sec, 4)
+    sw_op(decor_sec, 5, 72); sw_u32(decor_sec, 16); sw_u32(decor_sec, 0);  sw_u32(decor_sec, 35); sw_u32(decor_sec, 0)
+    sw_op(decor_sec, 3, 71); sw_u32(decor_sec, 16); sw_u32(decor_sec, 2)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 19); sw_u32(decor_sec, 6);  sw_u32(decor_sec, 8)
+    sw_op(decor_sec, 5, 72); sw_u32(decor_sec, 20); sw_u32(decor_sec, 0);  sw_u32(decor_sec, 35); sw_u32(decor_sec, 0)
+    sw_op(decor_sec, 3, 71); sw_u32(decor_sec, 20); sw_u32(decor_sec, 2)
+    sw_op(decor_sec, 4, 71); sw_u32(decor_sec, 26); sw_u32(decor_sec, 6);  sw_u32(decor_sec, 4)
+    sw_op(decor_sec, 5, 72); sw_u32(decor_sec, 27); sw_u32(decor_sec, 0);  sw_u32(decor_sec, 35); sw_u32(decor_sec, 0)
+    sw_op(decor_sec, 3, 71); sw_u32(decor_sec, 27); sw_u32(decor_sec, 2)
+
+    // Base Types (%2..%29)
+    sw_op(types_sec, 2, 19); sw_u32(types_sec, 2) // void
+    sw_op(types_sec, 3, 33); sw_u32(types_sec, 3); sw_u32(types_sec, 2) // fn() -> void
+    sw_op(types_sec, 2, 20); sw_u32(types_sec, 4) // bool
+    sw_op(types_sec, 4, 21); sw_u32(types_sec, 5); sw_u32(types_sec, 32); sw_u32(types_sec, 0) // u32
+    sw_op(types_sec, 4, 21); sw_u32(types_sec, 6); sw_u32(types_sec, 32); sw_u32(types_sec, 1) // i32
+    sw_op(types_sec, 3, 22); sw_u32(types_sec, 7); sw_u32(types_sec, 32) // f32
+    sw_op(types_sec, 4, 23); sw_u32(types_sec, 8); sw_u32(types_sec, 7); sw_u32(types_sec, 2) // vec2
+    sw_op(types_sec, 4, 23); sw_u32(types_sec, 9); sw_u32(types_sec, 5); sw_u32(types_sec, 3) // v3u32
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 10); sw_u32(types_sec, 1); sw_u32(types_sec, 9) // ptr Input v3u32
+    sw_op(types_sec, 4, 59); sw_u32(types_sec, 10); sw_u32(types_sec, 11); sw_u32(types_sec, 1) // var gl_GlobalInvocationID
+    sw_op(types_sec, 4, 59); sw_u32(types_sec, 10); sw_u32(types_sec, 30); sw_u32(types_sec, 1) // var gl_LocalInvocationID
+    sw_op(types_sec, 4, 59); sw_u32(types_sec, 10); sw_u32(types_sec, 31); sw_u32(types_sec, 1) // var gl_WorkGroupID
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 12); sw_u32(types_sec, 1); sw_u32(types_sec, 5) // ptr Input u32
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 13); sw_u32(types_sec, 7); sw_u32(types_sec, 6) // ptr Function i32
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 14); sw_u32(types_sec, 7); sw_u32(types_sec, 7) // ptr Function f32
+    sw_op(types_sec, 3, 29); sw_u32(types_sec, 15); sw_u32(types_sec, 7) // f32[]
+    sw_op(types_sec, 3, 30); sw_u32(types_sec, 16); sw_u32(types_sec, 15) // struct { f32[] }
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 17); sw_u32(types_sec, 12); sw_u32(types_sec, 16) // ptr StorageBuffer f32_ssbo
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 18); sw_u32(types_sec, 12); sw_u32(types_sec, 7) // ptr StorageBuffer f32
+    sw_op(types_sec, 3, 29); sw_u32(types_sec, 19); sw_u32(types_sec, 8) // vec2[]
+    sw_op(types_sec, 3, 30); sw_u32(types_sec, 20); sw_u32(types_sec, 19) // struct { vec2[] }
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 21); sw_u32(types_sec, 12); sw_u32(types_sec, 20) // ptr StorageBuffer vec2_ssbo
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 22); sw_u32(types_sec, 12); sw_u32(types_sec, 8) // ptr StorageBuffer vec2
+    sw_op(types_sec, 3, 29); sw_u32(types_sec, 26); sw_u32(types_sec, 6) // i32[]
+    sw_op(types_sec, 3, 30); sw_u32(types_sec, 27); sw_u32(types_sec, 26) // struct { i32[] }
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 28); sw_u32(types_sec, 12); sw_u32(types_sec, 27) // ptr StorageBuffer i32_ssbo
+    sw_op(types_sec, 4, 32); sw_u32(types_sec, 29); sw_u32(types_sec, 12); sw_u32(types_sec, 6) // ptr StorageBuffer i32
+
+    // Classify params -> SSBO bindings (DescriptorSet 0, Binding 0..K-1) & PushConstant scalars!
+    pc_params := ibuf_new(p_cnt * 4 + 4) // [pidx, ak, ps, pl]
+    mut binding_idx := 0
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        ps := ibuf_get(sym, po); pl := ibuf_get(sym, po + 1)
+        ak := gpu_param_abi_kind(pool, nodes, extra, fnid, pi)
+        p_use := if ak == 0 { gpu_scan_param_ptr_use_block(pool, nodes, extra, fbody, ps, pl, 0) } else { 0 }
+        if p_use != 0 {
+            sb_id := spv_id(ctx)
+            sb_ty := if p_use == 2 { 21 } else if p_use == 3 { 28 } else { 17 }
+            sw_op(types_sec, 4, 59); sw_u32(types_sec, sb_ty); sw_u32(types_sec, sb_id); sw_u32(types_sec, 12)
+            sw_op(decor_sec, 4, 71); sw_u32(decor_sec, sb_id); sw_u32(decor_sec, 34); sw_u32(decor_sec, 0)
+            sw_op(decor_sec, 4, 71); sw_u32(decor_sec, sb_id); sw_u32(decor_sec, 33); sw_u32(decor_sec, binding_idx)
+            if ibuf_len(iface_vars) < 120 { ibuf_push(iface_vars, sb_id) }
+            ibuf_push(vars, ps); ibuf_push(vars, pl); ibuf_push(vars, p_use); ibuf_push(vars, gvk_i64())
+            ibuf_push(vars, sb_id); ibuf_push(vars, 0); ibuf_push(vars, 0); ibuf_push(vars, 0)
+            binding_idx += 1
+        } else {
+            ibuf_push(pc_params, pi); ibuf_push(pc_params, ak); ibuf_push(pc_params, ps); ibuf_push(pc_params, pl)
+        }
+        pi += 1
+    }
+
+    // Emit PushConstant struct for scalar params if any exist
+    pc_cnt := ibuf_len(pc_params) / 4
+    if pc_cnt > 0 {
+        pc_struct_id := spv_id(ctx)
+        pc_ptr_ty := spv_id(ctx)
+        pc_var_id := spv_id(ctx)
+        pc_ptr_i32 := spv_id(ctx)
+        pc_ptr_f32 := spv_id(ctx)
+        pc_ptr_v2  := spv_id(ctx)
+        sw_op(decor_sec, 3, 71); sw_u32(decor_sec, pc_struct_id); sw_u32(decor_sec, 2) // Block
+        sw_op(types_sec, 2 + pc_cnt, 30); sw_u32(types_sec, pc_struct_id)
+        mut cur_off := 0
+        mut j := 0
+        while j < pc_cnt {
+            ak := ibuf_get(pc_params, j * 4 + 1)
+            if ak == 4 {
+                if (cur_off & 7) != 0 { cur_off += 4 }
+                sw_u32(types_sec, 8)
+                sw_op(decor_sec, 5, 72); sw_u32(decor_sec, pc_struct_id); sw_u32(decor_sec, j); sw_u32(decor_sec, 35); sw_u32(decor_sec, cur_off)
+                cur_off += 8
+            } else if ak == 2 or ak == 3 {
+                sw_u32(types_sec, 7)
+                sw_op(decor_sec, 5, 72); sw_u32(decor_sec, pc_struct_id); sw_u32(decor_sec, j); sw_u32(decor_sec, 35); sw_u32(decor_sec, cur_off)
+                cur_off += 4
+            } else {
+                sw_u32(types_sec, 6)
+                sw_op(decor_sec, 5, 72); sw_u32(decor_sec, pc_struct_id); sw_u32(decor_sec, j); sw_u32(decor_sec, 35); sw_u32(decor_sec, cur_off)
+                cur_off += 4
+            }
+            j += 1
+        }
+        sw_op(types_sec, 4, 32); sw_u32(types_sec, pc_ptr_ty);  sw_u32(types_sec, 9); sw_u32(types_sec, pc_struct_id)
+        sw_op(types_sec, 4, 32); sw_u32(types_sec, pc_ptr_i32); sw_u32(types_sec, 9); sw_u32(types_sec, 6)
+        sw_op(types_sec, 4, 32); sw_u32(types_sec, pc_ptr_f32); sw_u32(types_sec, 9); sw_u32(types_sec, 7)
+        sw_op(types_sec, 4, 32); sw_u32(types_sec, pc_ptr_v2);  sw_u32(types_sec, 9); sw_u32(types_sec, 8)
+        sw_op(types_sec, 4, 59); sw_u32(types_sec, pc_ptr_ty);  sw_u32(types_sec, pc_var_id); sw_u32(types_sec, 9)
+        ibuf_push(iface_vars, pc_var_id)
+
+        j = 0
+        while j < pc_cnt {
+            ak := ibuf_get(pc_params, j * 4 + 1); ps := ibuf_get(pc_params, j * 4 + 2); pl := ibuf_get(pc_params, j * 4 + 3)
+            ac := spv_id(ctx)
+            if ak == 4 {
+                sw_op(body_sec, 5, 65); sw_u32(body_sec, pc_ptr_v2); sw_u32(body_sec, ac); sw_u32(body_sec, pc_var_id); sw_u32(body_sec, spv_ci32(ctx, j))
+                v2 := spv_load(ctx, 8, ac); ev := spv_id(ctx); ed := spv_id(ctx)
+                sw_op(body_sec, 5, 81); sw_u32(body_sec, 7); sw_u32(body_sec, ev); sw_u32(body_sec, v2); sw_u32(body_sec, 0)
+                sw_op(body_sec, 5, 81); sw_u32(body_sec, 7); sw_u32(body_sec, ed); sw_u32(body_sec, v2); sw_u32(body_sec, 1)
+                _b := spv_var_push_init(ctx, ps, pl, spv_push_val(ctx, gvk_dual(), ev, ed, 0, 0))
+            } else if ak == 2 or ak == 3 {
+                sw_op(body_sec, 5, 65); sw_u32(body_sec, pc_ptr_f32); sw_u32(body_sec, ac); sw_u32(body_sec, pc_var_id); sw_u32(body_sec, spv_ci32(ctx, j))
+                _b := spv_var_push_init(ctx, ps, pl, spv_push_val(ctx, gvk_f32(), spv_load(ctx, 7, ac), 0, 0, 0))
+            } else {
+                sw_op(body_sec, 5, 65); sw_u32(body_sec, pc_ptr_i32); sw_u32(body_sec, ac); sw_u32(body_sec, pc_var_id); sw_u32(body_sec, spv_ci32(ctx, j))
+                _b := spv_var_push_init(ctx, ps, pl, spv_push_val(ctx, gvk_i64(), spv_load(ctx, 6, ac), 0, 0, 0))
+            }
+            j += 1
+        }
+    }
+    buf_free(move pc_params)
+
+    // Compile kernel body
+    if fbody > 0 { spv_emit_block(ctx, fbody, 0, 0) }
+    if ibuf_get(state, 11) == 0 { sw_op(body_sec, 1, 253) } // OpReturn
+
+    // Assemble final SPIR-V 1.6 binary in exact specification section order!
+    bound := ibuf_get(state, 0)
+    sw_u32(spv_out, 0x07230203) // Magic
+    sw_u32(spv_out, 0x00010600) // Version 1.6
+    sw_u32(spv_out, 0x41584F4E) // Generator "VYN"
+    sw_u32(spv_out, bound)      // Exact Bound
+    sw_u32(spv_out, 0)          // Schema
+
+    // 1. Capabilities
+    sw_op(spv_out, 2, 17); sw_u32(spv_out, 1) // OpCapability Shader
+    // 2. Extensions / ExtInstImport (%1 = "GLSL.std.450")
+    sw_op(spv_out, 2 + sw_str_words(12), 11); sw_u32(spv_out, 1); sw_push_str(spv_out, "GLSL.std.450")
+    // 3. MemoryModel
+    sw_op(spv_out, 3, 14); sw_u32(spv_out, 0); sw_u32(spv_out, 1)
+    // 4. EntryPoint
+    nw := sw_str_words(k_slen)
+    icnt := ibuf_len(iface_vars)
+    sw_op(spv_out, 3 + nw + icnt, 15); sw_u32(spv_out, 5); sw_u32(spv_out, 23)
+    sw_push_pool_safe_str(spv_out, pool, k_soff, k_slen)
+    mut ii := 0
+    while ii < icnt { sw_u32(spv_out, ibuf_get(iface_vars, ii)); ii += 1 }
+    // 5. ExecutionMode LocalSize
+    sw_op(spv_out, 6, 16); sw_u32(spv_out, 23); sw_u32(spv_out, 17); sw_u32(spv_out, local_x); sw_u32(spv_out, local_y); sw_u32(spv_out, 1)
+    // 6. Debug Names
+    sw_op(spv_out, 2 + nw, 5); sw_u32(spv_out, 23); sw_push_pool_safe_str(spv_out, pool, k_soff, k_slen)
+    // 7. Annotations (Decorations)
+    mut bi := 0; mut bl := buf_len(decor_sec)
+    while bi < bl { buf_push(spv_out, buf_get(decor_sec, bi)); bi += 1 }
+    // 8. Types, Constants, Global Variables
+    bi = 0; bl = buf_len(types_sec)
+    while bi < bl { buf_push(spv_out, buf_get(types_sec, bi)); bi += 1 }
+    // 9. Function Definition (OpFunction -> Entry Label -> All Function Variables -> Body -> OpFunctionEnd)
+    sw_op(spv_out, 5, 54); sw_u32(spv_out, 2); sw_u32(spv_out, 23); sw_u32(spv_out, 0); sw_u32(spv_out, 3)
+    sw_op(spv_out, 2, 248); sw_u32(spv_out, 24)
+    bi = 0; bl = buf_len(fvars_sec)
+    while bi < bl { buf_push(spv_out, buf_get(fvars_sec, bi)); bi += 1 }
+    bi = 0; bl = buf_len(body_sec)
+    while bi < bl { buf_push(spv_out, buf_get(body_sec, bi)); bi += 1 }
+    sw_op(spv_out, 1, 56) // OpFunctionEnd
+
+    buf_free(move iface_vars); buf_free(move vars); buf_free(move vals); buf_free(move consts); buf_free(move state)
+    buf_free(move body_sec); buf_free(move fvars_sec); buf_free(move types_sec); buf_free(move decor_sec)
+    return buf_len(spv_out)
+}

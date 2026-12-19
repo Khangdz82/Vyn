@@ -1,21 +1,30 @@
 # Vyn Self-Hosted Compiler (`compiler/`)
 
-`75` pure-Vyn files (`120,001` LOC, every file `<= 4,329` LOC) organized into 9 layered subsystems with [`main.vyn`](main.vyn) as the CLI driver.
+100% pure-Vyn self-hosted compiler organized in Rust-style layered subsystems with [`main.vyn`](main.vyn) as the CLI driver.
 
 ## Subsystem Map
 
-| Directory | Files | LOC | Modules |
-| :--- | :---: | :---: | :--- |
-| [`main.vyn`](main.vyn) | 1 | 2,936 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
-| [`frontend/`](frontend/) | 10 | 12,362 | `ast`, `diagnostics`, `lexer`, `parser_expr`, `parser_stmt`, `parser`, `syntax_v2`, `polyglot_lower`, `c_import`, `comptime` |
-| [`sema/`](sema/) | 9 | 13,429 | `generics`, `effects`, `effect_lower`, `types`, `expr_check`, `perceus`, `smt`, `typestate`, `pass_registry` |
-| [`middle/`](middle/) | 11 | 13,156 | `vynir_opt`, `mir`, `mir_opt`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
-| [`codegen/`](codegen/) | 21 | 48,148 | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_domain`, `intrinsics_core`, `calls`, [`x86_64/`](codegen/x86_64/) (`reg_scan`, `expr`, `stmt`, `loops_simd`, `loops_opt`, `driver`), `mir_x86_64`, `mir_arm64`, `arm64`, `arm64_rt`, `arm64_peephole`, `rv64`, `mc_cfg`, `mc_peephole`, `mc_relax` |
-| [`backend/`](backend/) | 9 | 15,893 | `gpu_abi_gate`, `gpu_tile`, `gpu_metal_wgsl`, `gpu_spirv`, `gpu_spirv_simd`, `gpu_ptx`, `wasm_runtime`, `wasm`, `wasm_selfhost` |
-| [`linker/`](linker/) | 3 | 2,696 | `pe` (Win64 PE32+/SEH/CET/COFF), `unix_bare` (ELF64 Static-PIE/Mach-O + native `LC_CODE_SIGNATURE`/Multiboot2), `debug_info` (DWARF5/PDB) |
-| [`jit/`](jit/) | 4 | 4,668 | `core` (W^X RAM compiler), `dll_api` (`vync_jit.dll`), `hot_swap`, `merkle_cache` |
-| [`security/`](security/) | 3 | 1,907 | `sha256` (shared FIPS 180-4 SHA-256), `supply_chain` (Lockfile v2 & CycloneDX v1.5 SBOM), `attest` (Ed25519 SLSA-4 attestation) |
-| [`tooling/`](tooling/) | 4 | 4,806 | `vynpm`, `pkg_mcp`, `lsp_doc`, `span_patch` |
+| Directory | Rust Equivalent | Modules |
+| :--- | :--- | :--- |
+| [`main.vyn`](main.vyn) | `rustc_driver` | CLI commands (`build`, `run`, `check`, `test`, `miri`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & pass pipeline |
+| [`frontend/`](frontend/) | `rustc_ast`, `rustc_errors` | `ast`, `diagnostics` |
+| [`frontend/parse/`](frontend/parse/) | `rustc_lexer`, `rustc_parse` | `lexer`, `parser`, `expr`, `stmt`, `c_import` |
+| [`frontend/expand/`](frontend/expand/) | `rustc_expand` | `derive_macro` (`@derive`, hygienic declarative `macro`) |
+| [`frontend/hir/`](frontend/hir/) | `rustc_ast_lowering` | `lower_adt` (`enum`/`match`/`defer` + E0504 cap sandbox), `lower_closure`, `lower_polyglot`, `lower_effects` |
+| [`sema/`](sema/) | `rustc_hir_analysis`, `rustc_const_eval` | `driver`, `const_eval`, `effects`, `pass_registry` |
+| [`sema/ty/`](sema/ty/) | `rustc_middle::ty`, `rustc_trait_selection`, `rustc_monomorphize`, `rustc_ty_utils::layout` | `types`, `layout`, `traits`, `generics`, `expr_check` |
+| [`sema/borrow/`](sema/borrow/) | `rustc_borrowck` (NLL / Polonius / dropck) | `check`, `drop_check`, `lifetimes`, `summary`, `oracle` |
+| [`sema/verify/`](sema/verify/) | Static safety gates | `smt`, `typestate`, `fortress`, `deadlock` |
+| [`middle/mir/`](middle/mir/) | `rustc_mir_build`, `rustc_mir_transform`, `miri` | `build`, `opt`, `egraph`, `fusion_opt`, `borrow_perceus`, `vectorize`, `regalloc`, `coroutine`, `miri` |
+| [`middle/opt/`](middle/opt/) | High-level & PGO opt | `vynir_opt`, `pgo_bolt`, `multiversion` |
+| [`middle/autodiff/`](middle/autodiff/) | Differentiable IR | `fwd`, `rev`, `gpu` |
+| [`codegen/`](codegen/) | `rustc_codegen_ssa` | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_{core,domain}`, `calls`, [`x86_64/`](codegen/x86_64/), `mir_x86_64`, `mir_arm64`, `arm64*`, `rv64`, `mc_{cfg,peephole,relax}` |
+| [`backend/`](backend/) | GPU & WASM backends | `gpu_{abi_gate,tile,metal_wgsl,spirv,spirv_simd,ptx}`, `wasm_{runtime,opt,selfhost}`, `wasm` |
+| [`linker/`](linker/) | Native object/exe linkers | `pe`, `unix_bare`, `obj_emit`, `debug_info` (DWARF5/PDB) |
+| [`jit/`](jit/) | Incremental & W^X JIT | `core`, `dll_api`, `hot_swap`, `merkle_cache` (`.vyncache` / `.vyni`) |
+| [`debug/`](debug/) | Omni Debugger | `dbg_{flags,emit,io,sym}`, `x86_disasm`, `expr_eval`, `os_native`, `omni_trace`, `tui_cli`, `dap_mcp` |
+| [`security/`](security/) | Supply chain & SLSA-4 | `sha256`, `supply_chain`, `attest` |
+| [`tooling/`](tooling/) | Package & IDE tooling | `vynpm`, `pkg_mcp`, `lsp_doc`, `span_patch` |
 
 ## x86-64 Codegen Package (`compiler/codegen/x86_64/`)
 

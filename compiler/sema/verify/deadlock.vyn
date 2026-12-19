@@ -1,0 +1,1074 @@
+// Vyn Breakthrough V7: Compile-Time Deadlock Freedom Verifier (`compiler/sema/deadlock.vyn`)
+// 100% Pure Vyn, Zero GC, Zero `unsafe`, Zero Runtime Overhead.
+//
+// Proves static deadlock freedom beyond Rust (`rustc` permits all 4 classes in 100% Safe Rust!):
+//   1. Same-Mutex re-entrant self-deadlock (`g1 := m.lock(); g2 := m.lock()` -> `E0838`)
+//   2. Same-RwLock upgrade / downgrade / double-write deadlock (`rw.read()` + `rw.write()`, `rw.write()` + `rw.write()` -> `E0838`; allows `read` + `read`)
+//   3. Interprocedural re-entrant lock deadlock (`g := m.lock(); helper(m)` where `helper` transitively locks `m` -> `E0838`)
+//   4. Whole-program AB-BA & multi-hop lock-order inversion cycle detection across functions (`Bank.a -> Bank.b` vs `Bank.b -> Bank.a` -> `E0838`)
+//
+// Respects lexical scopes, explicit `.drop()`, injected RAII Drop calls, `move`, `if`/`else`/`match` CFG paths, and non-blocking `try_lock`.
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+use compiler::sema::ty::types
+
+struct DlCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    sym: IntBuf
+    mutex_si: i64
+    rwlock_si: i64
+    mguard_si: i64
+    rguard_si: i64
+    wguard_si: i64
+    fn_plock_r: IntBuf   // [fi] bitmask of params 0..31 read-locked
+    fn_plock_w: IntBuf   // [fi] bitmask of params 0..31 exclusively locked
+    fn_glocks: IntBuf    // 4 words/entry: [fi, gkey, kind(1=R,2=W), sp]
+    lock_edges: IntBuf   // 4 words/entry: [from_gkey, to_gkey, from_sp, to_sp]
+    checks_box: IntBuf   // [0] check count
+}
+
+fn dl_find_struct_lit(pool: ByteBuf, sym: IntBuf, lit: str) -> i64 {
+    s_base := ibuf_get(sym, 3)
+    s_cnt := ibuf_get(sym, 4)
+    mut si := 0
+    while si < s_cnt {
+        so := s_base + si * 6
+        if pool_str_eq_lit(pool, ibuf_get(sym, so), ibuf_get(sym, so + 1), lit) {
+            return si
+        }
+        si += 1
+    }
+    return -1
+}
+
+// Env layout (`env`: 6 words/var): [soff, slen, s_idx (-1 if non-struct), param_idx (-1 if local), canon_lkey (-1=self), canon_gkey]
+fn dl_env_find(pool: ByteBuf, env: IntBuf, so: i64, sl: i64) -> i64 {
+    cnt := ibuf_len(env) / 6
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 6
+        if ibuf_get(env, b + 1) == sl and pool_str_eq2(pool, ibuf_get(env, b), sl, so) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn dl_env_push(env: IntBuf, so: i64, sl: i64, si: i64, pi: i64, clk: i64, cgk: i64) {
+    if ibuf_len(env) + 6 <= 3072 {
+        ibuf_push(env, so); ibuf_push(env, sl); ibuf_push(env, si)
+        ibuf_push(env, pi); ibuf_push(env, clk); ibuf_push(env, cgk)
+    }
+}
+
+fn dl_infer_struct_idx(dc: DlCtx, env: IntBuf, enid: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 16 { return -1 }
+    k := ast_kind(dc.nodes, enid)
+    if k == nk_ident() or k == nk_move_ident() {
+        vid := dl_env_find(dc.pool, env, ast_get(dc.nodes, enid, 1), ast_get(dc.nodes, enid, 2))
+        if vid >= 0 { return ibuf_get(env, vid * 6 + 2) }
+        return -1
+    }
+    if k == nk_field() {
+        bsi := dl_infer_struct_idx(dc, env, ast_get(dc.nodes, enid, 1), depth + 1)
+        if bsi >= 0 {
+            col := find_struct_col_idx(dc.pool, dc.sym, bsi, ast_get(dc.nodes, enid, 2) | (ast_get(dc.nodes, enid, 3) << 32))
+            if col >= 0 {
+                fty := ibuf_get(dc.sym, ibuf_get(dc.sym, ibuf_get(dc.sym, 3) + bsi * 6 + 3) + col * 4 + 3)
+                if ty_tag(fty) == 10 { return ty_pay(fty) }
+            }
+        }
+        return -1
+    }
+    if k == nk_call() {
+        cs := ast_get(dc.nodes, enid, 1); cl := ast_get(dc.nodes, enid, 2)
+        si := find_struct_idx(dc.pool, dc.sym, cs, cl)
+        if si >= 0 { return si }
+        fi := find_fn_idx(dc.pool, dc.sym, cs, cl)
+        if fi >= 0 {
+            rty := ibuf_get(dc.sym, ibuf_get(dc.sym, 7) + fi * 10 + 5)
+            if ty_tag(rty) == 10 { return ty_pay(rty) }
+        }
+        return -1
+    }
+    if k == nk_method_call() {
+        bsi := dl_infer_struct_idx(dc, env, ast_get(dc.nodes, enid, 1), depth + 1)
+        if bsi >= 0 {
+            mf := find_struct_method_idx(dc.pool, dc.sym, bsi, ast_get(dc.nodes, enid, 2), ast_get(dc.nodes, enid, 3))
+            if mf >= 0 {
+                rty := ibuf_get(dc.sym, ibuf_get(dc.sym, 7) + mf * 10 + 5)
+                if ty_tag(rty) == 10 { return ty_pay(rty) }
+            }
+        }
+        return -1
+    }
+    if k == nk_or_return() {
+        inner := ast_get(dc.nodes, enid, 1)
+        if inner > 0 and ast_kind(dc.nodes, inner) == nk_call() {
+            fi := find_fn_idx(dc.pool, dc.sym, ast_get(dc.nodes, inner, 1), ast_get(dc.nodes, inner, 2))
+            if fi >= 0 {
+                mut rty := ibuf_get(dc.sym, ibuf_get(dc.sym, 7) + fi * 10 + 5)
+                if ty_tag(rty) == 13 { rty = ty_unwrap(dc.sym, rty) }
+                return dl_ty_sidx(rty)
+            }
+        }
+        return dl_infer_struct_idx(dc, env, inner, depth + 1)
+    }
+    return -1
+}
+
+fn dl_ty_sidx(t: i64) -> i64 {
+    return if ty_tag(t) == 10 { ty_pay(t) } else { -1 }
+}
+
+// Compute canonical `(local_key, global_key, root_param_idx)` into `out3[0..2]` for a lock place (`m`, `bank.acct_a`, `a.b.m`)
+fn dl_resolve_place(dc: DlCtx, env: IntBuf, place: i64, out3: IntBuf) {
+    ibuf_set(out3, 0, -1); ibuf_set(out3, 1, 0); ibuf_set(out3, 2, -1)
+    if place <= 0 { return }
+    k := ast_kind(dc.nodes, place)
+    if k == nk_ident() or k == nk_move_ident() {
+        vid := dl_env_find(dc.pool, env, ast_get(dc.nodes, place, 1), ast_get(dc.nodes, place, 2))
+        if vid >= 0 {
+            vb := vid * 6
+            clk := ibuf_get(env, vb + 4)
+            cgk := ibuf_get(env, vb + 5)
+            ibuf_set(out3, 0, if clk >= 0 { clk } else { (vid + 1) << 16 })
+            ibuf_set(out3, 1, cgk)
+            ibuf_set(out3, 2, ibuf_get(env, vb + 3))
+        }
+        return
+    }
+    if k == nk_field() or k == nk_tuple_idx() {
+        base := ast_get(dc.nodes, place, 1)
+        mut col := -1
+        if k == nk_field() {
+            bsi := dl_infer_struct_idx(dc, env, base, 0)
+            fso := ast_get(dc.nodes, place, 2); fsl := ast_get(dc.nodes, place, 3)
+            if bsi >= 0 { col = find_struct_col_idx(dc.pool, dc.sym, bsi, fso | (fsl << 32)) }
+            if bsi >= 0 and col >= 0 {
+                ibuf_set(out3, 1, ((bsi + 1) << 16) | (col + 1))
+            }
+        } else {
+            col = 0x8000 | (ast_get(dc.nodes, place, 2) & 0x7FFF)
+        }
+        // Walk to root ident for local_key (differentiates `b1.acct_a` vs `b2.acct_a` and `pair.0` vs `pair.1`!)
+        mut cur := base
+        mut hops := 0
+        while hops < 12 and cur > 0 and (ast_kind(dc.nodes, cur) == nk_field() or ast_kind(dc.nodes, cur) == nk_tuple_idx()) {
+            cur = ast_get(dc.nodes, cur, 1)
+            hops += 1
+        }
+        if cur > 0 and (ast_kind(dc.nodes, cur) == nk_ident() or ast_kind(dc.nodes, cur) == nk_move_ident()) {
+            vid := dl_env_find(dc.pool, env, ast_get(dc.nodes, cur, 1), ast_get(dc.nodes, cur, 2))
+            if vid >= 0 {
+                ibuf_set(out3, 0, ((vid + 1) << 16) | (if col >= 0 { col + 1 } else { 0xFFFF }))
+            }
+        }
+    }
+}
+
+// Detect if expression is a blocking lock acquisition: returns `0` (none), `1` (shared read), `2` (exclusive mutex/write),
+// and writes the lock target place AST node into `out_place[0]`.
+fn dl_classify_lock_acq(dc: DlCtx, env: IntBuf, enid: i64, out_place: IntBuf) -> i64 {
+    ibuf_set(out_place, 0, 0)
+    if enid <= 0 { return 0 }
+    k := ast_kind(dc.nodes, enid)
+    if k == nk_method_call() {
+        rec := ast_get(dc.nodes, enid, 1)
+        ms := ast_get(dc.nodes, enid, 2); ml := ast_get(dc.nodes, enid, 3)
+        acnt := ast_get(dc.nodes, enid, 5)
+        if acnt != 0 { return 0 }
+        rsi := dl_infer_struct_idx(dc, env, rec, 0)
+        if rsi >= 0 and rsi == dc.mutex_si and ml == 4 and pool_str_eq_lit(dc.pool, ms, ml, "lock") {
+            ibuf_set(out_place, 0, rec)
+            return 2
+        }
+        if rsi >= 0 and rsi == dc.rwlock_si {
+            if ml == 4 and pool_str_eq_lit(dc.pool, ms, ml, "read") {
+                ibuf_set(out_place, 0, rec)
+                return 1
+            }
+            if ml == 5 and pool_str_eq_lit(dc.pool, ms, ml, "write") {
+                ibuf_set(out_place, 0, rec)
+                return 2
+            }
+        }
+        return 0
+    }
+    if k == nk_call() and ast_get(dc.nodes, enid, 4) == 1 {
+        cs := ast_get(dc.nodes, enid, 1); cl := ast_get(dc.nodes, enid, 2)
+        a0 := ast_get(dc.nodes, ibuf_get(dc.extra, ast_get(dc.nodes, enid, 3)), 4)
+        if cl == 14 and pool_str_eq_lit(dc.pool, cs, cl, "MutexI64__lock") { ibuf_set(out_place, 0, a0); return 2 }
+        if cl == 15 and pool_str_eq_lit(dc.pool, cs, cl, "RwLockI64__read") { ibuf_set(out_place, 0, a0); return 1 }
+        if cl == 16 and pool_str_eq_lit(dc.pool, cs, cl, "RwLockI64__write") { ibuf_set(out_place, 0, a0); return 2 }
+    }
+    return 0
+}
+
+fn dl_is_guard_struct(dc: DlCtx, si: i64) -> bool {
+    if si < 0 { return false }
+    return si == dc.mguard_si or si == dc.rguard_si or si == dc.wguard_si
+}
+
+fn dl_push_glock(dc: DlCtx, fi: i64, gkey: i64, kind: i64, sp: i64) -> bool {
+    if gkey <= 0 or ibuf_len(dc.fn_glocks) + 4 > 16380 { return false }
+    cnt := ibuf_len(dc.fn_glocks) / 4
+    mut i := 0
+    while i < cnt {
+        b := i * 4
+        if ibuf_get(dc.fn_glocks, b) == fi and ibuf_get(dc.fn_glocks, b + 1) == gkey {
+            if kind > ibuf_get(dc.fn_glocks, b + 2) {
+                ibuf_set(dc.fn_glocks, b + 2, kind)
+                return true
+            }
+            return false
+        }
+        i += 1
+    }
+    ibuf_push(dc.fn_glocks, fi); ibuf_push(dc.fn_glocks, gkey); ibuf_push(dc.fn_glocks, kind); ibuf_push(dc.fn_glocks, sp)
+    return true
+}
+
+fn dl_push_lock_edge(dc: DlCtx, from_g: i64, to_g: i64, from_sp: i64, to_sp: i64) {
+    if from_g <= 0 or to_g <= 0 or from_g == to_g or ibuf_len(dc.lock_edges) + 4 > 16380 { return }
+    cnt := ibuf_len(dc.lock_edges) / 4
+    mut i := 0
+    while i < cnt {
+        b := i * 4
+        if ibuf_get(dc.lock_edges, b) == from_g and ibuf_get(dc.lock_edges, b + 1) == to_g { return }
+        i += 1
+    }
+    ibuf_push(dc.lock_edges, from_g); ibuf_push(dc.lock_edges, to_g)
+    ibuf_push(dc.lock_edges, from_sp); ibuf_push(dc.lock_edges, to_sp)
+}
+
+// Phase 1: Scan function AST to collect direct lock acquisitions on params & struct fields + call edges
+fn dl_sum_scan_expr(dc: DlCtx, fi: i64, env: IntBuf, c_edges: IntBuf, out3: IntBuf, out_p: IntBuf, enid: i64, depth: i64) {
+    if enid <= 0 or depth > 48 { return }
+    lk := dl_classify_lock_acq(dc, env, enid, out_p)
+    if lk > 0 {
+        dl_resolve_place(dc, env, ibuf_get(out_p, 0), out3)
+        gk := ibuf_get(out3, 1); pi := ibuf_get(out3, 2)
+        if pi >= 0 and pi < 32 {
+            if lk == 2 { ibuf_set(dc.fn_plock_w, fi, ibuf_get(dc.fn_plock_w, fi) | (1 << pi)) }
+            else { ibuf_set(dc.fn_plock_r, fi, ibuf_get(dc.fn_plock_r, fi) | (1 << pi)) }
+        }
+        if gk > 0 { _ := dl_push_glock(dc, fi, gk, lk, ast_span(dc.nodes, enid)) }
+        return
+    }
+    k := ast_kind(dc.nodes, enid)
+    if k == nk_call() {
+        cs := ast_get(dc.nodes, enid, 1); cl := ast_get(dc.nodes, enid, 2)
+        aoff := ast_get(dc.nodes, enid, 3); acnt := ast_get(dc.nodes, enid, 4)
+        cf := find_fn_idx(dc.pool, dc.sym, cs, cl)
+        if cf >= 0 and cf != fi and ibuf_len(c_edges) + 4 <= 32760 {
+            mut any_p := false
+            mut ai := 0
+            while ai < acnt and ai < 32 {
+                ae := ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4)
+                dl_resolve_place(dc, env, ae, out3)
+                pi := ibuf_get(out3, 2)
+                if pi >= 0 and pi < 32 and ibuf_len(c_edges) + 4 <= 32760 {
+                    ibuf_push(c_edges, fi); ibuf_push(c_edges, cf); ibuf_push(c_edges, pi); ibuf_push(c_edges, ai)
+                    any_p = true
+                }
+                ai += 1
+            }
+            if not any_p and ibuf_len(c_edges) + 4 <= 32760 {
+                ibuf_push(c_edges, fi); ibuf_push(c_edges, cf); ibuf_push(c_edges, -1); ibuf_push(c_edges, -1)
+            }
+        }
+        mut ai := 0
+        while ai < acnt {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4), depth + 1)
+            ai += 1
+        }
+    } else if k == nk_method_call() {
+        rec := ast_get(dc.nodes, enid, 1)
+        bsi := dl_infer_struct_idx(dc, env, rec, 0)
+        mf := if bsi >= 0 { find_struct_method_idx(dc.pool, dc.sym, bsi, ast_get(dc.nodes, enid, 2), ast_get(dc.nodes, enid, 3)) } else { -1 }
+        aoff := ast_get(dc.nodes, enid, 4); acnt := ast_get(dc.nodes, enid, 5)
+        if mf >= 0 and mf != fi and ibuf_len(c_edges) + 4 <= 32760 {
+            mut any_p := false
+            dl_resolve_place(dc, env, rec, out3)
+            if ibuf_get(out3, 2) >= 0 and ibuf_get(out3, 2) < 32 {
+                ibuf_push(c_edges, fi); ibuf_push(c_edges, mf); ibuf_push(c_edges, ibuf_get(out3, 2)); ibuf_push(c_edges, 0)
+                any_p = true
+            }
+            mut ai := 0
+            while ai < acnt and ai + 1 < 32 {
+                dl_resolve_place(dc, env, ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4), out3)
+                if ibuf_get(out3, 2) >= 0 and ibuf_get(out3, 2) < 32 and ibuf_len(c_edges) + 4 <= 32760 {
+                    ibuf_push(c_edges, fi); ibuf_push(c_edges, mf); ibuf_push(c_edges, ibuf_get(out3, 2)); ibuf_push(c_edges, ai + 1)
+                    any_p = true
+                }
+                ai += 1
+            }
+            if not any_p and ibuf_len(c_edges) + 4 <= 32760 {
+                ibuf_push(c_edges, fi); ibuf_push(c_edges, mf); ibuf_push(c_edges, -1); ibuf_push(c_edges, -1)
+            }
+        }
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, rec, depth + 1)
+        mut ai := 0
+        while ai < acnt {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4), depth + 1)
+            ai += 1
+        }
+    } else if k == nk_binary() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 2), depth + 1)
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 3), depth + 1)
+    } else if k == nk_unary() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 2), depth + 1)
+    } else if k == nk_if_expr() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 1), depth + 1)
+        dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 2), depth + 1)
+        dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 3), depth + 1)
+    } else if k == nk_match() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 1), depth + 1)
+        aoff := ast_get(dc.nodes, enid, 2); acnt := ast_get(dc.nodes, enid, 3)
+        mut i := 0
+        while i < acnt {
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, ibuf_get(dc.extra, aoff + i), 3), depth + 1)
+            i += 1
+        }
+    } else if k == nk_or_return() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 1), depth + 1)
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 2), depth + 1)
+        cblk := ast_get(dc.nodes, enid, 4)
+        if cblk > 0 { dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, cblk, depth + 1) }
+    } else if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 1), depth + 1)
+    } else if k == nk_unsafe_block() {
+        dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, enid, 1), depth + 1)
+    } else if k == nk_block() {
+        dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, enid, depth + 1)
+    } else if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(dc.nodes, enid, 1); cnt := ast_get(dc.nodes, enid, 2)
+        mut i := 0
+        while i < cnt { dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ibuf_get(dc.extra, off + i), depth + 1); i += 1 }
+    }
+}
+
+fn dl_sum_scan_block(dc: DlCtx, fi: i64, env: IntBuf, c_edges: IntBuf, out3: IntBuf, out_p: IntBuf, bnid: i64, depth: i64) {
+    if bnid <= 0 or depth > 48 { return }
+    if ast_kind(dc.nodes, bnid) != nk_block() {
+        dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, bnid, depth + 1)
+        return
+    }
+    old_e := ibuf_len(env)
+    off := ast_get(dc.nodes, bnid, 1); cnt := ast_get(dc.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        st := ibuf_get(dc.extra, off + i)
+        sk := ast_kind(dc.nodes, st)
+        if sk == nk_var_decl() {
+            ie := ast_get(dc.nodes, st, 5)
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ie, depth + 1)
+            si := dl_infer_struct_idx(dc, env, ie, 0)
+            mut rpi := -1; mut clk := -1; mut cgk := 0
+            if si >= 0 and (si == dc.mutex_si or si == dc.rwlock_si) {
+                dl_resolve_place(dc, env, ie, out3)
+                clk = ibuf_get(out3, 0); cgk = ibuf_get(out3, 1); rpi = ibuf_get(out3, 2)
+            }
+            dl_env_push(env, ast_get(dc.nodes, st, 1), ast_get(dc.nodes, st, 2), si, rpi, clk, cgk)
+        } else if sk == nk_tuple_destruct() {
+            noff := ast_get(dc.nodes, st, 1); ncnt := ast_get(dc.nodes, st, 2); rhs := ast_get(dc.nodes, st, 3)
+            if rhs > 0 and ast_kind(dc.nodes, rhs) == nk_tuple() and ast_get(dc.nodes, rhs, 2) == ncnt {
+                toff := ast_get(dc.nodes, rhs, 1)
+                mut ti := 0
+                while ti < ncnt {
+                    el := ibuf_get(dc.extra, toff + ti)
+                    dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, el, depth + 1)
+                    si_t := dl_infer_struct_idx(dc, env, el, 0)
+                    mut rpi := -1; mut clk := -1; mut cgk := 0
+                    if si_t >= 0 and (si_t == dc.mutex_si or si_t == dc.rwlock_si) {
+                        dl_resolve_place(dc, env, el, out3)
+                        clk = ibuf_get(out3, 0); cgk = ibuf_get(out3, 1); rpi = ibuf_get(out3, 2)
+                    }
+                    dl_env_push(env, ibuf_get(dc.extra, noff + ti * 2), ibuf_get(dc.extra, noff + ti * 2 + 1), si_t, rpi, clk, cgk)
+                    ti += 1
+                }
+            } else {
+                dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, rhs, depth + 1)
+                mut ti := 0
+                while ti < ncnt {
+                    dl_env_push(env, ibuf_get(dc.extra, noff + ti * 2), ibuf_get(dc.extra, noff + ti * 2 + 1), -1, -1, -1, 0)
+                    ti += 1
+                }
+            }
+        } else if sk == nk_assign() {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 2), depth + 1)
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 3), depth + 1)
+        } else if sk == nk_expr_stmt() or sk == nk_return() or sk == nk_defer() {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 1), depth + 1)
+        } else if sk == nk_if() {
+            mut cur_if := st
+            mut ch_n := 0
+            while cur_if > 0 and ast_kind(dc.nodes, cur_if) == nk_if() and ch_n < 128 {
+                dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, cur_if, 1), depth + 1)
+                dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, cur_if, 2), depth + 1)
+                cur_if = ast_get(dc.nodes, cur_if, 3)
+                ch_n += 1
+            }
+            if cur_if > 0 { dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, cur_if, depth + 1) }
+        } else if sk == nk_while() {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 1), depth + 1)
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 2), depth + 1)
+        } else if sk == nk_for_range() or sk == nk_par_for_range() {
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 5), depth + 1)
+        } else if sk == nk_for_each() or sk == nk_par_for_each() {
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 4), depth + 1)
+        } else if sk == nk_unsafe_block() {
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, ast_get(dc.nodes, st, 1), depth + 1)
+        } else if sk == nk_match() {
+            dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, st, depth + 1)
+        } else if sk == nk_block() {
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, st, depth + 1)
+        }
+        i += 1
+    }
+    tl := ast_get(dc.nodes, bnid, 3)
+    if tl > 0 { dl_sum_scan_expr(dc, fi, env, c_edges, out3, out_p, tl, depth + 1) }
+    ibuf_truncate(env, old_e)
+}
+
+// Phase 2: Active guard tracking (`held`: 7 words/entry = [guard_vid, lkey, gkey, kind, scope_depth, acq_sp, active])
+fn dl_deactivate_guard(held: IntBuf, guard_vid: i64) {
+    if guard_vid < 0 { return }
+    cnt := ibuf_len(held) / 7
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 7
+        if ibuf_get(held, b + 6) == 1 and ibuf_get(held, b) == guard_vid {
+            ibuf_set(held, b + 6, 0)
+        }
+        i -= 1
+    }
+}
+
+fn dl_check_acquire(dc: DlCtx, held: IntBuf, lkey: i64, gkey: i64, kind: i64, sp: i64) {
+    ibuf_set(dc.checks_box, 0, ibuf_get(dc.checks_box, 0) + 1)
+    cnt := ibuf_len(held) / 7
+    mut i := 0
+    while i < cnt {
+        b := i * 7
+        if ibuf_get(held, b + 6) == 1 {
+            hlk := ibuf_get(held, b + 1)
+            hgk := ibuf_get(held, b + 2)
+            hk := ibuf_get(held, b + 3)
+            hsp := ibuf_get(held, b + 5)
+            same_lock := (lkey >= 0 and hlk == lkey) or (gkey > 0 and hgk == gkey)
+            if same_lock and (kind == 2 or hk == 2) {
+                bt_record_err_note(dc.sym, sp, 838, hsp, 13)
+                return
+            }
+            if hgk > 0 and gkey > 0 and hgk != gkey {
+                dl_push_lock_edge(dc, hgk, gkey, hsp, sp)
+            }
+        }
+        i += 1
+    }
+}
+
+fn dl_check_callee_locks(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, cf: i64, rec: i64, aoff: i64, acnt: i64, sp: i64) {
+    if cf < 0 or ibuf_len(held) == 0 { return }
+    pr := ibuf_get(dc.fn_plock_r, cf)
+    pw := ibuf_get(dc.fn_plock_w, cf)
+    if (pr | pw) != 0 {
+        p_off := if rec > 0 { 1 } else { 0 }
+        if rec > 0 and ((pr | pw) & 1) != 0 {
+            dl_resolve_place(dc, env, rec, out3)
+            dl_check_acquire(dc, held, ibuf_get(out3, 0), ibuf_get(out3, 1), if (pw & 1) != 0 { 2 } else { 1 }, sp)
+            if ibuf_get(dc.sym, 0) > 0 { return }
+        }
+        mut ai := 0
+        while ai < acnt and ai + p_off < 32 {
+            bit := 1 << (ai + p_off)
+            if ((pr | pw) & bit) != 0 {
+                ae := ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4)
+                dl_resolve_place(dc, env, ae, out3)
+                dl_check_acquire(dc, held, ibuf_get(out3, 0), ibuf_get(out3, 1), if (pw & bit) != 0 { 2 } else { 1 }, sp)
+                if ibuf_get(dc.sym, 0) > 0 { return }
+            }
+            ai += 1
+        }
+    }
+    gcnt := ibuf_len(dc.fn_glocks) / 4
+    mut gi := 0
+    while gi < gcnt {
+        gb := gi * 4
+        if ibuf_get(dc.fn_glocks, gb) == cf {
+            dl_check_acquire(dc, held, -1, ibuf_get(dc.fn_glocks, gb + 1), ibuf_get(dc.fn_glocks, gb + 2), sp)
+            if ibuf_get(dc.sym, 0) > 0 { return }
+        }
+        gi += 1
+    }
+}
+
+// When a helper function/method returns an active RAII lock guard (`MutexI64Guard`/`Rw*Guard*`),
+// bind the returned guard into `held` so subsequent re-locks in the caller are caught (`E0838`)!
+fn dl_bind_returned_guard(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, cf: i64, rec: i64, aoff: i64, acnt: i64, bind_vid: i64, sdepth: i64, sp: i64) {
+    if cf < 0 or bind_vid < 0 or ibuf_get(dc.sym, 0) > 0 { return }
+    rty := ibuf_get(dc.sym, ibuf_get(dc.sym, 7) + cf * 10 + 5)
+    mut eff_rty := rty
+    if ty_tag(eff_rty) == 13 { eff_rty = ty_unwrap(dc.sym, eff_rty) }
+    rsi := dl_ty_sidx(eff_rty)
+    if not dl_is_guard_struct(dc, rsi) { return }
+    gkind := if rsi == dc.rguard_si { 1 } else { 2 }
+    pr := ibuf_get(dc.fn_plock_r, cf)
+    pw := ibuf_get(dc.fn_plock_w, cf)
+    p_off := if rec > 0 { 1 } else { 0 }
+    if rec > 0 and ((pr | pw) & 1) != 0 and ibuf_len(held) + 7 <= 448 {
+        dl_resolve_place(dc, env, rec, out3)
+        ibuf_push(held, bind_vid); ibuf_push(held, ibuf_get(out3, 0)); ibuf_push(held, ibuf_get(out3, 1))
+        ibuf_push(held, gkind); ibuf_push(held, sdepth); ibuf_push(held, sp); ibuf_push(held, 1)
+    }
+    mut ai := 0
+    while ai < acnt and ai + p_off < 32 {
+        bit := 1 << (ai + p_off)
+        if ((pr | pw) & bit) != 0 and ibuf_len(held) + 7 <= 448 {
+            ae := ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 4)
+            dl_resolve_place(dc, env, ae, out3)
+            ibuf_push(held, bind_vid); ibuf_push(held, ibuf_get(out3, 0)); ibuf_push(held, ibuf_get(out3, 1))
+            ibuf_push(held, gkind); ibuf_push(held, sdepth); ibuf_push(held, sp); ibuf_push(held, 1)
+        }
+        ai += 1
+    }
+    gcnt := ibuf_len(dc.fn_glocks) / 4
+    mut gi := 0
+    while gi < gcnt {
+        gb := gi * 4
+        if ibuf_get(dc.fn_glocks, gb) == cf and ibuf_len(held) + 7 <= 448 {
+            ibuf_push(held, bind_vid); ibuf_push(held, -1); ibuf_push(held, ibuf_get(dc.fn_glocks, gb + 1))
+            ibuf_push(held, gkind); ibuf_push(held, sdepth); ibuf_push(held, sp); ibuf_push(held, 1)
+        }
+        gi += 1
+    }
+}
+
+fn dl_transfer_guard(held: IntBuf, old_vid: i64, new_vid: i64, new_sdepth: i64) {
+    if old_vid < 0 or new_vid < 0 { return }
+    cnt := ibuf_len(held) / 7
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 7
+        if ibuf_get(held, b + 6) == 1 and ibuf_get(held, b) == old_vid {
+            ibuf_set(held, b, new_vid)
+            ibuf_set(held, b + 4, new_sdepth)
+        }
+        i -= 1
+    }
+}
+
+fn dl_check_expr(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, out_p: IntBuf, enid: i64, bind_vid: i64, sdepth: i64, depth: i64) {
+    if enid <= 0 or depth > 48 or ibuf_get(dc.sym, 0) > 0 { return }
+    sp := ast_span(dc.nodes, enid)
+    lk := dl_classify_lock_acq(dc, env, enid, out_p)
+    if lk > 0 {
+        dl_resolve_place(dc, env, ibuf_get(out_p, 0), out3)
+        lk_l := ibuf_get(out3, 0); lk_g := ibuf_get(out3, 1)
+        dl_check_acquire(dc, held, lk_l, lk_g, lk, sp)
+        if ibuf_get(dc.sym, 0) == 0 and bind_vid >= 0 and ibuf_len(held) + 7 <= 448 {
+            ibuf_push(held, bind_vid); ibuf_push(held, lk_l); ibuf_push(held, lk_g)
+            ibuf_push(held, lk); ibuf_push(held, sdepth); ibuf_push(held, sp); ibuf_push(held, 1)
+        }
+        return
+    }
+    k := ast_kind(dc.nodes, enid)
+    if k == nk_move_ident() {
+        vid := dl_env_find(dc.pool, env, ast_get(dc.nodes, enid, 1), ast_get(dc.nodes, enid, 2))
+        if vid >= 0 {
+            if bind_vid >= 0 { dl_transfer_guard(held, vid, bind_vid, sdepth) }
+            else { dl_deactivate_guard(held, vid) }
+        }
+        return
+    }
+    if k == nk_ident() and bind_vid >= 0 {
+        vid := dl_env_find(dc.pool, env, ast_get(dc.nodes, enid, 1), ast_get(dc.nodes, enid, 2))
+        if vid >= 0 and vid != bind_vid { dl_transfer_guard(held, vid, bind_vid, sdepth) }
+        return
+    }
+    if k == nk_call() {
+        cs := ast_get(dc.nodes, enid, 1); cl := ast_get(dc.nodes, enid, 2)
+        aoff := ast_get(dc.nodes, enid, 3); acnt := ast_get(dc.nodes, enid, 4)
+        // Compiler-injected RAII Drop calls (`MutexI64Guard__drop(mut g)` etc.) release the guard!
+        if acnt == 1 and (pool_str_eq_lit(dc.pool, cs, cl, "MutexI64Guard__drop") or pool_str_eq_lit(dc.pool, cs, cl, "RwReadGuardI64__drop") or pool_str_eq_lit(dc.pool, cs, cl, "RwWriteGuardI64__drop")) {
+            ae0 := ast_get(dc.nodes, ibuf_get(dc.extra, aoff), 4)
+            if ae0 > 0 and (ast_kind(dc.nodes, ae0) == nk_ident() or ast_kind(dc.nodes, ae0) == nk_move_ident()) {
+                vid0 := dl_env_find(dc.pool, env, ast_get(dc.nodes, ae0, 1), ast_get(dc.nodes, ae0, 2))
+                if vid0 >= 0 { dl_deactivate_guard(held, vid0) }
+            }
+            return
+        }
+        mut ai := 0
+        while ai < acnt {
+            ca := ibuf_get(dc.extra, aoff + ai)
+            ae := ast_get(dc.nodes, ca, 4)
+            dl_check_expr(dc, env, held, out3, out_p, ae, -1, sdepth, depth + 1)
+            if ast_get(dc.nodes, ca, 1) == pmode_move() and ae > 0 and ast_kind(dc.nodes, ae) == nk_ident() {
+                mv_v := dl_env_find(dc.pool, env, ast_get(dc.nodes, ae, 1), ast_get(dc.nodes, ae, 2))
+                if mv_v >= 0 { dl_deactivate_guard(held, mv_v) }
+            }
+            ai += 1
+        }
+        cf := find_fn_idx(dc.pool, dc.sym, cs, cl)
+        if cf >= 0 {
+            dl_check_callee_locks(dc, env, held, out3, cf, 0, aoff, acnt, sp)
+            dl_bind_returned_guard(dc, env, held, out3, cf, 0, aoff, acnt, bind_vid, sdepth, sp)
+        }
+    } else if k == nk_method_call() {
+        rec := ast_get(dc.nodes, enid, 1)
+        ms := ast_get(dc.nodes, enid, 2); ml := ast_get(dc.nodes, enid, 3)
+        aoff := ast_get(dc.nodes, enid, 4); acnt := ast_get(dc.nodes, enid, 5)
+        if ml == 4 and pool_str_eq_lit(dc.pool, ms, ml, "drop") and ast_kind(dc.nodes, rec) == nk_ident() {
+            rvid := dl_env_find(dc.pool, env, ast_get(dc.nodes, rec, 1), ast_get(dc.nodes, rec, 2))
+            if rvid >= 0 { dl_deactivate_guard(held, rvid) }
+            return
+        }
+        dl_check_expr(dc, env, held, out3, out_p, rec, -1, sdepth, depth + 1)
+        mut ai := 0
+        while ai < acnt {
+            ca := ibuf_get(dc.extra, aoff + ai)
+            ae := ast_get(dc.nodes, ca, 4)
+            dl_check_expr(dc, env, held, out3, out_p, ae, -1, sdepth, depth + 1)
+            if ast_get(dc.nodes, ca, 1) == pmode_move() and ae > 0 and ast_kind(dc.nodes, ae) == nk_ident() {
+                mv_v := dl_env_find(dc.pool, env, ast_get(dc.nodes, ae, 1), ast_get(dc.nodes, ae, 2))
+                if mv_v >= 0 { dl_deactivate_guard(held, mv_v) }
+            }
+            ai += 1
+        }
+        bsi := dl_infer_struct_idx(dc, env, rec, 0)
+        mf := if bsi >= 0 { find_struct_method_idx(dc.pool, dc.sym, bsi, ms, ml) } else { -1 }
+        if mf >= 0 {
+            dl_check_callee_locks(dc, env, held, out3, mf, rec, aoff, acnt, sp)
+            dl_bind_returned_guard(dc, env, held, out3, mf, rec, aoff, acnt, bind_vid, sdepth, sp)
+        }
+    } else if k == nk_binary() {
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 2), -1, sdepth, depth + 1)
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 3), -1, sdepth, depth + 1)
+    } else if k == nk_unary() {
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 2), -1, sdepth, depth + 1)
+    } else if k == nk_if_expr() {
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 1), -1, sdepth, depth + 1)
+        h_pre := ibuf_len(held)
+        h_snap := ibuf_new(h_pre + 4)
+        mut ki := 0
+        while ki < h_pre { ibuf_push(h_snap, ibuf_get(held, ki)); ki += 1 }
+        dl_check_block_val(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 2), bind_vid, sdepth + 1, depth + 1)
+        h_then_n := ibuf_len(held)
+        h_then := ibuf_new(h_then_n + 4)
+        ki = 0
+        while ki < h_then_n { ibuf_push(h_then, ibuf_get(held, ki)); ki += 1 }
+        ibuf_truncate(held, h_pre)
+        ki = 0
+        while ki < h_pre { ibuf_set(held, ki, ibuf_get(h_snap, ki)); ki += 1 }
+        dl_check_block_val(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 3), bind_vid, sdepth + 1, depth + 1)
+        // Merge pre-existing guards (active if active on EITHER branch) + keep any guard bound to `bind_vid` from `then`!
+        ki = 0
+        while ki < h_pre / 7 {
+            if ibuf_get(h_then, ki * 7 + 6) == 1 { ibuf_set(held, ki * 7 + 6, 1) }
+            ki += 1
+        }
+        if bind_vid >= 0 {
+            mut ti := h_pre
+            while ti + 6 < h_then_n and ibuf_len(held) + 7 <= 448 {
+                if ibuf_get(h_then, ti) == bind_vid and ibuf_get(h_then, ti + 6) == 1 {
+                    mut ci := 0
+                    while ci < 7 { ibuf_push(held, ibuf_get(h_then, ti + ci)); ci += 1 }
+                }
+                ti += 7
+            }
+        }
+        buf_free(move h_then)
+        buf_free(move h_snap)
+    } else if k == nk_or_return() {
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 1), bind_vid, sdepth, depth + 1)
+        cblk := ast_get(dc.nodes, enid, 4)
+        if cblk > 0 { dl_check_block(dc, env, held, out3, out_p, cblk, sdepth + 1, depth + 1) }
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 2), -1, sdepth, depth + 1)
+    } else if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() {
+        dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 1), -1, sdepth, depth + 1)
+    } else if k == nk_unsafe_block() {
+        dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, enid, 1), sdepth + 1, depth + 1)
+    } else if k == nk_block() {
+        dl_check_block(dc, env, held, out3, out_p, enid, sdepth + 1, depth + 1)
+    } else if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(dc.nodes, enid, 1); cnt := ast_get(dc.nodes, enid, 2)
+        mut i := 0
+        while i < cnt { dl_check_expr(dc, env, held, out3, out_p, ibuf_get(dc.extra, off + i), -1, sdepth, depth + 1); i += 1 }
+    }
+}
+
+fn dl_check_if(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, out_p: IntBuf, st: i64, sdepth: i64, depth: i64) {
+    if st <= 0 or depth > 48 or ibuf_get(dc.sym, 0) > 0 { return }
+    dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 1), -1, sdepth, depth + 1)
+    h_pre := ibuf_len(held)
+    h_snap := ibuf_new(h_pre + 4)
+    mut k := 0
+    while k < h_pre { ibuf_push(h_snap, ibuf_get(held, k)); k += 1 }
+    dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 2), sdepth + 1, depth + 1)
+    h_then := ibuf_new(h_pre + 4)
+    k = 0
+    while k < h_pre { ibuf_push(h_then, ibuf_get(held, k)); k += 1 }
+    k = 0
+    while k < h_pre { ibuf_set(held, k, ibuf_get(h_snap, k)); k += 1 }
+    eb := ast_get(dc.nodes, st, 3)
+    if eb > 0 {
+        if ast_kind(dc.nodes, eb) == nk_if() {
+            dl_check_if(dc, env, held, out3, out_p, eb, sdepth, depth + 1)
+        } else {
+            dl_check_block(dc, env, held, out3, out_p, eb, sdepth + 1, depth + 1)
+        }
+    }
+    // Merge: guard remains active if active on EITHER branch!
+    k = 0
+    while k < h_pre / 7 {
+        if ibuf_get(h_then, k * 7 + 6) == 1 { ibuf_set(held, k * 7 + 6, 1) }
+        k += 1
+    }
+    buf_free(move h_then)
+    buf_free(move h_snap)
+}
+
+fn dl_check_block_val(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, out_p: IntBuf, bnid: i64, bind_vid: i64, sdepth: i64, depth: i64) {
+    if bnid <= 0 or depth > 48 or ibuf_get(dc.sym, 0) > 0 { return }
+    if ast_kind(dc.nodes, bnid) != nk_block() {
+        dl_check_expr(dc, env, held, out3, out_p, bnid, bind_vid, sdepth, depth + 1)
+        return
+    }
+    old_e := ibuf_len(env)
+    old_h := ibuf_len(held)
+    off := ast_get(dc.nodes, bnid, 1); cnt := ast_get(dc.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt and ibuf_get(dc.sym, 0) == 0 {
+        // Check body statements inside block-valued expression
+        st := ibuf_get(dc.extra, off + i)
+        if ast_kind(dc.nodes, st) == nk_block() { dl_check_block(dc, env, held, out3, out_p, st, sdepth + 1, depth + 1) }
+        else { dl_check_expr(dc, env, held, out3, out_p, st, -1, sdepth, depth + 1) }
+        i += 1
+    }
+    tl := ast_get(dc.nodes, bnid, 3)
+    if tl > 0 and ibuf_get(dc.sym, 0) == 0 {
+        dl_check_expr(dc, env, held, out3, out_p, tl, bind_vid, sdepth, depth + 1)
+    }
+    // Preserve only guards bound to outer `bind_vid`; drop block-local guards
+    mut wr := old_h
+    mut rd := old_h
+    hn := ibuf_len(held)
+    while rd + 6 < hn {
+        if bind_vid >= 0 and ibuf_get(held, rd) == bind_vid and ibuf_get(held, rd + 6) == 1 {
+            if wr != rd {
+                mut ci := 0
+                while ci < 7 { ibuf_set(held, wr + ci, ibuf_get(held, rd + ci)); ci += 1 }
+            }
+            wr += 7
+        }
+        rd += 7
+    }
+    ibuf_truncate(held, wr)
+    ibuf_truncate(env, old_e)
+}
+
+fn dl_check_block(dc: DlCtx, env: IntBuf, held: IntBuf, out3: IntBuf, out_p: IntBuf, bnid: i64, sdepth: i64, depth: i64) {
+    if bnid <= 0 or depth > 48 or ibuf_get(dc.sym, 0) > 0 { return }
+    if ast_kind(dc.nodes, bnid) != nk_block() {
+        dl_check_expr(dc, env, held, out3, out_p, bnid, -1, sdepth, depth + 1)
+        return
+    }
+    old_e := ibuf_len(env)
+    old_h := ibuf_len(held)
+    off := ast_get(dc.nodes, bnid, 1); cnt := ast_get(dc.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt and ibuf_get(dc.sym, 0) == 0 {
+        st := ibuf_get(dc.extra, off + i)
+        sk := ast_kind(dc.nodes, st)
+        if sk == nk_var_decl() {
+            ie := ast_get(dc.nodes, st, 5)
+            vid := ibuf_len(env) / 6
+            dl_check_expr(dc, env, held, out3, out_p, ie, vid, sdepth, depth + 1)
+            si := dl_infer_struct_idx(dc, env, ie, 0)
+            mut rpi := -1; mut clk := -1; mut cgk := 0
+            if si >= 0 and (si == dc.mutex_si or si == dc.rwlock_si) {
+                dl_resolve_place(dc, env, ie, out3)
+                clk = ibuf_get(out3, 0); cgk = ibuf_get(out3, 1); rpi = ibuf_get(out3, 2)
+            }
+            dl_env_push(env, ast_get(dc.nodes, st, 1), ast_get(dc.nodes, st, 2), si, rpi, clk, cgk)
+        } else if sk == nk_tuple_destruct() {
+            noff := ast_get(dc.nodes, st, 1); ncnt := ast_get(dc.nodes, st, 2); rhs := ast_get(dc.nodes, st, 3)
+            if rhs > 0 and ast_kind(dc.nodes, rhs) == nk_tuple() and ast_get(dc.nodes, rhs, 2) == ncnt {
+                toff := ast_get(dc.nodes, rhs, 1)
+                mut ti := 0
+                while ti < ncnt and ibuf_get(dc.sym, 0) == 0 {
+                    el := ibuf_get(dc.extra, toff + ti)
+                    vid_t := ibuf_len(env) / 6
+                    dl_check_expr(dc, env, held, out3, out_p, el, vid_t, sdepth, depth + 1)
+                    si_t := dl_infer_struct_idx(dc, env, el, 0)
+                    mut rpi := -1; mut clk := -1; mut cgk := 0
+                    if si_t >= 0 and (si_t == dc.mutex_si or si_t == dc.rwlock_si) {
+                        dl_resolve_place(dc, env, el, out3)
+                        clk = ibuf_get(out3, 0); cgk = ibuf_get(out3, 1); rpi = ibuf_get(out3, 2)
+                    }
+                    dl_env_push(env, ibuf_get(dc.extra, noff + ti * 2), ibuf_get(dc.extra, noff + ti * 2 + 1), si_t, rpi, clk, cgk)
+                    ti += 1
+                }
+            } else {
+                dl_check_expr(dc, env, held, out3, out_p, rhs, -1, sdepth, depth + 1)
+                mut ti := 0
+                while ti < ncnt {
+                    dl_env_push(env, ibuf_get(dc.extra, noff + ti * 2), ibuf_get(dc.extra, noff + ti * 2 + 1), -1, -1, -1, 0)
+                    ti += 1
+                }
+            }
+        } else if sk == nk_assign() {
+            tgt := ast_get(dc.nodes, st, 2); rhs := ast_get(dc.nodes, st, 3)
+            mut bvid := -1
+            if ast_get(dc.nodes, st, 1) == aop_eq() and ast_kind(dc.nodes, tgt) == nk_ident() {
+                bvid = dl_env_find(dc.pool, env, ast_get(dc.nodes, tgt, 1), ast_get(dc.nodes, tgt, 2))
+            }
+            dl_check_expr(dc, env, held, out3, out_p, rhs, bvid, sdepth, depth + 1)
+        } else if sk == nk_expr_stmt() or sk == nk_return() or sk == nk_defer() {
+            dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 1), -1, sdepth, depth + 1)
+        } else if sk == nk_if() {
+            dl_check_if(dc, env, held, out3, out_p, st, sdepth, depth + 1)
+        } else if sk == nk_while() {
+            dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 1), -1, sdepth, depth + 1)
+            dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 2), sdepth + 1, depth + 1)
+        } else if sk == nk_for_range() or sk == nk_par_for_range() {
+            dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 5), sdepth + 1, depth + 1)
+        } else if sk == nk_for_each() or sk == nk_par_for_each() {
+            dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 4), sdepth + 1, depth + 1)
+        } else if sk == nk_unsafe_block() {
+            dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 1), sdepth + 1, depth + 1)
+        } else if sk == nk_match() {
+            dl_check_expr(dc, env, held, out3, out_p, ast_get(dc.nodes, st, 1), -1, sdepth, depth + 1)
+            h_pre := ibuf_len(held)
+            h_snap := ibuf_new(h_pre + 4)
+            mut k := 0
+            while k < h_pre { ibuf_push(h_snap, ibuf_get(held, k)); k += 1 }
+            aoff := ast_get(dc.nodes, st, 2); acnt := ast_get(dc.nodes, st, 3)
+            mut ai := 0
+            while ai < acnt {
+                k = 0
+                while k < h_pre { ibuf_set(held, k, ibuf_get(h_snap, k)); k += 1 }
+                dl_check_block(dc, env, held, out3, out_p, ast_get(dc.nodes, ibuf_get(dc.extra, aoff + ai), 3), sdepth + 1, depth + 1)
+                ai += 1
+            }
+            k = 0
+            while k < h_pre { ibuf_set(held, k, ibuf_get(h_snap, k)); k += 1 }
+            buf_free(move h_snap)
+        } else if sk == nk_block() {
+            dl_check_block(dc, env, held, out3, out_p, st, sdepth + 1, depth + 1)
+        }
+        i += 1
+    }
+    tl := ast_get(dc.nodes, bnid, 3)
+    if tl > 0 and ibuf_get(dc.sym, 0) == 0 {
+        dl_check_expr(dc, env, held, out3, out_p, tl, -1, sdepth, depth + 1)
+    }
+    ibuf_truncate(held, old_h)
+    ibuf_truncate(env, old_e)
+}
+
+// Phase 3: DFS cycle detection over the global Lock-Order Graph (`lock_edges`) -> detects AB-BA & N-way cycles!
+fn dl_detect_lock_order_cycles(dc: DlCtx) {
+    ecnt := ibuf_len(dc.lock_edges) / 4
+    if ecnt < 2 { return }
+    // Collect unique lock-order nodes
+    nodes_u := ibuf_new(ecnt * 2 + 8)
+    mut i := 0
+    while i < ecnt {
+        u := ibuf_get(dc.lock_edges, i * 4)
+        mut found := false
+        mut j := 0
+        while j < ibuf_len(nodes_u) { if ibuf_get(nodes_u, j) == u { found = true; break }; j += 1 }
+        if not found { ibuf_push(nodes_u, u) }
+        i += 1
+    }
+    vis := ibuf_new(ecnt * 2 + 8)
+    stk := ibuf_new(ecnt * 2 + 8)
+    mut ni := 0
+    while ni < ibuf_len(nodes_u) and ibuf_get(dc.sym, 0) == 0 {
+        start := ibuf_get(nodes_u, ni)
+        ibuf_truncate(vis, 0)
+        ibuf_truncate(stk, 0)
+        // Push direct successors of `start`
+        mut ei := 0
+        while ei < ecnt {
+            eb := ei * 4
+            if ibuf_get(dc.lock_edges, eb) == start {
+                ibuf_push(stk, ibuf_get(dc.lock_edges, eb + 1))
+                ibuf_push(stk, ibuf_get(dc.lock_edges, eb + 3)) // first edge `to_sp` as causal note
+            }
+            ei += 1
+        }
+        while ibuf_len(stk) > 0 and ibuf_get(dc.sym, 0) == 0 {
+            nlen := ibuf_len(stk)
+            cur := ibuf_get(stk, nlen - 2)
+            first_sp := ibuf_get(stk, nlen - 1)
+            ibuf_truncate(stk, nlen - 2)
+            mut seen := false
+            mut vi := 0
+            while vi < ibuf_len(vis) { if ibuf_get(vis, vi) == cur { seen = true; break }; vi += 1 }
+            if seen { continue }
+            ibuf_push(vis, cur)
+            ei = 0
+            while ei < ecnt {
+                eb := ei * 4
+                if ibuf_get(dc.lock_edges, eb) == cur {
+                    nxt := ibuf_get(dc.lock_edges, eb + 1)
+                    if nxt == start {
+                        // AB-BA / N-way lock-order inversion cycle proven statically!
+                        bt_record_err_note(dc.sym, ibuf_get(dc.lock_edges, eb + 3), 838, first_sp, 13)
+                        break
+                    }
+                    if ibuf_len(stk) + 2 <= ecnt * 2 + 6 {
+                        ibuf_push(stk, nxt)
+                        ibuf_push(stk, first_sp)
+                    }
+                }
+                ei += 1
+            }
+        }
+        ni += 1
+    }
+    buf_free(move stk)
+    buf_free(move vis)
+    buf_free(move nodes_u)
+}
+
+// Top-Level Deadlock Freedom Verification Gate (`E0838`)
+fn fusion_deadlock_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> bool {
+    mutex_si := dl_find_struct_lit(pool, sym, "MutexI64")
+    rwlock_si := dl_find_struct_lit(pool, sym, "RwLockI64")
+    if mutex_si < 0 and rwlock_si < 0 { return true }
+
+    mguard_si := dl_find_struct_lit(pool, sym, "MutexI64Guard")
+    rguard_si := dl_find_struct_lit(pool, sym, "RwReadGuardI64")
+    wguard_si := dl_find_struct_lit(pool, sym, "RwWriteGuardI64")
+
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    err_before := ibuf_get(sym, 0)
+
+    fn_plock_r := ibuf_new(f_cnt + 8)
+    fn_plock_w := ibuf_new(f_cnt + 8)
+    mut fi := 0
+    while fi < f_cnt { ibuf_push(fn_plock_r, 0); ibuf_push(fn_plock_w, 0); fi += 1 }
+    fn_glocks := ibuf_new(16384)
+    lock_edges := ibuf_new(16384)
+    checks_box := ibuf_new(2); ibuf_push(checks_box, 0)
+    dc := DlCtx(
+        pool = pool, nodes = nodes, extra = extra, sym = sym,
+        mutex_si = mutex_si, rwlock_si = rwlock_si, mguard_si = mguard_si, rguard_si = rguard_si, wguard_si = wguard_si,
+        fn_plock_r = fn_plock_r, fn_plock_w = fn_plock_w, fn_glocks = fn_glocks, lock_edges = lock_edges, checks_box = checks_box
+    )
+
+    env := ibuf_new(3072)
+    c_edges := ibuf_new(32768)
+    out3 := ibuf_new(4); ibuf_push(out3, 0); ibuf_push(out3, 0); ibuf_push(out3, 0)
+    out_p := ibuf_new(2); ibuf_push(out_p, 0)
+
+    // Phase 1: Interprocedural lock acquisition summary extraction
+    fi = 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        fnid := ibuf_get(sym, fo + 2)
+        flags := ibuf_get(sym, fo + 9)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 and (flags & fnflag_extern()) == 0 and (flags & fnflag_std_trusted()) == 0 {
+            ibuf_truncate(env, 0)
+            p_base := ibuf_get(sym, fo + 3); p_cnt := ibuf_get(sym, fo + 4)
+            mut pi := 0
+            while pi < p_cnt {
+                po := p_base + pi * 6
+                pty := ibuf_get(sym, po + 3)
+                psi := if ty_tag(pty) == 10 { ty_pay(pty) } else { -1 }
+                dl_env_push(env, ibuf_get(sym, po), ibuf_get(sym, po + 1), psi, pi, -1, 0)
+                pi += 1
+            }
+            dl_sum_scan_block(dc, fi, env, c_edges, out3, out_p, body, 0)
+        }
+        fi += 1
+    }
+
+    // Fixed-point propagation over `c_edges` (param lock bitmasks + struct-field `fn_glocks`)
+    ce_cnt := ibuf_len(c_edges) / 4
+    mut round := 0
+    while round < 12 and ce_cnt > 0 {
+        mut ch := false
+        mut ei := 0
+        while ei < ce_cnt {
+            cb := ei * 4
+            caller := ibuf_get(c_edges, cb); callee := ibuf_get(c_edges, cb + 1)
+            pi_c := ibuf_get(c_edges, cb + 2); ai_c := ibuf_get(c_edges, cb + 3)
+            if pi_c >= 0 and ai_c >= 0 {
+                if (ibuf_get(fn_plock_r, callee) & (1 << ai_c)) != 0 and (ibuf_get(fn_plock_r, caller) & (1 << pi_c)) == 0 {
+                    ibuf_set(fn_plock_r, caller, ibuf_get(fn_plock_r, caller) | (1 << pi_c)); ch = true
+                }
+                if (ibuf_get(fn_plock_w, callee) & (1 << ai_c)) != 0 and (ibuf_get(fn_plock_w, caller) & (1 << pi_c)) == 0 {
+                    ibuf_set(fn_plock_w, caller, ibuf_get(fn_plock_w, caller) | (1 << pi_c)); ch = true
+                }
+            }
+            gcnt := ibuf_len(fn_glocks) / 4
+            mut gi := 0
+            while gi < gcnt {
+                gb := gi * 4
+                if ibuf_get(fn_glocks, gb) == callee {
+                    if dl_push_glock(dc, caller, ibuf_get(fn_glocks, gb + 1), ibuf_get(fn_glocks, gb + 2), ibuf_get(fn_glocks, gb + 3)) { ch = true }
+                }
+                gi += 1
+            }
+            ei += 1
+        }
+        if not ch { break }
+        round += 1
+    }
+
+    // Phase 2: Per-function active guard CFG verification & lock-order edge collection
+    held := ibuf_new(448)
+    fi = 0
+    while fi < f_cnt and ibuf_get(sym, 0) == err_before {
+        fo := f_base + fi * 10
+        fnid := ibuf_get(sym, fo + 2)
+        flags := ibuf_get(sym, fo + 9)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 and (flags & fnflag_extern()) == 0 and (flags & fnflag_std_trusted()) == 0 {
+            ibuf_truncate(env, 0)
+            ibuf_truncate(held, 0)
+            p_base := ibuf_get(sym, fo + 3); p_cnt := ibuf_get(sym, fo + 4)
+            mut pi := 0
+            while pi < p_cnt {
+                po := p_base + pi * 6
+                pty := ibuf_get(sym, po + 3)
+                psi := if ty_tag(pty) == 10 { ty_pay(pty) } else { -1 }
+                dl_env_push(env, ibuf_get(sym, po), ibuf_get(sym, po + 1), psi, pi, -1, 0)
+                pi += 1
+            }
+            dl_check_block(dc, env, held, out3, out_p, body, 1, 0)
+        }
+        fi += 1
+    }
+
+    // Phase 3: Global AB-BA / N-way lock-order inversion cycle detection
+    if ibuf_get(sym, 0) == err_before {
+        dl_detect_lock_order_cycles(dc)
+    }
+
+    bt_ext_add(sym, btext_fortress_checks(), ibuf_get(checks_box, 0))
+    ok_dl := ibuf_get(sym, 0) == err_before
+    buf_free(move held)
+    buf_free(move out_p)
+    buf_free(move out3)
+    buf_free(move c_edges)
+    buf_free(move env)
+    buf_free(move checks_box)
+    buf_free(move lock_edges)
+    buf_free(move fn_glocks)
+    buf_free(move fn_plock_w)
+    buf_free(move fn_plock_r)
+    return ok_dl
+}
