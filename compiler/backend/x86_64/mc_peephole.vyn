@@ -1,0 +1,3037 @@
+// Vyn Super-Impossible v3.0 — Phase 7: Machine-Level x86-64 Peephole & Dead-Store Optimizer
+// 100% Pure Vyn, Zero-Allocation Per Function (reusable arenas), Exact Instruction-Boundary Verified.
+//
+// Soundness Invariants:
+//   1. Exact x86-64 instruction-length decode across [0 .. flen): if ANY opcode is unrecognized OR
+//      final decoded offset != flen OR any existing branch/fixup misses a boundary -> bail (0 rewrites).
+//   2. Jump-Target Bitset `ph_flags[off] & 1`: ALL branch targets (from `recs` + decoded short/near jumps)
+//      reset the 16-register value tracker; state-dependent rewrites NEVER cross a jump target.
+//   3. Unrecorded short-jump protection (`ph_flags[off] & 4`): if any unrecorded 2-byte `7x`/`EB` jump
+//      exists, its entire `[min(p,tgt) .. max(p+2,tgt))` span is never shrunk.
+//   4. `@secret` protection: when `has_secret != 0`, ALL dead-store elimination is disabled so secret
+//      zeroing wipes (`MOV [rbp+d], RAX`) are 100% preserved.
+//   5. `REX.B == 0` guard (`b0 == 0x48 or b0 == 0x4C`): guarantees `[RBP + disp]`, never `[R13 + disp]`.
+//   6. Every rewrite preserves `RFLAGS` identically (`MOV` & `MOV r32, imm32` never modify flags!).
+
+use compiler::frontend::ast
+use compiler::backend::x86_64::asm
+use compiler::backend::x86_64::mc_cfg
+
+fn br_mov_rr() -> i64        { return 16 }
+fn br_mov_u32() -> i64       { return 17 }
+fn br_slot_d8() -> i64       { return 18 }
+fn br_slot_d32() -> i64      { return 19 }
+fn br_mov_m64_imm32() -> i64 { return 22 }
+fn br_cmp_m64_imm() -> i64   { return 24 }
+fn br_mov_load_reg() -> i64  { return 25 }
+fn br_movzx_load_reg() -> i64 { return 26 }
+fn br_xor_rr() -> i64        { return 27 }
+fn br_test_rr() -> i64       { return 28 }
+fn br_cmp_r_i8() -> i64      { return 29 }
+fn br_raw3() -> i64          { return 30 }
+fn br_cmp_r_i32() -> i64     { return 31 }
+fn br_xmm_m64_rbp() -> i64    { return 33 }
+fn br_movq_gpr_xmm0() -> i64  { return 35 }
+fn br_movq_xmm0_gpr() -> i64  { return 36 }
+
+fn ph_alias_find(di_ptr: i64, cnt: i64, sl: i64) -> i64 {
+    mut i := 0
+    while i < cnt {
+        if unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2) } == sl {
+            return unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2 +% 1) }
+        }
+        i = i +% 1
+    }
+    return 0
+}
+
+fn ph_alias_kill(di_ptr: i64, cnt: i64, sl: i64) -> i64 {
+    mut n := cnt
+    mut i := 0
+    while i < n {
+        d := unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2) }
+        s := unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2 +% 1) }
+        if d == sl or s == sl {
+            n = n -% 1
+            if i < n {
+                unsafe {
+                    ptr_write_i64(di_ptr, 3072 +% i *% 2, ptr_read_i64(di_ptr, 3072 +% n *% 2))
+                    ptr_write_i64(di_ptr, 3072 +% i *% 2 +% 1, ptr_read_i64(di_ptr, 3072 +% n *% 2 +% 1))
+                }
+            }
+        } else {
+            i = i +% 1
+        }
+    }
+    return n
+}
+
+fn ph_alias_set(di_ptr: i64, cnt: i64, dst_sl: i64, src_sl: i64) -> i64 {
+    mut n := ph_alias_kill(di_ptr, cnt, dst_sl)
+    mut root := ph_alias_find(di_ptr, n, src_sl)
+    if root == 0 { root = src_sl }
+    if root != dst_sl and n < 32 {
+        unsafe {
+            ptr_write_i64(di_ptr, 3072 +% n *% 2, dst_sl)
+            ptr_write_i64(di_ptr, 3072 +% n *% 2 +% 1, root)
+        }
+        n = n +% 1
+    }
+    return n
+}
+
+fn ph_alias_kill_pinned(di_ptr: i64, cnt: i64, lim_sl: i64) -> i64 {
+    mut n := cnt
+    mut i := 0
+    while i < n {
+        d := unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2) }
+        s := unsafe { ptr_read_i64(di_ptr, 3072 +% i *% 2 +% 1) }
+        mut dp := 3
+        if d >= 1 and d < lim_sl { dp = unsafe { ptr_read_i64(di_ptr, d *% 3 +% 1) } }
+        mut sp := 3
+        if s >= 1 and s < lim_sl { sp = unsafe { ptr_read_i64(di_ptr, s *% 3 +% 1) } }
+        if dp != 0 or sp != 0 {
+            n = n -% 1
+            if i < n {
+                unsafe {
+                    ptr_write_i64(di_ptr, 3072 +% i *% 2, ptr_read_i64(di_ptr, 3072 +% n *% 2))
+                    ptr_write_i64(di_ptr, 3072 +% i *% 2 +% 1, ptr_read_i64(di_ptr, 3072 +% n *% 2 +% 1))
+                }
+            }
+        } else {
+            i = i +% 1
+        }
+    }
+    return n
+}
+
+fn ph_remap_c4_recs(recs: IntBuf, di_ptr: i64, c4_cnt: i64) {
+    if c4_cnt <= 0 { return }
+    rp := (recs as i64) +% 16
+    mut k := 0
+    while k < c4_cnt {
+        base := 3137 +% k *% 3
+        rec_pos := unsafe { ptr_read_i64(di_ptr, base +% 1) }
+        rsl := unsafe { ptr_read_i64(di_ptr, base +% 2) }
+        nsl := unsafe { ptr_read_i64(di_ptr, rsl *% 3 +% 2) }
+        if nsl != rsl and nsl >= 1 {
+            kd := unsafe { ptr_read_i64(rp, rec_pos +% 2) }
+            arg := unsafe { ptr_read_i64(rp, rec_pos +% 4) }
+            if kd == br_slot_d8() or kd == br_slot_d32() {
+                b0_r := if kd == br_slot_d8() { (arg >> 24) & 255 } else { (arg >> 48) & 255 }
+                md_r := if kd == br_slot_d8() { (arg >> 8) & 255 } else { (arg >> 32) & 255 }
+                nd := 0 -% (nsl *% 8)
+                if nsl <= 16 {
+                    narg := (b0_r << 24) | (0x8B << 16) | (((md_r & 0x38) | 0x45) << 8) | (nd & 255)
+                    unsafe {
+                        ptr_write_i64(rp, rec_pos +% 2, br_slot_d8())
+                        ptr_write_i64(rp, rec_pos +% 4, narg)
+                        ptr_write_i64(rp, rec_pos +% 5, 4)
+                    }
+                } else {
+                    narg := (b0_r << 48) | (0x8B << 40) | (((md_r & 0x38) | 0x85) << 32) | (nd & 0xFFFFFFFF)
+                    unsafe {
+                        ptr_write_i64(rp, rec_pos +% 2, br_slot_d32())
+                        ptr_write_i64(rp, rec_pos +% 4, narg)
+                        ptr_write_i64(rp, rec_pos +% 5, 7)
+                    }
+                }
+            } else if kd == br_xmm_m64_rbp() {
+                hr44 := (arg >> 48) & 1
+                narg := (arg & (-1 ^ 0xFFFFFFFF)) | nsl
+                ncl := (if hr44 != 0 { 5 } else { 4 }) +% (if nsl <= 16 { 1 } else { 4 })
+                unsafe {
+                    ptr_write_i64(rp, rec_pos +% 4, narg)
+                    ptr_write_i64(rp, rec_pos +% 5, ncl)
+                }
+            }
+        }
+        k = k +% 1
+    }
+}
+
+fn ph_push_rec(recs: IntBuf, off: i64, seq: i64, kd: i64, olen: i64, arg: i64, clen: i64) {
+    cur := unsafe { ptr_read_i64(recs as i64, 0) }
+    if cur +% 6 <= unsafe { ptr_read_i64(recs as i64, 1) } {
+        rp := (recs as i64) +% 16 +% cur *% 8
+        unsafe {
+            ptr_write_i64(rp, 0, off)
+            ptr_write_i64(rp, 1, seq)
+            ptr_write_i64(rp, 2, kd)
+            ptr_write_i64(rp, 3, olen)
+            ptr_write_i64(rp, 4, arg)
+            ptr_write_i64(rp, 5, clen)
+            ptr_write_i64(recs as i64, 0, cur +% 6)
+        }
+        return
+    }
+    ibuf_push(recs, off); ibuf_push(recs, seq); ibuf_push(recs, kd)
+    ibuf_push(recs, olen); ibuf_push(recs, arg); ibuf_push(recs, clen)
+}
+
+fn mc_is_rbp_alu_read_op(op1: i64) -> bool {
+    return op1 == 0x03 or op1 == 0x0B or op1 == 0x23 or op1 == 0x2B or op1 == 0x33 or op1 == 0x3B
+}
+
+fn mc_u32_ptr(cp: i64, p: i64) -> i64 {
+    return unsafe { ptr_read_u32(cp + p, 0) }
+}
+
+fn mc_i32_ptr(cp: i64, p: i64) -> i64 {
+    return (unsafe { ptr_read_u32(cp + p, 0) } << 32) >> 32
+}
+
+fn mc_i8_ptr(cp: i64, p: i64) -> i64 {
+    return (unsafe { ptr_read_u8(cp, p) } << 56) >> 56
+}
+
+// Unchecked pointer-backed x86-64 ModRM & instruction-length decoder (callers prove `[cp .. cp + flen)` is in-bounds).
+fn mc_modrm_len_ptr(cp: i64, pos: i64, flen: i64) -> i64 {
+    if pos >= flen { return -1 }
+    m := unsafe { ptr_read_u8(cp, pos) }
+    md := (m >> 6) & 3
+    rm := m & 7
+    mut ln := 1
+    if md != 3 and rm == 4 {
+        if pos + ln >= flen { return -1 }
+        sib := unsafe { ptr_read_u8(cp, pos + ln) }
+        ln += 1
+        if md == 0 and (sib & 7) == 5 {
+            ln += 4
+        }
+    }
+    if md == 0 and rm == 5 {
+        ln += 4
+    } else if md == 1 {
+        ln += 1
+    } else if md == 2 {
+        ln += 4
+    }
+    if pos + ln > flen { return -1 }
+    return ln
+}
+
+fn mc_decode_insn_len_slow_ptr(cp: i64, pos: i64, flen: i64) -> i64 {
+    mut i := pos
+    mut p66 := false
+    mut pf3 := false
+    while i < flen {
+        pb := unsafe { ptr_read_u8(cp, i) }
+        if pb == 0x66 { p66 = true; i += 1 }
+        else if pb == 0xF3 { pf3 = true; i += 1 }
+        else if pb == 0xF2 or pb == 0xF0 or pb == 0x2E or pb == 0x3E or pb == 0x64 or pb == 0x65 { i += 1 }
+        else { break }
+    }
+    if i >= flen { return -1 }
+
+    b := unsafe { ptr_read_u8(cp, i) }
+    // ENDBR64: F3 0F 1E FA
+    if pf3 and i + 2 < flen and b == 0x0F and unsafe { ptr_read_u8(cp, i + 1) } == 0x1E and unsafe { ptr_read_u8(cp, i + 2) } == 0xFA {
+        return (i + 3) - pos
+    }
+
+    // VEX 2-byte (C5), VEX 3-byte (C4), EVEX (62)
+    if b == 0xC5 {
+        if i + 3 > flen { return -1 }
+        v1 := unsafe { ptr_read_u8(cp, i + 1) }
+        vop := unsafe { ptr_read_u8(cp, i + 2) }
+        if (v1 == 0xF8 or v1 == 0xFC) and vop == 0x77 { return (i + 3) - pos } // VZEROUPPER / VZEROALL
+        ml := mc_modrm_len_ptr(cp, i + 3, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if vop == 0xC2 or vop == 0xC4 or vop == 0xC5 or vop == 0xC6 or (vop >= 0x70 and vop <= 0x73) { imm = 1 }
+        if i + 3 + ml + imm > flen { return -1 }
+        return (i + 3 + ml + imm) - pos
+    }
+    if b == 0xC4 {
+        if i + 4 > flen { return -1 }
+        mp := unsafe { ptr_read_u8(cp, i + 1) } & 0x1F
+        vop := unsafe { ptr_read_u8(cp, i + 3) }
+        if mp == 1 and vop == 0x77 { return (i + 4) - pos } // 3-byte VEX VZEROUPPER / VZEROALL
+        ml := mc_modrm_len_ptr(cp, i + 4, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if mp == 3 or (mp == 1 and (vop == 0xC2 or vop == 0xC4 or vop == 0xC5 or vop == 0xC6 or (vop >= 0x70 and vop <= 0x73))) { imm = 1 }
+        if i + 4 + ml + imm > flen { return -1 }
+        return (i + 4 + ml + imm) - pos
+    }
+    if b == 0x62 {
+        if i + 5 > flen { return -1 }
+        mp := unsafe { ptr_read_u8(cp, i + 1) } & 3
+        vop := unsafe { ptr_read_u8(cp, i + 4) }
+        ml := mc_modrm_len_ptr(cp, i + 5, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if mp == 3 or (mp == 1 and (vop == 0xC2 or vop == 0xC4 or vop == 0xC5 or vop == 0xC6 or (vop >= 0x70 and vop <= 0x73))) { imm = 1 }
+        if i + 5 + ml + imm > flen { return -1 }
+        return (i + 5 + ml + imm) - pos
+    }
+
+    mut rex := 0
+    if b >= 0x40 and b <= 0x4F {
+        rex = b
+        i += 1
+        if i >= flen { return -1 }
+    }
+    rex_w := (rex & 8) != 0
+
+    op := unsafe { ptr_read_u8(cp, i) }
+    i += 1
+    if op == 0x0F {
+        if i >= flen { return -1 }
+        op2 := unsafe { ptr_read_u8(cp, i) }
+        i += 1
+        if op2 == 0x38 {
+            if i >= flen { return -1 }
+            i += 1
+            ml := mc_modrm_len_ptr(cp, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        if op2 == 0x3A {
+            if i >= flen { return -1 }
+            i += 1
+            ml := mc_modrm_len_ptr(cp, i, flen)
+            if ml < 0 or i + ml + 1 > flen { return -1 }
+            return (i + ml + 1) - pos
+        }
+        if op2 >= 0x80 and op2 <= 0x8F {
+            if i + 4 > flen { return -1 }
+            return (i + 4) - pos
+        }
+        if op2 == 0x05 or op2 == 0x0B or op2 == 0x31 or op2 == 0xA2 or (op2 >= 0xC8 and op2 <= 0xCF) {
+            return i - pos
+        }
+        if op2 == 0xAE or op2 == 0x18 or op2 == 0x01 {
+            ml := mc_modrm_len_ptr(cp, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        if op2 == 0xBA or op2 == 0xC2 or op2 == 0xC4 or op2 == 0xC5 or op2 == 0xC6 or (op2 >= 0x70 and op2 <= 0x73) or op2 == 0xA4 or op2 == 0xAC {
+            ml := mc_modrm_len_ptr(cp, i, flen)
+            if ml < 0 or i + ml + 1 > flen { return -1 }
+            return (i + ml + 1) - pos
+        }
+        if (op2 >= 0x90 and op2 <= 0x9F) or (op2 >= 0x40 and op2 <= 0x4F) or (op2 >= 0x10 and op2 <= 0x17) or op2 == 0x1F or (op2 >= 0x28 and op2 <= 0x2F and op2 != 0x2B) or op2 == 0x51 or (op2 >= 0x54 and op2 <= 0x5F) or op2 == 0x6E or op2 == 0x6F or op2 == 0x7E or op2 == 0x7F or op2 == 0xA3 or op2 == 0xA5 or op2 == 0xAB or op2 == 0xAD or op2 == 0xAF or op2 == 0xB0 or op2 == 0xB1 or op2 == 0xB6 or op2 == 0xB7 or op2 == 0xB8 or op2 == 0xBC or op2 == 0xBD or op2 == 0xBE or op2 == 0xBF or op2 == 0xC1 or op2 == 0xC7 {
+            ml := mc_modrm_len_ptr(cp, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        return -1
+    }
+
+    // 1-byte no-operand opcodes
+    if (op >= 0x50 and op <= 0x5F) or op == 0x90 or op == 0x99 or op == 0x9C or op == 0x9D or op == 0x9E or op == 0xC3 or op == 0xC9 or op == 0xCC or op == 0xFC or op == 0xFD or op == 0xA4 or op == 0xA5 or op == 0xAA or op == 0xAB or op == 0xAC or op == 0xAD {
+        return i - pos
+    }
+    if op == 0x68 {
+        imm68 := if p66 and not rex_w { 2 } else { 4 }
+        if i + imm68 > flen { return -1 }
+        return (i + imm68) - pos
+    }
+    if op == 0xE8 or op == 0xE9 {
+        if i + 4 > flen { return -1 }
+        return (i + 4) - pos
+    }
+    if op == 0x6A or op == 0xEB or (op >= 0x70 and op <= 0x7F) or (op >= 0xB0 and op <= 0xB7) or op == 0x04 or op == 0x0C or op == 0x14 or op == 0x1C or op == 0x24 or op == 0x2C or op == 0x34 or op == 0x3C or op == 0xA8 or op == 0xCD {
+        if i + 1 > flen { return -1 }
+        return (i + 1) - pos
+    }
+    if op >= 0xB8 and op <= 0xBF {
+        mut imm := 4
+        if rex_w { imm = 8 } else if p66 { imm = 2 }
+        if i + imm > flen { return -1 }
+        return (i + imm) - pos
+    }
+    if op == 0x05 or op == 0x0D or op == 0x15 or op == 0x1D or op == 0x25 or op == 0x2D or op == 0x35 or op == 0x3D or op == 0xA9 {
+        mut imm := 4
+        if p66 and not rex_w { imm = 2 }
+        if i + imm > flen { return -1 }
+        return (i + imm) - pos
+    }
+    if op == 0xC2 {
+        if i + 2 > flen { return -1 }
+        return (i + 2) - pos
+    }
+    // Standard ModRM (no immediate)
+    if (op <= 0x3B and ((op & 7) <= 3)) or op == 0x63 or (op >= 0x84 and op <= 0x8B) or op == 0x8D or op == 0x8F or (op >= 0xD0 and op <= 0xD3) or op == 0xFE or op == 0xFF {
+        ml := mc_modrm_len_ptr(cp, i, flen)
+        if ml < 0 { return -1 }
+        return (i + ml) - pos
+    }
+    // ModRM + imm8
+    if op == 0x6B or op == 0x80 or op == 0x83 or op == 0xC0 or op == 0xC1 or op == 0xC6 {
+        ml := mc_modrm_len_ptr(cp, i, flen)
+        if ml < 0 or i + ml + 1 > flen { return -1 }
+        return (i + ml + 1) - pos
+    }
+    // ModRM + imm32/imm16
+    if op == 0x69 or op == 0x81 or op == 0xC7 {
+        ml := mc_modrm_len_ptr(cp, i, flen)
+        mut imm := 4
+        if p66 and not rex_w { imm = 2 }
+        if ml < 0 or i + ml + imm > flen { return -1 }
+        return (i + ml + imm) - pos
+    }
+    // F6 / F7 (TEST has imm, NOT/NEG/MUL/IMUL/DIV/IDIV have no imm)
+    if op == 0xF6 or op == 0xF7 {
+        if i >= flen { return -1 }
+        regf := (unsafe { ptr_read_u8(cp, i) } >> 3) & 7
+        ml := mc_modrm_len_ptr(cp, i, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if regf == 0 or regf == 1 {
+            if op == 0xF6 { imm = 1 } else if p66 and not rex_w { imm = 2 } else { imm = 4 }
+        }
+        if i + ml + imm > flen { return -1 }
+        return (i + ml + imm) - pos
+    }
+    return -1
+}
+
+fn ph_clear_regs(ph_regs: IntBuf) {
+    rp := (ph_regs as i64) + 16
+    mut r := 0
+    while r < 16 {
+        unsafe { ptr_write_i64(rp, r, 0) }
+        r = r +% 1
+    }
+}
+
+fn ph_clear_all_bb_stores(ph_dinfo: IntBuf, ph_regs: IntBuf) {
+    tn := unsafe { ptr_read_i64(ph_regs as i64, 0) }
+    if tn <= 16 { return }
+    rp := (ph_regs as i64) + 16
+    dp := (ph_dinfo as i64) + 16
+    mut ti := 16
+    while ti < tn {
+        unsafe { ptr_write_i64(dp, ptr_read_i64(rp, ti) *% 3 +% 2, -1) }
+        ti = ti +% 1
+    }
+    unsafe { ptr_write_i64(ph_regs as i64, 0, 16) }
+}
+
+fn ph_clear_pinned_bb_stores(ph_dinfo: IntBuf, ph_regs: IntBuf) {
+    tn := unsafe { ptr_read_i64(ph_regs as i64, 0) }
+    if tn <= 16 { return }
+    rp := (ph_regs as i64) + 16
+    dp := (ph_dinfo as i64) + 16
+    mut dst := 16
+    mut ti := 16
+    while ti < tn {
+        sl := unsafe { ptr_read_i64(rp, ti) }
+        if unsafe { ptr_read_i64(dp, sl *% 3 +% 1) } != 0 {
+            unsafe { ptr_write_i64(dp, sl *% 3 +% 2, -1) }
+        } else {
+            if dst != ti { unsafe { ptr_write_i64(rp, dst, sl) } }
+            dst = dst +% 1
+        }
+        ti = ti +% 1
+    }
+    unsafe { ptr_write_i64(ph_regs as i64, 0, dst) }
+}
+
+fn ph_clear_all_nn(ph_dinfo: IntBuf, nn_tcnt: i64) -> i64 {
+    if nn_tcnt <= 0 { return 0 }
+    dp := (ph_dinfo as i64) + 16
+    mut nni := 0
+    while nni < nn_tcnt {
+        unsafe { ptr_write_i64(dp, 4096 +% ptr_read_i64(dp, 7168 +% nni) *% 3 +% 2, 0) }
+        nni = nni +% 1
+    }
+    return 0
+}
+
+fn ph_clear_pinned_nn(ph_dinfo: IntBuf, nn_tcnt: i64) -> i64 {
+    if nn_tcnt <= 0 { return 0 }
+    dp := (ph_dinfo as i64) + 16
+    mut dst := 0
+    mut nni := 0
+    while nni < nn_tcnt {
+        sl := unsafe { ptr_read_i64(dp, 7168 +% nni) }
+        if unsafe { ptr_read_i64(dp, sl *% 3 +% 1) } != 0 {
+            unsafe { ptr_write_i64(dp, 4096 +% sl *% 3 +% 2, 0) }
+        } else {
+            if dst != nni { unsafe { ptr_write_i64(dp, 7168 +% dst, sl) } }
+            dst = dst +% 1
+        }
+        nni = nni +% 1
+    }
+    return dst
+}
+
+fn ph_bsearch_rec(recs: IntBuf, orig_k: i64, target_off: i64) -> i64 {
+    rp := (recs as i64) + 16
+    mut lo := 0
+    mut hi := orig_k -% 1
+    while lo <= hi {
+        mid := lo +% ((hi -% lo) >> 1)
+        moff := unsafe { ptr_read_i64(rp, mid *% 6) }
+        if moff == target_off { return mid }
+        if moff < target_off { lo = mid +% 1 } else { hi = mid -% 1 }
+    }
+    return -1
+}
+
+fn ph_next_clobbers_or_ignores_flags_ptr(cp: i64, off: i64, ln: i64) -> bool {
+    return ph_next_clobbers_all_flags_ptr(cp, off, ln)
+}
+
+// Strict flag-clobber predicate: returns `true` ONLY when insn at `off` unconditionally overwrites ALL arithmetic flags without reading them.
+fn ph_next_clobbers_all_flags_ptr(cp: i64, off: i64, ln: i64) -> bool {
+    b0 := unsafe { ptr_read_u8(cp, off) }
+    if b0 == 0xE8 or b0 == 0xC3 { return true }
+    if ln == 2 and (b0 == 0x31 or b0 == 0x33) { return true }
+    if ln == 3 and b0 == 0x45 {
+        op1 := unsafe { ptr_read_u8(cp, off +% 1) }
+        if op1 == 0x31 or op1 == 0x33 { return true }
+    }
+    if (b0 & 0xFA) == 0x48 and ln >= 3 {
+        op1 := unsafe { ptr_read_u8(cp, off +% 1) }
+        if op1 == 0x85 or op1 == 0x39 or op1 == 0x3B or op1 == 0x01 or op1 == 0x03 or op1 == 0x29 or op1 == 0x2B or op1 == 0x21 or op1 == 0x23 or op1 == 0x09 or op1 == 0x0B or op1 == 0x31 or op1 == 0x33 {
+            return true
+        }
+        if op1 == 0x83 or op1 == 0x81 {
+            sub := (unsafe { ptr_read_u8(cp, off +% 2) } >> 3) & 7
+            if sub != 2 and sub != 3 { return true }
+        }
+    }
+    return false
+}
+
+// Ultra-fast leaf instruction walker: keeps `c_ptr`, `flen`, `ins_ptr`, `p`, `icnt` 100% in CPU registers!
+// Returns `icnt` (or `-1` if unknown opcode / capacity exceeded) and updates `ph_insns` length header.
+fn mc_walk_insns_fast(c_ptr: i64, flen: i64, ph_insns: IntBuf) -> i64 {
+    max_icnt := (unsafe { ptr_read_i64(ph_insns as i64, 1) } >> 1) -% 2
+    if max_icnt < 4 { return -1 }
+    ins_ptr := (ph_insns as i64) + 16
+    mut icnt := 0
+    mut p := 0
+    while p < flen {
+        mut ln := 0
+        b0 := unsafe { ptr_read_u8(c_ptr, p) }
+        if (b0 & 0xF0) == 0x40 {
+            if p +% 2 <= flen {
+                op := unsafe { ptr_read_u8(c_ptr, p +% 1) }
+                if op == 0x89 or op == 0x8B or op == 0x8D or op == 0x85 or (op <= 0x3B and (op & 5) == 1) {
+                    if p +% 3 <= flen {
+                        md := unsafe { ptr_read_u8(c_ptr, p +% 2) }
+                        mm := md >> 6
+                        rm := md & 7
+                        if mm == 3 { ln = 3 }
+                        else if rm != 4 {
+                            if mm == 1 { ln = 4 }
+                            else if mm == 2 { ln = 7 }
+                            else if rm == 5 { ln = 7 }
+                            else { ln = 3 }
+                        } else if p +% 4 <= flen {
+                            if mm == 1 { ln = 5 }
+                            else if mm == 2 { ln = 8 }
+                            else if (unsafe { ptr_read_u8(c_ptr, p +% 3) } & 7) != 5 { ln = 4 }
+                            else { ln = 8 }
+                        }
+                    }
+                } else if op == 0x83 and p +% 4 <= flen {
+                    md := unsafe { ptr_read_u8(c_ptr, p +% 2) }
+                    if md >= 0xC0 { ln = 4 }
+                    else if (md & 7) != 4 {
+                        mm := md >> 6
+                        if mm == 1 { ln = 5 }
+                        else if mm == 2 { ln = 8 }
+                        else if (md & 7) != 5 { ln = 4 }
+                    }
+                } else if op == 0xC7 and p +% 7 <= flen {
+                    md := unsafe { ptr_read_u8(c_ptr, p +% 2) }
+                    if md >= 0xC0 { ln = 7 }
+                    else if (md & 7) == 5 {
+                        mm := md >> 6
+                        if mm == 1 { ln = 8 }
+                        else if mm == 2 { ln = 11 }
+                    }
+                } else if op >= 0xB8 and op <= 0xBF {
+                    if (b0 & 8) != 0 { ln = 10 } else { ln = 6 }
+                } else if op >= 0x50 and op <= 0x5F {
+                    ln = 2
+                }
+            }
+        } else if b0 == 0x0F {
+            if p +% 2 <= flen {
+                op2 := unsafe { ptr_read_u8(c_ptr, p +% 1) }
+                if op2 >= 0x80 and op2 <= 0x8F { ln = 6 }
+            }
+        } else if b0 == 0xE8 or b0 == 0xE9 {
+            ln = 5
+        } else if b0 == 0xEB or (b0 >= 0x70 and b0 <= 0x7F) {
+            ln = 2
+        } else if b0 == 0xC3 or b0 == 0x90 or (b0 >= 0x50 and b0 <= 0x5F) {
+            ln = 1
+        } else if b0 >= 0xB8 and b0 <= 0xBF {
+            ln = 5
+        } else if (b0 == 0x31 or b0 == 0x33) and p +% 2 <= flen and unsafe { ptr_read_u8(c_ptr, p +% 1) } >= 0xC0 {
+            ln = 2
+        }
+        if ln <= 0 {
+            ln = mc_decode_insn_len_slow_ptr(c_ptr, p, flen)
+        }
+        if ln <= 0 or p +% ln > flen or icnt >= max_icnt {
+            unsafe { ptr_write_i64(ph_insns as i64, 0, 0) }
+            return -1
+        }
+        unsafe {
+            ptr_write_i64(ins_ptr, icnt *% 2, p)
+            ptr_write_i64(ins_ptr, icnt *% 2 +% 1, ln)
+        }
+        icnt = icnt +% 1
+        p = p +% ln
+    }
+    if p != flen {
+        unsafe { ptr_write_i64(ph_insns as i64, 0, 0) }
+        return -1
+    }
+    unsafe { ptr_write_i64(ph_insns as i64, 0, icnt *% 2) }
+    return icnt
+}
+
+// Appends peephole rewrite, non-null trap elim, precision unpinned DSE & hot-slot remap records directly into `recs`
+// (6 words per record, `seq >= 1000000`) for unified compaction & cascading branch relaxation by `mc_relax_fn`.
+// Returns number of new rewrite records added (0 if bailed or no opportunities).
+fn ph_is_safe_fx_tgt(fx_tgt: i64) -> bool {
+    return fx_tgt == h_buf_new() or fx_tgt == h_ibuf_new() or fx_tgt == h_buf_get() or fx_tgt == h_buf_set() or fx_tgt == h_buf_push1() or fx_tgt == h_ibuf_push() or fx_tgt == h_ibuf_get() or fx_tgt == h_ibuf_set() or fx_tgt == h_str_byte() or fx_tgt == h_buf_push_w() or fx_tgt == h_buf_push_str() or fx_tgt == h_buf_slice_str() or fx_tgt == h_str_eq() or fx_tgt == h_free_mem() or fx_tgt == h_alloc_mem() or fx_tgt == h_clock_ns() or fx_tgt == h_sec_trap() or fx_tgt == h_print_bytes() or fx_tgt == h_print_i64() or fx_tgt == h_str_slice()
+}
+
+fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, epil_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: ByteBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf, cfg: CfgArenas, jt_recs: IntBuf) -> i64 {
+    if fn_start < 0 or flen <= 4 or flen > 450000 or fn_start + flen > buf_len(c) { return 0 }
+    if flen + 16 > unsafe { ptr_read_i64(ph_flags as i64, 1) } { return 0 }
+
+    // 1. Exact instruction boundary walk via register-resident leaf walker!
+    c_ptr := (c as i64) + 16 + fn_start
+    ins_ptr := (ph_insns as i64) + 16
+    icnt := mc_walk_insns_fast(c_ptr, flen, ph_insns)
+    if icnt <= 2 { return 0 }
+
+    // 2. Initialize 1-byte/code-byte flag table `ph_flags[0..flen]` via 8-byte bulk zeroing (8x smaller & 10x faster!):
+    //    bit 0 (1)  = jump target
+    //    bit 1 (2)  = covered by existing `recs` entry or RIP-relative fixup (do NOT rewrite!)
+    //    bit 2 (4)  = inside an unrecorded raw short jump span (do NOT shrink!)
+    //    bit 3 (8)  = exact instruction start boundary
+    //    bit 4 (16) = rewritten/deleted by Pass 1 or Pass 2
+    //    bit 5 (32) = pre-existing `br_del` (e.g. dead `rep stosq` skip)
+    fl_ptr := (ph_flags as i64) + 16
+    rec_ptr := (recs as i64) + 16
+    fx_ptr := (fixups as i64) + 16
+    jt_ptr := (jt_recs as i64) + 16
+    st_ptr := (state as i64) + 16
+    di_ptr := (ph_dinfo as i64) + 16
+    rg_ptr := (ph_regs as i64) + 16
+    ps_ptr := (ph_stores as i64) + 16
+    recs_cap := unsafe { ptr_read_i64(recs as i64, 1) } -% 6
+    ps_cap := unsafe { ptr_read_i64(ph_stores as i64, 1) } -% 4
+    qw_z := (flen +% 8) >> 3
+    mut bi := 0
+    while bi < qw_z {
+        unsafe { ptr_write_i64(fl_ptr, bi, 0) }
+        bi = bi +% 1
+    }
+    mut ii := 0
+    while ii < icnt {
+        unsafe { ptr_write_u8(fl_ptr, ptr_read_i64(ins_ptr, ii *% 2), 8) }
+        ii = ii +% 1
+    }
+
+    // Mark & verify existing `recs[0..orig_k)`
+    mut ri := 0
+    while ri < orig_k {
+        rb := ri *% 6
+        roff := unsafe { ptr_read_i64(rec_ptr, rb) }
+        kd := unsafe { ptr_read_i64(rec_ptr, rb +% 2) }
+        olen := unsafe { ptr_read_i64(rec_ptr, rb +% 3) }
+        if roff < 0 or roff >= flen or (unsafe { ptr_read_u8(fl_ptr, roff) } & 8) == 0 {
+            return 0
+        }
+        rf := if kd == 13 { 34 } else { 2 }
+        mut m := 0
+        while m < olen and roff +% m < flen {
+            unsafe { ptr_write_u8(fl_ptr, roff +% m, ptr_read_u8(fl_ptr, roff +% m) | rf) }
+            m = m +% 1
+        }
+        if kd <= 12 {
+            tgt := unsafe { ptr_read_i64(rec_ptr, rb +% 4) }
+            if tgt >= 0 and tgt <= flen {
+                unsafe { ptr_write_u8(fl_ptr, tgt, ptr_read_u8(fl_ptr, tgt) | 1) }
+            }
+        }
+        ri = ri +% 1
+    }
+
+    // Mark all active RIP-relative fixups in `[fix_mark..real_dst)` as protected (and propagate bit 2 to enclosing insn boundary!)
+    // Also mark CALLs to custom-ABI runtime helpers (`fxt >= 10000000` outside proven Win64-arg whitelist, e.g. `h_chkstk`, `h_buf_fill_u32`)
+    // with bit 6 (`64`) so 15D conservatively treats `RAX` as live before them!
+    mut fk := fix_mark
+    while fk < real_dst {
+        dp := unsafe { ptr_read_i64(fx_ptr, fk) } -% fn_start
+        nr := unsafe { ptr_read_i64(fx_ptr, fk +% 1) } -% fn_start
+        if dp >= 0 and nr > dp and nr <= flen {
+            mut ist := dp
+            while ist > 0 and (unsafe { ptr_read_u8(fl_ptr, ist) } & 8) == 0 {
+                ist = ist -% 1
+            }
+            mut ist_fl := 2
+            if unsafe { ptr_read_u8(c_ptr, ist) } == 0xE9 {
+                ist_fl = 66 // External TCO/epilogue JMP rel32 -> bit 6 marks CFG exit!
+            }
+            fx_kd := unsafe { ptr_read_i64(fx_ptr, fk +% 2) }
+            if fx_kd == fx_fn() {
+                fx_tgt := unsafe { ptr_read_i64(fx_ptr, fk +% 3) }
+                if fx_tgt >= 10000000 {
+                    if not ph_is_safe_fx_tgt(fx_tgt) { ist_fl = 66 }
+                }
+            }
+            unsafe { ptr_write_u8(fl_ptr, ist, ptr_read_u8(fl_ptr, ist) | ist_fl) }
+            mut k := dp
+            while k < nr {
+                unsafe { ptr_write_u8(fl_ptr, k, ptr_read_u8(fl_ptr, k) | 2) }
+                k = k +% 1
+            }
+        }
+        fk = fk +% 4
+    }
+
+    // Mark `.rdata` jump-table arm targets as BB headers (`bit 0`) and anchor `LEA RDX,[RIP+0]` as protected (`bit 1`)!
+    mut jti := 0
+    jt_len := ibuf_len(jt_recs)
+    while jti < jt_len {
+        anch_r := unsafe { ptr_read_i64(jt_ptr, jti +% 1) }
+        tgt_r := unsafe { ptr_read_i64(jt_ptr, jti +% 2) }
+        if anch_r < 0 or anch_r + 7 > flen or (unsafe { ptr_read_u8(fl_ptr, anch_r) } & 8) == 0 or tgt_r < 0 or tgt_r > flen {
+            return 0
+        }
+        unsafe { ptr_write_u8(fl_ptr, tgt_r, ptr_read_u8(fl_ptr, tgt_r) | 1) }
+        mut ak := 0
+        while ak < 7 {
+            unsafe { ptr_write_u8(fl_ptr, anch_r +% ak, ptr_read_u8(fl_ptr, anch_r +% ak) | 2) }
+            ak = ak +% 1
+        }
+        jti = jti +% 3
+    }
+
+    // Scan decoded jumps to mark ALL jump targets & protect any unrecorded raw short jumps
+    ii = 0
+    while ii < icnt {
+        off := unsafe { ptr_read_i64(ins_ptr, ii *% 2) }
+        ln := unsafe { ptr_read_i64(ins_ptr, ii *% 2 +% 1) }
+        fl0 := unsafe { ptr_read_u8(fl_ptr, off) }
+        if (fl0 & 32) != 0 {
+            ii = ii +% 1
+            continue
+        }
+        b0 := unsafe { ptr_read_u8(c_ptr, off) }
+        if ((b0 >= 0x70 and b0 <= 0x7F) or b0 == 0xEB) and ln == 2 {
+            d8 := mc_i8_ptr(c_ptr, off +% 1)
+            tgt := off +% 2 +% d8
+            if tgt >= 0 and tgt <= flen {
+                unsafe { ptr_write_u8(fl_ptr, tgt, ptr_read_u8(fl_ptr, tgt) | 1) }
+                if (fl0 & 2) == 0 {
+                    mut lo := off
+                    mut hi := tgt
+                    if tgt < off { lo = tgt; hi = off +% 2 }
+                    if hi > flen { hi = flen }
+                    mut lst := lo
+                    while lst > 0 and (unsafe { ptr_read_u8(fl_ptr, lst) } & 8) == 0 {
+                        lst = lst -% 1
+                    }
+                    unsafe { ptr_write_u8(fl_ptr, lst, ptr_read_u8(fl_ptr, lst) | 4) }
+                    mut k := lo
+                    while k < hi {
+                        unsafe { ptr_write_u8(fl_ptr, k, ptr_read_u8(fl_ptr, k) | 4) }
+                        k = k +% 1
+                    }
+                }
+            }
+        } else if b0 == 0xE9 and ln == 5 {
+            tgt := off +% 5 +% mc_i32_ptr(c_ptr, off +% 1)
+            if tgt >= 0 and tgt <= flen {
+                unsafe { ptr_write_u8(fl_ptr, tgt, ptr_read_u8(fl_ptr, tgt) | 1) }
+                if (fl0 & 2) == 0 {
+                    mut lo := off; mut hi := tgt
+                    if tgt < off { lo = tgt; hi = off +% 5 }
+                    if hi > flen { hi = flen }
+                    mut k := lo
+                    while k < hi { unsafe { ptr_write_u8(fl_ptr, k, ptr_read_u8(fl_ptr, k) | 4) }; k = k +% 1 }
+                }
+            }
+        } else if b0 == 0x0F and ln == 6 {
+            b1 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+            if b1 >= 0x80 and b1 <= 0x8F {
+                tgt := off +% 6 +% mc_i32_ptr(c_ptr, off +% 2)
+                if tgt >= 0 and tgt <= flen {
+                    unsafe { ptr_write_u8(fl_ptr, tgt, ptr_read_u8(fl_ptr, tgt) | 1) }
+                    if (fl0 & 2) == 0 {
+                        mut lo := off; mut hi := tgt
+                        if tgt < off { lo = tgt; hi = off +% 6 }
+                        if hi > flen { hi = flen }
+                        mut k := lo
+                        while k < hi { unsafe { ptr_write_u8(fl_ptr, k, ptr_read_u8(fl_ptr, k) | 4) }; k = k +% 1 }
+                    }
+                }
+            }
+        }
+        ii = ii +% 1
+    }
+    unsafe { ptr_write_u8(fl_ptr, flen +% 8, 0xAA) }
+
+    // 3. Init `ph_regs[0..15] = 0` & `ph_dinfo` only for active `0..lim_sl` slots (pointer-backed!)
+    unsafe { ptr_write_i64(ph_regs as i64, 0, 16) }
+    ph_clear_regs(ph_regs)
+    mut lim_sl := max_slot +% 1
+    if lim_sl < 32 { lim_sl = 32 }
+    if lim_sl > 1024 { lim_sl = 1024 }
+    if unsafe { ptr_read_i64(ph_dinfo as i64, 0) } < 8192 {
+        while ibuf_len(ph_dinfo) < 8192 { ibuf_push(ph_dinfo, 0) }
+    }
+    mut zi := 0
+    while zi < lim_sl {
+        mut pin_v := 0
+        if zi == 0 {
+            pin_v = 3
+        } else if pin_base > 0 {
+            if (unsafe { ptr_read_i64(st_ptr, pin_base +% (zi >> 6)) } & (1 << (zi & 63))) != 0 { pin_v = 3 }
+        }
+        z3 := zi *% 3
+        init_sc := if pin_v != 0 { 999 } else { 0 }
+        unsafe {
+            ptr_write_i64(di_ptr, z3, 0)
+            ptr_write_i64(di_ptr, z3 +% 1, pin_v)
+            ptr_write_i64(di_ptr, z3 +% 2, -1)
+            ptr_write_i64(di_ptr, 4096 +% z3, init_sc)
+            ptr_write_i64(di_ptr, 4096 +% z3 +% 1, 0)
+            ptr_write_i64(di_ptr, 4096 +% z3 +% 2, 0)
+        }
+        zi = zi +% 1
+    }
+    unsafe { ptr_write_i64(ph_stores as i64, 0, 0) }
+
+    // 3b. Phase 9A + Phase 10 Unified Pre-Scan (pointer-backed + non-ModRM fast skip!)
+    mut first_branch_off := flen
+    mut has_rbp_escape := max_slot >= 1024 or pin_base <= 0
+    ii = 0
+    while ii < icnt {
+        off := unsafe { ptr_read_i64(ins_ptr, ii *% 2) }
+        ln := unsafe { ptr_read_i64(ins_ptr, ii *% 2 +% 1) }
+        fl := unsafe { ptr_read_u8(fl_ptr, off) }
+        if (fl & 32) != 0 { ii = ii +% 1; continue }
+        b0 := unsafe { ptr_read_u8(c_ptr, off) }
+        if stub_rel > 0 {
+            if (fl & 1) != 0 and off < first_branch_off { first_branch_off = off }
+            if off < first_branch_off {
+                if b0 == 0xE9 or b0 == 0xEB or b0 == 0xC3 or b0 == 0xC9 or (b0 >= 0x70 and b0 <= 0x7F) {
+                    first_branch_off = off
+                } else if b0 == 0x0F and ln == 6 {
+                    b1 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+                    if b1 >= 0x80 and b1 <= 0x8F {
+                        if off +% 6 +% mc_i32_ptr(c_ptr, off +% 2) != stub_rel {
+                            first_branch_off = off
+                        }
+                    }
+                }
+            }
+        }
+        mut is_pure_mov := false
+        if b0 == 0x62 {
+            has_rbp_escape = true
+            is_pure_mov = true
+        } else if b0 == 0xC5 or b0 == 0xC4 {
+            is_pure_mov = true
+            mut mod_off := 3
+            mut v_rexb := 0
+            mut v_rexx := 0
+            if b0 == 0xC4 {
+                mod_off = 4
+                if ln >= 2 {
+                    v1 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+                    v_rexx = ((v1 >> 6) & 1) ^ 1
+                    v_rexb = ((v1 >> 5) & 1) ^ 1
+                }
+            }
+            if b0 == 0xC5 and ln == 3 {
+            } else if off +% mod_off >= flen or mod_off >= ln {
+                has_rbp_escape = true
+            } else {
+                vmd := unsafe { ptr_read_u8(c_ptr, off +% mod_off) }
+                vmod := vmd & 0xC0
+                vrm := vmd & 7
+                if vmod == 0xC0 {
+                } else if vrm == 4 {
+                    if mod_off +% 1 >= ln {
+                        has_rbp_escape = true
+                    } else {
+                        vsib := unsafe { ptr_read_u8(c_ptr, off +% mod_off +% 1) }
+                        if (v_rexb == 0 and vmod != 0 and (vsib & 7) == 5) or (v_rexx == 0 and ((vsib >> 3) & 7) == 5) {
+                            has_rbp_escape = true
+                        }
+                    }
+                } else if v_rexb == 0 and vrm == 5 and vmod != 0 {
+                    mut vd := 0
+                    mut vd_ok := false
+                    if vmod == 0x40 and mod_off +% 2 <= ln {
+                        vd = mc_i8_ptr(c_ptr, off +% mod_off +% 1)
+                        vd_ok = true
+                    } else if vmod == 0x80 and mod_off +% 5 <= ln {
+                        vd = mc_i32_ptr(c_ptr, off +% mod_off +% 1)
+                        vd_ok = true
+                    }
+                    if not vd_ok or vd >= 0 {
+                        has_rbp_escape = true
+                    } else {
+                        sl_hi := ((0 -% vd) +% 7) >> 3
+                        mut sl_lo := (0 -% (vd +% 31)) >> 3
+                        if sl_lo < 1 { sl_lo = 1 }
+                        if sl_hi >= lim_sl {
+                            has_rbp_escape = true
+                        } else {
+                            mut ps := sl_lo
+                            while ps <= sl_hi {
+                                unsafe {
+                                    ptr_write_i64(di_ptr, ps *% 3 +% 1, ptr_read_i64(di_ptr, ps *% 3 +% 1) | 3)
+                                    ptr_write_i64(di_ptr, 4096 +% ps *% 3, 999)
+                                }
+                                ps = ps +% 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if not is_pure_mov and (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) {
+            op1 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+            if op1 == 0x89 or op1 == 0x8B or mc_is_rbp_alu_read_op(op1) {
+                md := unsafe { ptr_read_u8(c_ptr, off +% 2) }
+                m_low := md & 0xC7
+                if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                    d := if ln == 7 { mc_i32_ptr(c_ptr, off +% 3) } else { mc_i8_ptr(c_ptr, off +% 3) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 -% d) >> 3
+                        if sl >= 1 and sl < lim_sl {
+                            if stub_rel > 0 and op1 == 0x89 {
+                                unsafe { ptr_write_i64(di_ptr, 4096 +% sl *% 3, ptr_read_i64(di_ptr, 4096 +% sl *% 3) +% 1) }
+                            }
+                            if (fl & 6) != 0 {
+                                unsafe { ptr_write_i64(di_ptr, sl *% 3 +% 1, ptr_read_i64(di_ptr, sl *% 3 +% 1) | 3) }
+                            }
+                            is_pure_mov = true
+                        }
+                    }
+                }
+            }
+        } else if b0 == 0x48 and (ln == 8 or ln == 11) and unsafe { ptr_read_u8(c_ptr, off +% 1) } == 0xC7 {
+            md := unsafe { ptr_read_u8(c_ptr, off +% 2) }
+            if (ln == 8 and md == 0x45) or (ln == 11 and md == 0x85) {
+                d := if ln == 11 { mc_i32_ptr(c_ptr, off +% 3) } else { mc_i8_ptr(c_ptr, off +% 3) }
+                if d < 0 and (d & 7) == 0 {
+                    sl := (0 -% d) >> 3
+                    if sl >= 1 and sl < lim_sl {
+                        if stub_rel > 0 {
+                            unsafe { ptr_write_i64(di_ptr, 4096 +% sl *% 3, ptr_read_i64(di_ptr, 4096 +% sl *% 3) +% 1) }
+                        }
+                        if (fl & 6) != 0 {
+                            unsafe { ptr_write_i64(di_ptr, sl *% 3 +% 1, ptr_read_i64(di_ptr, sl *% 3 +% 1) | 3) }
+                        }
+                        is_pure_mov = true
+                    }
+                }
+            }
+        } else if b0 == 0x48 and (ln == 5 or ln == 8 or ln == 11) {
+            op1_c := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+            if op1_c == 0x83 or op1_c == 0x81 {
+                md := unsafe { ptr_read_u8(c_ptr, off +% 2) }
+                is_c8 := op1_c == 0x83 and ((ln == 5 and md == 0x7D) or (ln == 8 and md == 0xBD))
+                is_c32 := op1_c == 0x81 and ((ln == 8 and md == 0x7D) or (ln == 11 and md == 0xBD))
+                if is_c8 or is_c32 {
+                    d := if md == 0xBD { mc_i32_ptr(c_ptr, off +% 3) } else { mc_i8_ptr(c_ptr, off +% 3) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 -% d) >> 3
+                        if sl >= 1 and sl < lim_sl {
+                            if (fl & 6) != 0 {
+                                unsafe { ptr_write_i64(di_ptr, sl *% 3 +% 1, ptr_read_i64(di_ptr, sl *% 3 +% 1) | 3) }
+                            }
+                            is_pure_mov = true
+                        }
+                    }
+                }
+            }
+        } else if b0 == 0xF2 and (ln == 5 or ln == 6 or ln == 8 or ln == 9) {
+            mut xo := 1
+            if unsafe { ptr_read_u8(c_ptr, off +% 1) } == 0x44 { xo = 2 }
+            if xo +% 3 <= ln and unsafe { ptr_read_u8(c_ptr, off +% xo) } == 0x0F {
+                xop := unsafe { ptr_read_u8(c_ptr, off +% xo +% 1) }
+                if xop == 0x10 or xop == 0x11 or xop == 0x58 or xop == 0x59 or xop == 0x5C or xop == 0x5E {
+                    xmd := unsafe { ptr_read_u8(c_ptr, off +% xo +% 2) }
+                    xml := xmd & 0xC7
+                    if (xml == 0x45 and ln == xo +% 4) or (xml == 0x85 and ln == xo +% 7) {
+                        xd := if xml == 0x85 { mc_i32_ptr(c_ptr, off +% xo +% 3) } else { mc_i8_ptr(c_ptr, off +% xo +% 3) }
+                        if xd < 0 and (xd & 7) == 0 {
+                            xsl := (0 -% xd) >> 3
+                            if xsl >= 1 and xsl < lim_sl {
+                                // Wave 10: Unpin scalar 8B XMM ops for full CFG DSE & disp8 coloring (rewritten via `br_xmm_m64_rbp`!).
+                                if (fl & 6) != 0 {
+                                    unsafe { ptr_write_i64(di_ptr, xsl *% 3 +% 1, ptr_read_i64(di_ptr, xsl *% 3 +% 1) | 3) }
+                                }
+                                unsafe {
+                                    if xop != 0x11 { ptr_write_i64(di_ptr, xsl *% 3, ptr_read_i64(di_ptr, xsl *% 3) +% 1) }
+                                    ptr_write_i64(di_ptr, 4096 +% xsl *% 3, 999)
+                                }
+                                is_pure_mov = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fast-skip instructions that CANNOT be `MOV reg, RBP` (3B) OR memory `[RBP+d]` (min 3B, REX.B=0)!
+        if not is_pure_mov and ln >= 3 and b0 != 0xE8 and b0 != 0xE9 and not (b0 >= 0xB8 and b0 <= 0xBF) and not ((b0 == 0x49 or b0 == 0x4D) and ln >= 4) and not (b0 == 0x0F and ln == 6 and unsafe { ptr_read_u8(c_ptr, off +% 1) } >= 0x80 and unsafe { ptr_read_u8(c_ptr, off +% 1) } <= 0x8F) {
+            // Detect `MOV reg, RBP` escaping frame pointer (both 0x89 and 0x8B; ignore standard epilogue `MOV RSP, RBP` = `48 89 EC`)
+            if ln == 3 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) {
+                op_e := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+                md := unsafe { ptr_read_u8(c_ptr, off +% 2) }
+                if op_e == 0x89 {
+                    if (md & 0xC0) == 0xC0 and (b0 & 4) == 0 and ((md >> 3) & 7) == 5 and not ((b0 & 1) == 0 and (md & 7) == 4) {
+                        has_rbp_escape = true
+                    }
+                } else if op_e == 0x8B {
+                    if (md & 0xC7) == 0xC5 and (b0 & 1) == 0 and not ((b0 & 4) == 0 and ((md >> 3) & 7) == 4) {
+                        has_rbp_escape = true
+                    }
+                }
+            } else {
+                // Pin ANY slot touched by a non-pure-MOV `[rbp+d]` instruction (`LEA`, `CMP`, `ALU`, `XMM`, sub-64b MOV, etc.)
+                mut ip := off
+                end_p := off +% ln
+                mut is_xmm_op := false
+                mut is_scalar_sd := false
+                if b0 >= 0x40 and b0 <= 0x4F {
+                    // No legacy prefixes (most common path!)
+                } else {
+                    while ip < end_p {
+                        pb := unsafe { ptr_read_u8(c_ptr, ip) }
+                        if pb == 0xF2 { is_scalar_sd = true; ip = ip +% 1 }
+                        else if pb == 0x66 or pb == 0xF3 { is_xmm_op = true; ip = ip +% 1 }
+                        else if pb == 0xF0 or pb == 0x2E or pb == 0x3E or pb == 0x64 or pb == 0x65 { ip = ip +% 1 }
+                        else { break }
+                    }
+                }
+                mut rex_b := 0
+                if ip < end_p {
+                    rb_b := unsafe { ptr_read_u8(c_ptr, ip) }
+                    if rb_b >= 0x40 and rb_b <= 0x4F {
+                        rex_b = rb_b & 1
+                        ip = ip +% 1
+                    }
+                }
+                if rex_b == 0 and ip < end_p {
+                    opx := unsafe { ptr_read_u8(c_ptr, ip) }
+                    ip = ip +% 1
+                    mut has_modrm := false
+                    if opx == 0x0F and ip < end_p {
+                        opx2 := unsafe { ptr_read_u8(c_ptr, ip) }
+                        ip = ip +% 1
+                        if opx2 == 0x38 or opx2 == 0x3A {
+                            if ip < end_p { ip = ip +% 1; has_modrm = true }
+                        } else if not ((opx2 >= 0x80 and opx2 <= 0x8F) or opx2 == 0x05 or opx2 == 0x0B or opx2 == 0x31 or opx2 == 0xA2 or opx2 == 0x1E) {
+                            has_modrm = true
+                            if not is_scalar_sd and (opx2 == 0x10 or opx2 == 0x11 or opx2 == 0x28 or opx2 == 0x29) { is_xmm_op = true }
+                        }
+                    } else if (opx <= 0x3B and ((opx & 7) <= 3)) or opx == 0x63 or opx == 0x69 or opx == 0x6B or opx == 0x80 or opx == 0x81 or opx == 0x83 or (opx >= 0x84 and opx <= 0x8B) or opx == 0x8D or opx == 0x8F or opx == 0xC0 or opx == 0xC1 or opx == 0xC6 or opx == 0xC7 or (opx >= 0xD0 and opx <= 0xD3) or opx == 0xF6 or opx == 0xF7 or opx == 0xFE or opx == 0xFF {
+                        has_modrm = true
+                    }
+                    if has_modrm and ip < end_p {
+                        md := unsafe { ptr_read_u8(c_ptr, ip) }
+                        m_low := md & 0xC7
+                        mut d_found := false
+                        mut d_val := 0
+                        if m_low == 0x45 and ip +% 2 <= end_p {
+                            d_val = mc_i8_ptr(c_ptr, ip +% 1)
+                            d_found = true
+                        } else if m_low == 0x85 and ip +% 5 <= end_p {
+                            d_val = mc_i32_ptr(c_ptr, ip +% 1)
+                            d_found = true
+                        } else if (md & 0xC0) != 0xC0 and (md & 7) == 4 and ip +% 2 <= end_p {
+                            sib_r := unsafe { ptr_read_u8(c_ptr, ip +% 1) }
+                            if ((md & 0xC0) != 0 and (sib_r & 7) == 5) or ((sib_r >> 3) & 7) == 5 {
+                                has_rbp_escape = true
+                            }
+                        }
+                        if d_found and d_val < 0 {
+                            sl0 := (0 -% d_val) >> 3
+                            sl1 := ((0 -% d_val) +% 7) >> 3
+                            if sl0 >= 1 and sl0 < lim_sl { unsafe { ptr_write_i64(di_ptr, sl0 *% 3 +% 1, ptr_read_i64(di_ptr, sl0 *% 3 +% 1) | 3) } } else { has_rbp_escape = true }
+                            if sl1 >= 1 and sl1 < lim_sl { unsafe { ptr_write_i64(di_ptr, sl1 *% 3 +% 1, ptr_read_i64(di_ptr, sl1 *% 3 +% 1) | 3) } } else { has_rbp_escape = true }
+                            if is_xmm_op {
+                                if sl0 -% 1 >= 1 and sl0 -% 1 < lim_sl { unsafe { ptr_write_i64(di_ptr, (sl0 -% 1) *% 3 +% 1, ptr_read_i64(di_ptr, (sl0 -% 1) *% 3 +% 1) | 3) } }
+                                if (d_val & 7) != 0 and sl0 +% 1 >= 1 and sl0 +% 1 < lim_sl { unsafe { ptr_write_i64(di_ptr, (sl0 +% 1) *% 3 +% 1, ptr_read_i64(di_ptr, (sl0 +% 1) *% 3 +% 1) | 3) } }
+                            }
+                            if opx == 0x8D {
+                                if sl0 >= 1 and sl0 < lim_sl { unsafe { ptr_write_i64(di_ptr, 4096 +% sl0 *% 3, 999) } }
+                                if pin_base <= 0 or sl0 < 1 or sl0 >= 1024 or (unsafe { ptr_read_i64(st_ptr, pin_base +% (sl0 >> 6)) } & (1 << (sl0 & 63))) == 0 {
+                                    has_rbp_escape = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ii = ii +% 1
+    }
+
+    mut bb_reg_nn := 0
+    mut nn_tcnt := 0
+    mut nn_surv := 0
+    mut bb_rcx_len_min := -1
+    mut bb_rcx_rdx_ok := 0
+    mut prev_cp_dst := -1
+    mut prev_cp_src := -1
+    mut last_zflag_reg := -1
+    mut prev_zero_reg := -1
+    mut xmm0_slot := 0
+    mut alias_cnt := 0
+    mut c4_cnt := 0
+    mut added := 0
+    mut seq := 1000000
+
+    // 4. Single-pass Intra-BB 16-Register Value Tracker + Peephole Rewriter + Cross-Call & Pre-RET DSE
+    ii = 0
+    while ii < icnt {
+        off := unsafe { ptr_read_i64(ins_ptr, ii *% 2) }
+        ln := unsafe { ptr_read_i64(ins_ptr, ii *% 2 +% 1) }
+        fl := unsafe { ptr_read_u8(fl_ptr, off) }
+
+        if (fl & 1) != 0 {
+            ph_clear_regs(ph_regs)
+            bb_reg_nn = 0
+            bb_rcx_len_min = -1
+            bb_rcx_rdx_ok = 0
+            prev_cp_dst = -1
+            prev_cp_src = -1
+            last_zflag_reg = -1
+            prev_zero_reg = -1
+            xmm0_slot = 0
+            alias_cnt = 0
+            nn_tcnt = ph_clear_all_nn(ph_dinfo, nn_tcnt)
+            ph_clear_all_bb_stores(ph_dinfo, ph_regs)
+        }
+        // Skip pre-existing `br_del` (dead `rep stosq` skip) so param-spill regs survive into fn body!
+        if (fl & 32) != 0 {
+            ii = ii +% 1
+            continue
+        }
+
+        // Default-reset 1-step copy, zero & ZF/SF trackers BEFORE dispatch (impossible for any `continue` path to leak stale state!)
+        prev_cd := prev_cp_dst
+        prev_cs := prev_cp_src
+        prev_zf := last_zflag_reg
+        prev_zr := prev_zero_reg
+        prev_cp_dst = -1
+        last_zflag_reg = -1
+        prev_zero_reg = -1
+
+        // O(1) instruction protection check (bits 2 & 4 already propagated to exact instruction start boundaries in Step 2!)
+        can_rw := (fl & 6) == 0
+
+        b0 := unsafe { ptr_read_u8(c_ptr, off) }
+
+        // Case A: `MOV [rbp+d], r64` (48/4C 89 modrm_rbp disp) -> REX.B == 0 guarantees RBP!
+        if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x89 {
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            m_low := md & 0xC7
+            if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                mut rsrc := (md >> 3) & 7
+                if b0 == 0x4C { rsrc += 8 }
+                mut d := 0
+                if ln == 7 { d = mc_i32_ptr(c_ptr, off + 3) }
+                else { d = mc_i8_ptr(c_ptr, off + 3) }
+                if d < 0 and (d & 7) == 0 {
+                    sl := (0 - d) >> 3
+                    // Redundant self-store: `rsrc` ALREADY holds `[rbp+d]` in this BB -> delete completely!
+                    if unsafe { ptr_read_i64(rg_ptr, rsrc) } == d and can_rw and has_secret == 0 and sl >= 1 and sl < lim_sl and unsafe { ptr_read_i64(di_ptr, sl *% 3 +% 1) } == 0 and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                        unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                        seq = seq +% 1
+                        added = added +% 1
+                        prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                        ii = ii +% 1
+                        continue
+                    }
+                    // Invalidate any other reg holding `d`
+                    prev_src_d := unsafe { ptr_read_i64(rg_ptr, rsrc) }
+                    if xmm0_slot == d { xmm0_slot = 0 }
+                    if sl >= 1 and sl < lim_sl {
+                        alias_cnt = ph_alias_kill(di_ptr, alias_cnt, sl)
+                        if not has_rbp_escape and has_secret == 0 and unsafe { ptr_read_i64(di_ptr, sl *% 3 +% 1) } == 0 and prev_src_d < 0 and (prev_src_d & 7) == 0 {
+                            src_sl := (0 -% prev_src_d) >> 3
+                            if src_sl >= 1 and src_sl < lim_sl and src_sl != sl {
+                                if unsafe { ptr_read_i64(di_ptr, src_sl *% 3 +% 1) } == 0 {
+                                    alias_cnt = ph_alias_set(di_ptr, alias_cnt, sl, src_sl)
+                                }
+                            }
+                        }
+                    }
+                    mut rk := 0
+                    while rk < 16 {
+                        if unsafe { ptr_read_i64(rg_ptr, rk) } == d { unsafe { ptr_write_i64(rg_ptr, rk, 0) } }
+                        rk = rk +% 1
+                    }
+                    unsafe { ptr_write_i64(rg_ptr, rsrc, d) }
+                    if sl >= 1 and sl < lim_sl {
+                        sl3 := sl *% 3
+                        if (bb_reg_nn & (1 << rsrc)) != 0 {
+                            if unsafe { ptr_read_i64(di_ptr, 4096 +% sl3 +% 2) } == 0 and nn_tcnt < 1020 {
+                                unsafe { ptr_write_i64(di_ptr, 7168 +% nn_tcnt, sl) }
+                                nn_tcnt = nn_tcnt +% 1
+                            }
+                            unsafe { ptr_write_i64(di_ptr, 4096 +% sl3 +% 2, 1) }
+                        } else {
+                            unsafe { ptr_write_i64(di_ptr, 4096 +% sl3 +% 2, 0) }
+                        }
+                        // Intra-BB overwrite dead-store check!
+                        prev_st := unsafe { ptr_read_i64(di_ptr, sl3 +% 2) }
+                        if prev_st >= 0 and has_secret == 0 {
+                            ps4 := prev_st *% 4
+                            p_rw := unsafe { ptr_read_i64(ps_ptr, ps4 +% 3) }
+                            if p_rw == 1 and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                                p_off := unsafe { ptr_read_i64(ps_ptr, ps4) }
+                                p_len := unsafe { ptr_read_i64(ps_ptr, ps4 +% 1) }
+                                ph_push_rec(recs, p_off, seq, 13, p_len, 0, 0)
+                                unsafe {
+                                    ptr_write_u8(fl_ptr, p_off, ptr_read_u8(fl_ptr, p_off) | 16)
+                                    ptr_write_i64(ps_ptr, ps4 +% 3, 2)
+                                }
+                                seq = seq +% 1
+                                added = added +% 1
+                            }
+                        }
+                        ps_cur := unsafe { ptr_read_i64(ph_stores as i64, 0) }
+                        if ps_cur +% 4 <= ps_cap {
+                            st_idx := ps_cur >> 2
+                            rw_f := if can_rw { 1 } else { 0 }
+                            unsafe {
+                                ptr_write_i64(ps_ptr, ps_cur, off)
+                                ptr_write_i64(ps_ptr, ps_cur +% 1, ln)
+                                ptr_write_i64(ps_ptr, ps_cur +% 2, sl)
+                                ptr_write_i64(ps_ptr, ps_cur +% 3, rw_f)
+                                ptr_write_i64(ph_stores as i64, 0, ps_cur +% 4)
+                            }
+                            if prev_st < 0 {
+                                rg_cur := unsafe { ptr_read_i64(ph_regs as i64, 0) }
+                                if rg_cur < 1020 {
+                                    unsafe {
+                                        ptr_write_i64(rg_ptr, rg_cur, sl)
+                                        ptr_write_i64(ph_regs as i64, 0, rg_cur +% 1)
+                                    }
+                                }
+                            }
+                            unsafe { ptr_write_i64(di_ptr, sl3 +% 2, st_idx) }
+                        }
+                    }
+                } else {
+                    ph_clear_regs(ph_regs)
+                    xmm0_slot = 0
+                    alias_cnt = 0
+                }
+                prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                ii = ii +% 1
+                continue
+            }
+        }
+
+        // Case A2: `MOV QWORD [rbp+d], imm32` (48 C7 45/85 disp imm32, ln == 8 or 11)
+        if b0 == 0x48 and (ln == 8 or ln == 11) and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xC7 {
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            if (ln == 8 and md == 0x45) or (ln == 11 and md == 0x85) {
+                mut d := 0
+                if ln == 11 { d = mc_i32_ptr(c_ptr, off + 3) }
+                else { d = mc_i8_ptr(c_ptr, off + 3) }
+                if d < 0 and (d & 7) == 0 {
+                    sl := (0 - d) >> 3
+                    if xmm0_slot == d { xmm0_slot = 0 }
+                    if sl >= 1 and sl < lim_sl { alias_cnt = ph_alias_kill(di_ptr, alias_cnt, sl) }
+                    mut rk := 0
+                    while rk < 16 {
+                        if ibuf_get(ph_regs, rk) == d { ibuf_set(ph_regs, rk, 0) }
+                        rk += 1
+                    }
+                    if sl >= 1 and sl < lim_sl {
+                        ibuf_set(ph_dinfo, 4096 + sl * 3 + 2, 0)
+                        prev_st := ibuf_get(ph_dinfo, sl * 3 + 2)
+                        if prev_st >= 0 and has_secret == 0 {
+                            p_off := ibuf_get(ph_stores, prev_st * 4)
+                            p_len := ibuf_get(ph_stores, prev_st * 4 + 1)
+                            p_rw := ibuf_get(ph_stores, prev_st * 4 + 3)
+                            if p_rw == 1 and ibuf_len(recs) + 6 <= recs_cap {
+                                ibuf_push(recs, p_off)
+                                ibuf_push(recs, seq)
+                                ibuf_push(recs, 13) // br_del()
+                                ibuf_push(recs, p_len)
+                                ibuf_push(recs, 0)
+                                ibuf_push(recs, 0)
+                                unsafe { ptr_write_u8(fl_ptr, p_off, unsafe { ptr_read_u8(fl_ptr, p_off) } | 16) }
+                                ibuf_set(ph_stores, prev_st * 4 + 3, 2)
+                                seq += 1
+                                added += 1
+                            }
+                        }
+                        st_idx := ibuf_len(ph_stores) / 4
+                        if ibuf_len(ph_stores) + 4 <= ps_cap {
+                            ibuf_push(ph_stores, off)
+                            ibuf_push(ph_stores, ln)
+                            ibuf_push(ph_stores, sl)
+                            mut rw_f := 0
+                            if can_rw { rw_f = 1 }
+                            ibuf_push(ph_stores, rw_f)
+                            if prev_st < 0 and ibuf_len(ph_regs) < 1020 {
+                                ibuf_push(ph_regs, sl)
+                            }
+                            ibuf_set(ph_dinfo, sl * 3 + 2, st_idx)
+                        }
+                    }
+                } else {
+                    ph_clear_regs(ph_regs)
+                    xmm0_slot = 0
+                    alias_cnt = 0
+                }
+                prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                ii = ii +% 1
+                continue
+            }
+        }
+
+        // Case B: `MOV r64, [rbp+d]` (48/4C 8B modrm_rbp disp) -> REX.B == 0 guarantees RBP!
+        if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x8B {
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            m_low := md & 0xC7
+            if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                mut rdst := (md >> 3) & 7
+                if b0 == 0x4C { rdst += 8 }
+                mut d := 0
+                if ln == 7 { d = mc_i32_ptr(c_ptr, off + 3) }
+                else { d = mc_i8_ptr(c_ptr, off + 3) }
+                if d < 0 and (d & 7) == 0 and rdst != 4 and rdst != 5 {
+                    sl := (0 - d) >> 3
+                    mut folded := false
+                    mut same_reg_reload := false
+                    if can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        if unsafe { ptr_read_i64(rg_ptr, rdst) } == d {
+                            // Redundant reload into SAME register -> delete completely!
+                            ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                            unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                            seq = seq +% 1
+                            added = added +% 1
+                            folded = true
+                            same_reg_reload = true
+                        } else {
+                            // Check if ANY other register already holds `d` -> 3B `MOV rdst, rk`!
+                            mut found_r := -1
+                            mut rk := 0
+                            while rk < 16 {
+                                if unsafe { ptr_read_i64(rg_ptr, rk) } == d {
+                                    found_r = rk
+                                    break
+                                }
+                                rk = rk +% 1
+                            }
+                            if found_r >= 0 {
+                                if found_r == prev_cd and rdst == prev_cs {
+                                    // Redundant reverse copy (`MOV RAX, RDX; MOV [rbp-d], RAX; MOV RDX, [rbp-d]`): delete!
+                                    ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                                    unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                    seq = seq +% 1
+                                    added = added +% 1
+                                    folded = true
+                                    same_reg_reload = true
+                                    prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                                } else {
+                                    mut did_xor_z := false
+                                    if found_r == prev_zr and ii +% 1 < icnt {
+                                        off_nz := unsafe { ptr_read_i64(ins_ptr, (ii +% 1) *% 2) }
+                                        ln_nz := unsafe { ptr_read_i64(ins_ptr, (ii +% 1) *% 2 +% 1) }
+                                        if (unsafe { ptr_read_u8(fl_ptr, off_nz) } & 1) == 0 and ph_next_clobbers_all_flags_ptr(c_ptr, off_nz, ln_nz) {
+                                            clen_xz := if rdst >= 8 { 3 } else { 2 }
+                                            ph_push_rec(recs, off, seq, br_xor_rr(), ln, rdst, clen_xz)
+                                            unsafe { ptr_write_u8(fl_ptr, off, fl | (if rdst != 0 { 144 } else { 80 })) }
+                                            seq = seq +% 1
+                                            added = added +% 1
+                                            folded = true
+                                            did_xor_z = true
+                                            prev_zero_reg = rdst
+                                        }
+                                    }
+                                    if not did_xor_z {
+                                        use_src := if found_r == prev_cd and prev_cs >= 0 and prev_cs != 4 and prev_cs != 5 and prev_cs != rdst { prev_cs } else { found_r }
+                                        ph_push_rec(recs, off, seq, br_mov_rr(), ln, (use_src << 4) | rdst, 3)
+                                        unsafe { ptr_write_u8(fl_ptr, off, fl | (if use_src != 0 and rdst != 0 { 144 } else { 80 })) }
+                                        seq = seq +% 1
+                                        added = added +% 1
+                                        folded = true
+                                        prev_cp_dst = rdst
+                                        prev_cp_src = use_src
+                                    }
+                                }
+                            } else if xmm0_slot == d and not has_rbp_escape and has_secret == 0 and sl >= 1 and sl < lim_sl and unsafe { ptr_read_i64(di_ptr, sl *% 3 +% 1) } == 0 {
+                                // Wave 11C Rule C2: `MOVSD [rbp+d], XMM0 ; ... ; MOV rdst, [rbp+d]` -> 5B `MOVQ rdst, XMM0`!
+                                if ln == 7 or unsafe { ptr_read_i64(di_ptr, sl *% 3 +% 2) } >= 0 {
+                                    ph_push_rec(recs, off, seq, br_movq_gpr_xmm0(), ln, rdst, 5)
+                                    unsafe { ptr_write_u8(fl_ptr, off, fl | 80) }
+                                    seq = seq +% 1
+                                    added = added +% 1
+                                    folded = true
+                                }
+                            } else if alias_cnt > 0 and c4_cnt < 319 and not has_rbp_escape and has_secret == 0 and sl >= 1 and sl < lim_sl and unsafe { ptr_read_i64(di_ptr, sl *% 3 +% 1) } == 0 {
+                                // Wave 11C Rule C4: Intra-BB Stack-Slot Copy Propagation (`MOV rdst, [rbp-sl*8]` -> `MOV rdst, [rbp-root*8]`)!
+                                root_sl := ph_alias_find(di_ptr, alias_cnt, sl)
+                                if root_sl >= 1 and root_sl < lim_sl and (root_sl <= 16 or sl > 16) and unsafe { ptr_read_i64(di_ptr, root_sl *% 3 +% 1) } == 0 {
+                                    rec_pos_a := unsafe { ptr_read_i64(recs as i64, 0) }
+                                    nd_a := 0 -% (root_sl *% 8)
+                                    if nd_a >= -128 and nd_a <= 127 {
+                                        arg_a := (b0 << 24) | (0x8B << 16) | ((0x45 | ((rdst & 7) << 3)) << 8) | (nd_a & 255)
+                                        ph_push_rec(recs, off, seq, br_slot_d8(), ln, arg_a, 4)
+                                    } else {
+                                        arg_a := (b0 << 48) | (0x8B << 40) | ((0x85 | ((rdst & 7) << 3)) << 32) | (nd_a & 0xFFFFFFFF)
+                                        ph_push_rec(recs, off, seq, br_slot_d32(), ln, arg_a, 7)
+                                    }
+                                    unsafe {
+                                        ptr_write_u8(fl_ptr, off, fl | 80)
+                                        ptr_write_i64(di_ptr, root_sl *% 3, ptr_read_i64(di_ptr, root_sl *% 3) +% 1)
+                                        ptr_write_i64(di_ptr, root_sl *% 3 +% 2, -1)
+                                        ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3, ii)
+                                        ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 1, rec_pos_a)
+                                        ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 2, root_sl)
+                                    }
+                                    c4_cnt = c4_cnt +% 1
+                                    d = nd_a
+                                    seq = seq +% 1
+                                    added = added +% 1
+                                    folded = true
+                                }
+                            }
+                        }
+                    }
+                    if not same_reg_reload {
+                        if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                    }
+                    if not folded and sl >= 1 and sl < lim_sl {
+                        sl3 := sl *% 3
+                        unsafe {
+                            ptr_write_i64(di_ptr, sl3, ptr_read_i64(di_ptr, sl3) +% 1)
+                            ptr_write_i64(di_ptr, sl3 +% 2, -1)
+                        }
+                    }
+                    unsafe { ptr_write_i64(rg_ptr, rdst, d) }
+                    if sl >= 1 and sl < lim_sl and (unsafe { ptr_read_i64(di_ptr, 4096 +% sl *% 3 +% 1) } != 0 or unsafe { ptr_read_i64(di_ptr, 4096 +% sl *% 3 +% 2) } != 0) {
+                        bb_reg_nn = bb_reg_nn | (1 << rdst)
+                    } else {
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    }
+                } else {
+                    if rdst >= 0 and rdst < 16 {
+                        unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                        if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                    }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0; xmm0_slot = 0; alias_cnt = 0 }
+                }
+                ii += 1
+                continue
+            }
+        }
+
+        // Case B2: `ADD/OR/AND/SUB/XOR/CMP r64, [rbp+d]` (48/4C {03,0B,23,2B,33,3B} modrm_rbp disp) -> pure read of slot!
+        if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) {
+            op1_a := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if mc_is_rbp_alu_read_op(op1_a) {
+                md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                m_low := md & 0xC7
+                if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                    mut rdst := (md >> 3) & 7
+                    if b0 == 0x4C { rdst += 8 }
+                    mut d := 0
+                    if ln == 7 { d = mc_i32_ptr(c_ptr, off + 3) }
+                    else { d = mc_i8_ptr(c_ptr, off + 3) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 - d) >> 3
+                        if sl >= 1 and sl < lim_sl {
+                            sl3 := sl *% 3
+                            unsafe {
+                                ptr_write_i64(di_ptr, sl3, ptr_read_i64(di_ptr, sl3) +% 1)
+                                ptr_write_i64(di_ptr, sl3 +% 2, -1)
+                            }
+                        }
+                        if op1_a != 0x3B {
+                            prev_cp_dst = -1
+                            if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0; last_zflag_reg = -1 }
+                            else {
+                                unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                                if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                                else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                                last_zflag_reg = rdst
+                            }
+                        } else {
+                            last_zflag_reg = -1
+                        }
+                        ii = ii +% 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Case B3 (Wave 10): `CMP QWORD [rbp+d], imm8/imm32` (`48 83 7D/BD`, `48 81 7D/BD`) -> fold to `CMP rk, imm` or pure slot read!
+        if b0 == 0x48 and (ln == 5 or ln == 8 or ln == 11) {
+            op1_c := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op1_c == 0x83 or op1_c == 0x81 {
+                md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                is_c8 := op1_c == 0x83 and ((ln == 5 and md == 0x7D) or (ln == 8 and md == 0xBD))
+                is_c32 := op1_c == 0x81 and ((ln == 8 and md == 0x7D) or (ln == 11 and md == 0xBD))
+                if is_c8 or is_c32 {
+                    d := if md == 0xBD { mc_i32_ptr(c_ptr, off + 3) } else { mc_i8_ptr(c_ptr, off + 3) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 - d) >> 3
+                        mut folded_c := false
+                        if can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                            mut found_r := -1
+                            mut rk := 0
+                            while rk < 16 {
+                                if unsafe { ptr_read_i64(rg_ptr, rk) } == d { found_r = rk; break }
+                                rk = rk +% 1
+                            }
+                            if found_r >= 0 {
+                                if is_c8 {
+                                    im8 := unsafe { ptr_read_u8(c_ptr, off + ln - 1) }
+                                    ph_push_rec(recs, off, seq, br_cmp_r_i8(), ln, (found_r << 8) | (im8 & 255), 4)
+                                } else {
+                                    im32 := mc_u32_ptr(c_ptr, off + ln - 4)
+                                    ph_push_rec(recs, off, seq, br_cmp_r_i32(), ln, (found_r << 32) | (im32 & 0xFFFFFFFF), 7)
+                                }
+                                unsafe { ptr_write_u8(fl_ptr, off, fl | (if found_r != 0 { 144 } else { 80 })) }
+                                seq = seq +% 1
+                                added = added +% 1
+                                folded_c = true
+                            }
+                        }
+                        if not folded_c and sl >= 1 and sl < lim_sl {
+                            sl3 := sl *% 3
+                            unsafe {
+                                ptr_write_i64(di_ptr, sl3, ptr_read_i64(di_ptr, sl3) +% 1)
+                                ptr_write_i64(di_ptr, sl3 +% 2, -1)
+                            }
+                        }
+                        last_zflag_reg = -1
+                        ii = ii +% 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Case C: `MOV r64, r64` (BOTH `0x89` AND `0x8B`, `48/49/4C/4D`, ModRM `C0..FF`, ln == 3)
+        if ln == 3 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) {
+            op_c := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op_c == 0x89 or op_c == 0x8B {
+                md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                if (md & 0xC0) == 0xC0 {
+                    mut r_reg := (md >> 3) & 7
+                    if (b0 & 4) != 0 { r_reg += 8 }
+                    mut r_rm := md & 7
+                    if (b0 & 1) != 0 { r_rm += 8 }
+                    rsrc := if op_c == 0x89 { r_reg } else { r_rm }
+                    rdst := if op_c == 0x89 { r_rm } else { r_reg }
+                    is_dup_cp := rdst == rsrc or (prev_cd >= 0 and rdst != 5 and rsrc != 5 and ((rdst == prev_cs and rsrc == prev_cd) or (rdst == prev_cd and rsrc == prev_cs)))
+                    if is_dup_cp and can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        ph_push_rec(recs, off, seq, 13, 3, 0, 0)
+                        unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                        seq = seq +% 1
+                        added = added +% 1
+                        prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                    } else if rdst == 5 {
+                        ph_clear_regs(ph_regs)
+                        bb_reg_nn = 0
+                        bb_rcx_len_min = -1
+                        bb_rcx_rdx_ok = 0
+                    } else {
+                        if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                        unsafe { ptr_write_i64(rg_ptr, rdst, ptr_read_i64(rg_ptr, rsrc)) }
+                        if (bb_reg_nn & (1 << rsrc)) != 0 { bb_reg_nn = bb_reg_nn | (1 << rdst) }
+                        else { bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst)) }
+                        if rdst != prev_zf { last_zflag_reg = prev_zf }
+                        if rdst != prev_zr { prev_zero_reg = prev_zr }
+                        if rdst != 4 and rsrc != 4 and rsrc != 5 {
+                            prev_cp_dst = rdst
+                            prev_cp_src = rsrc
+                        }
+                    }
+                    ii = ii +% 1
+                    continue
+                }
+            }
+        }
+
+        // Case D: `MOV r64, imm64` (48/49 B8..BF, ln == 10) -> shrink to 5B/6B `MOV r32, imm32` if hi32 == 0!
+        if ln == 10 and (b0 == 0x48 or b0 == 0x49) {
+            op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op1 >= 0xB8 and op1 <= 0xBF {
+                mut rdst := op1 - 0xB8
+                if b0 == 0x49 { rdst += 8 }
+                hi32 := mc_u32_ptr(c_ptr, off + 6)
+                if hi32 == 0 and can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                    lo32 := mc_u32_ptr(c_ptr, off +% 2)
+                    new_ln := if rdst >= 8 { 6 } else { 5 }
+                    ph_push_rec(recs, off, seq, br_mov_u32(), 10, (rdst << 32) | lo32, new_ln)
+                    unsafe { ptr_write_u8(fl_ptr, off, fl | 80) }
+                    seq = seq +% 1
+                    added = added +% 1
+                }
+                unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                ii = ii +% 1
+                continue
+            }
+        }
+
+        // Case E: `LEA r64, [...]` (48/49/4C/4D 8D ...)
+        if (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and ln >= 3 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x8D {
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            mut rdst := (md >> 3) & 7
+            if (b0 & 4) != 0 { rdst += 8 }
+            if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+            else {
+                unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+            }
+            ii = ii +% 1
+            continue
+        }
+
+        // Case F: Conditional jumps `Jcc` (0F 8x / 7x) -> preserve `ph_regs` on fallthrough, reset BB dead-store window!
+        mut is_jcc := false
+        if b0 >= 0x70 and b0 <= 0x7F and ln == 2 { is_jcc = true }
+        else if b0 == 0x0F and ln == 6 {
+            b1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if b1 >= 0x80 and b1 <= 0x8F { is_jcc = true }
+        }
+        if is_jcc {
+            last_zflag_reg = -1
+            ph_clear_all_bb_stores(ph_dinfo, ph_regs)
+            ii += 1
+            continue
+        }
+
+        // Case G: Read-only `CMP` / `TEST`, non-RBP memory load/store (incl. REX.X=1 SIB!), and reg-reg ALU
+        if b0 >= 0x48 and b0 <= 0x4F and ln >= 3 {
+            op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            if op1 == 0x39 or op1 == 0x3B or op1 == 0x85 or (op1 == 0x83 and ((md >> 3) & 7) == 7) or (op1 == 0x81 and ((md >> 3) & 7) == 7) {
+                prev_cp_dst = prev_cd; prev_cp_src = prev_cs
+                // Wave 11: Redundant `TEST r, r` right after 64-bit ZF/SF-defining ALU on `r` before `JE/JNE/JS/JNS`!
+                if op1 == 0x85 and ln == 3 and (b0 == 0x48 or b0 == 0x4D) and (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) and can_rw and (fl & 1) == 0 and ii + 1 < icnt {
+                    r_zt := (md & 7) + (if b0 == 0x4D { 8 } else { 0 })
+                    if r_zt == prev_zf and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        off_j := unsafe { ptr_read_i64(ins_ptr, (ii + 1) *% 2) }
+                        ln_j := unsafe { ptr_read_i64(ins_ptr, (ii + 1) *% 2 +% 1) }
+                        fl_j := unsafe { ptr_read_u8(fl_ptr, off_j) }
+                        if (fl_j & 1) == 0 {
+                            jb0 := unsafe { ptr_read_u8(c_ptr, off_j) }
+                            mut zf_only_br := false
+                            if ln_j == 2 and (jb0 == 0x74 or jb0 == 0x75 or jb0 == 0x78 or jb0 == 0x79) {
+                                zf_only_br = true
+                            } else if ln_j == 6 and jb0 == 0x0F {
+                                jb1 := unsafe { ptr_read_u8(c_ptr, off_j + 1) }
+                                if jb1 == 0x84 or jb1 == 0x85 or jb1 == 0x88 or jb1 == 0x89 {
+                                    // Don't delete `TEST r, r` before `JE stub_rel` (handled by Phase 9A non-null tracker!)
+                                    if stub_rel <= 0 or off_j + 6 + mc_i32_ptr(c_ptr, off_j + 2) != stub_rel {
+                                        zf_only_br = true
+                                    }
+                                }
+                            }
+                            if zf_only_br {
+                                ph_push_rec(recs, off, seq, 13, 3, 0, 0)
+                                unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                seq = seq +% 1; added = added +% 1
+                                ii = ii +% 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                // Phase 9A: Entry-Dominated & Intra-BB Non-Null Trap Elimination (`TEST r, r ; JE stub_rel`)
+                if stub_rel > 0 and op1 == 0x85 and ln == 3 and (b0 == 0x48 or b0 == 0x4D) and (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) and ii + 2 < icnt {
+                    off2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2) }
+                    ln2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2 + 1) }
+                    fl2 := unsafe { ptr_read_u8(fl_ptr, off2) }
+                    if ln2 == 6 and (fl2 & 1) == 0 and unsafe { ptr_read_u8(c_ptr, off2) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off2 + 1) } == 0x84 {
+                        if off2 + 6 + mc_i32_ptr(c_ptr, off2 + 2) == stub_rel {
+                            mut r_t := md & 7
+                            if b0 == 0x4D { r_t += 8 }
+                            d_r := ibuf_get(ph_regs, r_t)
+                            mut sl_r := 0
+                            if d_r < 0 and (d_r & 7) == 0 { sl_r = (0 - d_r) >> 3 }
+                            mut is_nn := (bb_reg_nn & (1 << r_t)) != 0
+                            if not is_nn and sl_r >= 1 and sl_r < lim_sl {
+                                if ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 1) != 0 or ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 2) != 0 {
+                                    is_nn = true
+                                }
+                            }
+                            if is_nn and can_rw and (fl2 & 4) == 0 {
+                                off3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2) }
+                                ln3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2 + 1) }
+                                if ph_next_clobbers_or_ignores_flags_ptr(c_ptr, off3, ln3) {
+                                    ridx2 := ph_bsearch_rec(recs, orig_k, off2)
+                                    if ridx2 >= 0 and ibuf_get(recs, ridx2 * 6 + 2) == 10 and ibuf_len(recs) + 6 <= recs_cap {
+                                        // Delete BOTH `TEST r, r` (3B) and `JE stub_rel` (6B) -> -9 B!
+                                        ibuf_set(recs, ridx2 * 6 + 2, 13)
+                                        ibuf_set(recs, ridx2 * 6 + 5, 0)
+                                        ibuf_push(recs, off)
+                                        ibuf_push(recs, seq)
+                                        ibuf_push(recs, 13)
+                                        ibuf_push(recs, 3)
+                                        ibuf_push(recs, 0)
+                                        ibuf_push(recs, 0)
+                                        unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                        unsafe { ptr_write_u8(fl_ptr, off2, fl2 | 16) }
+                                        seq += 1
+                                        added += 1
+                                        ii += 2
+                                        continue
+                                    }
+                                }
+                            } else {
+                                // First check proves `r_t != 0` (since `stub_rel` is noreturn!)
+                                nn_surv += 1
+                                bb_reg_nn = bb_reg_nn | (1 << r_t)
+                                if sl_r >= 1 and sl_r < lim_sl {
+                                    if ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 2) == 0 and nn_tcnt < 1020 {
+                                        ibuf_set(ph_dinfo, 7168 + nn_tcnt, sl_r)
+                                        nn_tcnt += 1
+                                    }
+                                    ibuf_set(ph_dinfo, 4096 + sl_r * 3 + 2, 1)
+                                    if off < first_branch_off and ibuf_get(ph_dinfo, 4096 + sl_r * 3) <= 1 and ibuf_get(ph_dinfo, sl_r * 3 + 1) == 0 {
+                                        ibuf_set(ph_dinfo, 4096 + sl_r * 3 + 1, 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Phase 16A: Intra-BB Redundant Constant-Offset (`CMP [RCX], imm8; JBE`) & Identical-Idx (`CMP RDX, [RCX]; JAE`) BCE!
+                if stub_rel > 0 and b0 == 0x48 and ii + 2 < icnt {
+                    if op1 == 0x83 and ln == 4 and md == 0x39 {
+                        imm_b := unsafe { ptr_read_u8(c_ptr, off + 3) }
+                        if imm_b < 128 {
+                            off2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2) }
+                            ln2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2 + 1) }
+                            fl2 := unsafe { ptr_read_u8(fl_ptr, off2) }
+                            if ln2 == 6 and (fl2 & 1) == 0 and unsafe { ptr_read_u8(c_ptr, off2) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off2 + 1) } == 0x86 {
+                                if off2 + 6 + mc_i32_ptr(c_ptr, off2 + 2) == stub_rel {
+                                    if bb_rcx_len_min >= imm_b and can_rw and (fl2 & 4) == 0 {
+                                        off3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2) }
+                                        ln3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2 + 1) }
+                                        if ph_next_clobbers_or_ignores_flags_ptr(c_ptr, off3, ln3) {
+                                            ridx2 := ph_bsearch_rec(recs, orig_k, off2)
+                                            if ridx2 >= 0 and ibuf_get(recs, ridx2 * 6 + 2) == 10 and ibuf_len(recs) + 6 <= recs_cap {
+                                                ibuf_set(recs, ridx2 * 6 + 2, 13)
+                                                ibuf_set(recs, ridx2 * 6 + 5, 0)
+                                                ibuf_push(recs, off); ibuf_push(recs, seq); ibuf_push(recs, 13); ibuf_push(recs, 4); ibuf_push(recs, 0); ibuf_push(recs, 0)
+                                                unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                                unsafe { ptr_write_u8(fl_ptr, off2, fl2 | 16) }
+                                                seq += 1; added += 1; ii += 2
+                                                continue
+                                            }
+                                        }
+                                    } else if imm_b > bb_rcx_len_min {
+                                        bb_rcx_len_min = imm_b
+                                    }
+                                }
+                            }
+                        }
+                    } else if op1 == 0x3B and ln == 3 and md == 0x11 {
+                        off2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2) }
+                        ln2 := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2 + 1) }
+                        fl2 := unsafe { ptr_read_u8(fl_ptr, off2) }
+                        if ln2 == 6 and (fl2 & 1) == 0 and unsafe { ptr_read_u8(c_ptr, off2) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off2 + 1) } == 0x83 {
+                            if off2 + 6 + mc_i32_ptr(c_ptr, off2 + 2) == stub_rel {
+                                if bb_rcx_rdx_ok != 0 and can_rw and (fl2 & 4) == 0 {
+                                    off3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2) }
+                                    ln3 := unsafe { ptr_read_i64(ins_ptr, (ii + 2) * 2 + 1) }
+                                    if ph_next_clobbers_or_ignores_flags_ptr(c_ptr, off3, ln3) {
+                                        ridx2 := ph_bsearch_rec(recs, orig_k, off2)
+                                        if ridx2 >= 0 and ibuf_get(recs, ridx2 * 6 + 2) == 10 and ibuf_len(recs) + 6 <= recs_cap {
+                                            ibuf_set(recs, ridx2 * 6 + 2, 13)
+                                            ibuf_set(recs, ridx2 * 6 + 5, 0)
+                                            ibuf_push(recs, off); ibuf_push(recs, seq); ibuf_push(recs, 13); ibuf_push(recs, 3); ibuf_push(recs, 0); ibuf_push(recs, 0)
+                                            unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                            unsafe { ptr_write_u8(fl_ptr, off2, fl2 | 16) }
+                                            seq += 1; added += 1; ii += 2
+                                            continue
+                                        }
+                                    }
+                                } else {
+                                    bb_rcx_rdx_ok = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                // Memory compare: keep unpinned pending stores alive unless RBP escaped!
+                if (md & 0xC0) != 0xC0 {
+                    if has_rbp_escape { ph_clear_all_bb_stores(ph_dinfo, ph_regs) }
+                    else { ph_clear_pinned_bb_stores(ph_dinfo, ph_regs) }
+                }
+                ii += 1
+                continue
+            }
+            // Reg-only MOV from non-RBP memory (`MOV rdst, [rcx+...]`): unpinned slots CANNOT alias heap loads!
+            if op1 == 0x8B and (md & 0xC0) != 0xC0 {
+                mut rdst := (md >> 3) & 7
+                if (b0 & 4) != 0 { rdst += 8 }
+                if has_rbp_escape { ph_clear_all_bb_stores(ph_dinfo, ph_regs) }
+                else { ph_clear_pinned_bb_stores(ph_dinfo, ph_regs) }
+                if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else {
+                    unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                    bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                    else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                }
+                ii = ii +% 1
+                continue
+            }
+            // Non-RBP/RSP heap store (`MOV [base+...], rsrc`): modifies NO GPRs and cannot alias unpinned `[rbp-slot]`!
+            if op1 == 0x89 and (md & 0xC0) != 0xC0 and not has_rbp_escape {
+                rm_s := md & 7
+                mut is_stack_base := false
+                if (b0 & 1) == 0 {
+                    if rm_s == 5 { is_stack_base = true }
+                    else if rm_s == 4 and ln >= 4 {
+                        sib_s := unsafe { ptr_read_u8(c_ptr, off + 3) }
+                        if (sib_s & 7) == 4 or (sib_s & 7) == 5 { is_stack_base = true }
+                    }
+                }
+                if not is_stack_base {
+                    ph_clear_pinned_bb_stores(ph_dinfo, ph_regs)
+                    mut rk_p := 0
+                    while rk_p < 16 {
+                        dp_k := unsafe { ptr_read_i64(rg_ptr, rk_p) }
+                        if dp_k < 0 and (dp_k & 7) == 0 {
+                            sl_k := (0 -% dp_k) >> 3
+                            if sl_k < 1 or sl_k >= lim_sl or unsafe { ptr_read_i64(di_ptr, sl_k *% 3 +% 1) } != 0 {
+                                unsafe { ptr_write_i64(rg_ptr, rk_p, 0) }
+                            }
+                        }
+                        rk_p = rk_p +% 1
+                    }
+                    if xmm0_slot < 0 and (xmm0_slot & 7) == 0 {
+                        xsl_h := (0 -% xmm0_slot) >> 3
+                        if xsl_h < 1 or xsl_h >= lim_sl or unsafe { ptr_read_i64(di_ptr, xsl_h *% 3 +% 1) } != 0 {
+                            xmm0_slot = 0
+                        }
+                    }
+                    if alias_cnt > 0 { alias_cnt = ph_alias_kill_pinned(di_ptr, alias_cnt, lim_sl) }
+                    bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0
+                    prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+                    ii = ii +% 1
+                    continue
+                }
+            }
+            // Reg-reg ALU (`ADD/SUB/AND/OR/XOR/SHL/SHR/SAR/INC/DEC/NEG/NOT/IMUL`) -> only clobbers rdst!
+            if (md & 0xC0) == 0xC0 {
+                if op1 == 0x01 or op1 == 0x29 or op1 == 0x31 or op1 == 0x21 or op1 == 0x09 or op1 == 0x83 or op1 == 0x81 or op1 == 0xC1 or op1 == 0xD1 or op1 == 0xD3 or op1 == 0xC7 or (op1 == 0xFF and (md & 0xF0) == 0xC0) or (op1 == 0xF7 and (md & 0xF0) == 0xD0) {
+                    mut rdst := md & 7
+                    if (b0 & 1) != 0 { rdst += 8 }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0; last_zflag_reg = -1 }
+                    else {
+                        unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                        if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                        sub_op := (md >> 3) & 7
+                        if op1 == 0x01 or op1 == 0x29 or op1 == 0x31 or op1 == 0x21 or op1 == 0x09 or ((op1 == 0x83 or op1 == 0x81) and (sub_op == 0 or sub_op == 1 or sub_op == 4 or sub_op == 5 or sub_op == 6)) or (op1 == 0xFF and (sub_op == 0 or sub_op == 1)) {
+                            last_zflag_reg = rdst
+                        } else {
+                            last_zflag_reg = -1
+                        }
+                    }
+                    ii = ii +% 1
+                    continue
+                }
+                if op1 == 0x03 or op1 == 0x2B or op1 == 0x33 or op1 == 0x23 or op1 == 0x0B or op1 == 0x6B or op1 == 0x69 {
+                    mut rdst := (md >> 3) & 7
+                    if (b0 & 4) != 0 { rdst += 8 }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0; last_zflag_reg = -1 }
+                    else {
+                        unsafe { ptr_write_i64(rg_ptr, rdst, 0) }
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                        if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+                        if op1 != 0x6B and op1 != 0x69 { last_zflag_reg = rdst } else { last_zflag_reg = -1 }
+                    }
+                    ii = ii +% 1
+                    continue
+                }
+            }
+        }
+        last_zflag_reg = -1
+
+        // Case H: `PREFETCHT0` (`0F 18` / `41..43 0F 18`), `MOV r32, imm32` (`B8..BF` / `41 B8..BF`), `XOR r32, r32`, `MOVZX r32, BYTE [...]`, `PUSH r`, `POP r`
+        if (b0 == 0x0F and ln >= 3 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x18) or ((b0 >= 0x41 and b0 <= 0x43) and ln >= 4 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off + 2) } == 0x18) {
+            // PREFETCH* is a pure read-only cache hint: modifies NO registers, NO flags, NO memory!
+            prev_cp_dst = prev_cd; prev_cp_src = prev_cs; last_zflag_reg = prev_zf; prev_zero_reg = prev_zr
+            ii = ii +% 1
+            continue
+        }
+        if (b0 == 0x0F and ln >= 3 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xB6) or ((b0 >= 0x41 and b0 <= 0x47) and ln >= 4 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off + 2) } == 0xB6) {
+            has_rex_zx := b0 != 0x0F
+            md_zx := unsafe { ptr_read_u8(c_ptr, off + (if has_rex_zx { 3 } else { 2 })) }
+            rd_zx := ((md_zx >> 3) & 7) + (if has_rex_zx and (b0 & 4) != 0 { 8 } else { 0 })
+            if (md_zx & 0xC0) != 0xC0 {
+                if has_rbp_escape { ph_clear_all_bb_stores(ph_dinfo, ph_regs) }
+                else { ph_clear_pinned_bb_stores(ph_dinfo, ph_regs) }
+            }
+            if rd_zx == 5 {
+                ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0
+            } else {
+                ibuf_set(ph_regs, rd_zx, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_zx))
+                if rd_zx == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rd_zx == 2 { bb_rcx_rdx_ok = 0 }
+            }
+            // Eliminate redundant `MOVZX EAX, AL` (`0F B6 C0`) right after `MOVZX EAX, BYTE [...]`!
+            if rd_zx == 0 and ii + 1 < icnt {
+                off_n := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2) }
+                ln_n := unsafe { ptr_read_i64(ins_ptr, (ii + 1) * 2 + 1) }
+                fl_n := unsafe { ptr_read_u8(fl_ptr, off_n) }
+                if ln_n == 3 and (fl_n & 7) == 0 and unsafe { ptr_read_u8(c_ptr, off_n) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off_n + 1) } == 0xB6 and unsafe { ptr_read_u8(c_ptr, off_n + 2) } == 0xC0 and ibuf_len(recs) + 6 <= recs_cap {
+                    ibuf_push(recs, off_n); ibuf_push(recs, seq); ibuf_push(recs, 13); ibuf_push(recs, 3); ibuf_push(recs, 0); ibuf_push(recs, 0)
+                    unsafe { ptr_write_u8(fl_ptr, off_n, fl_n | 16) }
+                    seq += 1; added += 1
+                    ii += 2
+                    continue
+                }
+            }
+            ii += 1
+            continue
+        }
+        if b0 >= 0xB8 and b0 <= 0xBF and ln == 5 {
+            rd := b0 -% 0xB8
+            unsafe { ptr_write_i64(rg_ptr, rd, 0) }
+            bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+            if rd == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+            else if rd == 2 { bb_rcx_rdx_ok = 0 }
+            ii = ii +% 1
+            continue
+        }
+        if b0 == 0x41 and ln == 6 {
+            op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op1 >= 0xB8 and op1 <= 0xBF {
+                rd := 8 +% (op1 -% 0xB8)
+                unsafe { ptr_write_i64(rg_ptr, rd, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+                ii = ii +% 1
+                continue
+            }
+        }
+        // `SETcc r8` (`0F 90..9F C0..C7`, ln == 3): writes low byte of GPR `rd` only, preserves all other GPRs & BB stores!
+        if ln == 3 and b0 == 0x0F {
+            op_st := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op_st >= 0x90 and op_st <= 0x9F {
+                md_st := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                if md_st >= 0xC0 and md_st <= 0xC7 {
+                    rd_st := md_st & 7
+                    if rd_st != 4 and rd_st != 5 {
+                        unsafe { ptr_write_i64(rg_ptr, rd_st, 0) }
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_st))
+                        if rd_st == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rd_st == 2 { bb_rcx_rdx_ok = 0 }
+                        ii = ii +% 1
+                        continue
+                    }
+                }
+            }
+        }
+        if b0 == 0x31 and ln == 2 {
+            md := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if (md & 0xC0) == 0xC0 {
+                rd := md & 7
+                if ((md >> 3) & 7) == rd {
+                    if rd == prev_zr and can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        // Redundant `XOR rd, rd` (register & flags already identically zeroed via flag-preserving MOVs!)
+                        ph_push_rec(recs, off, seq, 13, 2, 0, 0)
+                        unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                        seq = seq +% 1
+                        added = added +% 1
+                        prev_zero_reg = rd
+                        ii = ii +% 1
+                        continue
+                    }
+                    prev_zero_reg = rd
+                }
+                unsafe { ptr_write_i64(rg_ptr, rd, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+                if rd == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rd == 2 { bb_rcx_rdx_ok = 0 }
+                ii = ii +% 1
+                continue
+            }
+        }
+        if b0 == 0x45 and ln == 3 and (unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x31 or unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x33) {
+            md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            if (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) {
+                rd := 8 +% (md & 7)
+                if rd == prev_zr and can_rw and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                    ph_push_rec(recs, off, seq, 13, 3, 0, 0)
+                    unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                    seq = seq +% 1
+                    added = added +% 1
+                    prev_zero_reg = rd
+                    ii = ii +% 1
+                    continue
+                }
+                prev_zero_reg = rd
+                unsafe { ptr_write_i64(rg_ptr, rd, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+                ii = ii +% 1
+                continue
+            }
+        }
+        if b0 == 0x33 and ln == 2 {
+            md := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if (md & 0xC0) == 0xC0 {
+                rd := (md >> 3) & 7
+                unsafe { ptr_write_i64(rg_ptr, rd, 0) }
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+                if rd == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rd == 2 { bb_rcx_rdx_ok = 0 }
+                ii = ii +% 1
+                continue
+            }
+        }
+        // `PUSH r` (50..57 / 41 50..57): read-only on GPRs, does not touch [rbp+d]!
+        if (b0 >= 0x50 and b0 <= 0x57 and ln == 1) or (b0 == 0x41 and ln == 2 and unsafe { ptr_read_u8(c_ptr, off + 1) } >= 0x50 and unsafe { ptr_read_u8(c_ptr, off + 1) } <= 0x57) {
+            ii += 1
+            continue
+        }
+        // `POP r` (58..5F / 41 58..5F): only modifies popped register!
+        if b0 >= 0x58 and b0 <= 0x5F and ln == 1 {
+            rdst := b0 - 0x58
+            if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0; bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+            else {
+                ibuf_set(ph_regs, rdst, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                if rdst == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                else if rdst == 2 { bb_rcx_rdx_ok = 0 }
+            }
+            ii += 1
+            continue
+        }
+        if b0 == 0x41 and ln == 2 {
+            op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op1 >= 0x58 and op1 <= 0x5F {
+                rd := 8 + (op1 - 0x58)
+                ibuf_set(ph_regs, rd, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
+                ii += 1
+                continue
+            }
+        }
+
+        // Case I (Phase 10): Direct `CALL rel32` (`E8 rel32`, ln == 5)
+        //   - Preserves callee-saved GPRs (`RBX, R12..R15` + Win64 `RSI, RDI`) for unpinned slots!
+        //   - Preserves unpinned `bb_nn` and unpinned `bb_last_st` across calls!
+        if b0 == 0xE8 and ln == 5 {
+            // Wipe volatile regs: RAX(0), RCX(1), RDX(2), RSP(4), RBP(5), R8(8), R9(9), R10(10), R11(11), XMM0
+            xmm0_slot = 0
+            if has_rbp_escape { alias_cnt = 0 } else if alias_cnt > 0 { alias_cnt = ph_alias_kill_pinned(di_ptr, alias_cnt, lim_sl) }
+            bb_rcx_len_min = -1
+            bb_rcx_rdx_ok = 0
+            unsafe {
+                ptr_write_i64(rg_ptr, 0, 0); ptr_write_i64(rg_ptr, 1, 0); ptr_write_i64(rg_ptr, 2, 0)
+                ptr_write_i64(rg_ptr, 4, 0); ptr_write_i64(rg_ptr, 5, 0)
+                ptr_write_i64(rg_ptr, 8, 0); ptr_write_i64(rg_ptr, 9, 0); ptr_write_i64(rg_ptr, 10, 0); ptr_write_i64(rg_ptr, 11, 0)
+            }
+            mut keep_mask := (1 << 3) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)
+            if is_win64 {
+                keep_mask = keep_mask | (1 << 6) | (1 << 7)
+            } else {
+                unsafe { ptr_write_i64(rg_ptr, 6, 0); ptr_write_i64(rg_ptr, 7, 0) }
+            }
+            bb_reg_nn = bb_reg_nn & keep_mask
+            // Invalidate any callee-saved reg whose tracked slot is pinned (or if RBP escaped)
+            mut cr := 3
+            while cr < 16 {
+                if (keep_mask & (1 << cr)) != 0 {
+                    dv := unsafe { ptr_read_i64(rg_ptr, cr) }
+                    if dv != 0 {
+                        sl_v := (0 -% dv) >> 3
+                        if has_rbp_escape or sl_v < 1 or sl_v >= lim_sl or unsafe { ptr_read_i64(di_ptr, sl_v *% 3 +% 1) } != 0 {
+                            unsafe { ptr_write_i64(rg_ptr, cr, 0) }
+                        }
+                    }
+                }
+                cr = cr +% 1
+            }
+            if has_rbp_escape {
+                nn_tcnt = ph_clear_all_nn(ph_dinfo, nn_tcnt)
+                ph_clear_all_bb_stores(ph_dinfo, ph_regs)
+            } else {
+                nn_tcnt = ph_clear_pinned_nn(ph_dinfo, nn_tcnt)
+                ph_clear_pinned_bb_stores(ph_dinfo, ph_regs)
+            }
+            ii += 1
+            continue
+        }
+
+        // Case J (Phase 10 + 11A): Function `RET` (`C3`) or `JMP epil_rel` (`E9 rel32` -> canonical epilogue!)
+        //   Deletes any still-pending unpinned dead stores right before exiting the function frame!
+        mut is_fn_exit := b0 == 0xC3 and ln == 1
+        if not is_fn_exit and b0 == 0xE9 and ln == 5 {
+            if (fl & 64) != 0 or (epil_rel > 0 and off + 5 + mc_i32_ptr(c_ptr, off + 1) == epil_rel) {
+                is_fn_exit = true
+            }
+        }
+        if is_fn_exit {
+            if has_secret == 0 and not has_rbp_escape {
+                tn := ibuf_len(ph_regs)
+                mut ti := 16
+                while ti < tn {
+                    sl := ibuf_get(ph_regs, ti)
+                    if sl >= 1 and sl < lim_sl and ibuf_get(ph_dinfo, sl * 3 + 1) == 0 {
+                        prev_st := ibuf_get(ph_dinfo, sl * 3 + 2)
+                        if prev_st >= 0 and ibuf_get(ph_stores, prev_st * 4 + 3) == 1 and ibuf_len(recs) + 6 <= recs_cap {
+                            p_off := ibuf_get(ph_stores, prev_st * 4)
+                            p_len := ibuf_get(ph_stores, prev_st * 4 + 1)
+                            ibuf_push(recs, p_off)
+                            ibuf_push(recs, seq)
+                            ibuf_push(recs, 13) // br_del()
+                            ibuf_push(recs, p_len)
+                            ibuf_push(recs, 0)
+                            ibuf_push(recs, 0)
+                            unsafe { ptr_write_u8(fl_ptr, p_off, unsafe { ptr_read_u8(fl_ptr, p_off) } | 16) }
+                            ibuf_set(ph_stores, prev_st * 4 + 3, 2)
+                            seq += 1
+                            added += 1
+                        }
+                    }
+                    ti += 1
+                }
+            }
+            ph_clear_regs(ph_regs)
+            bb_reg_nn = 0
+            bb_rcx_len_min = -1
+            bb_rcx_rdx_ok = 0
+            xmm0_slot = 0
+            alias_cnt = 0
+            nn_tcnt = ph_clear_all_nn(ph_dinfo, nn_tcnt)
+            ph_clear_all_bb_stores(ph_dinfo, ph_regs)
+            ii += 1
+            continue
+        }
+
+        // Case K: Register-to-register `CMOVcc r64, r64` & `IMUL r64, r64` (`48/49/4C/4D 0F (40..4F|AF) C0..FF`, ln == 4)
+        // Preserves BB dead-store & other register tracking; only invalidates `rdst`!
+        if ln == 4 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x0F {
+            op2_cm := unsafe { ptr_read_u8(c_ptr, off + 2) }
+            if (op2_cm >= 0x40 and op2_cm <= 0x4F) or op2_cm == 0xAF {
+                md_cm := unsafe { ptr_read_u8(c_ptr, off + 3) }
+                if (md_cm & 0xC0) == 0xC0 {
+                    mut rd_cm := (md_cm >> 3) & 7
+                    if (b0 & 4) != 0 { rd_cm += 8 }
+                    if rd_cm != 5 {
+                        ibuf_set(ph_regs, rd_cm, 0)
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_cm))
+                        if rd_cm == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                        else if rd_cm == 2 { bb_rcx_rdx_ok = 0 }
+                        ii += 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Case K2 (Wave 8): Pure 32-bit/RAX ALU/Mask/CMP ops (NEVER touch memory or other GPRs!)
+        //   - `CMP RAX, imm32` (`48 3D imm32`, ln==6): read-only!
+        //   - `ADD/OR/AND/SUB/XOR RAX, imm32` (`48 05/0D/25/2D/35 imm32`, ln==6), `AND EAX, imm32` (`25`, ln==5), `MOVZX EAX, AX` (`0F B7 C0`, ln==3): clobbers RAX only!
+        //   - `AND r32, imm8/imm32` (`[41] 83/81 E0..E7`) & `MOV r32, r32` (`[41/44/45] 89 C0..FF`): clobbers rdst only!
+        if ln == 6 and b0 == 0x48 {
+            op_a32 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+            if op_a32 == 0x3D {
+                ii += 1
+                continue
+            }
+            if op_a32 == 0x05 or op_a32 == 0x0D or op_a32 == 0x25 or op_a32 == 0x2D or op_a32 == 0x35 {
+                ibuf_set(ph_regs, 0, 0)
+                bb_reg_nn = bb_reg_nn & (-2)
+                ii += 1
+                continue
+            }
+        }
+        // Wave 10: Fuse consecutive `AND EAX, imm1 ; AND EAX, imm2` -> 3B `AND EAX, (imm1 & imm2)` when result fits `0..127`!
+        if can_rw and ((ln == 3 and b0 == 0x83 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xE0) or (ln == 5 and b0 == 0x25)) and ii +% 1 < icnt {
+            off_n := unsafe { ptr_read_i64(ins_ptr, (ii +% 1) *% 2) }
+            ln_n := unsafe { ptr_read_i64(ins_ptr, (ii +% 1) *% 2 +% 1) }
+            fl_n := unsafe { ptr_read_u8(fl_ptr, off_n) }
+            if (fl_n & 55) == 0 and unsafe { ptr_read_i64(recs as i64, 0) } +% 12 <= recs_cap {
+                bn0 := unsafe { ptr_read_u8(c_ptr, off_n) }
+                is_n_and8 := ln_n == 3 and bn0 == 0x83 and unsafe { ptr_read_u8(c_ptr, off_n + 1) } == 0xE0
+                is_n_and32 := ln_n == 5 and bn0 == 0x25
+                if is_n_and8 or is_n_and32 {
+                    im1 := if ln == 3 { mc_i8_ptr(c_ptr, off + 2) & 0xFFFFFFFF } else { mc_u32_ptr(c_ptr, off + 1) }
+                    im2 := if is_n_and8 { mc_i8_ptr(c_ptr, off_n + 2) & 0xFFFFFFFF } else { mc_u32_ptr(c_ptr, off_n + 1) }
+                    comb := im1 & im2
+                    if comb >= 0 and comb <= 127 {
+                        ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                        seq = seq +% 1; added = added +% 1
+                        ph_push_rec(recs, off_n, seq, br_raw3(), ln_n, 0x83 | (0xE0 << 8) | ((comb & 255) << 16), 3)
+                        seq = seq +% 1; added = added +% 1
+                        unsafe {
+                            ptr_write_u8(fl_ptr, off, fl | 16)
+                            ptr_write_u8(fl_ptr, off_n, fl_n | 80)
+                            ptr_write_i64(rg_ptr, 0, 0)
+                        }
+                        bb_reg_nn = bb_reg_nn & (-2)
+                        ii = ii +% 2
+                        continue
+                    }
+                }
+            }
+        }
+        if (ln == 5 and b0 == 0x25) or (ln == 3 and b0 == 0x0F and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xB7 and unsafe { ptr_read_u8(c_ptr, off + 2) } == 0xC0) {
+            ibuf_set(ph_regs, 0, 0)
+            bb_reg_nn = bb_reg_nn & (-2)
+            ii += 1
+            continue
+        }
+        if (ln == 2 and b0 == 0x89) or (ln == 3 and (b0 == 0x41 or b0 == 0x44 or b0 == 0x45) and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x89) {
+            md_m32 := unsafe { ptr_read_u8(c_ptr, off + (if ln == 2 { 1 } else { 2 })) }
+            if (md_m32 & 0xC0) == 0xC0 {
+                rd_m32 := (md_m32 & 7) + (if ln == 3 and (b0 & 1) != 0 { 8 } else { 0 })
+                if rd_m32 != 4 and rd_m32 != 5 {
+                    ibuf_set(ph_regs, rd_m32, 0)
+                    bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_m32))
+                    if rd_m32 == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                    else if rd_m32 == 2 { bb_rcx_rdx_ok = 0 }
+                    ii += 1
+                    continue
+                }
+            }
+        }
+        if (ln == 3 and b0 == 0x83) or (ln == 4 and b0 == 0x41 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x83) or (ln == 6 and b0 == 0x81) or (ln == 7 and b0 == 0x41 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x81) {
+            has_r41 := b0 == 0x41
+            md_a32 := unsafe { ptr_read_u8(c_ptr, off + (if has_r41 { 2 } else { 1 })) }
+            if (md_a32 & 0xF8) == 0xE0 {
+                rd_a32 := (md_a32 & 7) + (if has_r41 { 8 } else { 0 })
+                if rd_a32 != 4 and rd_a32 != 5 {
+                    ibuf_set(ph_regs, rd_a32, 0)
+                    bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_a32))
+                    if rd_a32 == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                    else if rd_a32 == 2 { bb_rcx_rdx_ok = 0 }
+                    ii += 1
+                    continue
+                }
+            }
+        }
+
+        // Case X (Wave 11C): Scalar SSE2 `f64` tracker (`MOVSD`/`ADDSD`/`SUBSD`/`MULSD`/`DIVSD`, `MOVAPS`, `XORPD`, `UCOMISD`, `MOVQ`, `CVTSI2SD`)!
+        if b0 == 0xF2 and (ln == 4 or ln == 5 or ln == 6 or ln == 8 or ln == 9) {
+            mut xo := 1
+            mut has_r44 := 0
+            mut rex_f2 := 0
+            b1_f2 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+            if b1_f2 >= 0x40 and b1_f2 <= 0x4F {
+                xo = 2
+                rex_f2 = b1_f2
+                if b1_f2 == 0x44 { has_r44 = 1 }
+            }
+            if xo +% 3 <= ln and unsafe { ptr_read_u8(c_ptr, off +% xo) } == 0x0F {
+                xop := unsafe { ptr_read_u8(c_ptr, off +% xo +% 1) }
+                if xop == 0x2A and ln == xo +% 3 {
+                    xmd_cv := unsafe { ptr_read_u8(c_ptr, off +% xo +% 2) }
+                    if (xmd_cv & 0xC0) == 0xC0 {
+                        if (rex_f2 & 4) == 0 and ((xmd_cv >> 3) & 7) == 0 { xmm0_slot = 0 }
+                        ii = ii +% 1
+                        continue
+                    }
+                }
+                if xop == 0x10 or xop == 0x11 or xop == 0x58 or xop == 0x59 or xop == 0x5C or xop == 0x5E {
+                    xmd := unsafe { ptr_read_u8(c_ptr, off +% xo +% 2) }
+                    xreg3 := (xmd >> 3) & 7
+                    xmod := xmd & 0xC0
+                    xrm := xmd & 7
+                    if xmod == 0xC0 and ln == xo +% 3 {
+                        if (xop == 0x11 and (rex_f2 & 1) == 0 and xrm == 0) or (xop != 0x11 and (rex_f2 & 4) == 0 and xreg3 == 0) { xmm0_slot = 0 }
+                        ii = ii +% 1
+                        continue
+                    }
+                    if xmod == 0 and xrm == 5 and xop != 0x11 and (rex_f2 & 1) == 0 and ln == xo +% 7 {
+                        if (rex_f2 & 4) == 0 and xreg3 == 0 { xmm0_slot = 0 }
+                        ii = ii +% 1
+                        continue
+                    }
+                    if (rex_f2 == 0 or rex_f2 == 0x44) and ((xmod == 0x40 and xrm == 5 and ln == xo +% 4) or (xmod == 0x80 and xrm == 5 and ln == xo +% 7)) {
+                        xd := if xmod == 0x80 { mc_i32_ptr(c_ptr, off +% xo +% 3) } else { mc_i8_ptr(c_ptr, off +% xo +% 3) }
+                        if xd < 0 and (xd & 7) == 0 {
+                            xsl := (0 -% xd) >> 3
+                            unp_x := not has_rbp_escape and xsl >= 1 and xsl < lim_sl and unsafe { ptr_read_i64(di_ptr, xsl *% 3 +% 1) } == 0
+                            if xop == 0x11 {
+                                if has_r44 == 0 and xreg3 == 0 and xmm0_slot == xd and can_rw and has_secret == 0 and unp_x and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                                    ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                                    unsafe { ptr_write_u8(fl_ptr, off, fl | 16) }
+                                    seq = seq +% 1; added = added +% 1
+                                    ii = ii +% 1
+                                    continue
+                                }
+                                prev_x0 := xmm0_slot
+                                if xmm0_slot == xd { xmm0_slot = 0 }
+                                mut rk_x := 0
+                                while rk_x < 16 {
+                                    if unsafe { ptr_read_i64(rg_ptr, rk_x) } == xd { unsafe { ptr_write_i64(rg_ptr, rk_x, 0) } }
+                                    rk_x = rk_x +% 1
+                                }
+                                if xsl >= 1 and xsl < lim_sl {
+                                    alias_cnt = ph_alias_kill(di_ptr, alias_cnt, xsl)
+                                    if has_r44 == 0 and xreg3 == 0 and unp_x and has_secret == 0 and prev_x0 < 0 and (prev_x0 & 7) == 0 {
+                                        psl_x := (0 -% prev_x0) >> 3
+                                        if psl_x >= 1 and psl_x < lim_sl and psl_x != xsl {
+                                            if unsafe { ptr_read_i64(di_ptr, psl_x *% 3 +% 1) } == 0 {
+                                                alias_cnt = ph_alias_set(di_ptr, alias_cnt, xsl, psl_x)
+                                            }
+                                        }
+                                    }
+                                    xsl3 := xsl *% 3
+                                    unsafe { ptr_write_i64(di_ptr, 4096 +% xsl3 +% 2, 0) }
+                                    prev_st_x := unsafe { ptr_read_i64(di_ptr, xsl3 +% 2) }
+                                    if prev_st_x >= 0 and has_secret == 0 {
+                                        ps4_x := prev_st_x *% 4
+                                        if unsafe { ptr_read_i64(ps_ptr, ps4_x +% 3) } == 1 and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                                            p_off_x := unsafe { ptr_read_i64(ps_ptr, ps4_x) }
+                                            p_len_x := unsafe { ptr_read_i64(ps_ptr, ps4_x +% 1) }
+                                            ph_push_rec(recs, p_off_x, seq, 13, p_len_x, 0, 0)
+                                            unsafe {
+                                                ptr_write_u8(fl_ptr, p_off_x, ptr_read_u8(fl_ptr, p_off_x) | 16)
+                                                ptr_write_i64(ps_ptr, ps4_x +% 3, 2)
+                                            }
+                                            seq = seq +% 1; added = added +% 1
+                                        }
+                                    }
+                                    ps_cur_x := unsafe { ptr_read_i64(ph_stores as i64, 0) }
+                                    if ps_cur_x +% 4 <= ps_cap {
+                                        st_idx_x := ps_cur_x >> 2
+                                        rw_fx := if can_rw { 1 } else { 0 }
+                                        unsafe {
+                                            ptr_write_i64(ps_ptr, ps_cur_x, off)
+                                            ptr_write_i64(ps_ptr, ps_cur_x +% 1, ln)
+                                            ptr_write_i64(ps_ptr, ps_cur_x +% 2, xsl)
+                                            ptr_write_i64(ps_ptr, ps_cur_x +% 3, rw_fx)
+                                            ptr_write_i64(ph_stores as i64, 0, ps_cur_x +% 4)
+                                        }
+                                        if prev_st_x < 0 {
+                                            rg_cur_x := unsafe { ptr_read_i64(ph_regs as i64, 0) }
+                                            if rg_cur_x < 1020 {
+                                                unsafe {
+                                                    ptr_write_i64(rg_ptr, rg_cur_x, xsl)
+                                                    ptr_write_i64(ph_regs as i64, 0, rg_cur_x +% 1)
+                                                }
+                                            }
+                                        }
+                                        unsafe { ptr_write_i64(di_ptr, xsl3 +% 2, st_idx_x) }
+                                    }
+                                }
+                                if has_r44 == 0 and xreg3 == 0 { xmm0_slot = xd }
+                                ii = ii +% 1
+                                continue
+                            } else if xop == 0x10 {
+                                dst_x := (has_r44 << 3) | xreg3
+                                mut xfolded := false
+                                if can_rw and has_secret == 0 and unp_x and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                                    if dst_x == 0 and xmm0_slot == xd {
+                                        ph_push_rec(recs, off, seq, 13, ln, 0, 0)
+                                        unsafe {
+                                            ptr_write_u8(fl_ptr, off, fl | 16)
+                                            rc_x := ptr_read_i64(di_ptr, xsl *% 3)
+                                            if rc_x > 0 { ptr_write_i64(di_ptr, xsl *% 3, rc_x -% 1) }
+                                        }
+                                        seq = seq +% 1; added = added +% 1; xfolded = true
+                                    } else {
+                                        mut found_gx := -1
+                                        mut gx := 0
+                                        while gx < 16 {
+                                            if unsafe { ptr_read_i64(rg_ptr, gx) } == xd { found_gx = gx; break }
+                                            gx = gx +% 1
+                                        }
+                                        if found_gx >= 0 {
+                                            ph_push_rec(recs, off, seq, br_movq_xmm0_gpr(), ln, (dst_x << 4) | found_gx, 5)
+                                            unsafe {
+                                                ptr_write_u8(fl_ptr, off, fl | 80)
+                                                rc_x := ptr_read_i64(di_ptr, xsl *% 3)
+                                                if rc_x > 0 { ptr_write_i64(di_ptr, xsl *% 3, rc_x -% 1) }
+                                            }
+                                            seq = seq +% 1; added = added +% 1; xfolded = true
+                                            if dst_x == 0 { xmm0_slot = xd }
+                                        } else if alias_cnt > 0 and c4_cnt < 319 {
+                                            root_x := ph_alias_find(di_ptr, alias_cnt, xsl)
+                                            if root_x >= 1 and root_x < lim_sl and (root_x <= 16 or xsl > 16) and unsafe { ptr_read_i64(di_ptr, root_x *% 3 +% 1) } == 0 {
+                                                rec_pos_x := unsafe { ptr_read_i64(recs as i64, 0) }
+                                                xcl := xo +% (if root_x <= 16 { 4 } else { 7 })
+                                                xarg := (has_r44 << 48) | (0x10 << 40) | (xreg3 << 32) | root_x
+                                                ph_push_rec(recs, off, seq, br_xmm_m64_rbp(), ln, xarg, xcl)
+                                                unsafe {
+                                                    ptr_write_u8(fl_ptr, off, fl | 80)
+                                                    rc_x := ptr_read_i64(di_ptr, xsl *% 3)
+                                                    if rc_x > 0 { ptr_write_i64(di_ptr, xsl *% 3, rc_x -% 1) }
+                                                    ptr_write_i64(di_ptr, root_x *% 3, ptr_read_i64(di_ptr, root_x *% 3) +% 1)
+                                                    ptr_write_i64(di_ptr, root_x *% 3 +% 2, -1)
+                                                    ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3, ii)
+                                                    ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 1, rec_pos_x)
+                                                    ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 2, root_x)
+                                                }
+                                                c4_cnt = c4_cnt +% 1
+                                                seq = seq +% 1; added = added +% 1; xfolded = true
+                                                if dst_x == 0 { xmm0_slot = 0 -% (root_x *% 8) }
+                                            }
+                                        }
+                                    }
+                                }
+                                if not xfolded {
+                                    if xsl >= 1 and xsl < lim_sl { unsafe { ptr_write_i64(di_ptr, xsl *% 3 +% 2, -1) } }
+                                    if dst_x == 0 { xmm0_slot = xd }
+                                }
+                                ii = ii +% 1
+                                continue
+                            } else {
+                                mut xfolded2 := false
+                                if alias_cnt > 0 and c4_cnt < 319 and can_rw and has_secret == 0 and unp_x and unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                                    root_x2 := ph_alias_find(di_ptr, alias_cnt, xsl)
+                                    if root_x2 >= 1 and root_x2 < lim_sl and (root_x2 <= 16 or xsl > 16) and unsafe { ptr_read_i64(di_ptr, root_x2 *% 3 +% 1) } == 0 {
+                                        rec_pos_x2 := unsafe { ptr_read_i64(recs as i64, 0) }
+                                        xcl2 := xo +% (if root_x2 <= 16 { 4 } else { 7 })
+                                        xarg2 := (has_r44 << 48) | (xop << 40) | (xreg3 << 32) | root_x2
+                                        ph_push_rec(recs, off, seq, br_xmm_m64_rbp(), ln, xarg2, xcl2)
+                                        unsafe {
+                                            ptr_write_u8(fl_ptr, off, fl | 80)
+                                            rc_x2 := ptr_read_i64(di_ptr, xsl *% 3)
+                                            if rc_x2 > 0 { ptr_write_i64(di_ptr, xsl *% 3, rc_x2 -% 1) }
+                                            ptr_write_i64(di_ptr, root_x2 *% 3, ptr_read_i64(di_ptr, root_x2 *% 3) +% 1)
+                                            ptr_write_i64(di_ptr, root_x2 *% 3 +% 2, -1)
+                                            ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3, ii)
+                                            ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 1, rec_pos_x2)
+                                            ptr_write_i64(di_ptr, 3137 +% c4_cnt *% 3 +% 2, root_x2)
+                                        }
+                                        c4_cnt = c4_cnt +% 1
+                                        seq = seq +% 1; added = added +% 1; xfolded2 = true
+                                    }
+                                }
+                                if not xfolded2 and xsl >= 1 and xsl < lim_sl {
+                                    unsafe { ptr_write_i64(di_ptr, xsl *% 3 +% 2, -1) }
+                                }
+                                if has_r44 == 0 and xreg3 == 0 { xmm0_slot = 0 }
+                                ii = ii +% 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ln == 3 and b0 == 0x0F and unsafe { ptr_read_u8(c_ptr, off +% 1) } == 0x28) or (ln == 4 and (b0 == 0x41 or b0 == 0x44 or b0 == 0x45) and unsafe { ptr_read_u8(c_ptr, off +% 1) } == 0x0F and unsafe { ptr_read_u8(c_ptr, off +% 2) } == 0x28) {
+            md_ap := unsafe { ptr_read_u8(c_ptr, off +% ln -% 1) }
+            if (md_ap & 0xC0) == 0xC0 {
+                if (ln == 3 or (b0 & 4) == 0) and ((md_ap >> 3) & 7) == 0 { xmm0_slot = 0 }
+                ii = ii +% 1
+                continue
+            }
+        }
+        if b0 == 0x66 and (ln == 4 or ln == 5) {
+            mut o66 := 1
+            mut r66 := 0
+            b1_66 := unsafe { ptr_read_u8(c_ptr, off +% 1) }
+            if b1_66 >= 0x40 and b1_66 <= 0x4F { o66 = 2; r66 = b1_66 }
+            if o66 +% 3 == ln and unsafe { ptr_read_u8(c_ptr, off +% o66) } == 0x0F {
+                op_66 := unsafe { ptr_read_u8(c_ptr, off +% o66 +% 1) }
+                md_66 := unsafe { ptr_read_u8(c_ptr, off +% o66 +% 2) }
+                if (md_66 & 0xC0) == 0xC0 {
+                    if op_66 == 0x57 or op_66 == 0x6E {
+                        if (r66 & 4) == 0 and ((md_66 >> 3) & 7) == 0 { xmm0_slot = 0 }
+                        ii = ii +% 1
+                        continue
+                    }
+                    if op_66 == 0x2E {
+                        ii = ii +% 1
+                        continue
+                    }
+                    if op_66 == 0x7E {
+                        rd_q := (md_66 & 7) +% (if (r66 & 1) != 0 { 8 } else { 0 })
+                        if rd_q != 4 and rd_q != 5 {
+                            unsafe { ptr_write_i64(rg_ptr, rd_q, 0) }
+                            bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd_q))
+                            if rd_q == 1 { bb_rcx_len_min = -1; bb_rcx_rdx_ok = 0 }
+                            else if rd_q == 2 { bb_rcx_rdx_ok = 0 }
+                            ii = ii +% 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // Any other instruction (JMP, indirect CALL, XMM, memory writes, SYSCALL, DIV, MUL, etc.):
+        // Conservatively reset `ph_regs`, `bb_reg_nn`, `bb_nn`, AND BB dead-store window!
+        ph_clear_regs(ph_regs)
+        bb_reg_nn = 0
+        bb_rcx_len_min = -1
+        bb_rcx_rdx_ok = 0
+        xmm0_slot = 0
+        alias_cnt = 0
+        nn_tcnt = ph_clear_all_nn(ph_dinfo, nn_tcnt)
+        ph_clear_all_bb_stores(ph_dinfo, ph_regs)
+        ii += 1
+    }
+
+    // 5. Pass 2 (Phase 10): Precision Per-Slot Unpinned Global Zero-Read Dead-Store Elimination!
+    //    Runs on ALL functions with `has_secret == 0 and not has_rbp_escape` (even when OTHER slots have LEA/XMM/arg_buf!),
+    //    deleting stores ONLY on unpinned slots (`ph_dinfo[sl * 3 + 1] == 0`) with zero surviving reads (`ph_dinfo[sl * 3] == 0`).
+    if has_secret == 0 and not has_rbp_escape {
+        scnt := unsafe { ptr_read_i64(ph_stores as i64, 0) } >> 2
+        mut si := 0
+        while si < scnt {
+            sb := si *% 4
+            if unsafe { ptr_read_i64(ps_ptr, sb +% 3) } == 1 {
+                sl := unsafe { ptr_read_i64(ps_ptr, sb +% 2) }
+                sl3 := sl *% 3
+                if unsafe { ptr_read_i64(di_ptr, sl3) } == 0 and unsafe { ptr_read_i64(di_ptr, sl3 +% 1) } == 0 {
+                    if unsafe { ptr_read_i64(recs as i64, 0) } +% 6 <= recs_cap {
+                        soff := unsafe { ptr_read_i64(ps_ptr, sb) }
+                        ph_push_rec(recs, soff, seq, 13, unsafe { ptr_read_i64(ps_ptr, sb +% 1) }, 0, 0)
+                        unsafe { ptr_write_u8(fl_ptr, soff, ptr_read_u8(fl_ptr, soff) | 16) }
+                        seq = seq +% 1
+                        added = added +% 1
+                    }
+                }
+            }
+            si = si +% 1
+        }
+    }
+
+    // 5b. Phase 15 + 17: True Machine-Level CFG Dataflow Engine (bit 32 of `cfg_stub` enables 15B AvailNN iff `nn_surv >= 2`!)
+    //     Reuses `ph_stores` (unused after Pass 2) as single-pass `[rbp-sl*8]` pre-decode cache!
+    unsafe { ptr_write_i64(di_ptr, 3136, c4_cnt) }
+    mut cfg_stub := stub_rel
+    if stub_rel > 0 and nn_surv >= 2 { cfg_stub = stub_rel | (1 << 32) }
+    cfg_res := mc_cfg_optimize_fn(c, fn_start, flen, recs, orig_k, seq, has_secret, has_rbp_escape, max_slot, lim_sl, cfg_stub, is_win64, ph_insns, ph_flags, ph_dinfo, ph_stores, cfg, jt_recs)
+    cfg_added := cfg_res & 0xFFFFFFFFFF
+    cfg_colored := ushr64(cfg_res, 40)
+    added += cfg_added
+    seq += cfg_added
+
+    // 6. Phase 8 + Phase 10 + Phase 15 Pass 3: Emit Interference-Colored `1..16` disp8 Remaps (or Fallback Frequency Swap!)
+    if cfg_colored != 0 {
+        n_rm := ph_emit_slot_remaps(c_ptr, ins_ptr, fl_ptr, icnt, max_slot, ph_dinfo, (ph_stores as i64) + 16, true, recs, recs_cap, seq)
+        if n_rm >= 0 {
+            seq += n_rm; added += n_rm
+            ph_remap_c4_recs(recs, di_ptr, c4_cnt)
+        }
+    } else if not has_rbp_escape and max_slot > 16 and max_slot < 1024 and pin_base > 0 {
+        mut s := 0
+        while s <= max_slot {
+            ibuf_set(ph_dinfo, s * 3, 0)
+            ibuf_set(ph_dinfo, s * 3 + 2, s)
+            s += 1
+        }
+
+        ii = 0
+        while ii < icnt {
+            off := unsafe { ptr_read_i64(ins_ptr, ii * 2) }
+            ln := unsafe { ptr_read_i64(ins_ptr, ii * 2 + 1) }
+            fl := unsafe { ptr_read_u8(fl_ptr, off) }
+            if (fl & 48) == 0 {
+                b0 := unsafe { ptr_read_u8(c_ptr, off) }
+                if (ln == 7 or ln == 4) and (b0 == 0x48 or b0 == 0x4C) {
+                    op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+                    if op1 == 0x89 or op1 == 0x8B or mc_is_rbp_alu_read_op(op1) {
+                        md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                        m_low := md & 0xC7
+                        if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                            mut d := 0
+                            if ln == 7 { d = mc_i32_ptr(c_ptr, off + 3) }
+                            else { d = mc_i8_ptr(c_ptr, off + 3) }
+                            if d < 0 and (d & 7) == 0 {
+                                sl := (0 - d) >> 3
+                                if sl >= 1 and sl <= max_slot {
+                                    ibuf_set(ph_dinfo, sl * 3, ibuf_get(ph_dinfo, sl * 3) + 1)
+                                }
+                            }
+                        }
+                    }
+                } else if (ln == 8 or ln == 11) and b0 == 0x48 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xC7 {
+                    md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                    if (ln == 8 and md == 0x45) or (ln == 11 and md == 0x85) {
+                        mut d := 0
+                        if ln == 11 { d = mc_i32_ptr(c_ptr, off + 3) }
+                        else { d = mc_i8_ptr(c_ptr, off + 3) }
+                        if d < 0 and (d & 7) == 0 {
+                            sl := (0 - d) >> 3
+                            if sl >= 1 and sl <= max_slot {
+                                ibuf_set(ph_dinfo, sl * 3, ibuf_get(ph_dinfo, sl * 3) + 1)
+                            }
+                        }
+                    }
+                } else if (ln == 5 or ln == 8 or ln == 11) and b0 == 0x48 {
+                    op1_c := unsafe { ptr_read_u8(c_ptr, off + 1) }
+                    if op1_c == 0x83 or op1_c == 0x81 {
+                        md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                        if (op1_c == 0x83 and ((ln == 5 and md == 0x7D) or (ln == 8 and md == 0xBD))) or (op1_c == 0x81 and ((ln == 8 and md == 0x7D) or (ln == 11 and md == 0xBD))) {
+                            d := if md == 0xBD { mc_i32_ptr(c_ptr, off + 3) } else { mc_i8_ptr(c_ptr, off + 3) }
+                            if d < 0 and (d & 7) == 0 {
+                                sl := (0 - d) >> 3
+                                if sl >= 1 and sl <= max_slot {
+                                    ibuf_set(ph_dinfo, sl * 3, ibuf_get(ph_dinfo, sl * 3) + 1)
+                                }
+                            }
+                        }
+                    }
+                } else if b0 == 0xF2 and (ln == 5 or ln == 6 or ln == 8 or ln == 9) {
+                    mut xo := 1
+                    if unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x44 { xo = 2 }
+                    if xo + 3 <= ln and unsafe { ptr_read_u8(c_ptr, off + xo) } == 0x0F {
+                        xop := unsafe { ptr_read_u8(c_ptr, off + xo + 1) }
+                        if xop == 0x10 or xop == 0x11 or xop == 0x58 or xop == 0x59 or xop == 0x5C or xop == 0x5E {
+                            xmd := unsafe { ptr_read_u8(c_ptr, off + xo + 2) }
+                            xml := xmd & 0xC7
+                            if (xml == 0x45 and ln == xo + 4) or (xml == 0x85 and ln == xo + 7) {
+                                xd := if xml == 0x85 { mc_i32_ptr(c_ptr, off + xo + 3) } else { mc_i8_ptr(c_ptr, off + xo + 3) }
+                                if xd < 0 and (xd & 7) == 0 {
+                                    sl := (0 - xd) >> 3
+                                    if sl >= 1 and sl <= max_slot {
+                                        ibuf_set(ph_dinfo, sl * 3, ibuf_get(ph_dinfo, sl * 3) + 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+        mut c4f := 0
+        while c4f < c4_cnt {
+            rsl_f := unsafe { ptr_read_i64(di_ptr, 3137 +% c4f *% 3 +% 2) }
+            if rsl_f >= 1 and rsl_f <= max_slot {
+                unsafe { ptr_write_i64(di_ptr, rsl_f *% 3, ptr_read_i64(di_ptr, rsl_f *% 3) +% 1) }
+            }
+            c4f = c4f +% 1
+        }
+
+        mut swaps := 0
+        mut sw_iter := 0
+        while sw_iter < 16 {
+            mut best_a := 0
+            mut best_af := 999999999
+            mut a := 1
+            while a <= 16 {
+                if ibuf_get(ph_dinfo, a * 3 + 1) == 0 and ibuf_get(ph_dinfo, a * 3 + 2) == a {
+                    fa := ibuf_get(ph_dinfo, a * 3)
+                    if fa < best_af {
+                        best_af = fa
+                        best_a = a
+                    }
+                }
+                a += 1
+            }
+            if best_a <= 0 { break }
+
+            mut best_b := 0
+            mut best_bf := best_af + 1
+            mut b := 17
+            while b <= max_slot {
+                if ibuf_get(ph_dinfo, b * 3 + 1) == 0 and ibuf_get(ph_dinfo, b * 3 + 2) == b {
+                    fb := ibuf_get(ph_dinfo, b * 3)
+                    if fb > best_bf {
+                        best_bf = fb
+                        best_b = b
+                    }
+                }
+                b += 1
+            }
+            if best_b <= 0 { break }
+
+            ibuf_set(ph_dinfo, best_a * 3 + 2, best_b)
+            ibuf_set(ph_dinfo, best_b * 3 + 2, best_a)
+            swaps += 1
+            sw_iter += 1
+        }
+
+        mut did_swap_rm := false
+        if swaps > 0 {
+            n_rm := ph_emit_slot_remaps(c_ptr, ins_ptr, fl_ptr, icnt, max_slot, ph_dinfo, 0, false, recs, recs_cap, seq)
+            if n_rm >= 0 {
+                seq += n_rm; added += n_rm
+                ph_remap_c4_recs(recs, di_ptr, c4_cnt)
+                did_swap_rm = true
+            }
+        }
+
+        n_f4 := ph_fold_store_imm32_pass(c_ptr, ins_ptr, fl_ptr, icnt, max_slot, ph_dinfo, did_swap_rm, recs, recs_cap, seq)
+        seq += n_f4; added += n_f4
+    } else {
+        n_f4 := ph_fold_store_imm32_pass(c_ptr, ins_ptr, fl_ptr, icnt, 65534, ph_dinfo, false, recs, recs_cap, seq)
+        seq += n_f4; added += n_f4
+    }
+
+    // 7. Pass 4C (Wave 10): Intra-Function Canonical Return-Tail Merging!
+    //    Deduplicates repeated `XOR EAX, EAX / MOV EAX, imm32 / MOV RAX, imm32 ; JMP epil_rel` tails
+    //    (skipping intervening Pass 1/2/15A deleted insns!) by deleting duplicates & retargeting their `JMP`.
+    if has_secret == 0 and epil_rel > 0 and icnt >= 4 and orig_k > 0 {
+        rec_ptr_rt := (recs as i64) + 16
+        mut rt_cnt := 0
+        mut ki := icnt - 1
+        while ki >= 0 {
+            off_k := unsafe { ptr_read_i64(ins_ptr, ki * 2) }
+            ln_k := unsafe { ptr_read_i64(ins_ptr, ki * 2 + 1) }
+            fl_k := unsafe { ptr_read_u8(fl_ptr, off_k) }
+            // Case 1: Fallthrough constant load immediately preceding `epil_rel` (0-byte JMP!) -> register as ultimate canonical target!
+            if off_k + ln_k == epil_rel and (fl_k & 118) == 0 {
+                mut f_key := 0
+                bk0 := unsafe { ptr_read_u8(c_ptr, off_k) }
+                if ln_k == 2 and (bk0 == 0x31 or bk0 == 0x33) and unsafe { ptr_read_u8(c_ptr, off_k + 1) } == 0xC0 {
+                    f_key = 1 << 32
+                } else if ln_k == 5 and bk0 == 0xB8 {
+                    f_key = (2 << 32) | (mc_u32_ptr(c_ptr, off_k + 1) & 0xFFFFFFFF)
+                } else if ln_k == 7 and bk0 == 0x48 and unsafe { ptr_read_u8(c_ptr, off_k + 1) } == 0xC7 and unsafe { ptr_read_u8(c_ptr, off_k + 2) } == 0xC0 {
+                    f_key = (3 << 32) | (mc_u32_ptr(c_ptr, off_k + 3) & 0xFFFFFFFF)
+                }
+                if f_key != 0 and rt_cnt < 64 {
+                    unsafe {
+                        ptr_write_i64(di_ptr, rt_cnt * 2, f_key)
+                        ptr_write_i64(di_ptr, rt_cnt * 2 + 1, off_k)
+                    }
+                    rt_cnt += 1
+                    if f_key == ((3 << 32) | 0xFFFFFFFF) and ibuf_len(recs) + 6 <= recs_cap {
+                        ph_push_rec(recs, off_k, seq, br_slot_d8(), 7, 0x4883C8FF, 4)
+                        unsafe { ptr_write_u8(fl_ptr, off_k, fl_k | 80) }
+                        seq += 1; added += 1
+                    }
+                }
+            } else if ki >= 1 and (fl_k & 117) == 0 and ((ln_k == 5 and unsafe { ptr_read_u8(c_ptr, off_k) } == 0xE9) or (ln_k == 2 and unsafe { ptr_read_u8(c_ptr, off_k) } == 0xEB)) {
+                mut lo_j := 0
+                mut hi_j := orig_k - 1
+                mut r_j := -1
+                while lo_j <= hi_j {
+                    mid_j := (lo_j + hi_j) >> 1
+                    mo_j := unsafe { ptr_read_i64(rec_ptr_rt, mid_j * 6) }
+                    if mo_j == off_k { r_j = mid_j; break }
+                    if mo_j < off_k { lo_j = mid_j + 1 } else { hi_j = mid_j - 1 }
+                }
+                if r_j >= 0 {
+                    kd_j := unsafe { ptr_read_i64(rec_ptr_rt, r_j * 6 + 2) }
+                    tgt_j := unsafe { ptr_read_i64(rec_ptr_rt, r_j * 6 + 4) }
+                    if tgt_j == epil_rel and (kd_j == 11 or kd_j == 12) {
+                        // Skip over dead/deleted non-branch-target insns eliminated by Pass 1/2/15A!
+                        mut kp := ki - 1
+                        while kp > 0 {
+                            okp := unsafe { ptr_read_i64(ins_ptr, kp * 2) }
+                            fkp := unsafe { ptr_read_u8(fl_ptr, okp) }
+                            if (fkp & 197) == 0 and (fkp & 48) != 0 { kp -= 1 }
+                            else { break }
+                        }
+                        off_p := unsafe { ptr_read_i64(ins_ptr, kp * 2) }
+                        ln_p := unsafe { ptr_read_i64(ins_ptr, kp * 2 + 1) }
+                        fl_p := unsafe { ptr_read_u8(fl_ptr, off_p) }
+                        if (fl_p & 118) == 0 {
+                            mut r_key := 0
+                            bp0 := unsafe { ptr_read_u8(c_ptr, off_p) }
+                            if ln_p == 2 and (bp0 == 0x31 or bp0 == 0x33) and unsafe { ptr_read_u8(c_ptr, off_p + 1) } == 0xC0 {
+                                r_key = 1 << 32
+                            } else if ln_p == 5 and bp0 == 0xB8 {
+                                r_key = (2 << 32) | (mc_u32_ptr(c_ptr, off_p + 1) & 0xFFFFFFFF)
+                            } else if ln_p == 7 and bp0 == 0x48 and unsafe { ptr_read_u8(c_ptr, off_p + 1) } == 0xC7 and unsafe { ptr_read_u8(c_ptr, off_p + 2) } == 0xC0 {
+                                r_key = (3 << 32) | (mc_u32_ptr(c_ptr, off_p + 3) & 0xFFFFFFFF)
+                            }
+                            if r_key != 0 {
+                                mut found_c := -1
+                                mut ri := 0
+                                while ri < rt_cnt {
+                                    if unsafe { ptr_read_i64(di_ptr, ri * 2) } == r_key {
+                                        found_c = unsafe { ptr_read_i64(di_ptr, ri * 2 + 1) }
+                                        break
+                                    }
+                                    ri += 1
+                                }
+                                if found_c < 0 {
+                                    if rt_cnt < 64 {
+                                        unsafe {
+                                            ptr_write_i64(di_ptr, rt_cnt * 2, r_key)
+                                            ptr_write_i64(di_ptr, rt_cnt * 2 + 1, off_p)
+                                        }
+                                        rt_cnt += 1
+                                    }
+                                    if r_key == ((3 << 32) | 0xFFFFFFFF) and ibuf_len(recs) + 6 <= recs_cap {
+                                        ph_push_rec(recs, off_p, seq, br_slot_d8(), 7, 0x4883C8FF, 4)
+                                        unsafe { ptr_write_u8(fl_ptr, off_p, fl_p | 80) }
+                                        seq += 1; added += 1
+                                    }
+                                } else {
+                                    mut can_redir := kd_j == 11
+                                    if not can_redir and kd_j == 12 {
+                                        d_rel := found_c - (off_k + 2)
+                                        if d_rel >= -110 and d_rel <= 110 { can_redir = true }
+                                    }
+                                    if can_redir and ibuf_len(recs) + 6 <= recs_cap {
+                                        mut lo_p := 0
+                                        mut hi_p := orig_k - 1
+                                        mut has_p := false
+                                        while lo_p <= hi_p {
+                                            mid_p := (lo_p + hi_p) >> 1
+                                            mo_p := unsafe { ptr_read_i64(rec_ptr_rt, mid_p * 6) }
+                                            if mo_p == off_p { has_p = true; break }
+                                            if mo_p < off_p { lo_p = mid_p + 1 } else { hi_p = mid_p - 1 }
+                                        }
+                                        if not has_p {
+                                            ph_push_rec(recs, off_p, seq, 13, ln_p, 0, 0)
+                                            unsafe {
+                                                ptr_write_i64(rec_ptr_rt, r_j * 6 + 4, found_c)
+                                                ptr_write_u8(fl_ptr, off_p, fl_p | 16)
+                                                ptr_write_u8(fl_ptr, off_k, fl_k | 64)
+                                            }
+                                            seq += 1
+                                            added += 1
+                                            ki = kp - 1
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ki -= 1
+        }
+    }
+
+    return added
+}
+
+fn ph_emit_slot_remaps(c_ptr: i64, ins_ptr: i64, fl_ptr: i64, icnt: i64, max_slot: i64, ph_dinfo: IntBuf, dec_ptr: i64, use_dec: bool, recs: IntBuf, recs_cap: i64, seq_in: i64) -> i64 {
+    r0_len := ibuf_len(recs)
+    mut seq := seq_in
+    mut added := 0
+    mut ii := 0
+    while ii < icnt {
+        if use_dec and unsafe { ptr_read_i64(dec_ptr, ii) } == 0 { ii += 1; continue }
+        off := unsafe { ptr_read_i64(ins_ptr, ii * 2) }
+        ln := unsafe { ptr_read_i64(ins_ptr, ii * 2 + 1) }
+        fl := unsafe { ptr_read_u8(fl_ptr, off) }
+        if (fl & 48) == 0 {
+            b0 := unsafe { ptr_read_u8(c_ptr, off) }
+            if (ln == 7 or ln == 4) and (b0 == 0x48 or b0 == 0x4C) {
+                op1 := unsafe { ptr_read_u8(c_ptr, off + 1) }
+                if op1 == 0x89 or op1 == 0x8B or mc_is_rbp_alu_read_op(op1) {
+                    md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                    m_low := md & 0xC7
+                    if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                        d := if ln == 7 { mc_i32_ptr(c_ptr, off + 3) } else { mc_i8_ptr(c_ptr, off + 3) }
+                        if d < 0 and (d & 7) == 0 {
+                            sl := (0 - d) >> 3
+                            if sl >= 1 and sl <= max_slot {
+                                nsl := ibuf_get(ph_dinfo, sl * 3 + 2)
+                                if nsl != sl {
+                                    if ibuf_len(recs) + 6 > recs_cap { ibuf_truncate(recs, r0_len); return -1 }
+                                    nd := 0 - (nsl * 8)
+                                    if nsl <= 16 {
+                                        nmd := (md & 0x38) | 0x45
+                                        pk := (b0 << 24) | (op1 << 16) | (nmd << 8) | (nd & 255)
+                                        ph_push_rec(recs, off, seq, br_slot_d8(), ln, pk, 4)
+                                    } else {
+                                        nmd := (md & 0x38) | 0x85
+                                        pk := (b0 << 48) | (op1 << 40) | (nmd << 32) | (nd & 0xFFFFFFFF)
+                                        ph_push_rec(recs, off, seq, br_slot_d32(), ln, pk, 7)
+                                    }
+                                    seq += 1; added += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (ln == 8 or ln == 11) and b0 == 0x48 and unsafe { ptr_read_u8(c_ptr, off + 1) } == 0xC7 {
+                md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                if (ln == 8 and md == 0x45) or (ln == 11 and md == 0x85) {
+                    d := if ln == 11 { mc_i32_ptr(c_ptr, off + 3) } else { mc_i8_ptr(c_ptr, off + 3) }
+                    imv := if ln == 11 { mc_u32_ptr(c_ptr, off + 7) } else { mc_u32_ptr(c_ptr, off + 4) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 - d) >> 3
+                        if sl >= 1 and sl <= max_slot {
+                            nsl := ibuf_get(ph_dinfo, sl * 3 + 2)
+                            if nsl != sl {
+                                if ibuf_len(recs) + 6 > recs_cap { ibuf_truncate(recs, r0_len); return -1 }
+                                clen_i := if nsl <= 16 { 8 } else { 11 }
+                                ph_push_rec(recs, off, seq, br_mov_m64_imm32(), ln, (nsl << 32) | (imv & 0xFFFFFFFF), clen_i)
+                                seq += 1; added += 1
+                            }
+                        }
+                    }
+                }
+            } else if (ln == 5 or ln == 8 or ln == 11) and b0 == 0x48 {
+                op1_c := unsafe { ptr_read_u8(c_ptr, off + 1) }
+                if op1_c == 0x83 or op1_c == 0x81 {
+                    md := unsafe { ptr_read_u8(c_ptr, off + 2) }
+                    is_c8 := op1_c == 0x83 and ((ln == 5 and md == 0x7D) or (ln == 8 and md == 0xBD))
+                    is_c32 := op1_c == 0x81 and ((ln == 8 and md == 0x7D) or (ln == 11 and md == 0xBD))
+                    if is_c8 or is_c32 {
+                        d := if md == 0xBD { mc_i32_ptr(c_ptr, off + 3) } else { mc_i8_ptr(c_ptr, off + 3) }
+                        if d < 0 and (d & 7) == 0 {
+                            sl := (0 - d) >> 3
+                            if sl >= 1 and sl <= max_slot {
+                                nsl := ibuf_get(ph_dinfo, sl * 3 + 2)
+                                if nsl != sl {
+                                    if ibuf_len(recs) + 6 > recs_cap { ibuf_truncate(recs, r0_len); return -1 }
+                                    imv := if is_c8 { mc_i8_ptr(c_ptr, off + ln - 1) & 0xFFFFFFFF } else { mc_u32_ptr(c_ptr, off + ln - 4) }
+                                    is_i8_v := imv <= 127 or imv >= 0xFFFFFF80
+                                    clen_c := if is_i8_v { if nsl <= 16 { 5 } else { 8 } } else { if nsl <= 16 { 8 } else { 11 } }
+                                    ph_push_rec(recs, off, seq, br_cmp_m64_imm(), ln, (nsl << 32) | (imv & 0xFFFFFFFF), clen_c)
+                                    seq += 1; added += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if b0 == 0xF2 and (ln == 5 or ln == 6 or ln == 8 or ln == 9) {
+                mut xo := 1
+                mut hr44 := 0
+                if unsafe { ptr_read_u8(c_ptr, off + 1) } == 0x44 { xo = 2; hr44 = 1 }
+                if xo + 3 <= ln and unsafe { ptr_read_u8(c_ptr, off + xo) } == 0x0F {
+                    xop := unsafe { ptr_read_u8(c_ptr, off + xo + 1) }
+                    if xop == 0x10 or xop == 0x11 or xop == 0x58 or xop == 0x59 or xop == 0x5C or xop == 0x5E {
+                        xmd := unsafe { ptr_read_u8(c_ptr, off + xo + 2) }
+                        xml := xmd & 0xC7
+                        if (xml == 0x45 and ln == xo + 4) or (xml == 0x85 and ln == xo + 7) {
+                            xd := if xml == 0x85 { mc_i32_ptr(c_ptr, off + xo + 3) } else { mc_i8_ptr(c_ptr, off + xo + 3) }
+                            if xd < 0 and (xd & 7) == 0 {
+                                sl := (0 - xd) >> 3
+                                if sl >= 1 and sl <= max_slot {
+                                    nsl := ibuf_get(ph_dinfo, sl * 3 + 2)
+                                    if nsl != sl {
+                                        if ibuf_len(recs) + 6 > recs_cap { ibuf_truncate(recs, r0_len); return -1 }
+                                        clen_x := (if hr44 != 0 { 5 } else { 4 }) + (if nsl <= 16 { 1 } else { 4 })
+                                        pk_x := (hr44 << 48) | (xop << 40) | (((xmd >> 3) & 7) << 32) | nsl
+                                        ph_push_rec(recs, off, seq, br_xmm_m64_rbp(), ln, pk_x, clen_x)
+                                        seq += 1; added += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    return added
+}
+
+fn ph_fold_store_imm32_pass(c_ptr: i64, ins_ptr: i64, fl_ptr: i64, icnt: i64, max_sl_lim: i64, ph_dinfo: IntBuf, use_remap: bool, recs: IntBuf, recs_cap: i64, seq_in: i64) -> i64 {
+    mut seq := seq_in
+    mut added := 0
+    mut ii4 := 0
+    while ii4 + 2 < icnt {
+        off1 := unsafe { ptr_read_i64(ins_ptr, ii4 * 2) }
+        ln1 := unsafe { ptr_read_i64(ins_ptr, ii4 * 2 + 1) }
+        fl1 := unsafe { ptr_read_u8(fl_ptr, off1) }
+        if (fl1 & 54) == 0 and (ln1 == 5 or ln1 == 7) {
+            b0 := unsafe { ptr_read_u8(c_ptr, off1) }
+            mut is_im := false
+            mut imv := 0
+            if ln1 == 5 and b0 == 0xB8 {
+                imv = mc_u32_ptr(c_ptr, off1 + 1)
+                if (imv & 0x80000000) == 0 { is_im = true }
+            } else if ln1 == 7 and b0 == 0x48 and unsafe { ptr_read_u8(c_ptr, off1 + 1) } == 0xC7 and unsafe { ptr_read_u8(c_ptr, off1 + 2) } == 0xC0 {
+                imv = mc_u32_ptr(c_ptr, off1 + 3)
+                is_im = true
+            }
+            if is_im {
+                off2 := unsafe { ptr_read_i64(ins_ptr, (ii4 + 1) * 2) }
+                ln2 := unsafe { ptr_read_i64(ins_ptr, (ii4 + 1) * 2 + 1) }
+                fl2 := unsafe { ptr_read_u8(fl_ptr, off2) }
+                if (fl2 & 55) == 0 and (ln2 == 4 or ln2 == 7) and unsafe { ptr_read_u8(c_ptr, off2) } == 0x48 and unsafe { ptr_read_u8(c_ptr, off2 + 1) } == 0x89 {
+                    md2 := unsafe { ptr_read_u8(c_ptr, off2 + 2) }
+                    if (ln2 == 4 and md2 == 0x45) or (ln2 == 7 and md2 == 0x85) {
+                        d2 := if ln2 == 4 { mc_i8_ptr(c_ptr, off2 + 3) } else { mc_i32_ptr(c_ptr, off2 + 3) }
+                        if d2 < 0 and (d2 & 7) == 0 {
+                            sl2 := (0 - d2) >> 3
+                            if sl2 >= 1 and sl2 <= max_sl_lim {
+                                mut kk := ii4 + 2
+                                while kk < icnt and (unsafe { ptr_read_u8(fl_ptr, unsafe { ptr_read_i64(ins_ptr, kk * 2) }) } & 80) == 16 {
+                                    kk += 1
+                                }
+                                if kk < icnt and (unsafe { ptr_read_u8(fl_ptr, unsafe { ptr_read_i64(ins_ptr, kk * 2) }) } & 64) == 0 and ph_insn_kills_rax_ptr(c_ptr, unsafe { ptr_read_i64(ins_ptr, kk * 2) }, unsafe { ptr_read_i64(ins_ptr, kk * 2 + 1) }) and ibuf_len(recs) + 12 <= recs_cap {
+                                    nsl2 := if use_remap { ibuf_get(ph_dinfo, sl2 * 3 + 2) } else { sl2 }
+                                    clen4 := if nsl2 <= 16 { 8 } else { 11 }
+                                    ibuf_push(recs, off1); ibuf_push(recs, seq); ibuf_push(recs, 13); ibuf_push(recs, ln1); ibuf_push(recs, 0); ibuf_push(recs, 0)
+                                    seq += 1; added += 1
+                                    ibuf_push(recs, off2); ibuf_push(recs, seq); ibuf_push(recs, br_mov_m64_imm32()); ibuf_push(recs, ln2); ibuf_push(recs, (nsl2 << 32) | (imv & 0xFFFFFFFF)); ibuf_push(recs, clen4)
+                                    seq += 1; added += 1
+                                    unsafe { ptr_write_u8(fl_ptr, off1, fl1 | 16) }
+                                    unsafe { ptr_write_u8(fl_ptr, off2, fl2 | 80) }
+                                    ii4 += 2
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ii4 += 1
+    }
+    return added
+}
+
+// Phase 14: Exact conservative check that the instruction unconditionally overwrites RAX without reading RAX.
+fn ph_insn_kills_rax_ptr(cp: i64, off: i64, ln: i64) -> bool {
+    if ln < 2 { return false }
+    b0 := unsafe { ptr_read_u8(cp, off) }
+    b1 := unsafe { ptr_read_u8(cp, off + 1) }
+    if ln == 2 and b0 == 0x31 and b1 == 0xC0 { return true } // XOR EAX, EAX
+    if ln == 5 and b0 == 0xB8 { return true }                // MOV EAX, imm32
+    if ln == 10 and b0 == 0x48 and b1 == 0xB8 { return true } // MOV RAX, imm64
+    if ln == 7 and b0 == 0x48 and b1 == 0xC7 and unsafe { ptr_read_u8(cp, off + 2) } == 0xC0 { return true } // MOV RAX, imm32
+    if (ln == 4 or ln == 7) and b0 == 0x48 and b1 == 0x8B {
+        md := unsafe { ptr_read_u8(cp, off + 2) }
+        if (ln == 4 and md == 0x45) or (ln == 7 and md == 0x85) { return true } // MOV RAX, [RBP+d]
+    }
+    if b0 == 0x48 and ln >= 4 and b1 == 0x8D {
+        md := unsafe { ptr_read_u8(cp, off + 2) }
+        if md == 0x45 or md == 0x85 or md == 0x05 { return true } // LEA RAX, [RBP+d] / [RIP+d]
+    }
+    if ln == 3 and (b0 == 0x48 or b0 == 0x49) and b1 == 0x8B {
+        md := unsafe { ptr_read_u8(cp, off + 2) }
+        if (md & 0xF8) == 0xC0 and not (b0 == 0x48 and md == 0xC0) { return true } // MOV RAX, reg (!= RAX)
+    }
+    if ln == 3 and (b0 == 0x48 or b0 == 0x4C) and b1 == 0x89 {
+        md := unsafe { ptr_read_u8(cp, off + 2) }
+        if (md & 0xC7) == 0xC0 and not (b0 == 0x48 and md == 0xC0) { return true } // MOV RAX, r64 (`48/4C 89 C8..F8`)
+    }
+    // MOV RAX, [base_reg + d] where base_reg != RAX (e.g. Phase 13 indirect struct load `[RBX-8]` / `[R12-8]`!)
+    if ln >= 3 and (b0 == 0x48 or b0 == 0x49) and b1 == 0x8B {
+        md := unsafe { ptr_read_u8(cp, off + 2) }
+        if (md & 0xC0) != 0xC0 and (md & 0x38) == 0 {
+            rm := md & 7
+            if rm == 4 {
+                if ln >= 4 and unsafe { ptr_read_u8(cp, off + 3) } == 0x24 { return true } // [RSP/R12+d]
+            } else if b0 == 0x49 or rm != 0 {
+                return true
+            }
+        }
+    }
+    return false
+}

@@ -1,0 +1,1922 @@
+// Vyn v1.3 Direct SSA MIR -> AArch64 (ARM64) Primary Machine Code Backend (`compiler/codegen/mir_arm64.vyn`)
+// Consumes the EXACT SAME `AxMIR` + `mir_opt` + Dual-Bank `mir_regalloc_v3` pipeline as x86-64:
+//   - Zero-frame leaf functions (`BTI c` + pure 3-address register ALU/FP64 + leaf-preserving cold `B h_arm64_sec_trap` + `RET`)
+//   - Dual-bank regalloc: 17 GPRs (`X9..X15` caller + `X19..X28` callee) + 22 native FP64 `D` regs (`D2..D7, D16..D23` caller + `D8..D15` callee)
+//   - Full Fast-ABI (`X0..X7`, up to 8 args) & Indirect-ABI (`X0=&arg_buf, X1=&ret_buf`, up to 24 args + `pmode_mut` writeback)
+//   - Self-TCO loop jump (zero PACIASP/AUTIASP/frame teardown) & mutual fast-ABI TCO
+//   - Granlund-Montgomery signed const `div`/`mod` (`SMULH + MSUB`) + 3-insn pow2 `div`/`mod`
+//   - Single-insn `TBZ`/`TBNZ` bit-test branch fusion, `TST+B.EQ/NE`, `CMP+B.cond`, NaN-safe `FCMP+B.cond`, `FCSEL` branchless FP select
+//   - Full 40 first-class intrinsics (ByteBuf/IntBuf inline + RCE + `-Os` runtime helpers `10000012..32`, NEON `popcnt64`, `CLZ`/`RBIT`/`REV`/`RORV`/`UMULH`, inline `pow_i64`, `ptr_*`, Perceus `mop_drop`)
+
+use compiler::frontend::ast
+use compiler::mir::build
+use compiler::mir::opt
+use compiler::mir::regalloc
+use compiler::backend::arm64::mir_intr
+
+// ============================================================================
+// 1. AArch64 Physical Register Mapping & 32-bit Instruction Encoders
+// ============================================================================
+// GPR allocatable pool (`n_caller = 7, n_callee = 10`, total 17):
+//   Caller-saved `0..6`:  X9..X15 (`hw = 9 + r`)
+//   Callee-saved `7..16`: X19..X28 (`hw = 12 + r`)
+// Dedicated GPR scratch (NEVER allocated): X8, X16 (IP0), X17 (IP1). `X18` untouched.
+// ABI args/return: X0..X7 (100% disjoint from allocatable GPR pool -> zero cycles!).
+// FP64 allocatable pool (`n_fp_caller = 14, n_fp_callee = 8`, total 22):
+//   Dedicated FP64 scratch (NEVER allocated): D0(0), D1(1).
+//   Caller-saved `0..5`:   D2..D7 (`hw = fr + 2`)
+//   Caller-saved `6..13`:  D16..D23 (`hw = fr + 10`)
+//   Callee-saved `14..21`: D8..D15 (`hw = fr - 6`, AAPCS64 callee-saved!)
+
+fn ma64_reg_to_hw(r: i64) -> i64 {
+    if r < 7 { return 9 + r }
+    return 12 + r
+}
+
+fn ma64_freg_to_hw(fr: i64) -> i64 {
+    if fr < 6 { return fr + 2 }
+    if fr < 14 { return fr + 10 }
+    return fr - 6
+}
+
+fn ma64_read_u32(c: ByteBuf, pos: i64) -> i64 {
+    return buf_get(c, pos) | (buf_get(c, pos + 1) << 8) | (buf_get(c, pos + 2) << 16) | (buf_get(c, pos + 3) << 24)
+}
+
+fn ma64_emit(c: ByteBuf, insn: i64) {
+    buf_push_u32(c, insn & 0xFFFFFFFF)
+}
+
+fn ma64_mov_rr(c: ByteBuf, rd: i64, rm: i64) {
+    if (rd & 31) == (rm & 31) { return }
+    ma64_emit(c, 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
+}
+
+fn ma64_mov32_rr(c: ByteBuf, rd: i64, rm: i64) {
+    ma64_emit(c, 0x2A0003E0 | ((rm & 31) << 16) | (rd & 31))
+}
+
+fn ma64_fmov_dd(c: ByteBuf, dd: i64, dn: i64) {
+    if (dd & 31) == (dn & 31) { return }
+    ma64_emit(c, 0x1E604000 | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn ma64_fmov_dx(c: ByteBuf, dd: i64, xn: i64) {
+    ma64_emit(c, 0x9E670000 | ((xn & 31) << 5) | (dd & 31))
+}
+
+fn ma64_fmov_xd(c: ByteBuf, xd: i64, dn: i64) {
+    ma64_emit(c, 0x9E660000 | ((dn & 31) << 5) | (xd & 31))
+}
+
+fn ma64_mov_imm64(c: ByteBuf, rd: i64, val: i64) {
+    r := rd & 31
+    if val < 0 and val >= -65536 {
+        inv := (val ^ -1) & 0xFFFF
+        ma64_emit(c, 0x92800000 | (inv << 5) | r) // MOVN Xd, #~val
+        return
+    }
+    w0 := val & 0xFFFF
+    w1 := ushr64(val, 16) & 0xFFFF
+    w2 := ushr64(val, 32) & 0xFFFF
+    w3 := ushr64(val, 48) & 0xFFFF
+    ma64_emit(c, 0xD2800000 | (w0 << 5) | r) // MOVZ Xd, #w0
+    if w1 != 0 { ma64_emit(c, 0xF2A00000 | (w1 << 5) | r) }
+    if w2 != 0 { ma64_emit(c, 0xF2C00000 | (w2 << 5) | r) }
+    if w3 != 0 { ma64_emit(c, 0xF2E00000 | (w3 << 5) | r) }
+}
+
+fn ma64_fmov_imm64(c: ByteBuf, dd: i64, bits: i64) {
+    if bits == 0 {
+        ma64_fmov_dx(c, dd, 31) // FMOV Dd, XZR (+0.0)
+        return
+    }
+    ma64_mov_imm64(c, 7, bits)
+    ma64_fmov_dx(c, dd, 7)
+}
+
+fn ma64_ldr_sp(c: ByteBuf, rt: i64, qslot: i64) {
+    if qslot >= 0 and qslot < 4096 {
+        ma64_emit(c, 0xF94003E0 | (qslot << 10) | (rt & 31))
+    } else {
+        ma64_mov_imm64(c, 8, qslot * 8)
+        ma64_emit(c, 0xF8686BE0 | (rt & 31))
+    }
+}
+
+fn ma64_str_sp(c: ByteBuf, rt: i64, qslot: i64) {
+    if qslot >= 0 and qslot < 4096 {
+        ma64_emit(c, 0xF90003E0 | (qslot << 10) | (rt & 31))
+    } else {
+        ma64_mov_imm64(c, 8, qslot * 8)
+        ma64_emit(c, 0xF8286BE0 | (rt & 31))
+    }
+}
+
+fn ma64_fldr_sp(c: ByteBuf, dt: i64, qslot: i64) {
+    if qslot >= 0 and qslot < 4096 {
+        ma64_emit(c, 0xFD4003E0 | (qslot << 10) | (dt & 31))
+    } else {
+        ma64_mov_imm64(c, 8, qslot * 8)
+        ma64_emit(c, 0xFC686BE0 | (dt & 31))
+    }
+}
+
+fn ma64_fstr_sp(c: ByteBuf, dt: i64, qslot: i64) {
+    if qslot >= 0 and qslot < 4096 {
+        ma64_emit(c, 0xFD0003E0 | (qslot << 10) | (dt & 31))
+    } else {
+        ma64_mov_imm64(c, 8, qslot * 8)
+        ma64_emit(c, 0xFC286BE0 | (dt & 31))
+    }
+}
+
+fn ma64_ldr_base_q(c: ByteBuf, rt: i64, base: i64, qoff: i64) {
+    if qoff >= 0 and qoff < 4096 {
+        ma64_emit(c, 0xF9400000 | (qoff << 10) | ((base & 31) << 5) | (rt & 31))
+    } else {
+        ma64_mov_imm64(c, 17, qoff)
+        ma64_emit(c, 0xF8607800 | (17 << 16) | ((base & 31) << 5) | (rt & 31))
+    }
+}
+
+fn ma64_str_base_q(c: ByteBuf, rt: i64, base: i64, qoff: i64) {
+    if qoff >= 0 and qoff < 4096 {
+        ma64_emit(c, 0xF9000000 | (qoff << 10) | ((base & 31) << 5) | (rt & 31))
+    } else {
+        ma64_mov_imm64(c, 17, qoff)
+        ma64_emit(c, 0xF8207800 | (17 << 16) | ((base & 31) << 5) | (rt & 31))
+    }
+}
+
+fn ma64_fldr_base_q(c: ByteBuf, dt: i64, base: i64, qoff: i64) {
+    if qoff >= 0 and qoff < 4096 {
+        ma64_emit(c, 0xFD400000 | (qoff << 10) | ((base & 31) << 5) | (dt & 31))
+    } else {
+        ma64_mov_imm64(c, 17, qoff)
+        ma64_emit(c, 0xFC607800 | (17 << 16) | ((base & 31) << 5) | (dt & 31))
+    }
+}
+
+fn ma64_fstr_base_q(c: ByteBuf, dt: i64, base: i64, qoff: i64) {
+    if qoff >= 0 and qoff < 4096 {
+        ma64_emit(c, 0xFD000000 | (qoff << 10) | ((base & 31) << 5) | (dt & 31))
+    } else {
+        ma64_mov_imm64(c, 17, qoff)
+        ma64_emit(c, 0xFC207800 | (17 << 16) | ((base & 31) << 5) | (dt & 31))
+    }
+}
+
+fn ma64_lea_sp_q(c: ByteBuf, rd: i64, qslot: i64) {
+    boff := qslot * 8
+    if boff >= 0 and boff <= 4095 {
+        ma64_emit(c, 0x910003E0 | ((boff & 0xFFF) << 10) | (rd & 31))
+    } else {
+        ma64_mov_imm64(c, 8, boff)
+        ma64_emit(c, 0x8B2863E0 | (rd & 31)) // ADD Xd, SP, X8, UXTX #0
+    }
+}
+
+fn ma64_sub_sp(c: ByteBuf, bytes: i64) {
+    hi12 := (bytes >> 12) & 0xFFF
+    lo12 := bytes & 0xFFF
+    if hi12 != 0 { ma64_emit(c, 0xD14003FF | (hi12 << 10)) }
+    if lo12 != 0 { ma64_emit(c, 0xD10003FF | (lo12 << 10)) }
+}
+
+fn ma64_add_sp(c: ByteBuf, bytes: i64) {
+    hi12 := (bytes >> 12) & 0xFFF
+    lo12 := bytes & 0xFFF
+    if hi12 != 0 { ma64_emit(c, 0x914003FF | (hi12 << 10)) }
+    if lo12 != 0 { ma64_emit(c, 0x910003FF | (lo12 << 10)) }
+}
+
+fn ma64_call_fn(code: ByteBuf, fixups: IntBuf, fn_id: i64) {
+    pos := buf_len(code)
+    ma64_emit(code, 0x94000000) // BL 0 (patched by ARM64 linker)
+    ibuf_push(fixups, pos)
+    ibuf_push(fixups, 1)
+    ibuf_push(fixups, fn_id)
+}
+
+fn ma64_tail_jmp_fn(code: ByteBuf, fixups: IntBuf, fn_id: i64) {
+    pos := buf_len(code)
+    ma64_emit(code, 0x14000000) // B 0
+    ibuf_push(fixups, pos)
+    ibuf_push(fixups, 1)
+    ibuf_push(fixups, fn_id)
+}
+
+fn ma64_emit_trap_branch(code: ByteBuf, trap_patches: IntBuf, insn: i64) {
+    ibuf_push(trap_patches, buf_len(code))
+    ma64_emit(code, insn)
+}
+
+fn ma64_cmp_cond(bop: i64, invert: bool) -> i64 {
+    mut cc := 0
+    if bop == op_eq() { cc = 0 }
+    else if bop == op_neq() { cc = 1 }
+    else if bop == op_gte() { cc = 10 }
+    else if bop == op_lt() { cc = 11 }
+    else if bop == op_gt() { cc = 12 }
+    else { cc = 13 }
+    if invert { return cc ^ 1 }
+    return cc
+}
+
+fn ma64_fp_cmp_cond(bop: i64, invert: bool) -> i64 {
+    // IEEE-754 NaN-safe AArch64 FCMP conditions: EQ=0, NE=1, MI=4(<), LS=9(<=), GE=10(>=), GT=12(>)
+    mut cc := 12
+    if bop == op_eq() { cc = 0 }
+    else if bop == op_neq() { cc = 1 }
+    else if bop == op_lt() { cc = 4 }
+    else if bop == op_lte() { cc = 9 }
+    else if bop == op_gte() { cc = 10 }
+    if invert { return cc ^ 1 }
+    return cc
+}
+
+fn ma64_is_const_vid(insts: IntBuf, vid: i64) -> bool {
+    if vid <= 0 { return false }
+    op := ibuf_get(insts, vid * 8)
+    return op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64()
+}
+
+fn ma64_pow2_k(v: i64) -> i64 {
+    if v < 2 or (v & (v - 1)) != 0 { return -1 }
+    mut sh := 0
+    mut x := v
+    while x > 1 { x = ushr64(x, 1); sh += 1 }
+    return sh
+}
+
+fn ma64_single_bit_pos(v: i64) -> i64 {
+    if v == 0 or (v & (v -% 1)) != 0 { return -1 }
+    mut b := 0
+    mut x := v
+    while (x & 1) == 0 { x = ushr64(x, 1); b += 1 }
+    return b
+}
+
+fn ma64_ugt64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) > (b ^ (1 << 63))
+}
+
+fn ma64_uge64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) >= (b ^ (1 << 63))
+}
+
+// Hacker's Delight Fig 10-1: exact signed 64-bit magic multiplier `(M, s)` for any constant `d >= 3` (`d <= 2^62`).
+fn ma64_magic64_signed_div(d: i64, out_ms: IntBuf) {
+    t_m1 := 0x7FFFFFFFFFFFFFFF
+    rem_t := ((t_m1 % d) + 1) % d
+    anc := t_m1 - rem_t
+    mut p := 63
+    mut q1 := (t_m1 / anc) + (if (t_m1 % anc) + 1 == anc { 1 } else { 0 })
+    mut r1 := ((t_m1 % anc) + 1) % anc
+    mut q2 := (t_m1 / d) + (if (t_m1 % d) + 1 == d { 1 } else { 0 })
+    mut r2 := rem_t
+    while true {
+        p += 1
+        q1 = q1 +% q1
+        r1 = r1 +% r1
+        if ma64_uge64(r1, anc) {
+            q1 = q1 +% 1
+            r1 = r1 -% anc
+        }
+        q2 = q2 +% q2
+        r2 = r2 +% r2
+        if ma64_uge64(r2, d) {
+            q2 = q2 +% 1
+            r2 = r2 -% d
+        }
+        delta := d -% r2
+        if ma64_ugt64(q1, delta) or (q1 == delta and r1 != 0) {
+            break
+        }
+    }
+    ibuf_truncate(out_ms, 0)
+    ibuf_push(out_ms, q2 +% 1)
+    ibuf_push(out_ms, p - 64)
+}
+
+fn ma64_materialize(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, spill_base: i64, vid: i64, scratch: i64) -> i64 {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 { return ma64_reg_to_hw(loc) }
+    if loc == mir_ra_remat() or ma64_is_const_vid(insts, vid) {
+        ma64_mov_imm64(c, scratch, ibuf_get(insts, vid * 8 + 2))
+        return scratch
+    }
+    ma64_ldr_sp(c, scratch, spill_base + (-1 - loc))
+    return scratch
+}
+
+fn ma64_materialize_fp(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, spill_base: i64, vid: i64, scratch_d: i64) -> i64 {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 { return ma64_freg_to_hw(loc) }
+    if loc == mir_ra_remat() or ma64_is_const_vid(insts, vid) {
+        ma64_fmov_imm64(c, scratch_d, ibuf_get(insts, vid * 8 + 2))
+        return scratch_d
+    }
+    ma64_fldr_sp(c, scratch_d, spill_base + (-1 - loc))
+    return scratch_d
+}
+
+fn ma64_store_result(c: ByteBuf, alloc_out: IntBuf, spill_base: i64, vid: i64, src_hw: i64) {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 { ma64_mov_rr(c, ma64_reg_to_hw(loc), src_hw) }
+    else if loc != mir_ra_remat() { ma64_str_sp(c, src_hw, spill_base + (-1 - loc)) }
+}
+
+fn ma64_store_result_fp(c: ByteBuf, alloc_out: IntBuf, spill_base: i64, vid: i64, src_d: i64) {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 { ma64_fmov_dd(c, ma64_freg_to_hw(loc), src_d) }
+    else if loc != mir_ra_remat() { ma64_fstr_sp(c, src_d, spill_base + (-1 - loc)) }
+}
+
+fn ma64_load_arg_to_x(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, spill_base: i64, av: i64, dst_x: i64) {
+    aloc := ibuf_get(alloc_out, av)
+    aty := ibuf_get(insts, av * 8 + 1)
+    if aloc >= 0 {
+        if aty == ty_float() { ma64_fmov_xd(c, dst_x, ma64_freg_to_hw(aloc)) }
+        else { ma64_mov_rr(c, dst_x, ma64_reg_to_hw(aloc)) }
+    } else if aloc == mir_ra_remat() or ma64_is_const_vid(insts, av) {
+        ma64_mov_imm64(c, dst_x, ibuf_get(insts, av * 8 + 2))
+    } else {
+        ma64_ldr_sp(c, dst_x, spill_base + (-1 - aloc))
+    }
+}
+
+fn ma64_emit_cmp(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, spill_base: i64, lhs: i64, rhs: i64) {
+    lhw := ma64_materialize(c, insts, alloc_out, spill_base, lhs, 16)
+    if ma64_is_const_vid(insts, rhs) {
+        imm := ibuf_get(insts, rhs * 8 + 2)
+        if imm >= 0 and imm <= 4095 {
+            ma64_emit(c, 0xF100001F | ((imm & 0xFFF) << 10) | ((lhw & 31) << 5))
+            return
+        }
+        if imm < 0 and imm >= -4095 {
+            pimm := 0 - imm
+            ma64_emit(c, 0xB100001F | ((pimm & 0xFFF) << 10) | ((lhw & 31) << 5))
+            return
+        }
+    }
+    rhw := ma64_materialize(c, insts, alloc_out, spill_base, rhs, 17)
+    ma64_emit(c, 0xEB00001F | ((rhw & 31) << 16) | ((lhw & 31) << 5))
+}
+
+fn ma64_emit_callee_saves(c: ByteBuf, used_mask: i64, used_fp_mask: i64, save_base: i64, fp_save_base: i64, is_load: bool) {
+    mut si := 0
+    mut prev_r := -1
+    mut prev_q := 0
+    mut sr := 7
+    while sr < 17 {
+        if (used_mask & (1 << sr)) != 0 {
+            hw := ma64_reg_to_hw(sr)
+            q := save_base + si
+            if prev_r < 0 {
+                prev_r = hw
+                prev_q = q
+            } else {
+                if prev_q >= 0 and prev_q <= 63 {
+                    op := if is_load { 0xA94003E0 } else { 0xA90003E0 }
+                    ma64_emit(c, op | ((prev_q & 0x7F) << 15) | ((hw & 31) << 10) | (prev_r & 31))
+                } else if is_load {
+                    ma64_ldr_sp(c, prev_r, prev_q); ma64_ldr_sp(c, hw, q)
+                } else {
+                    ma64_str_sp(c, prev_r, prev_q); ma64_str_sp(c, hw, q)
+                }
+                prev_r = -1
+            }
+            si += 1
+        }
+        sr += 1
+    }
+    if prev_r >= 0 {
+        if is_load { ma64_ldr_sp(c, prev_r, prev_q) } else { ma64_str_sp(c, prev_r, prev_q) }
+    }
+    mut fi := 0
+    mut prev_f := -1
+    mut prev_fq := 0
+    mut fr := 14
+    while fr < 22 {
+        if (used_fp_mask & (1 << fr)) != 0 {
+            fhw := ma64_freg_to_hw(fr)
+            q := fp_save_base + fi
+            if prev_f < 0 {
+                prev_f = fhw
+                prev_fq = q
+            } else {
+                if prev_fq >= 0 and prev_fq <= 63 {
+                    op := if is_load { 0x6D4003E0 } else { 0x6D0003E0 }
+                    ma64_emit(c, op | ((prev_fq & 0x7F) << 15) | ((fhw & 31) << 10) | (prev_f & 31))
+                } else if is_load {
+                    ma64_fldr_sp(c, prev_f, prev_fq); ma64_fldr_sp(c, fhw, q)
+                } else {
+                    ma64_fstr_sp(c, prev_f, prev_fq); ma64_fstr_sp(c, fhw, q)
+                }
+                prev_f = -1
+            }
+            fi += 1
+        }
+        fr += 1
+    }
+    if prev_f >= 0 {
+        if is_load { ma64_fldr_sp(c, prev_f, prev_fq) } else { ma64_fstr_sp(c, prev_f, prev_fq) }
+    }
+}
+
+fn ma64_emit_epilogue_no_ret(
+    c: ByteBuf, used_mask: i64, used_fp_mask: i64,
+    save_base: i64, fp_save_base: i64, frame_sz: i64, need_lr: bool, need_frame: bool
+) {
+    if need_frame {
+        ma64_emit_callee_saves(c, used_mask, used_fp_mask, save_base, fp_save_base, true)
+        if need_lr {
+            ma64_emit(c, 0xA9407BFD) // LDP X29, X30, [SP]
+        }
+        if frame_sz > 0 {
+            ma64_add_sp(c, frame_sz)
+        }
+        if need_lr {
+            ma64_emit(c, 0xD50323BF) // AUTIASP
+        }
+    }
+}
+
+fn ma64_emit_epilogue(
+    c: ByteBuf, used_mask: i64, used_fp_mask: i64,
+    save_base: i64, fp_save_base: i64, frame_sz: i64, need_lr: bool, need_frame: bool
+) {
+    ma64_emit_epilogue_no_ret(c, used_mask, used_fp_mask, save_base, fp_save_base, frame_sz, need_lr, need_frame)
+    ma64_emit(c, 0xD65F03C0) // RET
+}
+
+fn ma64_emit_ptr_write_intrinsic(code: ByteBuf, insts: IntBuf, alloc_out: IntBuf, spill_base: i64, intr: i64, a0: i64, a1: i64, a2: i64) {
+    bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+    mut done_pw := false
+    if ma64_is_const_vid(insts, a1) {
+        ci := ibuf_get(insts, a1 * 8 + 2)
+        if ci >= 0 and ci <= 4095 {
+            if intr == mintr_ptr_write_f64() {
+                vd := ma64_materialize_fp(code, insts, alloc_out, spill_base, a2, 0)
+                ma64_fstr_base_q(code, vd, bhw, ci)
+            } else if intr == mintr_ptr_write_f32() {
+                vd := ma64_materialize_fp(code, insts, alloc_out, spill_base, a2, 0)
+                ma64_emit(code, 0x1E624000 | ((vd & 31) << 5) | 0) // FCVT S0, Dv
+                ma64_emit(code, 0xBD000000 | (ci << 10) | ((bhw & 31) << 5) | 0)
+            } else {
+                vhw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 17)
+                if intr == mintr_ptr_write_i64() { ma64_str_base_q(code, vhw, bhw, ci) }
+                else if intr == mintr_ptr_write_u8() { ma64_emit(code, 0x39000000 | (ci << 10) | ((bhw & 31) << 5) | (vhw & 31)) }
+                else { ma64_emit(code, 0xB9000000 | (ci << 10) | ((bhw & 31) << 5) | (vhw & 31)) }
+            }
+            done_pw = true
+        }
+    }
+    if not done_pw {
+        ihw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+        if intr == mintr_ptr_write_f64() {
+            vd := ma64_materialize_fp(code, insts, alloc_out, spill_base, a2, 0)
+            ma64_emit(code, 0xFC207800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (vd & 31))
+        } else if intr == mintr_ptr_write_f32() {
+            vd := ma64_materialize_fp(code, insts, alloc_out, spill_base, a2, 0)
+            ma64_emit(code, 0x1E624000 | ((vd & 31) << 5) | 0)
+            ma64_emit(code, 0xBC207800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | 0)
+        } else {
+            vhw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 8)
+            if intr == mintr_ptr_write_i64() { ma64_emit(code, 0xF8207800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (vhw & 31)) }
+            else if intr == mintr_ptr_write_u8() { ma64_emit(code, 0x38206800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (vhw & 31)) }
+            else { ma64_emit(code, 0xB8207800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (vhw & 31)) }
+        }
+    }
+}
+
+fn ma64_emit_intrinsic(
+    pool: ByteBuf, rdata: ByteBuf, interns: IntBuf, code: ByteBuf, fixups: IntBuf, insts: IntBuf, margs: IntBuf, alloc_out: IntBuf,
+    trap_patches: IntBuf, spill_base: i64, is_shd: bool, is_opt_size: bool, is_macos: bool, v: i64
+) {
+    vo := v * 8
+    intr := ibuf_get(insts, vo + 2)
+    extra := ibuf_get(insts, vo + 3)
+    cmeta := ibuf_get(insts, vo + 4)
+    fl := ibuf_get(insts, vo + 5)
+    moff := cmeta >> 16
+    mcnt := cmeta & 0xFFFF
+    a0 := if mcnt >= 1 { ibuf_get(margs, moff) } else { 0 }
+    a1 := if mcnt >= 2 { ibuf_get(margs, moff + 1) } else { 0 }
+    a2 := if mcnt >= 3 { ibuf_get(margs, moff + 2) } else { 0 }
+    a3 := if mcnt >= 4 { ibuf_get(margs, moff + 3) } else { 0 }
+    a4 := if mcnt >= 5 { ibuf_get(margs, moff + 4) } else { 0 }
+    dloc := ibuf_get(alloc_out, v)
+    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+    no_trap := (fl & mflag_no_trap()) != 0
+    is_nn := (fl & mflag_nonnull()) != 0
+
+    if intr >= mintr_str_byte() { ma64_emit_str_io_intrinsic(pool, rdata, interns, code, fixups, insts, alloc_out, trap_patches, spill_base, is_macos, v, intr, extra, a0, a1, a2, a3, dloc, dhw); return }
+    if intr == mintr_ushr64() {
+        lhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        if ma64_is_const_vid(insts, a1) {
+            sh_raw := ibuf_get(insts, a1 * 8 + 2)
+            if is_shd and (sh_raw < 0 or sh_raw >= 64) {
+                ma64_emit_trap_branch(code, trap_patches, 0x14000000)
+            } else {
+                sh := sh_raw & 63
+                if sh == 0 { ma64_mov_rr(code, dhw, lhw) }
+                else { ma64_emit(code, 0xD340FC00 | ((sh & 63) << 16) | ((lhw & 31) << 5) | (dhw & 31)) }
+            }
+        } else {
+            rhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if is_shd {
+                ma64_emit(code, 0xF101001F | ((rhw & 31) << 5)) // CMP Xr, #64
+                ma64_emit_trap_branch(code, trap_patches, 0x54000002) // B.HS trap
+            }
+            ma64_emit(code, 0x9AC02400 | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31)) // LSRV
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_popcnt64() {
+        ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        ma64_fmov_dx(code, 0, ahw)
+        ma64_emit(code, 0x0E205800)                  // CNT V0.8B, V0.8B
+        ma64_emit(code, 0x0E31B800)                  // ADDV B0, V0.8B
+        ma64_emit(code, 0x0E013C00 | (dhw & 31))     // UMOV Wd, V0.B[0]
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_abs_f64() {
+        ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, a0, 0)
+        dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+        ma64_emit(code, 0x1E60C000 | ((ad & 31) << 5) | (dd & 31)) // FABS Dd, Da
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_sqrt_f64() {
+        ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, a0, 0)
+        dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+        ma64_emit(code, 0x1E61C000 | ((ad & 31) << 5) | (dd & 31)) // FSQRT Dd, Da
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_f64_to_bits() {
+        ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_fmov_xd(code, dhw, ad)
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_f64_from_bits() {
+        ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+        ma64_fmov_dx(code, dd, ahw)
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_pow_i64() {
+        // Inline leaf-safe exponentiation by squaring using only scratch {X8=base, X16=exp, X17=res, X7=ovf_hi}
+        // Materialize `a1` BEFORE moving `a0` into X8 so spill qslot>=4096 inside `ma64_ldr_sp` cannot clobber X8!
+        ehw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 16)
+        ma64_mov_rr(code, 16, ehw)
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 8)
+        ma64_mov_rr(code, 8, bhw)
+        ma64_mov_imm64(code, 17, 1)
+        ma64_emit(code, 0xF100021F) // CMP X16, #0
+        beq_done := buf_len(code); ma64_emit(code, 0x54000000) // B.EQ done
+        bgt_lp := buf_len(code); ma64_emit(code, 0x5400000C)   // B.GT loop
+        ma64_mov_imm64(code, 17, 0) // exp < 0 -> 0
+        b_neg := buf_len(code); ma64_emit(code, 0x14000000)    // B done
+        lp_pos := buf_len(code)
+        buf_put_u32(code, bgt_lp, 0x5400000C | ((((lp_pos - bgt_lp) >> 2) & 0x7FFFF) << 5))
+        tbz_sk := buf_len(code); ma64_emit(code, 0x36000010)   // TBZ X16, #0, skip_mul
+        if is_shd {
+            ma64_emit(code, 0x9B487E27) // SMULH X7, X17, X8
+            ma64_emit(code, 0x9B087E31) // MUL X17, X17, X8
+            ma64_emit(code, 0xEB91FCFF) // CMP X7, X17, ASR #63
+            ma64_emit_trap_branch(code, trap_patches, 0x54000001) // B.NE trap
+        } else {
+            ma64_emit(code, 0x9B087E31) // MUL X17, X17, X8
+        }
+        sk_pos := buf_len(code)
+        buf_put_u32(code, tbz_sk, 0x36000010 | ((((sk_pos - tbz_sk) >> 2) & 0x3FFF) << 5))
+        ma64_emit(code, 0xD341FE10) // LSR X16, X16, #1
+        cbz_dn := buf_len(code); ma64_emit(code, 0xB4000010) // CBZ X16, done
+        if is_shd {
+            ma64_emit(code, 0x9B487D07) // SMULH X7, X8, X8
+            ma64_emit(code, 0x9B087D08) // MUL X8, X8, X8
+            ma64_emit(code, 0xEB88FCFF) // CMP X7, X8, ASR #63
+            ma64_emit_trap_branch(code, trap_patches, 0x54000001) // B.NE trap
+        } else {
+            ma64_emit(code, 0x9B087D08) // MUL X8, X8, X8
+        }
+        ma64_emit(code, 0x14000000 | (((lp_pos - buf_len(code)) >> 2) & 0x3FFFFFF))
+        dn_pos := buf_len(code)
+        buf_put_u32(code, beq_done, 0x54000000 | ((((dn_pos - beq_done) >> 2) & 0x7FFFF) << 5))
+        buf_put_u32(code, b_neg, 0x14000000 | (((dn_pos - b_neg) >> 2) & 0x3FFFFFF))
+        buf_put_u32(code, cbz_dn, 0xB4000010 | ((((dn_pos - cbz_dn) >> 2) & 0x7FFFF) << 5))
+        ma64_mov_rr(code, dhw, 17)
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_clock_ns() {
+        ma64_call_fn(code, fixups, 10000025)
+        ma64_store_result(code, alloc_out, spill_base, v, 0)
+        return
+    }
+    if intr == mintr_buf_len() {
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        if extra == 0 {
+            if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+            ma64_ldr_base_q(code, dhw, bhw, 0)
+        } else if is_nn {
+            ma64_ldr_base_q(code, dhw, bhw, 0)
+        } else {
+            ma64_mov_rr(code, 16, bhw)
+            ma64_emit(code, 0xB4000040 | 16) // CBZ X16, +8
+            ma64_ldr_base_q(code, 16, 16, 0)
+            ma64_mov_rr(code, dhw, 16)
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_buf_get() or intr == mintr_ibuf_get() {
+        is_ib := intr == mintr_ibuf_get()
+        if is_opt_size and not no_trap {
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+            ma64_call_fn(code, fixups, if is_ib { 10000027 } else { 10000026 })
+            ma64_store_result(code, alloc_out, spill_base, v, 0)
+            return
+        }
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+        mut done_c := false
+        if ma64_is_const_vid(insts, a1) {
+            ci := ibuf_get(insts, a1 * 8 + 2)
+            max_ci := if is_ib { 4093 } else { 4079 }
+            if ci >= 0 and ci <= max_ci {
+                if not no_trap {
+                    ma64_ldr_base_q(code, 8, bhw, 0) // X8 = len
+                    ma64_emit(code, 0xF100011F | ((ci & 0xFFF) << 10)) // CMP X8, #ci
+                    ma64_emit_trap_branch(code, trap_patches, 0x54000009) // B.LS trap (len <= ci)
+                }
+                if is_ib {
+                    ma64_ldr_base_q(code, dhw, bhw, 2 + ci)
+                } else {
+                    ma64_emit(code, 0x39400000 | (((16 + ci) & 0xFFF) << 10) | ((bhw & 31) << 5) | (dhw & 31))
+                }
+                done_c = true
+            }
+        }
+        if not done_c {
+            ihw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not no_trap {
+                ma64_ldr_base_q(code, 8, bhw, 0)
+                ma64_emit(code, 0xEB08001F | ((ihw & 31) << 5)) // CMP Xi, X8
+                ma64_emit_trap_branch(code, trap_patches, 0x54000002) // B.HS trap
+            }
+            ma64_emit(code, 0x91004008 | ((bhw & 31) << 5)) // ADD X8, Xb, #16
+            if is_ib {
+                ma64_emit(code, 0xF8607900 | ((ihw & 31) << 16) | (dhw & 31)) // LDR Xd, [X8, Xi, LSL #3]
+            } else {
+                ma64_emit(code, 0x38606900 | ((ihw & 31) << 16) | (dhw & 31)) // LDRB Wd, [X8, Xi]
+            }
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_buf_set() or intr == mintr_ibuf_set() {
+        is_ib := intr == mintr_ibuf_set()
+        if is_opt_size and not no_trap {
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a2, 2)
+            ma64_call_fn(code, fixups, if is_ib { 10000029 } else { 10000028 })
+            return
+        }
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+        mut done_c := false
+        if ma64_is_const_vid(insts, a1) {
+            ci := ibuf_get(insts, a1 * 8 + 2)
+            max_ci := if is_ib { 4093 } else { 4079 }
+            if ci >= 0 and ci <= max_ci {
+                if not no_trap {
+                    ma64_ldr_base_q(code, 8, bhw, 0)
+                    ma64_emit(code, 0xF100011F | ((ci & 0xFFF) << 10))
+                    ma64_emit_trap_branch(code, trap_patches, 0x54000009)
+                }
+                vhw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 17)
+                if is_ib {
+                    ma64_str_base_q(code, vhw, bhw, 2 + ci)
+                } else {
+                    ma64_emit(code, 0x39000000 | (((16 + ci) & 0xFFF) << 10) | ((bhw & 31) << 5) | (vhw & 31))
+                }
+                done_c = true
+            }
+        }
+        if not done_c {
+            ihw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not no_trap {
+                ma64_ldr_base_q(code, 8, bhw, 0)
+                ma64_emit(code, 0xEB08001F | ((ihw & 31) << 5))
+                ma64_emit_trap_branch(code, trap_patches, 0x54000002)
+            }
+            vhw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 7)
+            ma64_emit(code, 0x91004008 | ((bhw & 31) << 5)) // ADD X8, Xb, #16
+            if is_ib {
+                ma64_emit(code, 0xF8207900 | ((ihw & 31) << 16) | (vhw & 31))
+            } else {
+                ma64_emit(code, 0x38206900 | ((ihw & 31) << 16) | (vhw & 31))
+            }
+        }
+        return
+    }
+    if intr == mintr_buf_push() {
+        if extra != 1 or is_opt_size {
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+            hid := if extra == 1 { 10000012 } else if extra == 2 { 10000014 } else if extra == 4 { 10000015 } else { 10000016 }
+            ma64_call_fn(code, fixups, hid)
+        } else {
+            bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+            vhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+            ma64_ldr_base_q(code, 8, bhw, 0) // X8 = len
+            ma64_ldr_base_q(code, 7, bhw, 1) // X7 = cap
+            ma64_emit(code, 0xEB07011F)      // CMP X8, X7
+            ma64_emit_trap_branch(code, trap_patches, 0x54000002) // B.HS trap
+            ma64_emit(code, 0x91004007 | ((bhw & 31) << 5)) // ADD X7, Xb, #16
+            ma64_emit(code, 0x382868E0 | (vhw & 31))         // STRB Wv, [X7, X8]
+            ma64_emit(code, 0x91000508)                      // ADD X8, X8, #1
+            ma64_str_base_q(code, 8, bhw, 0)
+        }
+        return
+    }
+    if intr == mintr_ibuf_push() {
+        if is_opt_size {
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+            ma64_call_fn(code, fixups, 10000017)
+        } else {
+            bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+            vhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+            ma64_ldr_base_q(code, 8, bhw, 0)
+            ma64_ldr_base_q(code, 7, bhw, 1)
+            ma64_emit(code, 0xEB07011F)
+            ma64_emit_trap_branch(code, trap_patches, 0x54000002)
+            ma64_emit(code, 0x91004007 | ((bhw & 31) << 5))
+            ma64_emit(code, 0xF82878E0 | (vhw & 31)) // STR Xv, [X7, X8, LSL #3]
+            ma64_emit(code, 0x91000508)
+            ma64_str_base_q(code, 8, bhw, 0)
+        }
+        return
+    }
+    if intr == mintr_buf_put_u() {
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a2, 2)
+        ma64_call_fn(code, fixups, if extra == 4 { 10000030 } else { 10000031 })
+        return
+    }
+    if intr == mintr_buf_trunc() {
+        if is_opt_size {
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a1, 1)
+            ma64_call_fn(code, fixups, 10000032)
+        } else {
+            bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+            nhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not is_nn { ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw & 31)) }
+            ma64_ldr_base_q(code, 8, bhw, 0)
+            ma64_emit(code, 0xEB08001F | ((nhw & 31) << 5)) // CMP Xn, X8 (unsigned catches <0 & >len!)
+            ma64_emit_trap_branch(code, trap_patches, 0x54000008) // B.HI trap
+            ma64_ldr_base_q(code, 8, bhw, 1) // X8 = cap (UAF tombstone!)
+            ma64_emit(code, 0xEB08001F | ((nhw & 31) << 5))
+            ma64_emit_trap_branch(code, trap_patches, 0x54000008)
+            ma64_str_base_q(code, nhw, bhw, 0)
+        }
+        return
+    }
+    if intr == mintr_buf_new() {
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_call_fn(code, fixups, if extra == 0 { 10000010 } else { 10000011 })
+        ma64_store_result(code, alloc_out, spill_base, v, 0)
+        return
+    }
+    if intr == mintr_buf_free() {
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_call_fn(code, fixups, 10000008)
+        return
+    }
+    if intr == mintr_mem_alloc() {
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_emit(code, 0xF100001F) // CMP X0, #0
+        ma64_emit_trap_branch(code, trap_patches, 0x5400000B) // B.LT trap
+        ma64_emit(code, 0xB1010000) // ADDS X0, X0, #64
+        ma64_emit_trap_branch(code, trap_patches, 0x54000006) // B.VS trap
+        ma64_call_fn(code, fixups, if extra == 0 { 10000022 } else { 10000007 })
+        ma64_store_result(code, alloc_out, spill_base, v, 0)
+        return
+    }
+    if intr == mintr_mem_free() {
+        ma64_load_arg_to_x(code, insts, alloc_out, spill_base, a0, 0)
+        ma64_emit(code, 0xB4000040) // CBZ X0, +8
+        ma64_call_fn(code, fixups, 10000008)
+        return
+    }
+    if intr >= mintr_ptr_read_i64() and intr <= mintr_ptr_read_f32() {
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        is_fp_r := intr == mintr_ptr_read_f64() or intr == mintr_ptr_read_f32()
+        dd := if is_fp_r and dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+        mut done_pr := false
+        if ma64_is_const_vid(insts, a1) {
+            ci := ibuf_get(insts, a1 * 8 + 2)
+            if ci >= 0 and ci <= 4095 {
+                if intr == mintr_ptr_read_i64() { ma64_ldr_base_q(code, dhw, bhw, ci) }
+                else if intr == mintr_ptr_read_u8() { ma64_emit(code, 0x39400000 | (ci << 10) | ((bhw & 31) << 5) | (dhw & 31)) }
+                else if intr == mintr_ptr_read_u32() { ma64_emit(code, 0xB9400000 | (ci << 10) | ((bhw & 31) << 5) | (dhw & 31)) }
+                else if intr == mintr_ptr_read_f64() { ma64_fldr_base_q(code, dd, bhw, ci) }
+                else {
+                    ma64_emit(code, 0xBD400000 | (ci << 10) | ((bhw & 31) << 5) | (dd & 31)) // LDR Sd, [Xb, #ci*4]
+                    ma64_emit(code, 0x1E22C000 | ((dd & 31) << 5) | (dd & 31))               // FCVT Dd, Sd
+                }
+                done_pr = true
+            }
+        }
+        if not done_pr {
+            ihw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if intr == mintr_ptr_read_i64() { ma64_emit(code, 0xF8607800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (dhw & 31)) }
+            else if intr == mintr_ptr_read_u8() { ma64_emit(code, 0x38606800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (dhw & 31)) }
+            else if intr == mintr_ptr_read_u32() { ma64_emit(code, 0xB8607800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (dhw & 31)) }
+            else if intr == mintr_ptr_read_f64() { ma64_emit(code, 0xFC607800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (dd & 31)) }
+            else {
+                ma64_emit(code, 0xBC607800 | ((ihw & 31) << 16) | ((bhw & 31) << 5) | (dd & 31))
+                ma64_emit(code, 0x1E22C000 | ((dd & 31) << 5) | (dd & 31))
+            }
+        }
+        if dloc < 0 and dloc != mir_ra_remat() {
+            if is_fp_r { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+            else { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        }
+        return
+    }
+    if intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32() {
+        ma64_emit_ptr_write_intrinsic(code, insts, alloc_out, spill_base, intr, a0, a1, a2)
+        return
+    }
+    if intr >= mintr_rol64() and intr <= mintr_ror32() {
+        is_64 := intr == mintr_rol64() or intr == mintr_ror64()
+        is_r := intr == mintr_ror64() or intr == mintr_ror32()
+        lhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        if ma64_is_const_vid(insts, a1) {
+            mask := if is_64 { 63 } else { 31 }
+            w_bits := if is_64 { 64 } else { 32 }
+            raw_k := ibuf_get(insts, a1 * 8 + 2) & mask
+            sh_r := if is_r { raw_k } else { (w_bits - raw_k) & mask }
+            if sh_r == 0 {
+                if is_64 { ma64_mov_rr(code, dhw, lhw) }
+                else { ma64_mov32_rr(code, dhw, lhw) }
+            } else if is_64 {
+                ma64_emit(code, 0x93C00000 | ((lhw & 31) << 16) | ((sh_r & 63) << 10) | ((lhw & 31) << 5) | (dhw & 31))
+            } else {
+                ma64_emit(code, 0x13800000 | ((lhw & 31) << 16) | ((sh_r & 31) << 10) | ((lhw & 31) << 5) | (dhw & 31))
+            }
+        } else {
+            mut rhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+            if not is_r {
+                ma64_emit(code, 0xCB0003E0 | ((rhw & 31) << 16) | 17) // NEG X17, Xr
+                rhw = 17
+            }
+            opc := if is_64 { 0x9AC02C00 } else { 0x1AC02C00 }
+            ma64_emit(code, opc | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_clz64() { ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16); ma64_emit(code, 0xDAC01000 | ((ahw & 31) << 5) | (dhw & 31)); if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }; return }
+    if intr == mintr_ctz64() { ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16); ma64_emit(code, 0xDAC00000 | ((ahw & 31) << 5) | 16); ma64_emit(code, 0xDAC01000 | (16 << 5) | (dhw & 31)); if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }; return }
+    if intr == mintr_bswap32() { ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16); ma64_emit(code, 0x5AC00800 | ((ahw & 31) << 5) | (dhw & 31)); if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }; return }
+    if intr == mintr_bswap64() { ahw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16); ma64_emit(code, 0xDAC00C00 | ((ahw & 31) << 5) | (dhw & 31)); if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }; return }
+    if intr == mintr_mulhi_u64() {
+        lhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        rhw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+        ma64_emit(code, 0x9BC07C00 | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31)) // UMULH
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    if intr == mintr_vec_slp4() or intr == mintr_vec_ibuf_reduce() or intr == mintr_vec_ibuf_map2() or intr == mintr_vec_ibuf_scale_add() {
+        ma64_emit_vec_intrinsic(code, insts, alloc_out, trap_patches, spill_base, intr, extra, a0, a1, a2, a3, a4, dloc, dhw)
+        return
+    }
+}
+
+fn ma64_emit_vec_intrinsic(
+    code: ByteBuf, insts: IntBuf, alloc_out: IntBuf, trap_patches: IntBuf,
+    spill_base: i64, intr: i64, extra: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, dloc: i64, dhw: i64
+) {
+    if intr == mintr_vec_slp4() {
+        // Phase 4B ARM64 NEON 2x128-bit SLP: `dst[0..3] = dst[0..3] <op> src[0..3]` (using ONLY Q0, Q1, X16, X17!)
+        neon_op := if extra == 0 { 0x4EE18400 } else if extra == 1 { 0x6EE18400 } else if extra == 2 { 0x6E211C00 } else if extra == 3 { 0x4EA11C00 } else if extra == 4 { 0x4E211C00 } else if extra == 5 { 0x4E61D400 } else if extra == 6 { 0x4EE1D400 } else { 0x6E61DC00 }
+        dst_hw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 16)
+        src_hw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 17)
+        mut boff := -24
+        while boff <= -8 {
+            imm9 := (boff & 0x1FF) << 12
+            ma64_emit(code, 0x3CC00000 | imm9 | ((dst_hw & 31) << 5) | 0) // LDUR Q0, [dst, #boff]
+            ma64_emit(code, 0x3CC00000 | imm9 | ((src_hw & 31) << 5) | 1) // LDUR Q1, [src, #boff]
+            ma64_emit(code, neon_op)                                       // V0 = V0 <op> V1
+            ma64_emit(code, 0x3C800000 | imm9 | ((dst_hw & 31) << 5) | 0) // STUR Q0, [dst, #boff]
+            boff += 16
+        }
+        return
+    }
+    if intr == mintr_vec_ibuf_reduce() {
+        // Phase 4B ARM64 NEON 2 x i64 reduction (`buf=a0, start=a1, end=a2, init_acc=a3`) -> i64 (ONLY X8, X16, X17, Q0, Q1!)
+        neon_op := if extra == 0 { 0x4EE18400 } else if extra == 1 { 0x6E211C00 } else if extra == 2 { 0x4EA11C00 } else { 0x4E211C00 }
+        scal_op := if extra == 0 { 0x8B110108 } else if extra == 1 { 0xCA110108 } else if extra == 2 { 0xAA110108 } else { 0x8A110108 } // X8 = X8 <op> X17
+        shw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 16)
+        ma64_mov_rr(code, 16, shw) // X16 = start
+        ehw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 17)
+        ma64_mov_rr(code, 17, ehw) // X17 = end
+        ma64_emit(code, 0xEB11021F) // CMP X16, X17
+        b_empty := buf_len(code); ma64_emit(code, 0x5400000A) // B.GE empty
+        ma64_emit(code, 0xF100021F) // CMP X16, #0
+        ma64_emit_trap_branch(code, trap_patches, 0x5400000B) // B.LT trap (start < 0)
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 8)
+        ma64_mov_rr(code, 8, bhw) // X8 = buf
+        ma64_emit_trap_branch(code, trap_patches, 0xB4000008) // CBZ X8, trap
+        ma64_ldr_base_q(code, 8, 8, 0) // X8 = buf.len (temp)
+        ma64_emit(code, 0xEB08023F) // CMP X17, X8
+        ma64_emit_trap_branch(code, trap_patches, 0x54000008) // B.HI trap (end > buf.len)
+        // Compute X17 = rem = end - start, X16 = cur_ptr = buf + 16 + start*8
+        ma64_emit(code, 0xCB100231) // SUB X17, X17, X16 (rem > 0)
+        bhw2 := ma64_materialize(code, insts, alloc_out, spill_base, a0, 8)
+        ma64_emit(code, 0x8B100C10 | ((bhw2 & 31) << 5)) // ADD X16, bhw2, X16, LSL #3
+        ma64_emit(code, 0x91004210) // ADD X16, X16, #16 (cur_ptr)
+        // Init X8 = init_acc, V0 = identity (0 or -1)
+        ihw := ma64_materialize(code, insts, alloc_out, spill_base, a3, 8)
+        ma64_mov_rr(code, 8, ihw)
+        ma64_emit(code, 0xF1000A3F) // CMP X17, #2
+        b_sk := buf_len(code); ma64_emit(code, 0x5400000B) // B.LT tail
+        if extra == 3 {
+            ma64_emit(code, 0x4F07E7E0) // MOVI V0.2D, #0xFFFFFFFFFFFFFFFF (-1)
+        } else {
+            ma64_emit(code, 0x4E080FE0) // DUP V0.2D, XZR (0)
+        }
+        lp := buf_len(code)
+        ma64_emit(code, 0x3CC10601) // LDR Q1, [X16], #16
+        ma64_emit(code, neon_op)    // V0 = V0 <op> V1
+        ma64_emit(code, 0xD1000A31) // SUB X17, X17, #2
+        ma64_emit(code, 0xF1000A3F) // CMP X17, #2
+        ma64_emit(code, 0x5400000A | ((((lp - buf_len(code)) >> 2) & 0x7FFFF) << 5)) // B.GE lp
+        // Combine V0.D[0] & V0.D[1] into X8 while preserving rem in V1.D[0]
+        ma64_fmov_dx(code, 1, 17)
+        ma64_emit(code, 0x4E083C11) // UMOV X17, V0.D[0]
+        ma64_emit(code, scal_op)    // X8 = X8 <op> X17
+        ma64_emit(code, 0x4E183C11) // UMOV X17, V0.D[1]
+        ma64_emit(code, scal_op)    // X8 = X8 <op> X17
+        ma64_fmov_xd(code, 17, 1)   // restore rem
+        // Scalar tail (`while X17 > 0`)
+        buf_put_u32(code, b_sk, 0x5400000B | ((((buf_len(code) - b_sk) >> 2) & 0x7FFFF) << 5))
+        b_tdone := buf_len(code); ma64_emit(code, 0xB4000011) // CBZ X17, done
+        ma64_ldr_base_q(code, 17, 16, 0) // LDR X17, [X16]
+        ma64_emit(code, scal_op)         // X8 = X8 <op> X17
+        b_end := buf_len(code); ma64_emit(code, 0x14000000)
+        buf_put_u32(code, b_empty, 0x5400000A | ((((buf_len(code) - b_empty) >> 2) & 0x7FFFF) << 5))
+        ihw2 := ma64_materialize(code, insts, alloc_out, spill_base, a3, 8)
+        ma64_mov_rr(code, 8, ihw2)
+        buf_put_u32(code, b_tdone, 0xB4000011 | ((((buf_len(code) - b_tdone) >> 2) & 0x7FFFF) << 5))
+        buf_put_u32(code, b_end, 0x14000000 | (((buf_len(code) - b_end) >> 2) & 0x3FFFFFF))
+        ma64_mov_rr(code, dhw, 8)
+        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+        return
+    }
+    ma64_emit_vec_map_intrinsic(code, insts, alloc_out, trap_patches, spill_base, intr, extra, a0, a1, a2, a3, a4)
+}
+
+fn ma64_emit_vec_map_intrinsic(
+    code: ByteBuf, insts: IntBuf, alloc_out: IntBuf, trap_patches: IntBuf,
+    spill_base: i64, intr: i64, extra: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64
+) {
+    if intr == mintr_vec_ibuf_map2() {
+        // Phase 4B ARM64 NEON 2 x i64 binary map: `dst[i] = a[i] <op> b[i]` (`dst=a0, a=a1, b=a2, start=a3, end=a4`)
+        neon_op := if extra == 0 { 0x4EE18400 } else if extra == 1 { 0x6EE18400 } else if extra == 2 { 0x6E211C00 } else if extra == 3 { 0x4EA11C00 } else { 0x4E211C00 }
+        shw := ma64_materialize(code, insts, alloc_out, spill_base, a3, 16)
+        ma64_mov_rr(code, 16, shw) // X16 = i = start
+        ehw := ma64_materialize(code, insts, alloc_out, spill_base, a4, 17)
+        ma64_mov_rr(code, 17, ehw) // X17 = end
+        ma64_emit(code, 0xEB11021F) // CMP X16, X17
+        b_empty := buf_len(code); ma64_emit(code, 0x5400000A) // B.GE done
+        ma64_emit(code, 0xF100021F) // CMP X16, #0
+        ma64_emit_trap_branch(code, trap_patches, 0x5400000B) // B.LT trap (start < 0)
+        // Hoist dst/a/b base pointers into dedicated ABI-scratch X5..X7 (disjoint from allocatable pool X9..X15/X19..X28)
+        dhw := ma64_materialize(code, insts, alloc_out, spill_base, a0, 5)
+        ahw := ma64_materialize(code, insts, alloc_out, spill_base, a1, 6)
+        bhw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 7)
+        mut bck := 0
+        while bck < 3 {
+            bhw_k := if bck == 0 { dhw } else if bck == 1 { ahw } else { bhw }
+            ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw_k & 31))
+            ma64_ldr_base_q(code, 8, bhw_k, 0)
+            ma64_emit(code, 0xEB08023F)
+            ma64_emit_trap_branch(code, trap_patches, 0x54000008)
+            bck += 1
+        }
+        // NEON 2 x i64 loop (`while X16 + 2 <= X17`)
+        ma64_emit(code, 0x91000A08) // ADD X8, X16, #2
+        ma64_emit(code, 0xEB11011F) // CMP X8, X17
+        b_sk := buf_len(code); ma64_emit(code, 0x5400000C) // B.GT tail
+        lp := buf_len(code)
+        ma64_emit(code, 0x8B100C08 | ((ahw & 31) << 5)); ma64_emit(code, 0x3DC00500) // LDR Q0, [X8, #16]
+        ma64_emit(code, 0x8B100C08 | ((bhw & 31) << 5)); ma64_emit(code, 0x3DC00501) // LDR Q1, [X8, #16]
+        ma64_emit(code, neon_op)
+        ma64_emit(code, 0x8B100C08 | ((dhw & 31) << 5)); ma64_emit(code, 0x3D800500) // STR Q0, [X8, #16]
+        ma64_emit(code, 0x91000A10) // ADD X16, X16, #2
+        ma64_emit(code, 0x91000A08) // ADD X8, X16, #2
+        ma64_emit(code, 0xEB11011F)
+        ma64_emit(code, 0x5400000D | ((((lp - buf_len(code)) >> 2) & 0x7FFFF) << 5)) // B.LE lp
+        // Scalar tail (`if X16 < X17`, at most 1 element left!)
+        buf_put_u32(code, b_sk, 0x5400000C | ((((buf_len(code) - b_sk) >> 2) & 0x7FFFF) << 5))
+        ma64_emit(code, 0xEB11021F)
+        b_tdone := buf_len(code); ma64_emit(code, 0x5400000A) // B.GE done
+        ma64_emit(code, 0x8B100C08 | ((ahw & 31) << 5)); ma64_emit(code, 0xFD400900) // LDR D0, [X8, #16]
+        ma64_emit(code, 0x8B100C08 | ((bhw & 31) << 5)); ma64_emit(code, 0xFD400901) // LDR D1, [X8, #16]
+        ma64_emit(code, neon_op)
+        ma64_emit(code, 0x8B100C08 | ((dhw & 31) << 5)); ma64_emit(code, 0xFD000900) // STR D0, [X8, #16]
+        buf_put_u32(code, b_tdone, 0x5400000A | ((((buf_len(code) - b_tdone) >> 2) & 0x7FFFF) << 5))
+        buf_put_u32(code, b_empty, 0x5400000A | ((((buf_len(code) - b_empty) >> 2) & 0x7FFFF) << 5))
+        return
+    }
+    if intr == mintr_vec_ibuf_scale_add() {
+        // Phase 4B ARM64 NEON 2 x i64 scalar-broadcast map: `dst[i] = a[i] <op> k` (`dst=a0, a=a1, k=a2, start=a3, end=a4`)
+        neon_op := if extra == 0 { 0x4EE18400 } else if extra == 1 { 0x6E211C00 } else if extra == 2 { 0x4EA11C00 } else if extra == 3 { 0x4E211C00 } else { 0x6EE18400 }
+        shw := ma64_materialize(code, insts, alloc_out, spill_base, a3, 16)
+        ma64_mov_rr(code, 16, shw) // X16 = start
+        ehw := ma64_materialize(code, insts, alloc_out, spill_base, a4, 17)
+        ma64_mov_rr(code, 17, ehw) // X17 = end
+        ma64_emit(code, 0xEB11021F)
+        b_empty := buf_len(code); ma64_emit(code, 0x5400000A) // B.GE done
+        ma64_emit(code, 0xF100021F) // CMP X16, #0
+        ma64_emit_trap_branch(code, trap_patches, 0x5400000B) // B.LT trap (start < 0)
+        mut bck := 0
+        while bck < 2 {
+            bv_k := if bck == 0 { a0 } else { a1 }
+            bhw_k := ma64_materialize(code, insts, alloc_out, spill_base, bv_k, 8)
+            ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (bhw_k & 31))
+            ma64_ldr_base_q(code, 8, bhw_k, 0)
+            ma64_emit(code, 0xEB08023F)
+            ma64_emit_trap_branch(code, trap_patches, 0x54000008)
+            bck += 1
+        }
+        khw := ma64_materialize(code, insts, alloc_out, spill_base, a2, 8)
+        ma64_emit(code, 0x4E080C01 | ((khw & 31) << 5)) // DUP V1.2D, Xk
+        ma64_emit(code, 0xCB100231) // SUB X17, X17, X16 (rem > 0)
+        dhw0 := ma64_materialize(code, insts, alloc_out, spill_base, a0, 8)
+        ma64_emit(code, 0x8B100C08 | ((dhw0 & 31) << 5)); ma64_emit(code, 0x91004108) // X8 = dst_cur
+        ma64_fmov_dx(code, 0, 8) // park dst_cur in D0 so materializing a1 into X8 preserves X16 (`start`)!
+        ahw0 := ma64_materialize(code, insts, alloc_out, spill_base, a1, 8)
+        ma64_emit(code, 0x8B100C10 | ((ahw0 & 31) << 5)); ma64_emit(code, 0x91004210) // X16 = a_cur
+        ma64_fmov_xd(code, 8, 0) // restore X8 = dst_cur
+        ma64_emit(code, 0xF1000A3F) // CMP X17, #2
+        b_sk := buf_len(code); ma64_emit(code, 0x5400000B) // B.LT tail
+        lp := buf_len(code)
+        ma64_emit(code, 0x3CC10600) // LDR Q0, [X16], #16
+        ma64_emit(code, neon_op)    // V0 = V0 <op> V1
+        ma64_emit(code, 0x3C810500) // STR Q0, [X8], #16
+        ma64_emit(code, 0xD1000A31) // SUB X17, X17, #2
+        ma64_emit(code, 0xF1000A3F)
+        ma64_emit(code, 0x5400000A | ((((lp - buf_len(code)) >> 2) & 0x7FFFF) << 5)) // B.GE lp
+        buf_put_u32(code, b_sk, 0x5400000B | ((((buf_len(code) - b_sk) >> 2) & 0x7FFFF) << 5))
+        b_tdone := buf_len(code); ma64_emit(code, 0xB4000011) // CBZ X17, done
+        ma64_emit(code, 0xFD400200) // LDR D0, [X16]
+        ma64_emit(code, neon_op)
+        ma64_emit(code, 0xFD000100) // STR D0, [X8]
+        buf_put_u32(code, b_tdone, 0xB4000011 | ((((buf_len(code) - b_tdone) >> 2) & 0x7FFFF) << 5))
+        buf_put_u32(code, b_empty, 0x5400000A | ((((buf_len(code) - b_empty) >> 2) & 0x7FFFF) << 5))
+        return
+    }
+}
+
+fn ma64_patch_traps_and_branches(code: ByteBuf, fixups: IntBuf, trap_patches: IntBuf, br_patches: IntBuf, blk_code_off: IntBuf) {
+    // 4. Emit single shared leaf-preserving cold trap stub (`B h_arm64_sec_trap`) if needed!
+    tcnt := ibuf_len(trap_patches)
+    if tcnt > 0 {
+        trap_off := buf_len(code)
+        ma64_tail_jmp_fn(code, fixups, 10000009)
+        mut ti := 0
+        while ti < tcnt {
+            tpos := ibuf_get(trap_patches, ti)
+            dw := (trap_off - tpos) >> 2
+            orig := ma64_read_u32(code, tpos)
+            if (orig & 0xFC000000) == 0x14000000 {
+                buf_put_u32(code, tpos, (orig & 0xFC000000) | (dw & 0x3FFFFFF))
+            } else if (orig & 0x7E000000) == 0x36000000 {
+                buf_put_u32(code, tpos, (orig & 0xFFF8001F) | ((dw & 0x3FFF) << 5))
+            } else {
+                buf_put_u32(code, tpos, (orig & 0xFF00001F) | ((dw & 0x7FFFF) << 5))
+            }
+            ti += 1
+        }
+    }
+
+    // 5. Patch all intra-function AArch64 branches (`B rel26`, `B.cond rel19`, `CBZ/CBNZ rel19`, `TBZ/TBNZ rel14`)
+    pcnt := ibuf_len(br_patches) / 3
+    mut pi := 0
+    while pi < pcnt {
+        pos := ibuf_get(br_patches, pi * 3)
+        kind := ibuf_get(br_patches, pi * 3 + 1)
+        tgt_b := ibuf_get(br_patches, pi * 3 + 2)
+        dw := (ibuf_get(blk_code_off, tgt_b) - pos) >> 2
+        orig := ma64_read_u32(code, pos)
+        if kind == 0 {
+            buf_put_u32(code, pos, (orig & 0xFC000000) | (dw & 0x3FFFFFF))
+        } else if kind == 3 {
+            buf_put_u32(code, pos, (orig & 0xFFF8001F) | ((dw & 0x3FFF) << 5))
+        } else {
+            buf_put_u32(code, pos, (orig & 0xFF00001F) | ((dw & 0x7FFFF) << 5))
+        }
+        pi += 1
+    }
+}
+
+// ============================================================================
+// 2. Direct SSA MIR -> AArch64 Function Compiler Entry Point
+// ============================================================================
+
+fn try_emit_mir_fn_arm64(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, code: ByteBuf, rdata: ByteBuf, interns: IntBuf, fixups: IntBuf, fidx: i64, is_shd: bool, is_macos: bool, ma: MirArena) -> bool {
+    if not mir_fn_meta_eligible_target(nodes, extra, sym, fidx, true, true) {
+        return false
+    }
+    opt_lvl := ibuf_get(sym, 35)
+    is_opt_size := opt_lvl == 4
+    blks := ma.blks
+    insts := ma.insts
+    margs := ma.margs
+    locals := ma.locals
+    st := ma.st
+
+    mir_lower_fn_target(pool, nodes, extra, sym, fidx, is_shd, true, true, blks, insts, margs, locals, st)
+    if not mir_fn_can_codegen(st, blks, insts, true) {
+        return false
+    }
+
+    rew := if opt_lvl > 0 { mir_optimize_fn(blks, insts, margs, st, is_shd) } else { 0 }
+    if mir_verify_fn(blks, insts, margs) != 0 {
+        return false
+    }
+
+    // Dual-Bank RegAlloc: 17 GPRs (`X9..X15` + `X19..X28`) + 22 FP64 (`D2..D7, D16..D23` + `D8..D15`)
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    blk_rpo := ibuf_new(bcnt + 4)
+    blk_off := ibuf_new(bcnt + 4)
+    blk_cnt := ibuf_new(bcnt + 4)
+    blk_order := ibuf_new(icnt + 4)
+    local_loc := ibuf_new(ibuf_get(st, 5) + 4)
+    alloc_out := ibuf_new(icnt + 4)
+    ra_stats := ibuf_new(12)
+
+    mir_regalloc_v3(
+        blks, insts, margs, st,
+        7, 10, 14, 8,
+        0, is_opt_size, true,
+        blk_rpo, blk_off, blk_cnt, blk_order, local_loc, alloc_out, ra_stats
+    )
+
+    used_mask := ibuf_get(ra_stats, 0)
+    total_spills := ibuf_get(ra_stats, 1)
+    has_calls := ibuf_get(ra_stats, 2)
+    used_fp_mask := ibuf_get(ra_stats, 6)
+    fn_fast_abi := ibuf_get(st, 10)
+    max_call_ab := ibuf_get(st, 13)
+
+    mut k_save := 0
+    mut sr := 7
+    while sr < 17 {
+        if (used_mask & (1 << sr)) != 0 { k_save += 1 }
+        sr += 1
+    }
+    mut kf_save := 0
+    mut fr := 14
+    while fr < 22 {
+        if (used_fp_mask & (1 << fr)) != 0 { kf_save += 1 }
+        fr += 1
+    }
+
+    ab_slot := total_spills
+    rb_slot := total_spills + 1
+    eff_spills := if fn_fast_abi == 0 { total_spills + 2 } else { total_spills }
+    call_ab_q := if max_call_ab > 0 { max_call_ab + 2 } else { 0 }
+
+    need_lr := has_calls != 0
+    need_frame := need_lr or (k_save > 0) or (kf_save > 0) or (eff_spills > 0) or (call_ab_q > 0)
+    save_base := if need_lr { 2 } else { 0 }
+    fp_save_base := save_base + k_save
+    spill_base := fp_save_base + kf_save
+    call_ab_base := spill_base + eff_spills
+    frame_sz := if need_frame { ((call_ab_base + call_ab_q) * 8 + 15) & (0 - 16) } else { 0 }
+    if frame_sz >= 16777200 {
+        buf_free(move ra_stats); buf_free(move alloc_out); buf_free(move local_loc)
+        buf_free(move blk_order); buf_free(move blk_cnt); buf_free(move blk_off); buf_free(move blk_rpo)
+        return false
+    }
+
+    // Fuse single-use comparisons feeding `mterm_br`:
+    //   `cmp_fused[cv]`: 1 = int `CMP+B.cond`, 2 = IEEE-754 NaN-safe FP `FCMP+B.cond`,
+    //   `cmp_fused[cl]`: 3 = fused `(xa & xb) == 0 / != 0` (`TBZ`/`TBNZ` or `TST+B.EQ/NE`)!
+    uses := ibuf_new(icnt + 4)
+    mopt_count_uses(blks, insts, margs, uses)
+    cmp_fused := ibuf_new(icnt + 4)
+    mut zi := 0
+    while zi <= icnt { ibuf_push(cmp_fused, 0); zi += 1 }
+    rpo_cnt := ibuf_len(blk_rpo)
+    allow_tbz := bcnt <= 128 and icnt <= 600
+    mut ri := 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        bo := b * 8
+        if ibuf_get(blks, bo + 2) == mterm_br() {
+            cv := ibuf_get(blks, bo + 3)
+            if cv > 0 and cv < icnt and ibuf_get(uses, cv) == 1 {
+                co := cv * 8
+                if ibuf_get(insts, co) == mop_binop() and ibuf_get(insts, co + 7) == b {
+                    cbop := ibuf_get(insts, co + 4)
+                    cl := ibuf_get(insts, co + 2)
+                    cr := ibuf_get(insts, co + 3)
+                    cl_ty := ibuf_get(insts, cl * 8 + 1)
+                    cr_ty := ibuf_get(insts, cr * 8 + 1)
+                    bc := ibuf_get(blk_cnt, b)
+                    if bc > 0 and ibuf_get(blk_order, ibuf_get(blk_off, b) + bc - 1) == cv {
+                        if cbop >= op_eq() and cbop <= op_gte() and cl_ty != ty_float() and cr_ty != ty_float() {
+                            ibuf_set(cmp_fused, cv, 1)
+                            if (cbop == op_eq() or cbop == op_neq()) and ma64_is_const_vid(insts, cr) and ibuf_get(insts, cr * 8 + 2) == 0 {
+                                if bc >= 2 and ibuf_get(blk_order, ibuf_get(blk_off, b) + bc - 2) == cl and ibuf_get(uses, cl) == 1 {
+                                    if ibuf_get(insts, cl * 8) == mop_binop() and ibuf_get(insts, cl * 8 + 4) == op_bit_and() {
+                                        ibuf_set(cmp_fused, cl, 3)
+                                    }
+                                }
+                            }
+                        } else if cbop >= op_eq() and cbop <= op_gte() and cl_ty == ty_float() and cr_ty == ty_float() {
+                            ibuf_set(cmp_fused, cv, 2)
+                        }
+                    }
+                }
+            }
+        }
+        ri += 1
+    }
+
+    // 1. Prologue (Zero-Frame Leaf when `not need_frame`!)
+    ma64_emit(code, 0xD503245F) // BTI c
+    if need_frame {
+        if need_lr { ma64_emit(code, 0xD503233F) } // PACIASP
+        if frame_sz > 0 { ma64_sub_sp(code, frame_sz) }
+        if need_lr {
+            ma64_emit(code, 0xA9007BFD) // STP X29, X30, [SP]
+            ma64_emit(code, 0x910003FD) // MOV X29, SP
+        }
+        ma64_emit_callee_saves(code, used_mask, used_fp_mask, save_base, fp_save_base, false)
+    }
+
+    // Self-TCO re-entry point (after prologue & callee saves!)
+    self_tco_off := buf_len(code)
+
+    // 2. Materialize live incoming `mop_param`s (`fast_abi`: X0..X7 disjoint from allocatable pools -> 0 cycles!)
+    e_off := ibuf_get(blk_off, 0)
+    e_cnt := ibuf_get(blk_cnt, 0)
+    if fn_fast_abi != 0 {
+        mut ek := 0
+        while ek < e_cnt {
+            v := ibuf_get(blk_order, e_off + ek)
+            vo := v * 8
+            if ibuf_get(insts, vo) == mop_param() {
+                a_off := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                loc := ibuf_get(alloc_out, v)
+                if loc >= 0 {
+                    if vty == ty_float() { ma64_fmov_dx(code, ma64_freg_to_hw(loc), a_off) }
+                    else { ma64_mov_rr(code, ma64_reg_to_hw(loc), a_off) }
+                } else if loc != mir_ra_remat() {
+                    ma64_str_sp(code, a_off, spill_base + (-1 - loc))
+                }
+            }
+            ek += 1
+        }
+    } else {
+        ma64_str_sp(code, 0, spill_base + ab_slot) // save &arg_buf (X0)
+        ma64_str_sp(code, 1, spill_base + rb_slot) // save &ret_buf (X1)
+        mut ek := 0
+        while ek < e_cnt {
+            v := ibuf_get(blk_order, e_off + ek)
+            vo := v * 8
+            if ibuf_get(insts, vo) == mop_param() {
+                a_off := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                loc := ibuf_get(alloc_out, v)
+                if loc >= 0 {
+                    if vty == ty_float() { ma64_fldr_base_q(code, ma64_freg_to_hw(loc), 0, a_off) }
+                    else { ma64_ldr_base_q(code, ma64_reg_to_hw(loc), 0, a_off) }
+                } else if loc != mir_ra_remat() {
+                    ma64_ldr_base_q(code, 16, 0, a_off)
+                    ma64_str_sp(code, 16, spill_base + (-1 - loc))
+                }
+            }
+            ek += 1
+        }
+    }
+
+    // 3. Emit RPO basic blocks and collect branch patch records `[pos, kind, target_bid]`
+    //    `kind`: `0 = B rel26`, `1 = B.cond rel19`, `2 = CBZ/CBNZ rel19`, `3 = TBZ/TBNZ rel14`
+    blk_code_off := ibuf_new(bcnt + 4)
+    zi = 0
+    while zi < bcnt { ibuf_push(blk_code_off, -1); zi += 1 }
+    br_patches := ibuf_new(bcnt * 6 + 24)
+    trap_patches := ibuf_new(icnt * 2 + 32)
+    ret_ty := ibuf_get(st, 7)
+    fo_cur := ibuf_get(sym, 7) + fidx * 10
+    p_base_cur := ibuf_get(sym, fo_cur + 3)
+    p_cnt_cur := ibuf_get(sym, fo_cur + 4)
+    has_mut_p := (ibuf_get(st, 4) & 8) != 0
+
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        ibuf_set(blk_code_off, b, buf_len(code))
+        next_b := if ri + 1 < rpo_cnt { ibuf_get(blk_rpo, ri + 1) } else { -1 }
+
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        b_ta := ibuf_get(blks, bo + 3)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut tco_done := false
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            if op == mop_nop() or op == mop_param() or op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64() or ibuf_get(cmp_fused, v) != 0 {
+                k += 1; continue
+            }
+
+            if op == mop_const_str() {
+                roff_s := ma64_intern_slice(pool, rdata, interns, ibuf_get(insts, vo + 2), ibuf_get(insts, vo + 3))
+                ma64_adr_rdata(code, fixups, 0, roff_s)
+                ma64_store_result(code, alloc_out, spill_base, v, 0)
+            } else if op == mop_pair_hi() {
+                ma64_store_result(code, alloc_out, spill_base, v, 1)
+            } else if op == mop_load_local() {
+                lid := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                lloc := ibuf_get(local_loc, lid)
+                dloc := ibuf_get(alloc_out, v)
+                if vty == ty_float() {
+                    if dloc >= 0 {
+                        dd := ma64_freg_to_hw(dloc)
+                        if lloc >= 0 { ma64_fmov_dd(code, dd, ma64_freg_to_hw(lloc)) }
+                        else if lloc != mir_ra_dead_loc() { ma64_fldr_sp(code, dd, spill_base + (-1 - lloc)) }
+                    } else if dloc != mir_ra_remat() {
+                        if lloc >= 0 { ma64_fstr_sp(code, ma64_freg_to_hw(lloc), spill_base + (-1 - dloc)) }
+                        else if lloc != mir_ra_dead_loc() {
+                            ma64_fldr_sp(code, 0, spill_base + (-1 - lloc))
+                            ma64_fstr_sp(code, 0, spill_base + (-1 - dloc))
+                        }
+                    }
+                } else {
+                    if dloc >= 0 {
+                        dhw := ma64_reg_to_hw(dloc)
+                        if lloc >= 0 { ma64_mov_rr(code, dhw, ma64_reg_to_hw(lloc)) }
+                        else if lloc != mir_ra_dead_loc() { ma64_ldr_sp(code, dhw, spill_base + (-1 - lloc)) }
+                    } else if dloc != mir_ra_remat() {
+                        if lloc >= 0 { ma64_str_sp(code, ma64_reg_to_hw(lloc), spill_base + (-1 - dloc)) }
+                        else if lloc != mir_ra_dead_loc() {
+                            ma64_ldr_sp(code, 16, spill_base + (-1 - lloc))
+                            ma64_str_sp(code, 16, spill_base + (-1 - dloc))
+                        }
+                    }
+                }
+            } else if op == mop_store_local() {
+                lid := ibuf_get(insts, vo + 2)
+                val_v := ibuf_get(insts, vo + 3)
+                vty := ibuf_get(insts, vo + 1)
+                lloc := ibuf_get(local_loc, lid)
+                if vty == ty_float() {
+                    if lloc >= 0 {
+                        ld := ma64_freg_to_hw(lloc)
+                        vloc := ibuf_get(alloc_out, val_v)
+                        if vloc >= 0 { ma64_fmov_dd(code, ld, ma64_freg_to_hw(vloc)) }
+                        else if vloc == mir_ra_remat() or ma64_is_const_vid(insts, val_v) {
+                            ma64_fmov_imm64(code, ld, ibuf_get(insts, val_v * 8 + 2))
+                        } else {
+                            ma64_fldr_sp(code, ld, spill_base + (-1 - vloc))
+                        }
+                    } else if lloc != mir_ra_dead_loc() {
+                        vd := ma64_materialize_fp(code, insts, alloc_out, spill_base, val_v, 0)
+                        ma64_fstr_sp(code, vd, spill_base + (-1 - lloc))
+                    }
+                } else {
+                    if lloc >= 0 {
+                        lhw := ma64_reg_to_hw(lloc)
+                        vloc := ibuf_get(alloc_out, val_v)
+                        if vloc >= 0 { ma64_mov_rr(code, lhw, ma64_reg_to_hw(vloc)) }
+                        else if vloc == mir_ra_remat() or ma64_is_const_vid(insts, val_v) {
+                            ma64_mov_imm64(code, lhw, ibuf_get(insts, val_v * 8 + 2))
+                        } else {
+                            ma64_ldr_sp(code, lhw, spill_base + (-1 - vloc))
+                        }
+                    } else if lloc != mir_ra_dead_loc() {
+                        vhw := ma64_materialize(code, insts, alloc_out, spill_base, val_v, 16)
+                        ma64_str_sp(code, vhw, spill_base + (-1 - lloc))
+                    }
+                }
+            } else if op == mop_copy() {
+                sv := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                if vty == ty_float() {
+                    sd := ma64_materialize_fp(code, insts, alloc_out, spill_base, sv, 0)
+                    ma64_store_result_fp(code, alloc_out, spill_base, v, sd)
+                } else {
+                    shw := ma64_materialize(code, insts, alloc_out, spill_base, sv, 16)
+                    ma64_store_result(code, alloc_out, spill_base, v, shw)
+                }
+            } else if op == mop_cast() {
+                a := ibuf_get(insts, vo + 2)
+                dst_ty := ibuf_get(insts, vo + 3)
+                src_ty := ibuf_get(insts, vo + 4)
+                dloc := ibuf_get(alloc_out, v)
+                if dst_ty == ty_float() and src_ty != ty_float() {
+                    ahw := ma64_materialize(code, insts, alloc_out, spill_base, a, 16)
+                    dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+                    ma64_emit(code, 0x9E620000 | ((ahw & 31) << 5) | (dd & 31)) // SCVTF Dd, Xa
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+                } else if src_ty == ty_float() and dst_ty != ty_float() {
+                    ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, a, 0)
+                    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                    ma64_emit(code, 0x9E780000 | ((ad & 31) << 5) | (dhw & 31)) // FCVTZS Xd, Da
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                } else if dst_ty == ty_bool() and src_ty != ty_bool() {
+                    ahw := ma64_materialize(code, insts, alloc_out, spill_base, a, 16)
+                    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                    ma64_emit(code, 0xF100001F | ((ahw & 31) << 5))
+                    ma64_emit(code, 0x9A9F07E0 | (dhw & 31)) // CSET Xd, NE (cond^1 = EQ = 0)
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                } else {
+                    ahw := ma64_materialize(code, insts, alloc_out, spill_base, a, 16)
+                    ma64_store_result(code, alloc_out, spill_base, v, ahw)
+                }
+            } else if op == mop_drop() {
+                lid := ibuf_get(insts, vo + 2)
+                lloc := ibuf_get(local_loc, lid)
+                if lloc != mir_ra_dead_loc() {
+                    if lloc >= 0 { ma64_mov_rr(code, 0, ma64_reg_to_hw(lloc)) }
+                    else { ma64_ldr_sp(code, 0, spill_base + (-1 - lloc)) }
+                    ma64_emit(code, 0xB4000040) // CBZ X0, +8
+                    ma64_call_fn(code, fixups, 10000008)
+                }
+            } else if op == mop_intrinsic() {
+                ma64_emit_intrinsic(pool, rdata, interns, code, fixups, insts, margs, alloc_out, trap_patches, spill_base, is_shd, is_opt_size, is_macos, v)
+            } else if op == mop_select() {
+                cond_v := ibuf_get(insts, vo + 2)
+                tv := ibuf_get(insts, vo + 3)
+                fv := ibuf_get(insts, vo + 4)
+                vty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                if vty == ty_float() {
+                    dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+                    td := ma64_materialize_fp(code, insts, alloc_out, spill_base, tv, 0)
+                    fd := ma64_materialize_fp(code, insts, alloc_out, spill_base, fv, 1)
+                    chw := ma64_materialize(code, insts, alloc_out, spill_base, cond_v, 8)
+                    ma64_emit(code, 0xF100001F | ((chw & 31) << 5)) // CMP Xc, #0
+                    ma64_emit(code, 0x1E601C00 | ((fd & 31) << 16) | ((td & 31) << 5) | (dd & 31)) // FCSEL Dd, Dt, Df, NE
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+                } else {
+                    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                    thw := ma64_materialize(code, insts, alloc_out, spill_base, tv, 16)
+                    fhw := ma64_materialize(code, insts, alloc_out, spill_base, fv, 17)
+                    chw := ma64_materialize(code, insts, alloc_out, spill_base, cond_v, 7)
+                    ma64_emit(code, 0xF100001F | ((chw & 31) << 5)) // CMP Xc, #0
+                    ma64_emit(code, 0x9A801000 | ((fhw & 31) << 16) | ((thw & 31) << 5) | (dhw & 31)) // CSEL Xd, Xt, Xf, NE
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                }
+            } else if op == mop_unop() {
+                a := ibuf_get(insts, vo + 2)
+                uop := ibuf_get(insts, vo + 3)
+                uty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                if uop == uop_neg() and uty == ty_float() {
+                    ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, a, 0)
+                    dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+                    ma64_emit(code, 0x1E614000 | ((ad & 31) << 5) | (dd & 31)) // FNEG Dd, Da
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+                } else {
+                    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                    ahw := ma64_materialize(code, insts, alloc_out, spill_base, a, 16)
+                    if uop == uop_neg() {
+                        if is_shd {
+                            ma64_emit(code, 0xEB0003E0 | ((ahw & 31) << 16) | (dhw & 31)) // NEGS Xd, Xa
+                            ma64_emit_trap_branch(code, trap_patches, 0x54000006)          // B.VS trap
+                        } else {
+                            ma64_emit(code, 0xCB0003E0 | ((ahw & 31) << 16) | (dhw & 31)) // NEG Xd, Xa
+                        }
+                    } else {
+                        ma64_emit(code, 0xF100001F | ((ahw & 31) << 5))
+                        ma64_emit(code, 0x9A9F17E0 | (dhw & 31)) // CSET Xd, EQ
+                    }
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                }
+            } else if op == mop_binop() {
+                lhs := ibuf_get(insts, vo + 2)
+                rhs := ibuf_get(insts, vo + 3)
+                bop := ibuf_get(insts, vo + 4)
+                bty := ibuf_get(insts, vo + 1)
+                is_fp := (bty == ty_float()) or (ibuf_get(insts, lhs * 8 + 1) == ty_float()) or (ibuf_get(insts, rhs * 8 + 1) == ty_float())
+                dloc := ibuf_get(alloc_out, v)
+
+                if is_fp {
+                    ld := ma64_materialize_fp(code, insts, alloc_out, spill_base, lhs, 0)
+                    if bop >= op_eq() and bop <= op_gte() {
+                        dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                        if ma64_is_const_vid(insts, rhs) and ibuf_get(insts, rhs * 8 + 2) == 0 {
+                            ma64_emit(code, 0x1E602008 | ((ld & 31) << 5)) // FCMP Dl, #0.0
+                        } else {
+                            rd := ma64_materialize_fp(code, insts, alloc_out, spill_base, rhs, 1)
+                            ma64_emit(code, 0x1E602000 | ((rd & 31) << 16) | ((ld & 31) << 5))
+                        }
+                        inv_cc := ma64_fp_cmp_cond(bop, true)
+                        ma64_emit(code, 0x9A9F07E0 | ((inv_cc & 15) << 12) | (dhw & 31))
+                        if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                    } else {
+                        rd := ma64_materialize_fp(code, insts, alloc_out, spill_base, rhs, 1)
+                        dd := if dloc >= 0 { ma64_freg_to_hw(dloc) } else { 0 }
+                        fop := if bop == op_add() or bop == op_wrap_add() { 0x1E602800 } else if bop == op_sub() or bop == op_wrap_sub() { 0x1E603800 } else if bop == op_mul() or bop == op_wrap_mul() { 0x1E600800 } else { 0x1E601800 }
+                        ma64_emit(code, fop | ((rd & 31) << 16) | ((ld & 31) << 5) | (dd & 31))
+                        if dloc < 0 and dloc != mir_ra_remat() { ma64_fstr_sp(code, dd, spill_base + (-1 - dloc)) }
+                    }
+                } else {
+                    dhw := if dloc >= 0 { ma64_reg_to_hw(dloc) } else { 16 }
+                    if bop >= op_eq() and bop <= op_gte() {
+                        ma64_emit_cmp(code, insts, alloc_out, spill_base, lhs, rhs)
+                        inv_cc := ma64_cmp_cond(bop, true)
+                        ma64_emit(code, 0x9A9F07E0 | ((inv_cc & 15) << 12) | (dhw & 31))
+                    } else if bop == op_div() or bop == op_mod() {
+                        if ma64_is_const_vid(insts, rhs) and ibuf_get(insts, rhs * 8 + 2) >= 1 and ibuf_get(insts, rhs * 8 + 2) <= 0x3FFFFFFFFFFFFFFF {
+                            imm_d := ibuf_get(insts, rhs * 8 + 2)
+                            ksh := ma64_pow2_k(imm_d)
+                            lhw := ma64_materialize(code, insts, alloc_out, spill_base, lhs, 16)
+                            if imm_d == 1 {
+                                if bop == op_div() { ma64_mov_rr(code, dhw, lhw) }
+                                else { ma64_mov_imm64(code, dhw, 0) }
+                            } else if ksh >= 1 {
+                                // Fast 3-4 insn pow2 signed `div` / `mod`!
+                                ma64_emit(code, 0x937FFC00 | ((lhw & 31) << 5) | 17) // ASR X17, Xl, #63
+                                ma64_emit(code, 0x8B510000 | (((64 - ksh) & 63) << 10) | ((lhw & 31) << 5) | 8) // ADD X8, Xl, X17, LSR #(64-k)
+                                if bop == op_div() {
+                                    ma64_emit(code, 0x9340FC00 | ((ksh & 63) << 16) | (8 << 5) | (dhw & 31)) // ASR Xd, X8, #k
+                                } else {
+                                    ma64_emit(code, 0x9340FC00 | ((ksh & 63) << 16) | (8 << 5) | 8) // ASR X8, X8, #k
+                                    ma64_emit(code, 0xCB080000 | ((ksh & 63) << 10) | ((lhw & 31) << 5) | (dhw & 31)) // SUB Xd, Xl, X8, LSL #k
+                                }
+                            } else {
+                                // Granlund-Montgomery signed const `div`/`mod` (`SMULH + ADD LSR #63` [+ `MSUB`])!
+                                ms := ibuf_new(2)
+                                ma64_magic64_signed_div(imm_d, ms)
+                                mag := ibuf_get(ms, 0)
+                                s_sh := ibuf_get(ms, 1)
+                                buf_free(move ms)
+                                ma64_mov_imm64(code, 8, mag)
+                                ma64_emit(code, 0x9B487C00 | ((lhw & 31) << 5) | 17) // SMULH X17, Xl, X8
+                                if mag < 0 { ma64_emit(code, 0x8B000220 | ((lhw & 31) << 16) | 17) } // ADD X17, X17, Xl
+                                if s_sh > 0 { ma64_emit(code, 0x9340FE20 | ((s_sh & 63) << 16) | 17) } // ASR X17, X17, #s
+                                if bop == op_div() {
+                                    ma64_emit(code, 0x8B40FE20 | ((lhw & 31) << 16) | (dhw & 31)) // ADD Xd, X17, Xl, LSR #63
+                                } else {
+                                    ma64_emit(code, 0x8B40FE20 | ((lhw & 31) << 16) | 17) // ADD X17, X17, Xl, LSR #63
+                                    ma64_mov_imm64(code, 8, imm_d)
+                                    ma64_emit(code, 0x9B088220 | ((lhw & 31) << 10) | (dhw & 31)) // MSUB Xd, X17, X8, Xl
+                                }
+                            }
+                        } else {
+                            lhw := ma64_materialize(code, insts, alloc_out, spill_base, lhs, 16)
+                            rhw := ma64_materialize(code, insts, alloc_out, spill_base, rhs, 17)
+                            ma64_emit_trap_branch(code, trap_patches, 0xB4000000 | (rhw & 31)) // CBZ Xr, trap
+                            if bop == op_div() {
+                                ma64_emit(code, 0xB100041F | ((rhw & 31) << 5)) // CMN Xr, #1
+                                ma64_emit(code, 0x54000081) // B.NE +16 (+4 insns)
+                                ma64_emit(code, 0xD2E00008 | (0x8000 << 5)) // MOVZ X8, #0x8000, LSL #48
+                                ma64_emit(code, 0xEB08001F | ((lhw & 31) << 5)) // CMP Xl, X8
+                                ma64_emit_trap_branch(code, trap_patches, 0x54000000) // B.EQ trap
+                                ma64_emit(code, 0x9AC00C00 | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+                            } else {
+                                ma64_emit(code, 0x9AC00C08 | ((rhw & 31) << 16) | ((lhw & 31) << 5)) // SDIV X8, Xl, Xr
+                                ma64_emit(code, 0x9B008000 | ((rhw & 31) << 16) | ((lhw & 31) << 10) | (8 << 5) | (dhw & 31))
+                            }
+                        }
+                    } else if bop == op_shl() or bop == op_shr() {
+                        lhw := ma64_materialize(code, insts, alloc_out, spill_base, lhs, 16)
+                        if ma64_is_const_vid(insts, rhs) {
+                            sh_raw := ibuf_get(insts, rhs * 8 + 2)
+                            if is_shd and (sh_raw < 0 or sh_raw >= 64) {
+                                ma64_emit_trap_branch(code, trap_patches, 0x14000000)
+                            } else {
+                                sh := sh_raw & 63
+                                if sh == 0 { ma64_mov_rr(code, dhw, lhw) }
+                                else if bop == op_shl() { ma64_emit(code, 0xD3400000 | (((64 - sh) & 63) << 16) | (((63 - sh) & 63) << 10) | ((lhw & 31) << 5) | (dhw & 31)) }
+                                else { ma64_emit(code, 0x9340FC00 | ((sh & 63) << 16) | ((lhw & 31) << 5) | (dhw & 31)) }
+                            }
+                        } else {
+                            rhw := ma64_materialize(code, insts, alloc_out, spill_base, rhs, 17)
+                            if is_shd {
+                                ma64_emit(code, 0xF101001F | ((rhw & 31) << 5))
+                                ma64_emit_trap_branch(code, trap_patches, 0x54000002)
+                            }
+                            opc := if bop == op_shl() { 0x9AC02000 } else { 0x9AC02800 }
+                            ma64_emit(code, opc | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+                        }
+                    } else if bop == op_mul() or bop == op_wrap_mul() {
+                        lhw := ma64_materialize(code, insts, alloc_out, spill_base, lhs, 16)
+                        rhw := ma64_materialize(code, insts, alloc_out, spill_base, rhs, 17)
+                        chk_ov := is_shd and bop == op_mul()
+                        if chk_ov {
+                            ma64_emit(code, 0x9B407C08 | ((rhw & 31) << 16) | ((lhw & 31) << 5))
+                            ma64_emit(code, 0x9B007C00 | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+                            ma64_emit(code, 0xEB80FD1F | ((dhw & 31) << 16))
+                            ma64_emit_trap_branch(code, trap_patches, 0x54000001)
+                        } else {
+                            ma64_emit(code, 0x9B007C00 | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+                        }
+                    } else {
+                        is_add := bop == op_add() or bop == op_wrap_add()
+                        is_sub := bop == op_sub() or bop == op_wrap_sub()
+                        chk_ov := is_shd and (bop == op_add() or bop == op_sub())
+                        lhw := ma64_materialize(code, insts, alloc_out, spill_base, lhs, 16)
+                        mut emitted_imm := false
+                        if (is_add or is_sub) and ma64_is_const_vid(insts, rhs) {
+                            imm := ibuf_get(insts, rhs * 8 + 2)
+                            if imm >= 0 and imm <= 4095 {
+                                base_op := if is_add { (if chk_ov { 0xB1000000 } else { 0x91000000 }) } else { (if chk_ov { 0xF1000000 } else { 0xD1000000 }) }
+                                ma64_emit(code, base_op | ((imm & 0xFFF) << 10) | ((lhw & 31) << 5) | (dhw & 31))
+                                emitted_imm = true
+                            } else if imm < 0 and imm >= -4095 {
+                                pimm := 0 - imm
+                                base_op := if is_add { (if chk_ov { 0xF1000000 } else { 0xD1000000 }) } else { (if chk_ov { 0xB1000000 } else { 0x91000000 }) }
+                                ma64_emit(code, base_op | ((pimm & 0xFFF) << 10) | ((lhw & 31) << 5) | (dhw & 31))
+                                emitted_imm = true
+                            }
+                        }
+                        if not emitted_imm {
+                            rhw := ma64_materialize(code, insts, alloc_out, spill_base, rhs, 17)
+                            mut opc := 0x8B000000
+                            if is_add { opc = if chk_ov { 0xAB000000 } else { 0x8B000000 } }
+                            else if is_sub { opc = if chk_ov { 0xEB000000 } else { 0xCB000000 } }
+                            else if bop == op_bit_and() { opc = 0x8A000000 }
+                            else if bop == op_bit_or() { opc = 0xAA000000 }
+                            else { opc = 0xCA000000 }
+                            ma64_emit(code, opc | ((rhw & 31) << 16) | ((lhw & 31) << 5) | (dhw & 31))
+                        }
+                        if chk_ov {
+                            ma64_emit_trap_branch(code, trap_patches, 0x54000006) // B.VS trap
+                        }
+                    }
+                    if dloc < 0 and dloc != mir_ra_remat() { ma64_str_sp(code, dhw, spill_base + (-1 - dloc)) }
+                }
+            } else if op == mop_call() {
+                csoff := ibuf_get(insts, vo + 2)
+                cslen := ibuf_get(insts, vo + 3)
+                cmeta := ibuf_get(insts, vo + 4)
+                moff := cmeta >> 16
+                mcnt := cmeta & 0xFFFF
+                callee := find_fn_idx(pool, sym, csoff, cslen)
+                cfo := ibuf_get(sym, 7) + callee * 10
+                c_is_fast := mir_arm_fn_is_fast_abi(sym, cfo)
+                cp_base := ibuf_get(sym, cfo + 3)
+                cp_cnt_c := ibuf_get(sym, cfo + 4)
+                cret_ty := ibuf_get(insts, vo + 1)
+
+                if c_is_fast {
+                    mut ai := 0; mut pi_c := 0
+                    while pi_c < cp_cnt_c and ai < mcnt {
+                        po_c := cp_base + pi_c * 6
+                        pm_c := ibuf_get(sym, po_c + 2); pty_c := mir_unwrap_ty(sym, ibuf_get(sym, po_c + 3)); a_off := ibuf_get(sym, po_c + 4)
+                        if (pm_c == pmode_val() or pm_c == pmode_move()) and pty_c == ty_str() and ai + 1 < mcnt {
+                            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, ibuf_get(margs, moff + ai), a_off)
+                            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, ibuf_get(margs, moff + ai + 1), a_off + 1)
+                            ai += 2
+                        } else {
+                            ma64_load_arg_to_x(code, insts, alloc_out, spill_base, ibuf_get(margs, moff + ai), a_off)
+                            ai += 1
+                        }
+                        pi_c += 1
+                    }
+                    is_tco := (fn_fast_abi != 0) and (k == cnt - 1) and (top == mterm_ret()) and (ibuf_get(blks, bo + 4) == 0) and (b_ta == v or (b_ta == 0 and cret_ty == ty_unit()))
+                    if is_tco and callee == fidx {
+                        dw_s := (self_tco_off - buf_len(code)) >> 2
+                        ma64_emit(code, 0x14000000 | (dw_s & 0x3FFFFFF))
+                        tco_done = true
+                    } else if is_tco {
+                        ma64_emit_epilogue_no_ret(code, used_mask, used_fp_mask, save_base, fp_save_base, frame_sz, need_lr, need_frame)
+                        ma64_tail_jmp_fn(code, fixups, callee)
+                        tco_done = true
+                    } else {
+                        ma64_call_fn(code, fixups, callee)
+                        if cret_ty == ty_float() {
+                            dloc_c := ibuf_get(alloc_out, v)
+                            if dloc_c >= 0 { ma64_fmov_dx(code, ma64_freg_to_hw(dloc_c), 0) }
+                            else if dloc_c != mir_ra_remat() { ma64_str_sp(code, 0, spill_base + (-1 - dloc_c)) }
+                        } else if cret_ty != ty_unit() {
+                            ma64_store_result(code, alloc_out, spill_base, v, 0)
+                        }
+                    }
+                } else {
+                    mut ai := 0; mut pi_c := 0
+                    while pi_c < cp_cnt_c and ai < mcnt {
+                        po_c := cp_base + pi_c * 6
+                        pm_c := ibuf_get(sym, po_c + 2); pty_c := mir_unwrap_ty(sym, ibuf_get(sym, po_c + 3)); a_off := ibuf_get(sym, po_c + 4)
+                        if (pm_c == pmode_val() or pm_c == pmode_move()) and pty_c == ty_str() and ai + 1 < mcnt {
+                            ah0 := ma64_materialize(code, insts, alloc_out, spill_base, ibuf_get(margs, moff + ai), 16); ma64_str_sp(code, ah0, call_ab_base + a_off)
+                            ah1 := ma64_materialize(code, insts, alloc_out, spill_base, ibuf_get(margs, moff + ai + 1), 16); ma64_str_sp(code, ah1, call_ab_base + a_off + 1)
+                            ai += 2
+                        } else {
+                            av := ibuf_get(margs, moff + ai)
+                            if ibuf_get(insts, av * 8 + 1) == ty_float() {
+                                ad := ma64_materialize_fp(code, insts, alloc_out, spill_base, av, 0)
+                                ma64_fstr_sp(code, ad, call_ab_base + a_off)
+                            } else {
+                                ahw := ma64_materialize(code, insts, alloc_out, spill_base, av, 16)
+                                ma64_str_sp(code, ahw, call_ab_base + a_off)
+                            }
+                            ai += 1
+                        }
+                        pi_c += 1
+                    }
+                    ma64_lea_sp_q(code, 0, call_ab_base)
+                    ma64_lea_sp_q(code, 1, call_ab_base + max_call_ab)
+                    ma64_call_fn(code, fixups, callee)
+                    if cret_ty == ty_float() {
+                        dloc_c := ibuf_get(alloc_out, v)
+                        if dloc_c >= 0 { ma64_fldr_sp(code, ma64_freg_to_hw(dloc_c), call_ab_base + max_call_ab) }
+                        else if dloc_c != mir_ra_remat() {
+                            ma64_ldr_sp(code, 0, call_ab_base + max_call_ab)
+                            ma64_str_sp(code, 0, spill_base + (-1 - dloc_c))
+                        }
+                    } else if cret_ty == ty_str() {
+                        ma64_ldr_sp(code, 0, call_ab_base + max_call_ab)
+                        ma64_store_result(code, alloc_out, spill_base, v, 0)
+                        ma64_ldr_sp(code, 1, call_ab_base + max_call_ab + 1)
+                    } else if cret_ty != ty_unit() {
+                        ma64_ldr_sp(code, 0, call_ab_base + max_call_ab)
+                        ma64_store_result(code, alloc_out, spill_base, v, 0)
+                    }
+                }
+            }
+            k += 1
+        }
+
+        // Emit block terminator with RPO fallthrough elimination & fused `CMP/TBZ/TST/FCMP + B.cond` / `CBZ`
+        if not tco_done {
+            if top == mterm_ret() {
+                ma64_emit_ret_term(sym, code, insts, local_loc, alloc_out, fn_fast_abi, ret_ty, ibuf_get(blks, bo + 3), ibuf_get(blks, bo + 4), has_mut_p, p_base_cur, p_cnt_cur, ab_slot, rb_slot, spill_base, used_mask, used_fp_mask, save_base, fp_save_base, frame_sz, need_lr, need_frame)
+            } else if top == mterm_jmp() {
+                tgt := ibuf_get(blks, bo + 3)
+                if tgt != next_b {
+                    ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 0); ibuf_push(br_patches, tgt)
+                    ma64_emit(code, 0x14000000)
+                }
+            } else if top == mterm_br() {
+                cv := ibuf_get(blks, bo + 3)
+                tb := ibuf_get(blks, bo + 4)
+                fb := ibuf_get(blks, bo + 5)
+                cf_mode := ibuf_get(cmp_fused, cv)
+                if cf_mode == 1 {
+                    co := cv * 8
+                    cbop := ibuf_get(insts, co + 4)
+                    cl := ibuf_get(insts, co + 2)
+                    cr := ibuf_get(insts, co + 3)
+                    mut did_tbz := false
+                    if ibuf_get(cmp_fused, cl) == 3 {
+                        xa := ibuf_get(insts, cl * 8 + 2)
+                        xb := ibuf_get(insts, cl * 8 + 3)
+                        xahw := ma64_materialize(code, insts, alloc_out, spill_base, xa, 16)
+                        if allow_tbz and ma64_is_const_vid(insts, xb) {
+                            bpos := ma64_single_bit_pos(ibuf_get(insts, xb * 8 + 2))
+                            if bpos >= 0 {
+                                // Single-instruction `TBZ` / `TBNZ` bit-test branch!
+                                b5 := (bpos >> 5) & 1
+                                b40 := bpos & 31
+                                tbz_base := 0x36000000 | (b5 << 31) | (b40 << 19) | (xahw & 31)
+                                tbnz_base := 0x37000000 | (b5 << 31) | (b40 << 19) | (xahw & 31)
+                                // `cbop == op_eq`: true when bit == 0 (`TBZ`), false when bit != 0 (`TBNZ`)
+                                t_op := if cbop == op_eq() { tbz_base } else { tbnz_base }
+                                f_op := if cbop == op_eq() { tbnz_base } else { tbz_base }
+                                if tb == next_b {
+                                    ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 3); ibuf_push(br_patches, fb)
+                                    ma64_emit(code, f_op)
+                                } else if fb == next_b {
+                                    ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 3); ibuf_push(br_patches, tb)
+                                    ma64_emit(code, t_op)
+                                } else {
+                                    ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 3); ibuf_push(br_patches, tb)
+                                    ma64_emit(code, t_op)
+                                    ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 0); ibuf_push(br_patches, fb)
+                                    ma64_emit(code, 0x14000000)
+                                }
+                                did_tbz = true
+                            }
+                        }
+                        if not did_tbz {
+                            xbhw := ma64_materialize(code, insts, alloc_out, spill_base, xb, 17)
+                            ma64_emit(code, 0xEA00001F | ((xbhw & 31) << 16) | ((xahw & 31) << 5)) // TST Xa, Xb
+                        }
+                    } else {
+                        ma64_emit_cmp(code, insts, alloc_out, spill_base, cl, cr)
+                    }
+                    if not did_tbz {
+                        if tb == next_b {
+                            cc := ma64_cmp_cond(cbop, true)
+                            ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, fb)
+                            ma64_emit(code, 0x54000000 | (cc & 15))
+                        } else if fb == next_b {
+                            cc := ma64_cmp_cond(cbop, false)
+                            ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, tb)
+                            ma64_emit(code, 0x54000000 | (cc & 15))
+                        } else {
+                            cc := ma64_cmp_cond(cbop, false)
+                            ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, tb)
+                            ma64_emit(code, 0x54000000 | (cc & 15))
+                            ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 0); ibuf_push(br_patches, fb)
+                            ma64_emit(code, 0x14000000)
+                        }
+                    }
+                } else if cf_mode == 2 {
+                    co := cv * 8
+                    cbop := ibuf_get(insts, co + 4)
+                    cl := ibuf_get(insts, co + 2)
+                    cr := ibuf_get(insts, co + 3)
+                    ld := ma64_materialize_fp(code, insts, alloc_out, spill_base, cl, 0)
+                    if ma64_is_const_vid(insts, cr) and ibuf_get(insts, cr * 8 + 2) == 0 {
+                        ma64_emit(code, 0x1E602008 | ((ld & 31) << 5))
+                    } else {
+                        rd := ma64_materialize_fp(code, insts, alloc_out, spill_base, cr, 1)
+                        ma64_emit(code, 0x1E602000 | ((rd & 31) << 16) | ((ld & 31) << 5))
+                    }
+                    if tb == next_b {
+                        cc := ma64_fp_cmp_cond(cbop, true)
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, fb)
+                        ma64_emit(code, 0x54000000 | (cc & 15))
+                    } else if fb == next_b {
+                        cc := ma64_fp_cmp_cond(cbop, false)
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, tb)
+                        ma64_emit(code, 0x54000000 | (cc & 15))
+                    } else {
+                        cc := ma64_fp_cmp_cond(cbop, false)
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 1); ibuf_push(br_patches, tb)
+                        ma64_emit(code, 0x54000000 | (cc & 15))
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 0); ibuf_push(br_patches, fb)
+                        ma64_emit(code, 0x14000000)
+                    }
+                } else {
+                    chw := ma64_materialize(code, insts, alloc_out, spill_base, cv, 16)
+                    if tb == next_b {
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 2); ibuf_push(br_patches, fb)
+                        ma64_emit(code, 0xB4000000 | (chw & 31))
+                    } else if fb == next_b {
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 2); ibuf_push(br_patches, tb)
+                        ma64_emit(code, 0xB5000000 | (chw & 31))
+                    } else {
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 2); ibuf_push(br_patches, tb)
+                        ma64_emit(code, 0xB5000000 | (chw & 31))
+                        ibuf_push(br_patches, buf_len(code)); ibuf_push(br_patches, 0); ibuf_push(br_patches, fb)
+                        ma64_emit(code, 0x14000000)
+                    }
+                }
+            } else if top == mterm_trap() {
+                ma64_emit_trap_branch(code, trap_patches, 0x14000000)
+            }
+        }
+        ri += 1
+    }
+
+    ma64_patch_traps_and_branches(code, fixups, trap_patches, br_patches, blk_code_off)
+
+    ibuf_set(ma.stats, 0, ibuf_get(ma.stats, 0) + 1)
+    ibuf_set(ma.stats, 1, ibuf_get(ma.stats, 1) + rew)
+    ibuf_set(ma.stats, 2, ibuf_get(ma.stats, 2) + total_spills)
+    pk_r := mir_popcount64(used_mask)
+    if pk_r > ibuf_get(ma.stats, 3) { ibuf_set(ma.stats, 3, pk_r) }
+    pk_fp := mir_popcount64(used_fp_mask)
+    if pk_fp > ibuf_get(ma.stats, 4) { ibuf_set(ma.stats, 4, pk_fp) }
+
+    buf_free(move trap_patches)
+    buf_free(move br_patches)
+    buf_free(move blk_code_off)
+    buf_free(move cmp_fused)
+    buf_free(move uses)
+    buf_free(move ra_stats)
+    buf_free(move alloc_out)
+    buf_free(move local_loc)
+    buf_free(move blk_order)
+    buf_free(move blk_cnt)
+    buf_free(move blk_off)
+    buf_free(move blk_rpo)
+    return true
+}

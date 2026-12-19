@@ -1,0 +1,447 @@
+// Vyn Breakthrough BT-10a: Self-Hosted Browser/Edge WebAssembly Compiler (`compiler/backend/wasm_selfhost.vyn`)
+// 100% Pure Vyn, Zero Host OS / Filesystem / Win32 / POSIX Syscalls, Zero External Dependencies.
+// Compiles directly to `vync.wasm` via:
+//   vync build compiler/backend/wasm_selfhost.vyn --target wasm32-web --emit-js -o playground/vync_wasm/vync.wasm
+// Exposes `@export` entrypoints for instant in-browser static verification (Perceus 0-GC, Taint, SMT,
+// Reverse Autodiff, Typestates, Algebraic Effects, GPU Tile-IR) and direct Vyn -> WASM32 / WGSL / Metal
+// compilation inside WebAssembly linear memory.
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+use compiler::sema::verify::smt
+use compiler::mir::autodiff::rev
+use compiler::sema::verify::typestate
+use compiler::backend::gpu::tile
+use compiler::backend::gpu::metal_wgsl
+use compiler::mir::opt::multiversion
+use compiler::frontend::hir::lower_effects
+use compiler::frontend::expand::derive_macro
+use compiler::mir::coroutine
+use compiler::jit::hot_swap
+use compiler::frontend::diagnostics
+use compiler::frontend::parse::lexer
+use compiler::frontend::parse::parser
+use compiler::frontend::hir::lower_adt
+use compiler::frontend::hir::lower_polyglot
+use compiler::sema::const_eval
+use compiler::sema::effects
+use compiler::sema::driver
+use compiler::mir::autodiff::fwd
+use compiler::mir::opt::vynir_opt
+use compiler::mir::build
+use compiler::linker::pe
+use compiler::linker::unix_bare
+use compiler::mir::opt::pgo_bolt
+use compiler::backend::x86_64::asm
+use compiler::backend::x86_64::runtime_core
+use compiler::backend::x86_64::runtime_ai_simd
+use compiler::backend::x86_64::mc_peephole
+use compiler::backend::x86_64::mc_relax
+use compiler::backend::x86_64::legacy::calls
+use compiler::backend::x86_64::legacy::driver
+use compiler::backend::wasm::runtime
+use compiler::backend::wasm::opt
+use compiler::backend::wasm::emit
+use compiler::backend::gpu::spirv_simd
+use compiler::backend::gpu::ptx
+
+fn bt_wsh_push_extra_slice_checked(dst: IntBuf, max_cap: i64, src: IntBuf, off: i64, cnt: i64) -> bool {
+    if cnt < 0 or ibuf_len(dst) + cnt > max_cap { return false }
+    mut i := 0
+    while i < cnt {
+        ibuf_push(dst, ibuf_get(src, off + i))
+        i += 1
+    }
+    return true
+}
+
+fn bt_wsh_push_extra_slice(dst: IntBuf, src: IntBuf, off: i64, cnt: i64) {
+    mut i := 0
+    while i < cnt {
+        ibuf_push(dst, ibuf_get(src, off + i))
+        i += 1
+    }
+}
+
+fn bt_wsh_hex_nibble(n: i64) -> i64 {
+    v := n & 15
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+fn bt_wsh_bytes_to_hex(data: ByteBuf, out: ByteBuf) {
+    n := buf_len(data)
+    mut i := 0
+    while i < n {
+        b := buf_get(data, i)
+        buf_push(out, bt_wsh_hex_nibble(ushr64(b, 4)))
+        buf_push(out, bt_wsh_hex_nibble(b))
+        i += 1
+    }
+}
+
+// Map WASM 2.0 section ID to canonical spec order (DataCount=12 sits before Code=10 and Data=11)
+fn bt_wsh_sec_order(sid: i64) -> i64 {
+    if sid >= 1 and sid <= 9 { return sid }
+    if sid == 12 { return 10 }
+    if sid == 10 { return 11 }
+    if sid == 11 { return 12 }
+    return -1
+}
+
+// Validate W3C WebAssembly binary header (`\0asm\1\0\0\0`), strict section ordering/uniqueness & canonical u32 LEB128
+fn bt_wsh_validate_wasm_binary(wasm: ByteBuf) -> bool {
+    n := buf_len(wasm)
+    if n < 8 { return false }
+    if buf_get(wasm, 0) != 0x00 or buf_get(wasm, 1) != 0x61 or buf_get(wasm, 2) != 0x73 or buf_get(wasm, 3) != 0x6D {
+        return false
+    }
+    if buf_get(wasm, 4) != 0x01 or buf_get(wasm, 5) != 0x00 or buf_get(wasm, 6) != 0x00 or buf_get(wasm, 7) != 0x00 {
+        return false
+    }
+    mut pos := 8
+    mut prev_ord := 0
+    mut sec_cnt := 0
+    while pos < n {
+        sid := buf_get(wasm, pos)
+        pos += 1
+        if sid > 12 { return false }
+        if sid != 0 {
+            ord := bt_wsh_sec_order(sid)
+            if ord <= prev_ord { return false } // strictly increasing, rejects duplicate standard sections
+            prev_ord = ord
+        }
+        // Decode canonical unsigned 32-bit LEB128 section byte length
+        mut slen := 0
+        mut shift := 0
+        mut leb_ok := false
+        while pos < n and shift < 35 {
+            b := buf_get(wasm, pos)
+            pos += 1
+            if shift == 28 and b > 0x0F { return false } // reject non-canonical upper bits on 5th byte
+            slen = slen | ((b & 127) << shift)
+            if (b & 128) == 0 {
+                leb_ok = true
+                break
+            }
+            shift += 7
+        }
+        if not leb_ok or slen < 0 or pos + slen > n { return false }
+        pos += slen
+        sec_cnt += 1
+    }
+    return pos == n and sec_cnt >= 2
+}
+
+fn bt_wsh_emit_target_mode(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mode: i64, out_buf: ByteBuf) -> i64 {
+    mut rc := 0
+    if mode == 1 {
+        _ := compile_module_to_wasm32_ex(pool, nodes, extra, sym, out_buf, 1, false, false, false, 1, 2, 0, 0, 0)
+        if not bt_wsh_validate_wasm_binary(out_buf) {
+            buf_truncate(out_buf, 0)
+            buf_push_str(out_buf, "ERR:WASM_INVALID")
+            rc = 715
+        }
+    } else if mode == 4 {
+        _ := compile_module_to_wasm32_ex(pool, nodes, extra, sym, out_buf, 1, false, false, false, 1, 3, 0, 1, 0)
+        if not bt_wsh_validate_wasm_binary(out_buf) {
+            buf_truncate(out_buf, 0)
+            buf_push_str(out_buf, "ERR:WASM_INVALID")
+            rc = 715
+        }
+    } else if mode == 2 {
+        _ := compile_gpu_wgsl(pool, nodes, extra, sym, out_buf)
+        if not bt_validate_metal_or_wgsl(out_buf, false) {
+            buf_truncate(out_buf, 0)
+            buf_push_str(out_buf, "ERR:E0715")
+            rc = 715
+        }
+    } else if mode == 3 {
+        _ := compile_gpu_metal(pool, nodes, extra, sym, out_buf)
+        if not bt_validate_metal_or_wgsl(out_buf, true) {
+            buf_truncate(out_buf, 0)
+            buf_push_str(out_buf, "ERR:E0715")
+            rc = 715
+        }
+    }
+    return rc
+}
+
+// Core zero-OS-syscall in-memory compiler driver.
+// `mode`: 0 = check JSON, 1 = emit WASM32 SIMD128 binary (-O2), 2 = emit WGSL, 3 = emit Metal MSL,
+//         4 = emit WASM 3.0 Relaxed SIMD + Tail Calls (-O3), 5 = emit W3C Component Model WIT
+// Returns `0` on success, or positive Vyn diagnostic code on failure.
+fn bt_wasm_compile_in_memory(src: str, mode: i64, out_buf: ByteBuf) -> i64 {
+    t0 := clock_ns()
+    slen := str_len(src)
+    if slen <= 0 or slen > 65536 {
+        buf_push_str(out_buf, "{\"ok\":false,\"elapsed_us\":0,\"diagnostics\":[{\"code\":\"E0001\",\"severity\":\"error\",\"file\":\"playground.vyn\",\"line\":1,\"column\":1,\"message\":\"Source must be 1..65536 bytes\"}]}")
+        return 1
+    }
+
+    pool := buf_new(262144)
+    nodes := ibuf_new(262144)
+    extra := ibuf_new(262144)
+    sym := ibuf_new(65536)
+    files_meta := ibuf_new(64)
+    src_arena := buf_new(slen + 1024)
+    src_buf := buf_new(slen + 16)
+    buf_push_str(src_buf, src)
+
+    fid := diag_register_file(pool, files_meta, src_arena, "playground.vyn", src_buf)
+    toks := ibuf_new(slen * 4 + 32768)
+    l_sp := tokenize_source_file(src_buf, toks, pool, fid)
+    buf_free(move src_buf)
+    if l_sp != 0 {
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", false, 10, l_sp, el_us, out_buf)
+        buf_free(move toks); buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 10
+    }
+
+    parser_init(toks, nodes, extra)
+    ibuf_set(nodes, 15, fid)
+    prog := parse_program_into_ast(toks, pool, nodes, extra)
+    p_errs := ibuf_get(nodes, 2)
+    p_sp := ibuf_get(nodes, 3)
+    buf_free(move toks)
+    if p_errs > 0 {
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", false, 20, p_sp, el_us, out_buf)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 20
+    }
+
+    // Collect top-level declarations with explicit capacity guards (zero OOB traps on adversarial inputs!)
+    all_structs := ibuf_new(2048)
+    all_ifaces := ibuf_new(512)
+    all_funcs := ibuf_new(4096)
+    all_cimports := ibuf_new(256)
+    all_comptimes := ibuf_new(512)
+    decls_ok := bt_wsh_push_extra_slice_checked(all_structs, 2048, extra, ast_get(nodes, prog, 3), ast_get(nodes, prog, 4))
+        and bt_wsh_push_extra_slice_checked(all_ifaces, 512, extra, ast_get(nodes, prog, 5), ast_get(nodes, prog, 6))
+        and bt_wsh_push_extra_slice_checked(all_funcs, 4096, extra, ibuf_get(nodes, 8), ibuf_get(nodes, 9))
+        and bt_wsh_push_extra_slice_checked(all_cimports, 256, extra, ibuf_get(nodes, 10), ibuf_get(nodes, 11))
+        and bt_wsh_push_extra_slice_checked(all_comptimes, 512, extra, ibuf_get(nodes, 12), ibuf_get(nodes, 13))
+    if not decls_ok {
+        buf_push_str(out_buf, "{\"ok\":false,\"elapsed_us\":0,\"diagnostics\":[{\"code\":\"E0001\",\"severity\":\"error\",\"file\":\"playground.vyn\",\"line\":1,\"column\":1,\"message\":\"Declaration count exceeds browser arena limit\"}]}")
+        buf_free(move all_comptimes); buf_free(move all_cimports)
+        buf_free(move all_funcs); buf_free(move all_ifaces); buf_free(move all_structs)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 1
+    }
+
+    err_out := ibuf_new(8)
+    ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
+
+    bt_derive_macro_prepare(pool, nodes, extra, all_structs, all_funcs)
+    polyglot_lower_program(pool, nodes, extra, all_structs, all_funcs)
+    if not bt_effects_lower_program(pool, nodes, extra, all_structs, all_funcs, err_out) {
+        ec := ibuf_get(err_out, 0)
+        esp := ibuf_get(err_out, 1)
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", false, ec, esp, el_us, out_buf)
+        buf_free(move err_out); buf_free(move all_comptimes); buf_free(move all_cimports)
+        buf_free(move all_funcs); buf_free(move all_ifaces); buf_free(move all_structs)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return ec
+    }
+    bt_async_sm_prepare(pool, nodes, extra, all_structs, all_funcs)
+    bt_rev_autodiff_prepare(pool, nodes, extra, all_funcs)
+    bt_multiversion_prepare(pool, nodes, extra, all_funcs)
+
+    final_soff := ibuf_len(extra)
+    final_scnt := ibuf_len(all_structs)
+    bt_wsh_push_extra_slice(extra, all_structs, 0, final_scnt)
+    final_ioff := ibuf_len(extra)
+    final_icnt := ibuf_len(all_ifaces)
+    bt_wsh_push_extra_slice(extra, all_ifaces, 0, final_icnt)
+    final_foff := ibuf_len(extra)
+    final_fcnt := ibuf_len(all_funcs)
+    bt_wsh_push_extra_slice(extra, all_funcs, 0, final_fcnt)
+    final_cioff := ibuf_len(extra)
+    final_cicnt := ibuf_len(all_cimports)
+    bt_wsh_push_extra_slice(extra, all_cimports, 0, final_cicnt)
+    final_ctoff := ibuf_len(extra)
+    final_ctcnt := ibuf_len(all_comptimes)
+    bt_wsh_push_extra_slice(extra, all_comptimes, 0, final_ctcnt)
+
+    buf_free(move all_comptimes); buf_free(move all_cimports)
+    buf_free(move all_funcs); buf_free(move all_ifaces); buf_free(move all_structs)
+
+    merged_prog := ast_alloc(nodes, nk_program(), 1)
+    ast_set(nodes, merged_prog, 1, 0)
+    ast_set(nodes, merged_prog, 2, 0)
+    ast_set(nodes, merged_prog, 3, final_soff)
+    ast_set(nodes, merged_prog, 4, final_scnt)
+    ast_set(nodes, merged_prog, 5, final_ioff)
+    ast_set(nodes, merged_prog, 6, final_icnt)
+    ibuf_set(nodes, 7, merged_prog)
+    ibuf_set(nodes, 8, final_foff)
+    ibuf_set(nodes, 9, final_fcnt)
+    ibuf_set(nodes, 10, final_cioff)
+    ibuf_set(nodes, 11, final_cicnt)
+    ibuf_set(nodes, 12, final_ctoff)
+    ibuf_set(nodes, 13, final_ctcnt)
+
+    if not lower_v2_constructs(pool, nodes, extra, err_out) {
+        ec := ibuf_get(err_out, 0)
+        esp := ibuf_get(err_out, 1)
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", false, ec, esp, el_us, out_buf)
+        buf_free(move err_out); buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return ec
+    }
+    buf_free(move err_out)
+
+    sema_ok := analyze_semantics_and_perceus(pool, nodes, extra, sym)
+        and bt_smt_verify_module(pool, nodes, extra, sym)
+        and bt_rev_autodiff_verify_module(pool, nodes, extra, sym)
+        and bt_typestate_verify_module(pool, nodes, extra, sym)
+        and bt_gpu_tile_verify_module(pool, nodes, extra, sym)
+        and bt_multiversion_verify_module(nodes, extra, sym)
+        and bt_hotswap_verify_module(nodes, extra, sym)
+
+    if not sema_ok {
+        ec := ibuf_get(sym, 2)
+        esp := ibuf_get(sym, 1)
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", false, ec, esp, el_us, out_buf)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return if ec > 0 { ec } else { 400 }
+    }
+
+    if mode == 0 {
+        el_us := (clock_ns() - t0) / 1000
+        diag_format_json_report(pool, files_meta, src_arena, "playground.vyn", true, 0, 0, el_us, out_buf)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 0
+    }
+
+    if mode == 5 {
+        wasm_emit_wit_bindings(pool, sym, "playground", out_buf)
+        buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 0
+    }
+
+    ir_opt_module(pool, nodes, extra, sym, if mode == 4 { 3 } else { 2 }, false, false, false)
+
+    rc := bt_wsh_emit_target_mode(pool, nodes, extra, sym, mode, out_buf)
+
+    buf_free(move src_arena); buf_free(move files_meta)
+    buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+    return rc
+}
+
+// --- Exported WebAssembly Playground ABI (`--target wasm32-web --emit-js`) ---
+
+@export
+fn vync_wasm_version() -> i64 {
+    return 10207
+}
+
+@export
+fn vync_wasm_check_ok(src: str) -> i64 {
+    out := buf_new(16384)
+    rc := bt_wasm_compile_in_memory(src, 0, out)
+    buf_free(move out)
+    return rc
+}
+
+@export
+fn vync_wasm_check_json(src: str) -> str {
+    out := buf_new(16384)
+    _ := bt_wasm_compile_in_memory(src, 0, out)
+    res := "" + buf_slice_str(out, 0, buf_len(out))
+    buf_free(move out)
+    return res
+}
+
+@export
+fn vync_wasm_compile_wasm_hex(src: str) -> str {
+    raw := buf_new(524288)
+    rc := bt_wasm_compile_in_memory(src, 1, raw)
+    if rc != 0 {
+        err_s := "" + buf_slice_str(raw, 0, buf_len(raw))
+        buf_free(move raw)
+        return err_s
+    }
+    hex := buf_new(buf_len(raw) * 2 + 16)
+    bt_wsh_bytes_to_hex(raw, hex)
+    buf_free(move raw)
+    res := "" + buf_slice_str(hex, 0, buf_len(hex))
+    buf_free(move hex)
+    return res
+}
+
+@export
+fn vync_wasm_compile_wgsl(src: str) -> str {
+    out := buf_new(32768)
+    _ := bt_wasm_compile_in_memory(src, 2, out)
+    res := "" + buf_slice_str(out, 0, buf_len(out))
+    buf_free(move out)
+    return res
+}
+
+@export
+fn vync_wasm_compile_metal(src: str) -> str {
+    out := buf_new(32768)
+    _ := bt_wasm_compile_in_memory(src, 3, out)
+    res := "" + buf_slice_str(out, 0, buf_len(out))
+    buf_free(move out)
+    return res
+}
+
+@export
+fn vync_wasm_compile_wasm3_hex(src: str) -> str {
+    raw := buf_new(524288)
+    rc := bt_wasm_compile_in_memory(src, 4, raw)
+    if rc != 0 {
+        err_s := "" + buf_slice_str(raw, 0, buf_len(raw))
+        buf_free(move raw)
+        return err_s
+    }
+    hex := buf_new(buf_len(raw) * 2 + 16)
+    bt_wsh_bytes_to_hex(raw, hex)
+    buf_free(move raw)
+    res := "" + buf_slice_str(hex, 0, buf_len(hex))
+    buf_free(move hex)
+    return res
+}
+
+@export
+fn vync_wasm_emit_wit(src: str) -> str {
+    out := buf_new(str_len(src) * 4 + 65536)
+    _ := bt_wasm_compile_in_memory(src, 5, out)
+    res := "" + buf_slice_str(out, 0, buf_len(out))
+    buf_free(move out)
+    return res
+}
+
+// Standalone smoke entrypoint when executed directly (`vync run` native or WASI)
+fn main() -> i32 {
+    sample_ok := "fn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i32 { if add(20, 22) == 42 { return 0 }; return 1 }\n"
+    if vync_wasm_check_ok(sample_ok) != 0 { return 1 }
+    hex := vync_wasm_compile_wasm_hex(sample_ok)
+    if str_len(hex) < 32 { return 2 }
+    // Verify `\0asm\1\0\0\0` magic in hex: "0061736d01000000"
+    if str_slice(hex, 0, 16) != "0061736d01000000" { return 3 }
+
+    sample_bad := "@verified\nfn bad_div(x: i64, d: i64) -> i64 { return x / d }\nfn main() -> i32 { return 0 }\n"
+    if vync_wasm_check_ok(sample_bad) != 702 { return 4 }
+
+    sample_gpu := "@gpu\n@gpu_tile(16, 16)\nfn k_saxpy(a: f64, x: f64, y: f64) -> f64 { return a * x + y }\nfn main() -> i32 { return 0 }\n"
+    wgsl := vync_wasm_compile_wgsl(sample_gpu)
+    if str_len(wgsl) < 32 { return 5 }
+
+    println(f"[BT-10a] Self-hosted vync.wasm compiler verified (inner_wasm_bytes={str_len(hex) / 2}, wgsl_bytes={str_len(wgsl)})")
+    return 0
+}

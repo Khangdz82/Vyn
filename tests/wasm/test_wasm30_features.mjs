@@ -235,7 +235,7 @@ try {
   const speedupGemm = msScGemm / Math.max(msW3Gemm, 0.01);
 
   // 6. Self-Hosted Browser Compiler (`vync.wasm` v1.2.7) compiling Vyn -> Wasm 3.0 INSIDE WebAssembly!
-  const shSrc = resolve(root, "compiler/backend/wasm_selfhost.vyn");
+  const shSrc = resolve(root, "compiler/backend/wasm/selfhost.vyn");
   const vyncWasmPath = resolve(outDir, "vync_selfhost.wasm");
   execFileSync(vync, ["build", shSrc, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "-o", vyncWasmPath], { stdio: "pipe" });
   const shLoader = await import(pathToFileURL(resolve(outDir, "vync_selfhost.mjs")).href);

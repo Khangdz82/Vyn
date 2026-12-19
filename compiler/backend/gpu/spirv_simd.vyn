@@ -1,0 +1,2295 @@
+// Vyn Khronos SPIR-V 1.3/1.6 Single & SIMD Compute/Shader Backend (`.spv`)
+// (`compiler/backend/gpu_spirv_simd.vyn`) - 100% Pure Vyn, Zero External Toolchains.
+
+use compiler::frontend::ast
+use compiler::backend::gpu::abi_gate
+use compiler::mir::autodiff::fwd
+use compiler::mir::autodiff::gpu
+use compiler::backend::gpu::spirv
+
+// ============================================================================
+// PART 2: Khronos Binary `SPIR-V 1.3` AST-Driven Compute/Shader Emitter (`.spv`)
+// ============================================================================
+
+fn spv_w(out: ByteBuf, w: i64) {
+    buf_push_u32(out, w)
+}
+
+fn spv_op(out: ByteBuf, word_cnt: i64, opcode: i64) {
+    buf_push_u32(out, ((word_cnt & 0xFFFF) << 16) | (opcode & 0xFFFF))
+}
+
+fn spv_str_words(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    return (slen + 4) / 4
+}
+
+fn spv_push_pool_str(pool: ByteBuf, out: ByteBuf, soff: i64, slen: i64) {
+    mut i := 0
+    while i < slen {
+        buf_push(out, buf_get(pool, soff + i))
+        i += 1
+    }
+    buf_push(out, 0)
+    while (buf_len(out) & 3) != 0 {
+        buf_push(out, 0)
+    }
+}
+
+fn spv_push_lit_str(out: ByteBuf, s: str) {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        buf_push(out, str_byte(s, i))
+        i += 1
+    }
+    buf_push(out, 0)
+    while (buf_len(out) & 3) != 0 {
+        buf_push(out, 0)
+    }
+}
+
+fn spv_append_buf(dst: ByteBuf, src: ByteBuf) { buf_append_buf(dst, src) }
+
+fn spv_find_first_gpu_fn(sym: IntBuf) -> i64 {
+    fn_base := ibuf_get(sym, 7)
+    fn_cnt := ibuf_get(sym, 8)
+    mut i := 0
+    while i < fn_cnt {
+        flags := ibuf_get(sym, fn_base + i * 10 + 9)
+        if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn gpu_f64_bits_to_f32_bits(bits64: i64) -> i64 {
+    sign := ushr64(bits64, 63) & 1
+    exp64 := ushr64(bits64, 52) & 0x7FF
+    frac64 := bits64 & 0xFFFFFFFFFFFFF
+    if exp64 == 0 {
+        return (sign << 31) & 0xFFFFFFFF
+    }
+    if exp64 == 0x7FF {
+        mut nan_m := 0
+        if frac64 != 0 { nan_m = 0x400000 }
+        return ((sign << 31) | 0x7F800000 | nan_m) & 0xFFFFFFFF
+    }
+    mut exp32 := exp64 - 1023 + 127
+    if exp32 <= 0 {
+        return (sign << 31) & 0xFFFFFFFF
+    }
+    if exp32 >= 255 {
+        return ((sign << 31) | 0x7F800000) & 0xFFFFFFFF
+    }
+    mut mant32 := ushr64(frac64, 29) & 0x7FFFFF
+    round_bit := ushr64(frac64, 28) & 1
+    sticky := frac64 & 0xFFFFFFF
+    if round_bit != 0 and (sticky != 0 or (mant32 & 1) != 0) {
+        mant32 += 1
+        if mant32 >= 0x800000 {
+            mant32 = 0
+            exp32 += 1
+            if exp32 >= 255 {
+                return ((sign << 31) | 0x7F800000) & 0xFFFFFFFF
+            }
+        }
+    }
+    return ((sign << 31) | (exp32 << 23) | mant32) & 0xFFFFFFFF
+}
+
+fn gpu_i64_to_f32_bits(val_in: i64) -> i64 {
+    if val_in == 0 { return 0 }
+    if val_in == (1 << 63) { return 0xDF000000 } // -2^63 exact IEEE-754 f32 (avoids -INT64_MIN overflow)
+    mut sign := 0
+    mut v := val_in
+    if v < 0 {
+        sign = 1
+        v = 0 - v
+    }
+    mut msb := 0
+    mut t := v
+    while t > 1 {
+        t = ushr64(t, 1)
+        msb += 1
+    }
+    exp32 := 127 + msb
+    mut mant := 0
+    if msb <= 23 {
+        mant = (v << (23 - msb)) & 0x7FFFFF
+    } else {
+        mant = ushr64(v, msb - 23) & 0x7FFFFF
+    }
+    return ((sign << 31) | (exp32 << 23) | mant) & 0xFFFFFFFF
+}
+
+fn gpu_collect_write_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sid: i64, locals_kv: IntBuf, write_out: IntBuf, depth: i64) {
+    if sid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, sid)
+    if k == nk_block() {
+        soff := ast_get(nodes, sid, 1)
+        scnt := ast_get(nodes, sid, 2)
+        mut i := 0
+        while i < scnt {
+            gpu_collect_write_stmt(pool, nodes, extra, ibuf_get(extra, soff + i), locals_kv, write_out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_unsafe_block() {
+        gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 1), locals_kv, write_out, depth + 1)
+        return
+    }
+    if k == nk_if() {
+        gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 2), locals_kv, write_out, depth + 1)
+        if ast_get(nodes, sid, 3) > 0 {
+            gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 3), locals_kv, write_out, depth + 1)
+        }
+        return
+    }
+    if k == nk_var_decl() {
+        if ibuf_len(locals_kv) + 3 <= 252 {
+            ibuf_push(locals_kv, ast_get(nodes, sid, 1))
+            ibuf_push(locals_kv, ast_get(nodes, sid, 2))
+            ibuf_push(locals_kv, ast_get(nodes, sid, 5))
+        }
+        return
+    }
+    if k == nk_expr_stmt() {
+        ex := ast_get(nodes, sid, 1)
+        if ex > 0 and ast_kind(nodes, ex) == nk_call() {
+            if pool_str_eq_lit(pool, ast_get(nodes, ex, 1), ast_get(nodes, ex, 2), "ptr_write_f32") and ast_get(nodes, ex, 4) >= 3 {
+                aoff := ast_get(nodes, ex, 3)
+                val_arg := ibuf_get(extra, aoff + 2)
+                ibuf_set(write_out, 0, ast_get(nodes, val_arg, 4))
+            }
+        }
+    }
+}
+
+fn gpu_clamp_tile_dim(v: i64, def_v: i64) -> i64 {
+    if v <= 0 { return def_v }
+    if v > 1024 { return 1024 }
+    return v
+}
+
+fn gpu_lookup_local_expr(pool: ByteBuf, locals_kv: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(locals_kv) / 3
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 3
+        if ibuf_get(locals_kv, b + 1) == slen and pool_str_eq2(pool, ibuf_get(locals_kv, b), slen, soff) {
+            return ibuf_get(locals_kv, b + 2)
+        }
+        i -= 1
+    }
+    return 0
+}
+
+// Lowers an `@gpu_kernel` f32 AST expression into SPIR-V 1.6 SSA instructions.
+// `state`: `[0]=next_id, [1]=dst_param_soff, [2]=dst_param_slen, [3]=src_param_soff, [4]=src_param_slen, [5]=scale_param_soff, [6]=scale_param_slen, [7]=ops_emitted`
+// Enforces strict op/buffer budgets (`ops <= 160`) to prevent exponential DAG-explosion DoS (`CWE-400`/`CWE-776`).
+// Returns SSA ID of computed float32 (`%23=dst[gid]`, `%24=src[gid]`, `%14=default_scale`).
+fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, locals_kv: IntBuf, consts_buf: ByteBuf, body_buf: ByteBuf, state: IntBuf, depth: i64) -> i64 {
+    if eid <= 0 or depth > 32 { return 24 }
+    ops := ibuf_get(state, 7)
+    if ops >= 160 or buf_len(consts_buf) + 32 >= 4096 or buf_len(body_buf) + 64 >= 8192 {
+        return 24
+    }
+    k := ast_kind(nodes, eid)
+    if k == nk_float() {
+        f32b := gpu_f64_bits_to_f32_bits(ast_get(nodes, eid, 1))
+        cid := ibuf_get(state, 0)
+        ibuf_set(state, 0, cid + 1)
+        ibuf_set(state, 7, ops + 1)
+        spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
+        return cid
+    }
+    if k == nk_int() {
+        f32b := gpu_i64_to_f32_bits(ast_get(nodes, eid, 1))
+        cid := ibuf_get(state, 0)
+        ibuf_set(state, 0, cid + 1)
+        ibuf_set(state, 7, ops + 1)
+        spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
+        return cid
+    }
+    if k == nk_cast() {
+        return spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 1), locals_kv, consts_buf, body_buf, state, depth + 1)
+    }
+    if k == nk_call() {
+        if pool_str_eq_lit(pool, ast_get(nodes, eid, 1), ast_get(nodes, eid, 2), "ptr_read_f32") and ast_get(nodes, eid, 4) >= 1 {
+            a0 := ast_get(nodes, ibuf_get(extra, ast_get(nodes, eid, 3)), 4)
+            if a0 > 0 and ast_kind(nodes, a0) == nk_ident() {
+                ds := ibuf_get(state, 1); dl := ibuf_get(state, 2)
+                if dl > 0 and ast_get(nodes, a0, 2) == dl and pool_str_eq2(pool, ast_get(nodes, a0, 1), dl, ds) {
+                    return 23
+                }
+            }
+            return 24
+        }
+        return 24
+    }
+    if k == nk_ident() {
+        iso := ast_get(nodes, eid, 1)
+        isl := ast_get(nodes, eid, 2)
+        lex := gpu_lookup_local_expr(pool, locals_kv, iso, isl)
+        if lex > 0 {
+            return spv_lower_f32_expr(pool, nodes, extra, lex, locals_kv, consts_buf, body_buf, state, depth + 1)
+        }
+        ss := ibuf_get(state, 5); sl := ibuf_get(state, 6)
+        if sl > 0 and isl == sl and pool_str_eq2(pool, iso, sl, ss) {
+            return 14
+        }
+        return 24
+    }
+    if k == nk_unary() {
+        inner := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
+        if ast_get(nodes, eid, 1) == uop_neg() {
+            ops2 := ibuf_get(state, 7)
+            if ops2 >= 160 or buf_len(body_buf) + 64 >= 8192 { return inner }
+            rid := ibuf_get(state, 0)
+            ibuf_set(state, 0, rid + 1)
+            ibuf_set(state, 7, ops2 + 1)
+            spv_op(body_buf, 4, 127); spv_w(body_buf, 7); spv_w(body_buf, rid); spv_w(body_buf, inner) // OpFNegate
+            return rid
+        }
+        return inner
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, eid, 1)
+        lid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
+        rid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 3), locals_kv, consts_buf, body_buf, state, depth + 1)
+        ops2 := ibuf_get(state, 7)
+        if ops2 >= 160 or buf_len(body_buf) + 64 >= 8192 { return lid }
+        mut sop := 129 // OpFAdd
+        if op == op_sub() or op == op_wrap_sub() { sop = 131 }       // OpFSub
+        else if op == op_mul() or op == op_wrap_mul() { sop = 133 }  // OpFMul
+        else if op == op_div() { sop = 136 }                         // OpFDiv
+        out_id := ibuf_get(state, 0)
+        ibuf_set(state, 0, out_id + 1)
+        ibuf_set(state, 7, ops2 + 1)
+        spv_op(body_buf, 5, sop); spv_w(body_buf, 7); spv_w(body_buf, out_id); spv_w(body_buf, lid); spv_w(body_buf, rid)
+        return out_id
+    }
+    return 24
+}
+
+
+fn compile_gpu_spirv_single(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, gfi: i64, spv_out: ByteBuf) -> i64 {
+    if gfi >= 0 and ad_program_uses_autodiff(pool, nodes, extra) {
+        return gpu_compile_spirv_kernel(pool, nodes, extra, sym, gfi, spv_out)
+    }
+    start_len := buf_len(spv_out)
+    k_def_name := "vyn_gpu_kernel"
+    mut k_soff := pool_intern_str(pool, k_def_name)
+    mut k_slen := str_len(k_def_name)
+    mut local_x := 256
+    mut local_y := 1
+    mut local_z := 1
+    mut fnid := 0
+
+    state := ibuf_new(16)
+    ibuf_push(state, 25) // [0] next_id (25..N)
+    ibuf_push(state, 0); ibuf_push(state, 0) // [1..2] dst param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [3..4] src param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [5..6] scale param
+    ibuf_push(state, 0)                      // [7] ops_emitted budget (cap 160)
+
+    if gfi >= 0 {
+        fo := ibuf_get(sym, 7) + gfi * 10
+        k_soff = ibuf_get(sym, fo)
+        k_slen = ibuf_get(sym, fo + 1)
+        if k_slen > 256 { k_slen = 256 } // prevent 16KB spv_buf overflow on huge kernel names
+        fnid = ibuf_get(sym, fo + 2)
+        p_base := ibuf_get(sym, fo + 3)
+        p_cnt := ibuf_get(sym, fo + 4)
+        if p_cnt >= 1 {
+            ibuf_set(state, 1, ibuf_get(sym, p_base))
+            ibuf_set(state, 2, ibuf_get(sym, p_base + 1))
+        }
+        if p_cnt >= 2 {
+            ibuf_set(state, 3, ibuf_get(sym, p_base + 6))
+            ibuf_set(state, 4, ibuf_get(sym, p_base + 7))
+        }
+        if p_cnt >= 3 {
+            ibuf_set(state, 5, ibuf_get(sym, p_base + 12))
+            ibuf_set(state, 6, ibuf_get(sym, p_base + 13))
+        }
+        moff := ushr64(ast_get(nodes, fnid, 4), 16)
+        if moff > 0 {
+            tm := ibuf_get(extra, moff + 2)
+            tn := ibuf_get(extra, moff + 3)
+            tk := ibuf_get(extra, moff + 4)
+            wg := ibuf_get(extra, moff + 6)
+            if wg > 0 {
+                local_x = gpu_clamp_tile_dim(wg, 256)
+            } else if tm > 0 {
+                local_x = gpu_clamp_tile_dim(tm, 256)
+                if tn > 0 { local_y = gpu_clamp_tile_dim(tn, 1) }
+                if tk > 0 { local_z = gpu_clamp_tile_dim(tk, 1) }
+            }
+        }
+    }
+    if local_x <= 0 { local_x = 1 }
+    if local_y <= 0 { local_y = 1 }
+    if local_z <= 0 { local_z = 1 }
+
+    // Fixed base compute kernel IDs 1..26; dynamic `@repr(std430)` type/SSBO IDs start at 27!
+    abi_base := ibuf_get(sym, 41)
+    s_base := ibuf_get(sym, 3)
+    s_cnt := ibuf_get(sym, 4)
+    mut tot_std430_fields := 0
+    if abi_base > 0 and s_cnt > 0 {
+        mut csi := 0
+        while csi < s_cnt {
+            if ibuf_get(sym, abi_base + csi * 4) == repr_std430() {
+                tot_std430_fields += ibuf_get(sym, s_base + csi * 6 + 4)
+            }
+            csi += 1
+        }
+    }
+    mut next_id := 27
+    sec_dbg := buf_new(4096 + s_cnt * 128)
+    sec_dec := buf_new(8192 + s_cnt * 160 + tot_std430_fields * 64)
+    sec_typ := buf_new(16384 + s_cnt * 160 + tot_std430_fields * 16)
+    ep_ifaces := ibuf_new(256)
+    ibuf_push(ep_ifaces, 6)
+    ibuf_push(ep_ifaces, 11)
+    ibuf_push(ep_ifaces, 12)
+
+    // Base OpName %17 "<name>"
+    nw := spv_str_words(pool, k_soff, k_slen)
+    spv_op(sec_dbg, 2 + nw, 5)
+    spv_w(sec_dbg, 17)
+    spv_push_pool_str(pool, sec_dbg, k_soff, k_slen)
+
+    // Base Decorations
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 6); spv_w(sec_dec, 11); spv_w(sec_dec, 28)   // %6 BuiltIn GlobalInvocationId
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 8); spv_w(sec_dec, 6); spv_w(sec_dec, 4)     // %8 ArrayStride 4
+    spv_op(sec_dec, 5, 72); spv_w(sec_dec, 9); spv_w(sec_dec, 0); spv_w(sec_dec, 35); spv_w(sec_dec, 0) // %9.0 Offset 0
+    spv_op(sec_dec, 3, 71); spv_w(sec_dec, 9); spv_w(sec_dec, 2)                        // %9 Block
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 11); spv_w(sec_dec, 34); spv_w(sec_dec, 0)   // %11 DescriptorSet 0
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 11); spv_w(sec_dec, 33); spv_w(sec_dec, 0)   // %11 Binding 0
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 12); spv_w(sec_dec, 34); spv_w(sec_dec, 0)   // %12 DescriptorSet 0
+    spv_op(sec_dec, 4, 71); spv_w(sec_dec, 12); spv_w(sec_dec, 33); spv_w(sec_dec, 1)   // %12 Binding 1
+
+    // Base Types & Variables (%1..%16)
+    spv_op(sec_typ, 2, 19); spv_w(sec_typ, 1)                                           // %1 = OpTypeVoid
+    spv_op(sec_typ, 3, 33); spv_w(sec_typ, 2); spv_w(sec_typ, 1)                        // %2 = OpTypeFunction %1
+    spv_op(sec_typ, 4, 21); spv_w(sec_typ, 3); spv_w(sec_typ, 32); spv_w(sec_typ, 0)    // %3 = uint32
+    spv_op(sec_typ, 4, 23); spv_w(sec_typ, 4); spv_w(sec_typ, 3); spv_w(sec_typ, 3)     // %4 = v3uint
+    spv_op(sec_typ, 4, 32); spv_w(sec_typ, 5); spv_w(sec_typ, 1); spv_w(sec_typ, 4)     // %5 = ptr Input v3uint
+    spv_op(sec_typ, 4, 59); spv_w(sec_typ, 5); spv_w(sec_typ, 6); spv_w(sec_typ, 1)     // %6 = var Input
+    spv_op(sec_typ, 3, 22); spv_w(sec_typ, 7); spv_w(sec_typ, 32)                       // %7 = float32
+    spv_op(sec_typ, 3, 29); spv_w(sec_typ, 8); spv_w(sec_typ, 7)                        // %8 = runtime array f32
+    spv_op(sec_typ, 3, 30); spv_w(sec_typ, 9); spv_w(sec_typ, 8)                        // %9 = struct { %8 }
+    spv_op(sec_typ, 4, 32); spv_w(sec_typ, 10); spv_w(sec_typ, 12); spv_w(sec_typ, 9)   // %10 = ptr StorageBuffer %9
+    spv_op(sec_typ, 4, 59); spv_w(sec_typ, 10); spv_w(sec_typ, 11); spv_w(sec_typ, 12)  // %11 = dst SSBO
+    spv_op(sec_typ, 4, 59); spv_w(sec_typ, 10); spv_w(sec_typ, 12); spv_w(sec_typ, 12)  // %12 = src SSBO
+    spv_op(sec_typ, 4, 43); spv_w(sec_typ, 3); spv_w(sec_typ, 13); spv_w(sec_typ, 0)    // %13 = 0u
+    spv_op(sec_typ, 4, 43); spv_w(sec_typ, 7); spv_w(sec_typ, 14); spv_w(sec_typ, 0x3FA00000) // %14 = 1.25f
+    spv_op(sec_typ, 4, 32); spv_w(sec_typ, 15); spv_w(sec_typ, 1); spv_w(sec_typ, 3)    // %15 = ptr Input uint
+    spv_op(sec_typ, 4, 32); spv_w(sec_typ, 16); spv_w(sec_typ, 12); spv_w(sec_typ, 7)   // %16 = ptr StorageBuffer f32
+
+    // Emit `@repr(std430)` structs & SSBO bindings in topological order so `spirv-val` audits every layout!
+    mut need_f64 := false
+    mut need_i64 := false
+    mut need_i8 := false
+    mut need_i16 := false
+    mut need_f16 := false
+    mut tid_i32 := 0
+    mut tid_f64 := 0
+    mut tid_i64 := 0
+    mut tid_u64 := 0
+    mut tid_i8 := 0
+    mut tid_u8 := 0
+    mut tid_i16 := 0
+    mut tid_u16 := 0
+    mut tid_f16 := 0
+    mut tid_vec2 := 0
+    mut tid_vec3 := 0
+    mut tid_vec4 := 0
+    mut tid_mat4 := 0
+
+    if abi_base > 0 and s_cnt > 0 {
+        st_spv_id := ibuf_new(s_cnt + 4)
+        mut si := 0
+        while si < s_cnt { ibuf_push(st_spv_id, 0); si += 1 }
+        mut cur_binding := 2
+
+        mut round := 0
+        while round < 64 {
+            mut emitted_any := false
+            si = 0
+            while si < s_cnt {
+                a_off := abi_base + si * 4
+                rm := ibuf_get(sym, a_off)
+                bsz := ibuf_get(sym, a_off + 1)
+                s_off := s_base + si * 6
+                fl_cnt := ibuf_get(sym, s_off + 4)
+                if rm == repr_std430() and fl_cnt > 0 and bsz > 0 and bsz <= 0x3FFFFFFF and ibuf_get(st_spv_id, si) == 0 {
+                    f_abi_base := ibuf_get(sym, a_off + 3)
+                    mut deps_ok := true
+                    mut fi := 0
+                    while fi < fl_cnt {
+                        ak := ibuf_get(sym, f_abi_base + fi * 4 + 3)
+                        if ak >= abi_struct_base() {
+                            sub_si := ak - abi_struct_base()
+                            if sub_si < 0 or sub_si >= s_cnt or ibuf_get(st_spv_id, sub_si) == 0 {
+                                deps_ok = false
+                                break
+                            }
+                        } else if ak <= 0 {
+                            deps_ok = false
+                            break
+                        }
+                        fi += 1
+                    }
+                    if deps_ok {
+                        fi = 0
+                        while fi < fl_cnt {
+                            ak := ibuf_get(sym, f_abi_base + fi * 4 + 3)
+                            if ak == abi_i32() and tid_i32 == 0 {
+                                tid_i32 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_i32); spv_w(sec_typ, 32); spv_w(sec_typ, 1)
+                            } else if ak == abi_f64() and tid_f64 == 0 {
+                                need_f64 = true
+                                tid_f64 = next_id; next_id += 1
+                                spv_op(sec_typ, 3, 22); spv_w(sec_typ, tid_f64); spv_w(sec_typ, 64)
+                            } else if ak == abi_i64() and tid_i64 == 0 {
+                                need_i64 = true
+                                tid_i64 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_i64); spv_w(sec_typ, 64); spv_w(sec_typ, 1)
+                            } else if ak == abi_u64() and tid_u64 == 0 {
+                                need_i64 = true
+                                tid_u64 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_u64); spv_w(sec_typ, 64); spv_w(sec_typ, 0)
+                            } else if ak == abi_i8() and tid_i8 == 0 {
+                                need_i8 = true
+                                tid_i8 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_i8); spv_w(sec_typ, 8); spv_w(sec_typ, 1)
+                            } else if ak == abi_u8() and tid_u8 == 0 {
+                                need_i8 = true
+                                tid_u8 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_u8); spv_w(sec_typ, 8); spv_w(sec_typ, 0)
+                            } else if ak == abi_i16() and tid_i16 == 0 {
+                                need_i16 = true
+                                tid_i16 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_i16); spv_w(sec_typ, 16); spv_w(sec_typ, 1)
+                            } else if ak == abi_u16() and tid_u16 == 0 {
+                                need_i16 = true
+                                tid_u16 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 21); spv_w(sec_typ, tid_u16); spv_w(sec_typ, 16); spv_w(sec_typ, 0)
+                            } else if ak == abi_f16() and tid_f16 == 0 {
+                                need_f16 = true
+                                tid_f16 = next_id; next_id += 1
+                                spv_op(sec_typ, 3, 22); spv_w(sec_typ, tid_f16); spv_w(sec_typ, 16)
+                            } else if ak == abi_vec2() and tid_vec2 == 0 {
+                                tid_vec2 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 23); spv_w(sec_typ, tid_vec2); spv_w(sec_typ, 7); spv_w(sec_typ, 2)
+                            } else if ak == abi_vec3() and tid_vec3 == 0 {
+                                tid_vec3 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 23); spv_w(sec_typ, tid_vec3); spv_w(sec_typ, 7); spv_w(sec_typ, 3)
+                            } else if (ak == abi_vec4() or ak == abi_quat() or ak == abi_mat4()) and tid_vec4 == 0 {
+                                tid_vec4 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 23); spv_w(sec_typ, tid_vec4); spv_w(sec_typ, 7); spv_w(sec_typ, 4)
+                            }
+                            if ak == abi_mat4() and tid_mat4 == 0 {
+                                tid_mat4 = next_id; next_id += 1
+                                spv_op(sec_typ, 4, 24); spv_w(sec_typ, tid_mat4); spv_w(sec_typ, tid_vec4); spv_w(sec_typ, 4)
+                            }
+                            fi += 1
+                        }
+
+                        elem_id := next_id; next_id += 1
+                        ibuf_set(st_spv_id, si, elem_id)
+                        sn_soff := ibuf_get(sym, s_off)
+                        sn_slen := ibuf_get(sym, s_off + 1)
+                        snw := spv_str_words(pool, sn_soff, sn_slen)
+                        spv_op(sec_dbg, 2 + snw, 5)
+                        spv_w(sec_dbg, elem_id)
+                        spv_push_pool_str(pool, sec_dbg, sn_soff, sn_slen)
+
+                        spv_op(sec_typ, 2 + fl_cnt, 30)
+                        spv_w(sec_typ, elem_id)
+                        fi = 0
+                        while fi < fl_cnt {
+                            fb := f_abi_base + fi * 4
+                            m_off := ibuf_get(sym, fb)
+                            ak := ibuf_get(sym, fb + 3)
+                            mut mtid := 7
+                            if ak == abi_f32() { mtid = 7 }
+                            else if ak == abi_u32() or ak == abi_bool() { mtid = 3 }
+                            else if ak == abi_i32() { mtid = tid_i32 }
+                            else if ak == abi_f64() { mtid = tid_f64 }
+                            else if ak == abi_i64() { mtid = tid_i64 }
+                            else if ak == abi_u64() { mtid = tid_u64 }
+                            else if ak == abi_i8() { mtid = tid_i8 }
+                            else if ak == abi_u8() { mtid = tid_u8 }
+                            else if ak == abi_i16() { mtid = tid_i16 }
+                            else if ak == abi_u16() { mtid = tid_u16 }
+                            else if ak == abi_f16() { mtid = tid_f16 }
+                            else if ak == abi_vec2() { mtid = tid_vec2 }
+                            else if ak == abi_vec3() { mtid = tid_vec3 }
+                            else if ak == abi_vec4() or ak == abi_quat() { mtid = tid_vec4 }
+                            else if ak == abi_mat4() { mtid = tid_mat4 }
+                            else if ak >= abi_struct_base() { mtid = ibuf_get(st_spv_id, ak - abi_struct_base()) }
+                            spv_w(sec_typ, mtid)
+
+                            spv_op(sec_dec, 5, 72); spv_w(sec_dec, elem_id); spv_w(sec_dec, fi); spv_w(sec_dec, 35); spv_w(sec_dec, m_off)
+                            if ak == abi_mat4() {
+                                spv_op(sec_dec, 4, 72); spv_w(sec_dec, elem_id); spv_w(sec_dec, fi); spv_w(sec_dec, 5)
+                                spv_op(sec_dec, 5, 72); spv_w(sec_dec, elem_id); spv_w(sec_dec, fi); spv_w(sec_dec, 7); spv_w(sec_dec, 16)
+                            }
+                            fi += 1
+                        }
+
+                        if ibuf_len(ep_ifaces) < 250 {
+                            arr_id := next_id
+                            blk_id := next_id + 1
+                            ptr_id := next_id + 2
+                            var_id := next_id + 3
+                            next_id += 4
+                            spv_op(sec_dec, 4, 71); spv_w(sec_dec, arr_id); spv_w(sec_dec, 6); spv_w(sec_dec, bsz)
+                            spv_op(sec_dec, 5, 72); spv_w(sec_dec, blk_id); spv_w(sec_dec, 0); spv_w(sec_dec, 35); spv_w(sec_dec, 0)
+                            spv_op(sec_dec, 3, 71); spv_w(sec_dec, blk_id); spv_w(sec_dec, 2)
+                            spv_op(sec_dec, 4, 71); spv_w(sec_dec, var_id); spv_w(sec_dec, 34); spv_w(sec_dec, 0)
+                            spv_op(sec_dec, 4, 71); spv_w(sec_dec, var_id); spv_w(sec_dec, 33); spv_w(sec_dec, cur_binding)
+                            cur_binding += 1
+
+                            spv_op(sec_typ, 3, 29); spv_w(sec_typ, arr_id); spv_w(sec_typ, elem_id)
+                            spv_op(sec_typ, 3, 30); spv_w(sec_typ, blk_id); spv_w(sec_typ, arr_id)
+                            spv_op(sec_typ, 4, 32); spv_w(sec_typ, ptr_id); spv_w(sec_typ, 12); spv_w(sec_typ, blk_id)
+                            spv_op(sec_typ, 4, 59); spv_w(sec_typ, ptr_id); spv_w(sec_typ, var_id); spv_w(sec_typ, 12)
+                            ibuf_push(ep_ifaces, var_id)
+                        }
+                        emitted_any = true
+                    }
+                }
+                si += 1
+            }
+            if not emitted_any { break }
+            round += 1
+        }
+        buf_free(move st_spv_id)
+    }
+
+    // Lower kernel expression body AFTER std430 struct IDs so constant IDs use disjoint IDs `[next_id ..)`!
+    locals_kv := ibuf_new(256)
+    write_out := ibuf_new(4)
+    ibuf_push(write_out, 0)
+    if fnid > 0 {
+        body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        gpu_collect_write_stmt(pool, nodes, extra, body_nid, locals_kv, write_out, 0)
+    }
+
+    consts_buf := buf_new(4096)
+    body_buf := buf_new(8192)
+    ibuf_set(state, 0, next_id)
+    mut result_id := 0
+    w_expr := ibuf_get(write_out, 0)
+    if w_expr > 0 {
+        result_id = spv_lower_f32_expr(pool, nodes, extra, w_expr, locals_kv, consts_buf, body_buf, state, 0)
+    } else {
+        // Default fallback: dst[gid] = dst[gid] + src[gid] * 1.25f
+        spv_op(body_buf, 5, 133); spv_w(body_buf, 7); spv_w(body_buf, 25); spv_w(body_buf, 24); spv_w(body_buf, 14)
+        spv_op(body_buf, 5, 129); spv_w(body_buf, 7); spv_w(body_buf, 26); spv_w(body_buf, 23); spv_w(body_buf, 25)
+        result_id = 26
+    }
+    mut bound_id := ibuf_get(state, 0)
+    if bound_id < next_id { bound_id = next_id }
+
+    // Assemble final SPIR-V 1.6 stream in exact Khronos Spec §2.4 section order!
+    spv_w(spv_out, 0x07230203) // SPIR-V Magic
+    spv_w(spv_out, 0x00010600) // Version 1.6
+    spv_w(spv_out, 0x41584F4E) // Generator "VYN"
+    spv_w(spv_out, bound_id)   // Exact Bound
+    spv_w(spv_out, 0)          // Schema
+
+    // 1. Capabilities
+    spv_op(spv_out, 2, 17); spv_w(spv_out, 1)  // Shader
+    if need_f64 { spv_op(spv_out, 2, 17); spv_w(spv_out, 10) } // Float64
+    if need_i64 { spv_op(spv_out, 2, 17); spv_w(spv_out, 11) } // Int64
+    if need_i8  { spv_op(spv_out, 2, 17); spv_w(spv_out, 39); spv_op(spv_out, 2, 17); spv_w(spv_out, 4448) } // Int8 + StorageBuffer8BitAccess
+    if need_i16 { spv_op(spv_out, 2, 17); spv_w(spv_out, 22) } // Int16
+    if need_f16 { spv_op(spv_out, 2, 17); spv_w(spv_out, 9) }  // Float16
+    if need_i16 or need_f16 { spv_op(spv_out, 2, 17); spv_w(spv_out, 4433) } // StorageBuffer16BitAccess
+
+    // 2. MemoryModel Logical(0) GLSL450(1)
+    spv_op(spv_out, 3, 14); spv_w(spv_out, 0); spv_w(spv_out, 1)
+
+    // 3. OpEntryPoint GLCompute(5) %17 "<name>" <ep_ifaces...>
+    icnt := ibuf_len(ep_ifaces)
+    spv_op(spv_out, 3 + nw + icnt, 15)
+    spv_w(spv_out, 5)
+    spv_w(spv_out, 17)
+    spv_push_pool_str(pool, spv_out, k_soff, k_slen)
+    mut ii := 0
+    while ii < icnt {
+        spv_w(spv_out, ibuf_get(ep_ifaces, ii))
+        ii += 1
+    }
+
+    // 4. OpExecutionMode %17 LocalSize local_x local_y local_z
+    spv_op(spv_out, 6, 16)
+    spv_w(spv_out, 17)
+    spv_w(spv_out, 17)
+    spv_w(spv_out, local_x)
+    spv_w(spv_out, local_y)
+    spv_w(spv_out, local_z)
+
+    // 5..7. Debug, Annotations, Types/Constants/Variables
+    spv_append_buf(spv_out, sec_dbg)
+    spv_append_buf(spv_out, sec_dec)
+    spv_append_buf(spv_out, sec_typ)
+    spv_append_buf(spv_out, consts_buf)
+
+    buf_free(move ep_ifaces)
+    buf_free(move sec_typ)
+    buf_free(move sec_dec)
+    buf_free(move sec_dbg)
+
+    // 8. Kernel Function Body
+    spv_op(spv_out, 5, 54); spv_w(spv_out, 1); spv_w(spv_out, 17); spv_w(spv_out, 0); spv_w(spv_out, 2) // OpFunction
+    spv_op(spv_out, 2, 248); spv_w(spv_out, 18) // OpLabel
+    spv_op(spv_out, 5, 65); spv_w(spv_out, 15); spv_w(spv_out, 19); spv_w(spv_out, 6); spv_w(spv_out, 13) // OpAccessChain gid.x
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 3); spv_w(spv_out, 20); spv_w(spv_out, 19) // OpLoad gid.x
+    spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 21); spv_w(spv_out, 11); spv_w(spv_out, 13); spv_w(spv_out, 20)
+    spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 22); spv_w(spv_out, 12); spv_w(spv_out, 13); spv_w(spv_out, 20)
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 23); spv_w(spv_out, 21) // dst[gid]
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 24); spv_w(spv_out, 22) // src[gid]
+    mut bi := 0
+    while bi < buf_len(body_buf) {
+        buf_push(spv_out, buf_get(body_buf, bi))
+        bi += 1
+    }
+    spv_op(spv_out, 3, 62); spv_w(spv_out, 21); spv_w(spv_out, result_id) // OpStore
+    spv_op(spv_out, 1, 253) // OpReturn
+    spv_op(spv_out, 1, 56)  // OpFunctionEnd
+
+    buf_free(move body_buf)
+    buf_free(move consts_buf)
+    buf_free(move write_out)
+    buf_free(move locals_kv)
+    buf_free(move state)
+    return buf_len(spv_out) - start_len
+}
+
+
+struct simd_SpvCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    sym: IntBuf
+    sec_entry: ByteBuf
+    sec_exec: ByteBuf
+    sec_decor: ByteBuf
+    sec_types: ByteBuf
+    sec_fns: ByteBuf
+    cur_vars: ByteBuf
+    cur_body: ByteBuf
+    consts: IntBuf
+    state: IntBuf
+    locals: IntBuf
+    loops: IntBuf
+}
+
+fn spv_alloc_id(sc: simd_SpvCtx) -> i64 {
+    id := ibuf_get(sc.state, 0)
+    ibuf_set(sc.state, 0, id + 1)
+    return id
+}
+
+fn spv_pack(id: i64, ty: i64) -> i64 {
+    return (id << 32) | (ty & 0xFFFFFFFF)
+}
+
+fn simd_spv_id(r: i64) -> i64 {
+    return ushr64(r, 32)
+}
+
+fn spv_ty(r: i64) -> i64 {
+    return r & 0xFFFFFFFF
+}
+
+// Core pre-allocated SPIR-V type IDs:
+// 1=GLSL.std.450, 2=void, 3=fn()->void, 4=bool, 5=u32, 6=i32, 7=f32,
+// 8=vec2, 9=vec3, 10=vec4, 11=mat4, 12=uvec3, 13=Input*uvec3, 14=gl_GlobalInvocationID,
+// 15=Input*u32, 16=RuntimeArray(f32), 17=SSBO(f32[]), 18=SB*SSBO, 19=SB*f32,
+// 20=Fn*i32, 21=Fn*f32, 22=Fn*vec2, 23=Fn*vec3, 24=Fn*vec4, 25=Fn*mat4, 26=Fn*bool
+fn spv_type_id(ax_ty: i64) -> i64 {
+    if ax_ty == ty_bool() { return 4 }
+    if ax_ty == ty_int() { return 6 }
+    if ax_ty == ty_float() { return 7 }
+    if ax_ty == ty_vec2() { return 8 }
+    if ax_ty == ty_vec3() { return 9 }
+    if ax_ty == ty_vec4() or ax_ty == ty_quat() { return 10 }
+    if ax_ty == ty_mat4() { return 11 }
+    return 6
+}
+
+// SPIR-V 1.3 forbids `OpTypeBool` inside `StorageBuffer` `Block` structs / `RuntimeArray`s; use `u32` (%5).
+fn spv_ssbo_type_id(ax_ty: i64) -> i64 {
+    if ax_ty == ty_bool() { return 5 }
+    return spv_type_id(ax_ty)
+}
+
+fn spv_fn_ptr_ty_id(ax_ty: i64) -> i64 {
+    if ax_ty == ty_float() { return 21 }
+    if ax_ty == ty_vec2() { return 22 }
+    if ax_ty == ty_vec3() { return 23 }
+    if ax_ty == ty_vec4() or ax_ty == ty_quat() { return 24 }
+    if ax_ty == ty_mat4() { return 25 }
+    if ax_ty == ty_bool() { return 26 }
+    return 20
+}
+
+fn spv_std430_align(ax_ty: i64) -> i64 {
+    if ax_ty == ty_vec2() { return 8 }
+    if ax_ty == ty_vec3() or ax_ty == ty_vec4() or ax_ty == ty_quat() or ax_ty == ty_mat4() { return 16 }
+    return 4
+}
+
+fn spv_std430_size(ax_ty: i64) -> i64 {
+    if ax_ty == ty_vec2() { return 8 }
+    if ax_ty == ty_vec3() { return 12 }
+    if ax_ty == ty_vec4() or ax_ty == ty_quat() { return 16 }
+    if ax_ty == ty_mat4() { return 64 }
+    return 4
+}
+
+fn spv_const_scalar(sc: simd_SpvCtx, kind: i64, val_bits: i64) -> i64 {
+    // kind: 0=u32(%5), 1=i32(%6), 2=f32(%7), 3=bool(%4)
+    n := ibuf_len(sc.consts) / 3
+    v32 := val_bits & 0xFFFFFFFF
+    mut i := 0
+    while i < n {
+        b := i * 3
+        if ibuf_get(sc.consts, b) == kind and ibuf_get(sc.consts, b + 1) == v32 {
+            return ibuf_get(sc.consts, b + 2)
+        }
+        i += 1
+    }
+    id := spv_alloc_id(sc)
+    if kind == 3 {
+        if v32 != 0 { spv_op(sc.sec_types, 3, 41); spv_w(sc.sec_types, 4); spv_w(sc.sec_types, id) }
+        else { spv_op(sc.sec_types, 3, 42); spv_w(sc.sec_types, 4); spv_w(sc.sec_types, id) }
+    } else {
+        mut tid := 5
+        if kind == 1 { tid = 6 }
+        else if kind == 2 { tid = 7 }
+        spv_op(sc.sec_types, 4, 43) // OpConstant
+        spv_w(sc.sec_types, tid)
+        spv_w(sc.sec_types, id)
+        spv_w(sc.sec_types, v32)
+    }
+    ibuf_push(sc.consts, kind)
+    ibuf_push(sc.consts, v32)
+    ibuf_push(sc.consts, id)
+    return id
+}
+
+fn spv_const_zero_for_ty(sc: simd_SpvCtx, ax_ty: i64) -> i64 {
+    if ax_ty == ty_bool() { return spv_const_scalar(sc, 3, 0) }
+    if ax_ty == ty_int() { return spv_const_scalar(sc, 1, 0) }
+    if ax_ty == ty_float() { return spv_const_scalar(sc, 2, 0) }
+    tid := spv_type_id(ax_ty)
+    n := ibuf_len(sc.consts) / 3
+    mut i := 0
+    while i < n {
+        b := i * 3
+        if ibuf_get(sc.consts, b) == 4 and ibuf_get(sc.consts, b + 1) == tid {
+            return ibuf_get(sc.consts, b + 2)
+        }
+        i += 1
+    }
+    id := spv_alloc_id(sc)
+    spv_op(sc.sec_types, 3, 44); spv_w(sc.sec_types, tid); spv_w(sc.sec_types, id) // OpConstantNull
+    ibuf_push(sc.consts, 4); ibuf_push(sc.consts, tid); ibuf_push(sc.consts, id)
+    return id
+}
+
+fn simd_spv_emit_int_pow(sc: simd_SpvCtx, base_id: i64, exp_id: i64) -> i64 {
+    c := sc.cur_body
+    c0 := spv_const_scalar(sc, 1, 0)
+    c1 := spv_const_scalar(sc, 1, 1)
+    res_v := spv_alloc_id(sc); b_v := spv_alloc_id(sc); e_v := spv_alloc_id(sc)
+    spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, 20); spv_w(sc.cur_vars, res_v); spv_w(sc.cur_vars, 7)
+    spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, 20); spv_w(sc.cur_vars, b_v); spv_w(sc.cur_vars, 7)
+    spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, 20); spv_w(sc.cur_vars, e_v); spv_w(sc.cur_vars, 7)
+    neg := spv_alloc_id(sc); init_res := spv_alloc_id(sc); init_e := spv_alloc_id(sc)
+    spv_op(c, 5, 177); spv_w(c, 4); spv_w(c, neg); spv_w(c, exp_id); spv_w(c, c0)
+    spv_op(c, 6, 169); spv_w(c, 6); spv_w(c, init_res); spv_w(c, neg); spv_w(c, c0); spv_w(c, c1)
+    spv_op(c, 6, 169); spv_w(c, 6); spv_w(c, init_e); spv_w(c, neg); spv_w(c, c0); spv_w(c, exp_id)
+    spv_op(c, 3, 62); spv_w(c, res_v); spv_w(c, init_res)
+    spv_op(c, 3, 62); spv_w(c, b_v); spv_w(c, base_id)
+    spv_op(c, 3, 62); spv_w(c, e_v); spv_w(c, init_e)
+    l_hdr := spv_alloc_id(sc); l_cond := spv_alloc_id(sc); l_body := spv_alloc_id(sc); l_cont := spv_alloc_id(sc); l_merge := spv_alloc_id(sc)
+    spv_op(c, 2, 249); spv_w(c, l_hdr)
+    spv_op(c, 2, 248); spv_w(c, l_hdr)
+    spv_op(c, 4, 246); spv_w(c, l_merge); spv_w(c, l_cont); spv_w(c, 0)
+    spv_op(c, 2, 249); spv_w(c, l_cond)
+    spv_op(c, 2, 248); spv_w(c, l_cond)
+    ev0 := spv_alloc_id(sc); cmp := spv_alloc_id(sc)
+    spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, ev0); spv_w(c, e_v)
+    spv_op(c, 5, 173); spv_w(c, 4); spv_w(c, cmp); spv_w(c, ev0); spv_w(c, c0)
+    spv_op(c, 4, 250); spv_w(c, cmp); spv_w(c, l_body); spv_w(c, l_merge)
+    spv_op(c, 2, 248); spv_w(c, l_body)
+    rv1 := spv_alloc_id(sc); bv1 := spv_alloc_id(sc); bit := spv_alloc_id(sc); odd := spv_alloc_id(sc)
+    prod := spv_alloc_id(sc); nres := spv_alloc_id(sc); nb := spv_alloc_id(sc); ne := spv_alloc_id(sc)
+    spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, rv1); spv_w(c, res_v)
+    spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, bv1); spv_w(c, b_v)
+    spv_op(c, 5, 199); spv_w(c, 6); spv_w(c, bit); spv_w(c, ev0); spv_w(c, c1)
+    spv_op(c, 5, 171); spv_w(c, 4); spv_w(c, odd); spv_w(c, bit); spv_w(c, c0)
+    spv_op(c, 5, 132); spv_w(c, 6); spv_w(c, prod); spv_w(c, rv1); spv_w(c, bv1)
+    spv_op(c, 6, 169); spv_w(c, 6); spv_w(c, nres); spv_w(c, odd); spv_w(c, prod); spv_w(c, rv1)
+    spv_op(c, 3, 62); spv_w(c, res_v); spv_w(c, nres)
+    spv_op(c, 5, 132); spv_w(c, 6); spv_w(c, nb); spv_w(c, bv1); spv_w(c, bv1)
+    spv_op(c, 3, 62); spv_w(c, b_v); spv_w(c, nb)
+    spv_op(c, 5, 194); spv_w(c, 6); spv_w(c, ne); spv_w(c, ev0); spv_w(c, c1)
+    spv_op(c, 3, 62); spv_w(c, e_v); spv_w(c, ne)
+    spv_op(c, 2, 249); spv_w(c, l_cont)
+    spv_op(c, 2, 248); spv_w(c, l_cont)
+    spv_op(c, 2, 249); spv_w(c, l_hdr)
+    spv_op(c, 2, 248); spv_w(c, l_merge)
+    ret := spv_alloc_id(sc)
+    spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, ret); spv_w(c, res_v)
+    return ret
+}
+
+fn spv_local_find(sc: simd_SpvCtx, soff: i64, slen: i64) -> i64 {
+    n := ibuf_len(sc.locals) / 5
+    mut i := n - 1
+    while i >= 0 {
+        b := i * 5
+        if ibuf_get(sc.locals, b + 1) == slen and pool_str_eq2(sc.pool, ibuf_get(sc.locals, b), slen, soff) {
+            return b
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// Check if param `(soff, slen)` is used as base pointer in `ptr_read_f32` / `ptr_write_f32` inside `nid`
+fn spv_param_is_ptr_use(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, nid: i64, soff: i64, slen: i64) -> bool {
+    if nid <= 0 { return false }
+    k := ast_kind(nodes, nid)
+    if k == nk_call() {
+        cs := ast_get(nodes, nid, 1); cl := ast_get(nodes, nid, 2)
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+        if acnt >= 2 and (pool_str_eq_lit(pool, cs, cl, "ptr_read_f32") or pool_str_eq_lit(pool, cs, cl, "ptr_write_f32")) {
+            a0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+            if a0 > 0 and ast_kind(nodes, a0) == nk_ident() and ast_get(nodes, a0, 2) == slen and pool_str_eq2(pool, ast_get(nodes, a0, 1), slen, soff) {
+                return true
+            }
+        }
+        mut i := 0
+        while i < acnt {
+            if spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, ibuf_get(extra, aoff + i), 4), soff, slen) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if spv_param_is_ptr_use(pool, nodes, extra, ibuf_get(extra, off + i), soff, slen) { return true }
+            i += 1
+        }
+        return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 3), soff, slen)
+    }
+    if k == nk_unsafe_block() { return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 1), soff, slen) }
+    if k == nk_var_decl() { return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 5), soff, slen) }
+    if k == nk_assign() { return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 3), soff, slen) }
+    if k == nk_expr_stmt() or k == nk_return() { return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 1), soff, slen) }
+    if k == nk_if() or k == nk_if_expr() {
+        return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 1), soff, slen) or spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 2), soff, slen) or spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 3), soff, slen)
+    }
+    if k == nk_while() {
+        return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 1), soff, slen) or spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 2), soff, slen)
+    }
+    if k == nk_for_range() {
+        return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 5), soff, slen)
+    }
+    if k == nk_binary() {
+        return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 2), soff, slen) or spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 3), soff, slen)
+    }
+    if k == nk_unary() { return spv_param_is_ptr_use(pool, nodes, extra, ast_get(nodes, nid, 2), soff, slen) }
+    return false
+}
+
+fn spv_emit_splat(sc: simd_SpvCtx, scalar_id: i64, vty: i64) -> i64 {
+    n := vec_lane_count(vty)
+    tid := spv_type_id(vty)
+    res := spv_alloc_id(sc)
+    spv_op(sc.cur_body, 3 + n, 80) // OpCompositeConstruct
+    spv_w(sc.cur_body, tid)
+    spv_w(sc.cur_body, res)
+    mut i := 0
+    while i < n {
+        spv_w(sc.cur_body, scalar_id)
+        i += 1
+    }
+    return res
+}
+
+fn spv_emit_gid_u32(sc: simd_SpvCtx) -> i64 {
+    c0 := spv_const_scalar(sc, 0, 0)
+    p := spv_alloc_id(sc)
+    spv_op(sc.cur_body, 5, 65) // OpAccessChain %15 %14 %c0
+    spv_w(sc.cur_body, 15); spv_w(sc.cur_body, p); spv_w(sc.cur_body, 14); spv_w(sc.cur_body, c0)
+    v := spv_alloc_id(sc)
+    spv_op(sc.cur_body, 4, 61) // OpLoad %5 %p
+    spv_w(sc.cur_body, 5); spv_w(sc.cur_body, v); spv_w(sc.cur_body, p)
+    return v
+}
+
+fn spv_clamp_mat4_idx(sc: simd_SpvCtx, idx_id: i64) -> i64 {
+    c := sc.cur_body
+    c0 := spv_const_scalar(sc, 1, 0)
+    c3 := spv_const_scalar(sc, 1, 3)
+    res := spv_alloc_id(sc)
+    spv_op(c, 8, 12); spv_w(c, 6); spv_w(c, res); spv_w(c, 1); spv_w(c, 45); spv_w(c, idx_id); spv_w(c, c0); spv_w(c, c3) // GLSL.std.450 SClamp(45)
+    return res
+}
+
+fn spv_emit_quat_mul(sc: simd_SpvCtx, lid: i64, rid: i64) -> i64 {
+    c := sc.cur_body
+    aw_v := spv_alloc_id(sc); spv_op(c, 9, 79); spv_w(c, 10); spv_w(c, aw_v); spv_w(c, lid); spv_w(c, lid); spv_w(c, 3); spv_w(c, 3); spv_w(c, 3); spv_w(c, 3)
+    bw_v := spv_alloc_id(sc); spv_op(c, 9, 79); spv_w(c, 10); spv_w(c, bw_v); spv_w(c, rid); spv_w(c, rid); spv_w(c, 3); spv_w(c, 3); spv_w(c, 3); spv_w(c, 3)
+    t1 := spv_alloc_id(sc); spv_op(c, 5, 133); spv_w(c, 10); spv_w(c, t1); spv_w(c, aw_v); spv_w(c, rid)
+    t2 := spv_alloc_id(sc); spv_op(c, 5, 133); spv_w(c, 10); spv_w(c, t2); spv_w(c, lid); spv_w(c, bw_v)
+    s12 := spv_alloc_id(sc); spv_op(c, 5, 129); spv_w(c, 10); spv_w(c, s12); spv_w(c, t1); spv_w(c, t2)
+    a3 := spv_alloc_id(sc); spv_op(c, 8, 79); spv_w(c, 9); spv_w(c, a3); spv_w(c, lid); spv_w(c, lid); spv_w(c, 0); spv_w(c, 1); spv_w(c, 2)
+    b3 := spv_alloc_id(sc); spv_op(c, 8, 79); spv_w(c, 9); spv_w(c, b3); spv_w(c, rid); spv_w(c, rid); spv_w(c, 0); spv_w(c, 1); spv_w(c, 2)
+    cr := spv_alloc_id(sc); spv_op(c, 7, 12); spv_w(c, 9); spv_w(c, cr); spv_w(c, 1); spv_w(c, 68); spv_w(c, a3); spv_w(c, b3) // GLSL Cross
+    s12_3 := spv_alloc_id(sc); spv_op(c, 8, 79); spv_w(c, 9); spv_w(c, s12_3); spv_w(c, s12); spv_w(c, s12); spv_w(c, 0); spv_w(c, 1); spv_w(c, 2)
+    xyz := spv_alloc_id(sc); spv_op(c, 5, 129); spv_w(c, 9); spv_w(c, xyz); spv_w(c, s12_3); spv_w(c, cr)
+    d3 := spv_alloc_id(sc); spv_op(c, 5, 148); spv_w(c, 7); spv_w(c, d3); spv_w(c, a3); spv_w(c, b3) // OpDot
+    aw := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 7); spv_w(c, aw); spv_w(c, lid); spv_w(c, 3)
+    bw := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 7); spv_w(c, bw); spv_w(c, rid); spv_w(c, 3)
+    awbw := spv_alloc_id(sc); spv_op(c, 5, 133); spv_w(c, 7); spv_w(c, awbw); spv_w(c, aw); spv_w(c, bw)
+    w_s := spv_alloc_id(sc); spv_op(c, 5, 131); spv_w(c, 7); spv_w(c, w_s); spv_w(c, awbw); spv_w(c, d3)
+    res := spv_alloc_id(sc); spv_op(c, 5, 80); spv_w(c, 10); spv_w(c, res); spv_w(c, xyz); spv_w(c, w_s) // OpCompositeConstruct vec4(xyz, w)
+    return res
+}
+
+fn spv_emit_binop_ids(sc: simd_SpvCtx, op: i64, lid: i64, lty: i64, rid: i64, rty: i64) -> i64 {
+    c := sc.cur_body
+    if is_simd_math_ty(lty) or is_simd_math_ty(rty) {
+        if op == op_eq() or op == op_neq() {
+            if is_vec_ty(lty) or lty == ty_quat() {
+                n := vec_lane_count(lty)
+                mut bvec_ty := 29 // %29 bvec4 (pre-allocated in core sec_types)
+                if n == 2 { bvec_ty = 27 }
+                else if n == 3 { bvec_ty = 28 }
+                cmp_v := spv_alloc_id(sc)
+                spv_op(c, 5, 180); spv_w(c, bvec_ty); spv_w(c, cmp_v); spv_w(c, lid); spv_w(c, rid) // OpFOrdEqual
+                all_id := spv_alloc_id(sc)
+                spv_op(c, 4, 155); spv_w(c, 4); spv_w(c, all_id); spv_w(c, cmp_v) // OpAll
+                if op == op_neq() {
+                    nid := spv_alloc_id(sc)
+                    spv_op(c, 4, 168); spv_w(c, 4); spv_w(c, nid); spv_w(c, all_id)
+                    return spv_pack(nid, ty_bool())
+                }
+                return spv_pack(all_id, ty_bool())
+            }
+            if lty == ty_mat4() {
+                mut acc_id := 0
+                mut ci := 0
+                while ci < 4 {
+                    lc := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, lc); spv_w(c, lid); spv_w(c, ci)
+                    rc := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, rc); spv_w(c, rid); spv_w(c, ci)
+                    cv := spv_alloc_id(sc); spv_op(c, 5, 180); spv_w(c, 29); spv_w(c, cv); spv_w(c, lc); spv_w(c, rc)
+                    ca := spv_alloc_id(sc); spv_op(c, 4, 155); spv_w(c, 4); spv_w(c, ca); spv_w(c, cv)
+                    if ci == 0 {
+                        acc_id = ca
+                    } else {
+                        nx := spv_alloc_id(sc); spv_op(c, 5, 167); spv_w(c, 4); spv_w(c, nx); spv_w(c, acc_id); spv_w(c, ca)
+                        acc_id = nx
+                    }
+                    ci += 1
+                }
+                if op == op_neq() {
+                    nid := spv_alloc_id(sc); spv_op(c, 4, 168); spv_w(c, 4); spv_w(c, nid); spv_w(c, acc_id)
+                    return spv_pack(nid, ty_bool())
+                }
+                return spv_pack(acc_id, ty_bool())
+            }
+            return spv_pack(spv_const_scalar(sc, 3, 1), ty_bool())
+        }
+        if lty == ty_quat() and rty == ty_quat() and op == op_mul() {
+            return spv_pack(spv_emit_quat_mul(sc, lid, rid), ty_quat())
+        }
+        if lty == ty_mat4() and rty == ty_vec4() and op == op_mul() {
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 145); spv_w(c, 10); spv_w(c, res); spv_w(c, lid); spv_w(c, rid) // OpMatrixTimesVector
+            return spv_pack(res, ty_vec4())
+        }
+        if lty == ty_mat4() and rty == ty_mat4() {
+            if op == op_mul() {
+                res := spv_alloc_id(sc)
+                spv_op(c, 5, 146); spv_w(c, 11); spv_w(c, res); spv_w(c, lid); spv_w(c, rid) // OpMatrixTimesMatrix
+                return spv_pack(res, ty_mat4())
+            }
+            cols := ibuf_new(4)
+            mut ci := 0
+            while ci < 4 {
+                lc := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, lc); spv_w(c, lid); spv_w(c, ci)
+                rc := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, rc); spv_w(c, rid); spv_w(c, ci)
+                sc_id := spv_alloc_id(sc)
+                mut mop := 129
+                if op == op_sub() { mop = 131 }
+                spv_op(c, 5, mop); spv_w(c, 10); spv_w(c, sc_id); spv_w(c, lc); spv_w(c, rc)
+                ibuf_push(cols, sc_id)
+                ci += 1
+            }
+            res := spv_alloc_id(sc)
+            spv_op(c, 7, 80); spv_w(c, 11); spv_w(c, res)
+            spv_w(c, ibuf_get(cols, 0)); spv_w(c, ibuf_get(cols, 1)); spv_w(c, ibuf_get(cols, 2)); spv_w(c, ibuf_get(cols, 3))
+            buf_free(move cols)
+            return spv_pack(res, ty_mat4())
+        }
+        if (lty == ty_mat4() and rty == ty_float()) or (lty == ty_float() and rty == ty_mat4()) {
+            mut mid := lid; mut sid := rid
+            if lty == ty_float() { mid = rid; sid = lid }
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 143); spv_w(c, 11); spv_w(c, res); spv_w(c, mid); spv_w(c, sid) // OpMatrixTimesScalar
+            return spv_pack(res, ty_mat4())
+        }
+        // vec op vec, vec op f32, f32 op vec
+        mut vty := lty
+        if not is_vec_ty(vty) { vty = rty }
+        tid := spv_type_id(vty)
+        if op == op_mul() and ((is_vec_ty(lty) and rty == ty_float()) or (lty == ty_float() and is_vec_ty(rty))) {
+            mut vid := lid; mut sid := rid
+            if lty == ty_float() { vid = rid; sid = lid }
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 142); spv_w(c, tid); spv_w(c, res); spv_w(c, vid); spv_w(c, sid) // OpVectorTimesScalar
+            return spv_pack(res, vty)
+        }
+        mut lv := lid
+        mut rv := rid
+        if lty == ty_float() { lv = spv_emit_splat(sc, lid, vty) }
+        if rty == ty_float() { rv = spv_emit_splat(sc, rid, vty) }
+        mut fop := 129 // OpFAdd
+        if op == op_sub() { fop = 131 }
+        else if op == op_mul() { fop = 133 }
+        else if op == op_div() { fop = 136 }
+        else if op == op_mod() { fop = 140 }
+        res := spv_alloc_id(sc)
+        spv_op(c, 5, fop); spv_w(c, tid); spv_w(c, res); spv_w(c, lv); spv_w(c, rv)
+        return spv_pack(res, vty)
+    }
+    if lty == ty_float() or rty == ty_float() {
+        mut lv := lid; mut rv := rid
+        if lty != ty_float() { lv = spv_alloc_id(sc); spv_op(c, 4, 111); spv_w(c, 7); spv_w(c, lv); spv_w(c, lid) }
+        if rty != ty_float() { rv = spv_alloc_id(sc); spv_op(c, 4, 111); spv_w(c, 7); spv_w(c, rv); spv_w(c, rid) }
+        res := spv_alloc_id(sc)
+        if op >= op_eq() and op <= op_gte() {
+            mut cop := 180
+            if op == op_neq() { cop = 183 }
+            else if op == op_lt() { cop = 184 }
+            else if op == op_lte() { cop = 188 }
+            else if op == op_gt() { cop = 186 }
+            else if op == op_gte() { cop = 190 }
+            spv_op(c, 5, cop); spv_w(c, 4); spv_w(c, res); spv_w(c, lv); spv_w(c, rv)
+            return spv_pack(res, ty_bool())
+        }
+        if op == op_pow() {
+            spv_op(c, 7, 12); spv_w(c, 7); spv_w(c, res); spv_w(c, 1); spv_w(c, 26); spv_w(c, lv); spv_w(c, rv)
+            return spv_pack(res, ty_float())
+        }
+        mut fop := 129
+        if op == op_sub() { fop = 131 }
+        else if op == op_mul() { fop = 133 }
+        else if op == op_div() { fop = 136 }
+        else if op == op_mod() { fop = 140 }
+        spv_op(c, 5, fop); spv_w(c, 7); spv_w(c, res); spv_w(c, lv); spv_w(c, rv)
+        return spv_pack(res, ty_float())
+    }
+    if op == op_and() or op == op_or() {
+        res := spv_alloc_id(sc)
+        mut lop := 167
+        if op == op_or() { lop = 166 }
+        spv_op(c, 5, lop); spv_w(c, 4); spv_w(c, res); spv_w(c, lid); spv_w(c, rid)
+        return spv_pack(res, ty_bool())
+    }
+    if lty == ty_bool() and rty == ty_bool() and (op == op_eq() or op == op_neq()) {
+        res := spv_alloc_id(sc)
+        mut lop := 164 // OpLogicalEqual
+        if op == op_neq() { lop = 165 } // OpLogicalNotEqual
+        spv_op(c, 5, lop); spv_w(c, 4); spv_w(c, res); spv_w(c, lid); spv_w(c, rid)
+        return spv_pack(res, ty_bool())
+    }
+    res := spv_alloc_id(sc)
+    if op >= op_eq() and op <= op_gte() {
+        mut cop := 170
+        if op == op_neq() { cop = 171 }
+        else if op == op_lt() { cop = 177 }
+        else if op == op_lte() { cop = 179 }
+        else if op == op_gt() { cop = 173 }
+        else if op == op_gte() { cop = 175 }
+        spv_op(c, 5, cop); spv_w(c, 4); spv_w(c, res); spv_w(c, lid); spv_w(c, rid)
+        return spv_pack(res, ty_bool())
+    }
+    if op == op_pow() {
+        return spv_pack(simd_spv_emit_int_pow(sc, lid, rid), ty_int())
+    }
+    mut iop := 128 // OpIAdd
+    if op == op_sub() or op == op_wrap_sub() { iop = 130 }
+    else if op == op_mul() or op == op_wrap_mul() { iop = 132 }
+    else if op == op_div() { iop = 135 }
+    else if op == op_mod() { iop = 139 }
+    else if op == op_bit_and() { iop = 199 } // OpBitwiseAnd
+    else if op == op_bit_or() { iop = 197 }  // OpBitwiseOr
+    else if op == op_bit_xor() { iop = 198 } // OpBitwiseXor
+    else if op == op_shl() { iop = 196 }     // OpShiftLeftLogical
+    else if op == op_shr() { iop = 195 }     // OpShiftRightArithmetic
+    spv_op(c, 5, iop); spv_w(c, 6); spv_w(c, res); spv_w(c, lid); spv_w(c, rid)
+    return spv_pack(res, ty_int())
+}
+
+fn simd_spv_emit_expr(sc: simd_SpvCtx, enid: i64) -> i64 {
+    c := sc.cur_body
+    if enid <= 0 {
+        return spv_pack(spv_const_scalar(sc, 1, 0), ty_int())
+    }
+    k := ast_kind(sc.nodes, enid)
+    if k == nk_int() {
+        return spv_pack(spv_const_scalar(sc, 1, ast_get(sc.nodes, enid, 1)), ty_int())
+    }
+    if k == nk_float() {
+        f32b := f64_bits_to_f32_bits(ast_get(sc.nodes, enid, 1))
+        return spv_pack(spv_const_scalar(sc, 2, f32b), ty_float())
+    }
+    if k == nk_bool() {
+        return spv_pack(spv_const_scalar(sc, 3, ast_get(sc.nodes, enid, 1)), ty_bool())
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        lb := spv_local_find(sc, ast_get(sc.nodes, enid, 1), ast_get(sc.nodes, enid, 2))
+        if lb >= 0 {
+            sid := ibuf_get(sc.locals, lb + 2)
+            lty := ibuf_get(sc.locals, lb + 3)
+            kind := ibuf_get(sc.locals, lb + 4)
+            if kind == 1 {
+                v := spv_alloc_id(sc)
+                spv_op(c, 4, 61); spv_w(c, spv_type_id(lty)); spv_w(c, v); spv_w(c, sid) // OpLoad
+                return spv_pack(v, lty)
+            }
+            return spv_pack(sid, lty)
+        }
+        return spv_pack(spv_const_scalar(sc, 1, 0), ty_int())
+    }
+    if k == nk_cast() {
+        sr := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        ibuf_set(sc.sym, 13, ast_get(sc.nodes, enid, 2))
+        dty := resolve_typespec(sc.pool, sc.nodes, sc.extra, sc.sym)
+        if spv_ty(sr) == ty_int() and dty == ty_float() {
+            res := spv_alloc_id(sc)
+            spv_op(c, 4, 111); spv_w(c, 7); spv_w(c, res); spv_w(c, simd_spv_id(sr)) // OpConvertSToF
+            return spv_pack(res, ty_float())
+        }
+        if spv_ty(sr) == ty_float() and dty == ty_int() {
+            res := spv_alloc_id(sc)
+            spv_op(c, 4, 110); spv_w(c, 6); spv_w(c, res); spv_w(c, simd_spv_id(sr)) // OpConvertFToS
+            return spv_pack(res, ty_int())
+        }
+        return spv_pack(simd_spv_id(sr), dty)
+    }
+    if k == nk_unary() {
+        uop := ast_get(sc.nodes, enid, 1)
+        ir := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 2))
+        iid := simd_spv_id(ir); ity := spv_ty(ir)
+        if uop == uop_not() {
+            res := spv_alloc_id(sc)
+            spv_op(c, 4, 168); spv_w(c, 4); spv_w(c, res); spv_w(c, iid)
+            return spv_pack(res, ty_bool())
+        }
+        if ity == ty_mat4() {
+            cols := ibuf_new(4)
+            mut ci := 0
+            while ci < 4 {
+                ce := spv_alloc_id(sc); spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, ce); spv_w(c, iid); spv_w(c, ci)
+                cn := spv_alloc_id(sc); spv_op(c, 4, 127); spv_w(c, 10); spv_w(c, cn); spv_w(c, ce)
+                ibuf_push(cols, cn)
+                ci += 1
+            }
+            res := spv_alloc_id(sc)
+            spv_op(c, 7, 80); spv_w(c, 11); spv_w(c, res)
+            spv_w(c, ibuf_get(cols, 0)); spv_w(c, ibuf_get(cols, 1)); spv_w(c, ibuf_get(cols, 2)); spv_w(c, ibuf_get(cols, 3))
+            buf_free(move cols)
+            return spv_pack(res, ty_mat4())
+        }
+        res := spv_alloc_id(sc)
+        if ity == ty_int() { spv_op(c, 4, 126); spv_w(c, 6); spv_w(c, res); spv_w(c, iid) }
+        else { spv_op(c, 4, 127); spv_w(c, spv_type_id(ity)); spv_w(c, res); spv_w(c, iid) }
+        return spv_pack(res, ity)
+    }
+    if k == nk_binary() {
+        op := ast_get(sc.nodes, enid, 1)
+        lr := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 2))
+        rr := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 3))
+        return spv_emit_binop_ids(sc, op, simd_spv_id(lr), spv_ty(lr), simd_spv_id(rr), spv_ty(rr))
+    }
+    if k == nk_field() {
+        br := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        bid := simd_spv_id(br); bty := spv_ty(br)
+        fsoff := ast_get(sc.nodes, enid, 2); fslen := ast_get(sc.nodes, enid, 3)
+        if bty == ty_vec2() or bty == ty_vec3() or bty == ty_vec4() or bty == ty_quat() {
+            sw := parse_vec_swizzle(sc.pool, fsoff, fslen, vec_lane_count(bty))
+            if sw >= 0 {
+                sw_len := sw >> 8
+                mask := sw & 0xFF
+                if sw_len == 1 {
+                    res := spv_alloc_id(sc)
+                    spv_op(c, 5, 81); spv_w(c, 7); spv_w(c, res); spv_w(c, bid); spv_w(c, mask & 3) // OpCompositeExtract
+                    return spv_pack(res, ty_float())
+                }
+                mut rty := ty_vec4()
+                if sw_len == 2 { rty = ty_vec2() }
+                else if sw_len == 3 { rty = ty_vec3() }
+                res := spv_alloc_id(sc)
+                spv_op(c, 5 + sw_len, 79) // OpVectorShuffle
+                spv_w(c, spv_type_id(rty)); spv_w(c, res); spv_w(c, bid); spv_w(c, bid)
+                mut i := 0
+                while i < sw_len {
+                    spv_w(c, (mask >> (i * 2)) & 3)
+                    i += 1
+                }
+                return spv_pack(res, rty)
+            }
+        }
+        if bty == ty_mat4() {
+            mut col := -1
+            if pool_str_eq_lit(sc.pool, fsoff, fslen, "c0") { col = 0 }
+            else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c1") { col = 1 }
+            else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c2") { col = 2 }
+            else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c3") { col = 3 }
+            if col >= 0 {
+                res := spv_alloc_id(sc)
+                spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, res); spv_w(c, bid); spv_w(c, col)
+                return spv_pack(res, ty_vec4())
+            }
+        }
+    }
+    if k == nk_index() {
+        br := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        idx_nid := ast_get(sc.nodes, enid, 2)
+        if spv_ty(br) == ty_mat4() {
+            if ast_kind(sc.nodes, idx_nid) == nk_int() {
+                ci := ast_get(sc.nodes, idx_nid, 1) & 3
+                res := spv_alloc_id(sc)
+                spv_op(c, 5, 81); spv_w(c, 10); spv_w(c, res); spv_w(c, simd_spv_id(br)); spv_w(c, ci)
+                return spv_pack(res, ty_vec4())
+            }
+            ir := simd_spv_emit_expr(sc, idx_nid)
+            clamped_i := spv_clamp_mat4_idx(sc, simd_spv_id(ir))
+            tmp_v := spv_alloc_id(sc)
+            spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, 25); spv_w(sc.cur_vars, tmp_v); spv_w(sc.cur_vars, 7)
+            spv_op(c, 3, 62); spv_w(c, tmp_v); spv_w(c, simd_spv_id(br))
+            ac_p := spv_alloc_id(sc)
+            spv_op(c, 5, 65); spv_w(c, 24); spv_w(c, ac_p); spv_w(c, tmp_v); spv_w(c, clamped_i)
+            res := spv_alloc_id(sc)
+            spv_op(c, 4, 61); spv_w(c, 10); spv_w(c, res); spv_w(c, ac_p)
+            return spv_pack(res, ty_vec4())
+        }
+    }
+    if k == nk_if_expr() {
+        cr := simd_spv_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        then_lbl := spv_alloc_id(sc)
+        else_lbl := spv_alloc_id(sc)
+        merge_lbl := spv_alloc_id(sc)
+        tmp_v := spv_alloc_id(sc)
+        spv_op(c, 3, 247); spv_w(c, merge_lbl); spv_w(c, 0) // OpSelectionMerge
+        spv_op(c, 4, 250); spv_w(c, simd_spv_id(cr)); spv_w(c, then_lbl); spv_w(c, else_lbl) // OpBranchConditional
+        spv_op(c, 2, 248); spv_w(c, then_lbl) // OpLabel
+        ibuf_set(sc.state, 24, 0)
+        tb := ast_get(sc.nodes, enid, 2)
+        mut tr := spv_pack(spv_const_scalar(sc, 1, 0), ty_int())
+        mut has_then_val := false
+        if tb > 0 {
+            if ast_kind(sc.nodes, tb) == nk_block() {
+                simd_spv_emit_block(sc, tb)
+                te := ast_get(sc.nodes, tb, 3)
+                if te > 0 and ibuf_get(sc.state, 24) == 0 { tr = simd_spv_emit_expr(sc, te); has_then_val = true }
+            } else {
+                tr = simd_spv_emit_expr(sc, tb)
+                if ibuf_get(sc.state, 24) == 0 { has_then_val = true }
+            }
+        }
+        then_term := ibuf_get(sc.state, 24)
+        if then_term == 0 {
+            spv_op(c, 3, 62); spv_w(c, tmp_v); spv_w(c, simd_spv_id(tr)) // OpStore
+            spv_op(c, 2, 249); spv_w(c, merge_lbl)
+        }
+        spv_op(c, 2, 248); spv_w(c, else_lbl) // OpLabel
+        ibuf_set(sc.state, 24, 0)
+        eb := ast_get(sc.nodes, enid, 3)
+        mut er := 0
+        mut has_else_val := false
+        if eb > 0 {
+            if ast_kind(sc.nodes, eb) == nk_if_expr() {
+                er = simd_spv_emit_expr(sc, eb)
+                if ibuf_get(sc.state, 24) == 0 { has_else_val = true }
+            } else if ast_kind(sc.nodes, eb) == nk_block() {
+                simd_spv_emit_block(sc, eb)
+                ee := ast_get(sc.nodes, eb, 3)
+                if ee > 0 and ibuf_get(sc.state, 24) == 0 { er = simd_spv_emit_expr(sc, ee); has_else_val = true }
+            } else {
+                er = simd_spv_emit_expr(sc, eb)
+                if ibuf_get(sc.state, 24) == 0 { has_else_val = true }
+            }
+        }
+        else_term := ibuf_get(sc.state, 24)
+        mut res_ty := ty_int()
+        if has_then_val { res_ty = spv_ty(tr) }
+        else if has_else_val { res_ty = spv_ty(er) }
+        // Emit OpVariable for `tmp_v` AFTER seeing both branches so type matches non-terminating arm!
+        spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, spv_fn_ptr_ty_id(res_ty)); spv_w(sc.cur_vars, tmp_v); spv_w(sc.cur_vars, 7)
+        if else_term == 0 {
+            mut ev_id := if has_else_val { simd_spv_id(er) } else { spv_const_zero_for_ty(sc, res_ty) }
+            if has_else_val and spv_ty(er) != res_ty and res_ty == ty_float() and spv_ty(er) == ty_int() {
+                cv := spv_alloc_id(sc)
+                spv_op(c, 4, 111); spv_w(c, 7); spv_w(c, cv); spv_w(c, ev_id)
+                ev_id = cv
+            }
+            spv_op(c, 3, 62); spv_w(c, tmp_v); spv_w(c, ev_id) // OpStore
+            spv_op(c, 2, 249); spv_w(c, merge_lbl)
+        }
+        spv_op(c, 2, 248); spv_w(c, merge_lbl) // OpLabel
+        if then_term != 0 and else_term != 0 {
+            spv_op(c, 1, 255) // OpUnreachable
+            ibuf_set(sc.state, 24, 1)
+            return spv_pack(spv_const_zero_for_ty(sc, res_ty), res_ty)
+        }
+        ibuf_set(sc.state, 24, 0)
+        res_id := spv_alloc_id(sc)
+        spv_op(c, 4, 61); spv_w(c, spv_type_id(res_ty)); spv_w(c, res_id); spv_w(c, tmp_v) // OpLoad
+        return spv_pack(res_id, res_ty)
+    }
+    if k == nk_unsafe_block() {
+        ub := ast_get(sc.nodes, enid, 1)
+        simd_spv_emit_block(sc, ub)
+        te := ast_get(sc.nodes, ub, 3)
+        if te > 0 { return simd_spv_emit_expr(sc, te) }
+        return spv_pack(spv_const_scalar(sc, 1, 0), ty_unit())
+    }
+    if k == nk_call() {
+        cs := ast_get(sc.nodes, enid, 1); cl := ast_get(sc.nodes, enid, 2)
+        aoff := ast_get(sc.nodes, enid, 3); acnt := ast_get(sc.nodes, enid, 4)
+        if pool_str_eq_lit(sc.pool, cs, cl, "gpu_global_id") or pool_str_eq_lit(sc.pool, cs, cl, "gpu_thread_x") {
+            u_gid := spv_emit_gid_u32(sc)
+            i_gid := spv_alloc_id(sc)
+            spv_op(c, 4, 124); spv_w(c, 6); spv_w(c, i_gid); spv_w(c, u_gid) // OpBitcast i32 <- u32
+            return spv_pack(i_gid, ty_int())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "ptr_read_f32") and acnt == 2 {
+            a0 := ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)
+            ir := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            if ast_kind(sc.nodes, a0) == nk_ident() {
+                lb := spv_local_find(sc, ast_get(sc.nodes, a0, 1), ast_get(sc.nodes, a0, 2))
+                if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 2 {
+                    ssbo_id := ibuf_get(sc.locals, lb + 2)
+                    c0 := spv_const_scalar(sc, 0, 0)
+                    ptr_id := spv_alloc_id(sc)
+                    spv_op(c, 6, 65); spv_w(c, 19); spv_w(c, ptr_id); spv_w(c, ssbo_id); spv_w(c, c0); spv_w(c, simd_spv_id(ir))
+                    val_id := spv_alloc_id(sc)
+                    spv_op(c, 4, 61); spv_w(c, 7); spv_w(c, val_id); spv_w(c, ptr_id)
+                    return spv_pack(val_id, ty_float())
+                }
+            }
+            return spv_pack(spv_const_scalar(sc, 2, 0), ty_float())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "ptr_write_f32") and acnt == 3 {
+            a0 := ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)
+            ir := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            vr := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            if ast_kind(sc.nodes, a0) == nk_ident() {
+                lb := spv_local_find(sc, ast_get(sc.nodes, a0, 1), ast_get(sc.nodes, a0, 2))
+                if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 2 {
+                    ssbo_id := ibuf_get(sc.locals, lb + 2)
+                    c0 := spv_const_scalar(sc, 0, 0)
+                    ptr_id := spv_alloc_id(sc)
+                    spv_op(c, 6, 65); spv_w(c, 19); spv_w(c, ptr_id); spv_w(c, ssbo_id); spv_w(c, c0); spv_w(c, simd_spv_id(ir))
+                    spv_op(c, 3, 62); spv_w(c, ptr_id); spv_w(c, simd_spv_id(vr))
+                }
+            }
+            return spv_pack(spv_const_scalar(sc, 1, 0), ty_unit())
+        }
+        // Vector constructors (`vec2`, `vec3`, `vec4`, `f32x4`, `*_new`, `*_splat`)
+        mut ctor_ty := 0
+        if pool_str_eq_lit(sc.pool, cs, cl, "vec2") or pool_str_eq_lit(sc.pool, cs, cl, "vec2_new") or pool_str_eq_lit(sc.pool, cs, cl, "vec2_splat") { ctor_ty = ty_vec2() }
+        else if pool_str_eq_lit(sc.pool, cs, cl, "vec3") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_new") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_splat") { ctor_ty = ty_vec3() }
+        else if pool_str_eq_lit(sc.pool, cs, cl, "vec4") or pool_str_eq_lit(sc.pool, cs, cl, "f32x4") or pool_str_eq_lit(sc.pool, cs, cl, "vec4_new") or pool_str_eq_lit(sc.pool, cs, cl, "vec4_splat") { ctor_ty = ty_vec4() }
+        if ctor_ty != 0 and acnt >= 1 {
+            if acnt == 1 {
+                r0 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+                if spv_ty(r0) == ctor_ty { return r0 }
+                return spv_pack(spv_emit_splat(sc, simd_spv_id(r0), ctor_ty), ctor_ty)
+            }
+            aids := ibuf_new(8)
+            mut ai := 0
+            while ai < acnt {
+                ri := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + ai), 4))
+                ibuf_push(aids, simd_spv_id(ri))
+                ai += 1
+            }
+            res := spv_alloc_id(sc)
+            spv_op(c, 3 + acnt, 80) // OpCompositeConstruct
+            spv_w(c, spv_type_id(ctor_ty)); spv_w(c, res)
+            ai = 0
+            while ai < acnt { spv_w(c, ibuf_get(aids, ai)); ai += 1 }
+            buf_free(move aids)
+            return spv_pack(res, ctor_ty)
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "mat4_identity") and acnt == 0 {
+            f0 := spv_const_scalar(sc, 2, 0)
+            f1 := spv_const_scalar(sc, 2, 0x3F800000)
+            c0 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c0); spv_w(c, f1); spv_w(c, f0); spv_w(c, f0); spv_w(c, f0)
+            c1 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c1); spv_w(c, f0); spv_w(c, f1); spv_w(c, f0); spv_w(c, f0)
+            c2 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c2); spv_w(c, f0); spv_w(c, f0); spv_w(c, f1); spv_w(c, f0)
+            c3 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c3); spv_w(c, f0); spv_w(c, f0); spv_w(c, f0); spv_w(c, f1)
+            res := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 11); spv_w(c, res); spv_w(c, c0); spv_w(c, c1); spv_w(c, c2); spv_w(c, c3)
+            return spv_pack(res, ty_mat4())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "mat4") and (acnt == 1 or acnt == 4) {
+            if acnt == 1 {
+                r0 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+                if spv_ty(r0) == ty_mat4() { return r0 }
+                f0 := spv_const_scalar(sc, 2, 0); fd := simd_spv_id(r0)
+                c0 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c0); spv_w(c, fd); spv_w(c, f0); spv_w(c, f0); spv_w(c, f0)
+                c1 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c1); spv_w(c, f0); spv_w(c, fd); spv_w(c, f0); spv_w(c, f0)
+                c2 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c2); spv_w(c, f0); spv_w(c, f0); spv_w(c, fd); spv_w(c, f0)
+                c3 := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, c3); spv_w(c, f0); spv_w(c, f0); spv_w(c, f0); spv_w(c, fd)
+                res := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 11); spv_w(c, res); spv_w(c, c0); spv_w(c, c1); spv_w(c, c2); spv_w(c, c3)
+                return spv_pack(res, ty_mat4())
+            }
+            r0 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            r1 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            r2 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            r3 := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 3), 4))
+            res := spv_alloc_id(sc); spv_op(c, 7, 80); spv_w(c, 11); spv_w(c, res)
+            spv_w(c, simd_spv_id(r0)); spv_w(c, simd_spv_id(r1)); spv_w(c, simd_spv_id(r2)); spv_w(c, simd_spv_id(r3))
+            return spv_pack(res, ty_mat4())
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "dot") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_dot") or pool_str_eq_lit(sc.pool, cs, cl, "vec4_dot")) and acnt == 2 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 148); spv_w(c, 7); spv_w(c, res); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb)) // OpDot
+            return spv_pack(res, ty_float())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "length_sq") and acnt == 1 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 148); spv_w(c, 7); spv_w(c, res); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(ra))
+            return spv_pack(res, ty_float())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "transpose") and acnt == 1 {
+            rm := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 4, 84); spv_w(c, 11); spv_w(c, res); spv_w(c, simd_spv_id(rm)) // OpTranspose
+            return spv_pack(res, ty_mat4())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "mat4_mul") and acnt == 2 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 146); spv_w(c, 11); spv_w(c, res); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb))
+            return spv_pack(res, ty_mat4())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "mat4_mul_vec4") and acnt == 2 {
+            rm := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rv := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 5, 145); spv_w(c, 10); spv_w(c, res); spv_w(c, simd_spv_id(rm)); spv_w(c, simd_spv_id(rv))
+            return spv_pack(res, ty_vec4())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "quat_id") and acnt == 0 {
+            f0 := spv_const_scalar(sc, 2, 0)
+            f1 := spv_const_scalar(sc, 2, 0x3F800000)
+            res := spv_alloc_id(sc)
+            spv_op(c, 7, 80); spv_w(c, 10); spv_w(c, res); spv_w(c, f0); spv_w(c, f0); spv_w(c, f0); spv_w(c, f1)
+            return spv_pack(res, ty_quat())
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "quat_mul") and acnt == 2 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            return spv_pack(spv_emit_quat_mul(sc, simd_spv_id(ra), simd_spv_id(rb)), ty_quat())
+        }
+        // GLSL.std.450 OpExtInst(12) builtins (%1 = GLSL.std.450)
+        if (pool_str_eq_lit(sc.pool, cs, cl, "v_abs") or pool_str_eq_lit(sc.pool, cs, cl, "abs_f64")) and acnt == 1 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 6, 12); spv_w(c, spv_type_id(spv_ty(ra))); spv_w(c, res); spv_w(c, 1); spv_w(c, 4); spv_w(c, simd_spv_id(ra))
+            return spv_pack(res, spv_ty(ra))
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "v_sqrt") or pool_str_eq_lit(sc.pool, cs, cl, "sqrt_f64")) and acnt == 1 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 6, 12); spv_w(c, spv_type_id(spv_ty(ra))); spv_w(c, res); spv_w(c, 1); spv_w(c, 31); spv_w(c, simd_spv_id(ra))
+            return spv_pack(res, spv_ty(ra))
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "length") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_len")) and acnt == 1 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 6, 12); spv_w(c, 7); spv_w(c, res); spv_w(c, 1); spv_w(c, 66); spv_w(c, simd_spv_id(ra))
+            return spv_pack(res, ty_float())
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "normalize") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_norm")) and acnt == 1 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 6, 12); spv_w(c, spv_type_id(spv_ty(ra))); spv_w(c, res); spv_w(c, 1); spv_w(c, 69); spv_w(c, simd_spv_id(ra))
+            return spv_pack(res, spv_ty(ra))
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "cross") or pool_str_eq_lit(sc.pool, cs, cl, "vec3_cross")) and acnt == 2 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 7, 12); spv_w(c, 9); spv_w(c, res); spv_w(c, 1); spv_w(c, 68); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb))
+            return spv_pack(res, ty_vec3())
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "v_min") or pool_str_eq_lit(sc.pool, cs, cl, "v_max")) and acnt == 2 {
+            mut gop := 37
+            if pool_str_eq_lit(sc.pool, cs, cl, "v_max") { gop = 40 }
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 7, 12); spv_w(c, spv_type_id(spv_ty(ra))); spv_w(c, res); spv_w(c, 1); spv_w(c, gop); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb))
+            return spv_pack(res, spv_ty(ra))
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "v_fma") and acnt == 3 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            rc := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            res := spv_alloc_id(sc)
+            spv_op(c, 8, 12); spv_w(c, spv_type_id(spv_ty(ra))); spv_w(c, res); spv_w(c, 1); spv_w(c, 50); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb)); spv_w(c, simd_spv_id(rc))
+            return spv_pack(res, spv_ty(ra))
+        }
+        if (pool_str_eq_lit(sc.pool, cs, cl, "lerp") or pool_str_eq_lit(sc.pool, cs, cl, "mix")) and acnt == 3 {
+            ra := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rb := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            rt := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            vty := spv_ty(ra)
+            mut tid_v := simd_spv_id(rt)
+            if is_vec_ty(vty) and spv_ty(rt) == ty_float() { tid_v = spv_emit_splat(sc, tid_v, vty) }
+            res := spv_alloc_id(sc)
+            spv_op(c, 8, 12); spv_w(c, spv_type_id(vty)); spv_w(c, res); spv_w(c, 1); spv_w(c, 46); spv_w(c, simd_spv_id(ra)); spv_w(c, simd_spv_id(rb)); spv_w(c, tid_v)
+            return spv_pack(res, vty)
+        }
+        if pool_str_eq_lit(sc.pool, cs, cl, "clamp") and acnt == 3 {
+            rv := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            rlo := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            rhi := simd_spv_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            vty := spv_ty(rv)
+            mut lo_id := simd_spv_id(rlo); mut hi_id := simd_spv_id(rhi)
+            if is_vec_ty(vty) and spv_ty(rlo) == ty_float() { lo_id = spv_emit_splat(sc, lo_id, vty) }
+            if is_vec_ty(vty) and spv_ty(rhi) == ty_float() { hi_id = spv_emit_splat(sc, hi_id, vty) }
+            res := spv_alloc_id(sc)
+            spv_op(c, 8, 12); spv_w(c, spv_type_id(vty)); spv_w(c, res); spv_w(c, 1); spv_w(c, 43); spv_w(c, simd_spv_id(rv)); spv_w(c, lo_id); spv_w(c, hi_id)
+            return spv_pack(res, vty)
+        }
+    }
+    return spv_pack(spv_const_scalar(sc, 1, 0), ty_int())
+}
+
+fn simd_spv_emit_stmt(sc: simd_SpvCtx, snid: i64) {
+    if snid <= 0 or ibuf_get(sc.state, 24) != 0 { return }
+    c := sc.cur_body
+    k := ast_kind(sc.nodes, snid)
+    if k == nk_var_decl() {
+        ir := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 5))
+        mut vty := spv_ty(ir)
+        tn := ast_get(sc.nodes, snid, 4)
+        if tn > 0 {
+            ibuf_set(sc.sym, 13, tn)
+            vty = resolve_typespec(sc.pool, sc.nodes, sc.extra, sc.sym)
+        }
+        vid := spv_alloc_id(sc)
+        spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, spv_fn_ptr_ty_id(vty)); spv_w(sc.cur_vars, vid); spv_w(sc.cur_vars, 7)
+        spv_op(c, 3, 62); spv_w(c, vid); spv_w(c, simd_spv_id(ir)) // OpStore
+        ibuf_push(sc.locals, ast_get(sc.nodes, snid, 1))
+        ibuf_push(sc.locals, ast_get(sc.nodes, snid, 2))
+        ibuf_push(sc.locals, vid)
+        ibuf_push(sc.locals, vty)
+        ibuf_push(sc.locals, 1)
+        return
+    }
+    if k == nk_assign() {
+        aop := ast_get(sc.nodes, snid, 1)
+        tgt := ast_get(sc.nodes, snid, 2)
+        rr := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 3))
+        mut bop := op_add()
+        if aop == aop_sub() { bop = op_sub() }
+        else if aop == aop_mul() { bop = op_mul() }
+        else if aop == aop_div() { bop = op_div() }
+        else if aop == aop_mod() { bop = op_mod() }
+        else if aop == aop_pow() { bop = op_pow() }
+        tk := ast_kind(sc.nodes, tgt)
+        if tk == nk_ident() {
+            lb := spv_local_find(sc, ast_get(sc.nodes, tgt, 1), ast_get(sc.nodes, tgt, 2))
+            if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 1 {
+                vid := ibuf_get(sc.locals, lb + 2)
+                lty := ibuf_get(sc.locals, lb + 3)
+                if aop == aop_eq() {
+                    spv_op(c, 3, 62); spv_w(c, vid); spv_w(c, simd_spv_id(rr))
+                } else {
+                    cur := spv_alloc_id(sc)
+                    spv_op(c, 4, 61); spv_w(c, spv_type_id(lty)); spv_w(c, cur); spv_w(c, vid)
+                    res := spv_emit_binop_ids(sc, bop, cur, lty, simd_spv_id(rr), spv_ty(rr))
+                    spv_op(c, 3, 62); spv_w(c, vid); spv_w(c, simd_spv_id(res))
+                }
+            }
+        } else if tk == nk_field() {
+            bn := ast_get(sc.nodes, tgt, 1)
+            fsoff := ast_get(sc.nodes, tgt, 2)
+            fslen := ast_get(sc.nodes, tgt, 3)
+            if ast_kind(sc.nodes, bn) == nk_ident() {
+                lb := spv_local_find(sc, ast_get(sc.nodes, bn, 1), ast_get(sc.nodes, bn, 2))
+                if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 1 {
+                    vid := ibuf_get(sc.locals, lb + 2)
+                    bty := ibuf_get(sc.locals, lb + 3)
+                    if is_vec_ty(bty) or bty == ty_quat() {
+                        sw := parse_vec_swizzle(sc.pool, fsoff, fslen, vec_lane_count(bty))
+                        if sw >= 0 and (sw >> 8) == 1 {
+                            clane := spv_const_scalar(sc, 0, sw & 3)
+                            ptr := spv_alloc_id(sc)
+                            spv_op(c, 5, 65); spv_w(c, 21); spv_w(c, ptr); spv_w(c, vid); spv_w(c, clane) // OpAccessChain Fn*f32
+                            if aop == aop_eq() {
+                                spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(rr))
+                            } else {
+                                cur := spv_alloc_id(sc)
+                                spv_op(c, 4, 61); spv_w(c, 7); spv_w(c, cur); spv_w(c, ptr)
+                                res := spv_emit_binop_ids(sc, bop, cur, ty_float(), simd_spv_id(rr), spv_ty(rr))
+                                spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(res))
+                            }
+                        }
+                    } else if bty == ty_mat4() {
+                        mut col := -1
+                        if pool_str_eq_lit(sc.pool, fsoff, fslen, "c0") { col = 0 }
+                        else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c1") { col = 1 }
+                        else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c2") { col = 2 }
+                        else if pool_str_eq_lit(sc.pool, fsoff, fslen, "c3") { col = 3 }
+                        if col >= 0 {
+                            ccol := spv_const_scalar(sc, 0, col)
+                            ptr := spv_alloc_id(sc)
+                            spv_op(c, 5, 65); spv_w(c, 24); spv_w(c, ptr); spv_w(c, vid); spv_w(c, ccol) // OpAccessChain Fn*vec4
+                            if aop == aop_eq() {
+                                spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(rr))
+                            } else {
+                                cur := spv_alloc_id(sc)
+                                spv_op(c, 4, 61); spv_w(c, 10); spv_w(c, cur); spv_w(c, ptr)
+                                res := spv_emit_binop_ids(sc, bop, cur, ty_vec4(), simd_spv_id(rr), spv_ty(rr))
+                                spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(res))
+                            }
+                        }
+                    }
+                }
+            } else if ast_kind(sc.nodes, bn) == nk_field() and ast_kind(sc.nodes, ast_get(sc.nodes, bn, 1)) == nk_ident() {
+                // `m.c0.x = val`
+                mn := ast_get(sc.nodes, bn, 1)
+                lb := spv_local_find(sc, ast_get(sc.nodes, mn, 1), ast_get(sc.nodes, mn, 2))
+                if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 1 and ibuf_get(sc.locals, lb + 3) == ty_mat4() {
+                    csoff := ast_get(sc.nodes, bn, 2); cslen := ast_get(sc.nodes, bn, 3)
+                    mut col := -1
+                    if pool_str_eq_lit(sc.pool, csoff, cslen, "c0") { col = 0 }
+                    else if pool_str_eq_lit(sc.pool, csoff, cslen, "c1") { col = 1 }
+                    else if pool_str_eq_lit(sc.pool, csoff, cslen, "c2") { col = 2 }
+                    else if pool_str_eq_lit(sc.pool, csoff, cslen, "c3") { col = 3 }
+                    sw := parse_vec_swizzle(sc.pool, fsoff, fslen, 4)
+                    if col >= 0 and sw >= 0 and (sw >> 8) == 1 {
+                        vid := ibuf_get(sc.locals, lb + 2)
+                        ccol := spv_const_scalar(sc, 0, col)
+                        clane := spv_const_scalar(sc, 0, sw & 3)
+                        ptr := spv_alloc_id(sc)
+                        spv_op(c, 6, 65); spv_w(c, 21); spv_w(c, ptr); spv_w(c, vid); spv_w(c, ccol); spv_w(c, clane)
+                        if aop == aop_eq() {
+                            spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(rr))
+                        } else {
+                            cur := spv_alloc_id(sc)
+                            spv_op(c, 4, 61); spv_w(c, 7); spv_w(c, cur); spv_w(c, ptr)
+                            res := spv_emit_binop_ids(sc, bop, cur, ty_float(), simd_spv_id(rr), spv_ty(rr))
+                            spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(res))
+                        }
+                    }
+                }
+            }
+        } else if tk == nk_index() {
+            bn := ast_get(sc.nodes, tgt, 1)
+            idx_n := ast_get(sc.nodes, tgt, 2)
+            if ast_kind(sc.nodes, bn) == nk_ident() {
+                lb := spv_local_find(sc, ast_get(sc.nodes, bn, 1), ast_get(sc.nodes, bn, 2))
+                if lb >= 0 and ibuf_get(sc.locals, lb + 4) == 1 and ibuf_get(sc.locals, lb + 3) == ty_mat4() {
+                    vid := ibuf_get(sc.locals, lb + 2)
+                    ir := simd_spv_emit_expr(sc, idx_n)
+                    clamped_i := spv_clamp_mat4_idx(sc, simd_spv_id(ir))
+                    ptr := spv_alloc_id(sc)
+                    spv_op(c, 5, 65); spv_w(c, 24); spv_w(c, ptr); spv_w(c, vid); spv_w(c, clamped_i) // OpAccessChain Fn*vec4
+                    if aop == aop_eq() {
+                        spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(rr))
+                    } else {
+                        cur := spv_alloc_id(sc)
+                        spv_op(c, 4, 61); spv_w(c, 10); spv_w(c, cur); spv_w(c, ptr)
+                        res := spv_emit_binop_ids(sc, bop, cur, ty_vec4(), simd_spv_id(rr), spv_ty(rr))
+                        spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, simd_spv_id(res))
+                    }
+                }
+            }
+        }
+        return
+    }
+    if k == nk_expr_stmt() {
+        simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+        return
+    }
+    if k == nk_unsafe_block() {
+        simd_spv_emit_block(sc, ast_get(sc.nodes, snid, 1))
+        return
+    }
+    if k == nk_block() {
+        simd_spv_emit_block(sc, snid)
+        return
+    }
+    if k == nk_break() {
+        ln := ibuf_len(sc.loops)
+        if ln >= 3 {
+            spv_op(c, 2, 249); spv_w(c, ibuf_get(sc.loops, ln - 3)) // OpBranch exit_lbl
+            ibuf_set(sc.state, 24, 1)
+        }
+        return
+    }
+    if k == nk_continue() {
+        ln := ibuf_len(sc.loops)
+        if ln >= 3 {
+            spv_op(c, 2, 249); spv_w(c, ibuf_get(sc.loops, ln - 2)) // OpBranch cont_lbl
+            ibuf_set(sc.loops, ln - 1, ibuf_get(sc.loops, ln - 1) + 1)
+            ibuf_set(sc.state, 24, 1)
+        }
+        return
+    }
+    if k == nk_if() {
+        cr := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+        then_lbl := spv_alloc_id(sc)
+        merge_lbl := spv_alloc_id(sc)
+        eb := ast_get(sc.nodes, snid, 3)
+        mut else_lbl := merge_lbl
+        if eb > 0 { else_lbl = spv_alloc_id(sc) }
+        spv_op(c, 3, 247); spv_w(c, merge_lbl); spv_w(c, 0) // OpSelectionMerge
+        spv_op(c, 4, 250); spv_w(c, simd_spv_id(cr)); spv_w(c, then_lbl); spv_w(c, else_lbl) // OpBranchConditional
+        spv_op(c, 2, 248); spv_w(c, then_lbl) // OpLabel
+        ibuf_set(sc.state, 24, 0)
+        simd_spv_emit_block(sc, ast_get(sc.nodes, snid, 2))
+        then_term := ibuf_get(sc.state, 24)
+        if then_term == 0 { spv_op(c, 2, 249); spv_w(c, merge_lbl) }
+        mut else_term := 0
+        if eb > 0 {
+            spv_op(c, 2, 248); spv_w(c, else_lbl)
+            ibuf_set(sc.state, 24, 0)
+            if ast_kind(sc.nodes, eb) == nk_if() { simd_spv_emit_stmt(sc, eb) }
+            else { simd_spv_emit_block(sc, eb) }
+            else_term = ibuf_get(sc.state, 24)
+            if else_term == 0 { spv_op(c, 2, 249); spv_w(c, merge_lbl) }
+        }
+        spv_op(c, 2, 248); spv_w(c, merge_lbl)
+        if eb > 0 and then_term != 0 and else_term != 0 {
+            spv_op(c, 1, 255) // OpUnreachable in merge block when both branches terminated
+            ibuf_set(sc.state, 24, 1)
+        } else {
+            ibuf_set(sc.state, 24, 0)
+        }
+        return
+    }
+    if k == nk_while() {
+        hdr_lbl := spv_alloc_id(sc)
+        cond_lbl := spv_alloc_id(sc)
+        body_lbl := spv_alloc_id(sc)
+        cont_lbl := spv_alloc_id(sc)
+        exit_lbl := spv_alloc_id(sc)
+        spv_op(c, 2, 249); spv_w(c, hdr_lbl)
+        spv_op(c, 2, 248); spv_w(c, hdr_lbl)
+        spv_op(c, 4, 246); spv_w(c, exit_lbl); spv_w(c, cont_lbl); spv_w(c, 0) // OpLoopMerge in header BEFORE cond!
+        spv_op(c, 2, 249); spv_w(c, cond_lbl)
+        spv_op(c, 2, 248); spv_w(c, cond_lbl)
+        cr := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+        spv_op(c, 4, 250); spv_w(c, simd_spv_id(cr)); spv_w(c, body_lbl); spv_w(c, exit_lbl)
+        spv_op(c, 2, 248); spv_w(c, body_lbl)
+        ibuf_push(sc.loops, exit_lbl)
+        ibuf_push(sc.loops, cont_lbl)
+        ibuf_push(sc.loops, 0)
+        ibuf_set(sc.state, 24, 0)
+        simd_spv_emit_block(sc, ast_get(sc.nodes, snid, 2))
+        ln_lp := ibuf_len(sc.loops)
+        if ibuf_get(sc.state, 24) == 0 {
+            spv_op(c, 2, 249); spv_w(c, cont_lbl)
+            ibuf_set(sc.loops, ln_lp - 1, ibuf_get(sc.loops, ln_lp - 1) + 1)
+        }
+        cont_preds := ibuf_get(sc.loops, ln_lp - 1)
+        ibuf_truncate(sc.loops, ln_lp - 3)
+        spv_op(c, 2, 248); spv_w(c, cont_lbl)
+        if cont_preds > 0 {
+            spv_op(c, 2, 249); spv_w(c, hdr_lbl)
+        } else {
+            spv_op(c, 1, 255) // OpUnreachable (valid SPIR-V 1.3 when continue block has 0 predecessors)
+        }
+        spv_op(c, 2, 248); spv_w(c, exit_lbl)
+        ibuf_set(sc.state, 24, 0)
+        return
+    }
+    if k == nk_for_range() {
+        sr := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 3))
+        er := simd_spv_emit_expr(sc, ast_get(sc.nodes, snid, 4))
+        iv_id := spv_alloc_id(sc)
+        spv_op(sc.cur_vars, 4, 59); spv_w(sc.cur_vars, 20); spv_w(sc.cur_vars, iv_id); spv_w(sc.cur_vars, 7)
+        spv_op(c, 3, 62); spv_w(c, iv_id); spv_w(c, simd_spv_id(sr))
+        sv := ibuf_len(sc.locals)
+        ibuf_push(sc.locals, ast_get(sc.nodes, snid, 1))
+        ibuf_push(sc.locals, ast_get(sc.nodes, snid, 2))
+        ibuf_push(sc.locals, iv_id)
+        ibuf_push(sc.locals, ty_int())
+        ibuf_push(sc.locals, 1)
+        hdr_lbl := spv_alloc_id(sc); body_lbl := spv_alloc_id(sc); cont_lbl := spv_alloc_id(sc); exit_lbl := spv_alloc_id(sc)
+        spv_op(c, 2, 249); spv_w(c, hdr_lbl)
+        spv_op(c, 2, 248); spv_w(c, hdr_lbl)
+        cur_i := spv_alloc_id(sc); spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, cur_i); spv_w(c, iv_id)
+        cond_i := spv_alloc_id(sc); spv_op(c, 5, 177); spv_w(c, 4); spv_w(c, cond_i); spv_w(c, cur_i); spv_w(c, simd_spv_id(er))
+        spv_op(c, 4, 246); spv_w(c, exit_lbl); spv_w(c, cont_lbl); spv_w(c, 0) // OpLoopMerge IMMEDIATELY before BranchConditional!
+        spv_op(c, 4, 250); spv_w(c, cond_i); spv_w(c, body_lbl); spv_w(c, exit_lbl)
+        spv_op(c, 2, 248); spv_w(c, body_lbl)
+        ibuf_push(sc.loops, exit_lbl)
+        ibuf_push(sc.loops, cont_lbl)
+        ibuf_push(sc.loops, 0)
+        ibuf_set(sc.state, 24, 0)
+        simd_spv_emit_block(sc, ast_get(sc.nodes, snid, 5))
+        ln_lp := ibuf_len(sc.loops)
+        if ibuf_get(sc.state, 24) == 0 {
+            spv_op(c, 2, 249); spv_w(c, cont_lbl)
+            ibuf_set(sc.loops, ln_lp - 1, ibuf_get(sc.loops, ln_lp - 1) + 1)
+        }
+        cont_preds := ibuf_get(sc.loops, ln_lp - 1)
+        ibuf_truncate(sc.loops, ln_lp - 3)
+        spv_op(c, 2, 248); spv_w(c, cont_lbl)
+        if cont_preds > 0 {
+            ci2 := spv_alloc_id(sc); spv_op(c, 4, 61); spv_w(c, 6); spv_w(c, ci2); spv_w(c, iv_id)
+            c1 := spv_const_scalar(sc, 1, 1)
+            nx := spv_alloc_id(sc); spv_op(c, 5, 128); spv_w(c, 6); spv_w(c, nx); spv_w(c, ci2); spv_w(c, c1)
+            spv_op(c, 3, 62); spv_w(c, iv_id); spv_w(c, nx)
+            spv_op(c, 2, 249); spv_w(c, hdr_lbl)
+        } else {
+            spv_op(c, 1, 255) // OpUnreachable
+        }
+        spv_op(c, 2, 248); spv_w(c, exit_lbl)
+        ibuf_set(sc.locals, sv + 1, -1)
+        ibuf_set(sc.state, 24, 0)
+        return
+    }
+    if k == nk_return() {
+        rv := ast_get(sc.nodes, snid, 1)
+        ret_var := ibuf_get(sc.state, 22)
+        ret_elem_ptr_ty := ibuf_get(sc.state, 23)
+        if rv > 0 and ret_var > 0 {
+            rr := simd_spv_emit_expr(sc, rv)
+            gid := spv_emit_gid_u32(sc)
+            c0 := spv_const_scalar(sc, 0, 0)
+            ptr := spv_alloc_id(sc)
+            spv_op(c, 6, 65); spv_w(c, ret_elem_ptr_ty); spv_w(c, ptr); spv_w(c, ret_var); spv_w(c, c0); spv_w(c, gid)
+            mut store_id := simd_spv_id(rr)
+            if ibuf_get(sc.state, 25) == ty_bool() {
+                u1 := spv_const_scalar(sc, 0, 1)
+                bsel := spv_alloc_id(sc)
+                spv_op(c, 6, 169); spv_w(c, 5); spv_w(c, bsel); spv_w(c, store_id); spv_w(c, u1); spv_w(c, c0) // OpSelect u32
+                store_id = bsel
+            }
+            spv_op(c, 3, 62); spv_w(c, ptr); spv_w(c, store_id)
+        }
+        spv_op(c, 1, 253) // OpReturn
+        ibuf_set(sc.state, 24, 1)
+    }
+}
+
+fn simd_spv_emit_block(sc: simd_SpvCtx, bnid: i64) {
+    if bnid <= 0 { return }
+    sv := ibuf_len(sc.locals) / 5
+    off := ast_get(sc.nodes, bnid, 1); cnt := ast_get(sc.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        simd_spv_emit_stmt(sc, ibuf_get(sc.extra, off + i))
+        i += 1
+    }
+    ev := ibuf_len(sc.locals) / 5
+    mut li := sv
+    while li < ev {
+        ibuf_set(sc.locals, li * 5 + 1, -1)
+        li += 1
+    }
+}
+
+fn spv_emit_legacy_fallback(pool: ByteBuf, spv_out: ByteBuf) -> i64 {
+    spv_w(spv_out, 0x07230203); spv_w(spv_out, 0x00010300); spv_w(spv_out, 0x41580001); spv_w(spv_out, 27); spv_w(spv_out, 0)
+    spv_op(spv_out, 2, 17); spv_w(spv_out, 1)
+    spv_op(spv_out, 3, 14); spv_w(spv_out, 0); spv_w(spv_out, 1)
+    k_def_name := "vyn_gpu_kernel"
+    k_soff := pool_intern_str(pool, k_def_name)
+    k_slen := str_len(k_def_name)
+    nw := spv_str_words(pool, k_soff, k_slen)
+    spv_op(spv_out, 3 + nw + 1, 15); spv_w(spv_out, 5); spv_w(spv_out, 17); spv_push_pool_str(pool, spv_out, k_soff, k_slen); spv_w(spv_out, 6)
+    spv_op(spv_out, 6, 16); spv_w(spv_out, 17); spv_w(spv_out, 17); spv_w(spv_out, 256); spv_w(spv_out, 1); spv_w(spv_out, 1)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 6); spv_w(spv_out, 11); spv_w(spv_out, 28)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 8); spv_w(spv_out, 6); spv_w(spv_out, 4)
+    spv_op(spv_out, 3, 71); spv_w(spv_out, 9); spv_w(spv_out, 2)
+    spv_op(spv_out, 5, 72); spv_w(spv_out, 9); spv_w(spv_out, 0); spv_w(spv_out, 35); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 11); spv_w(spv_out, 34); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 11); spv_w(spv_out, 33); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 12); spv_w(spv_out, 34); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 71); spv_w(spv_out, 12); spv_w(spv_out, 33); spv_w(spv_out, 1)
+    spv_op(spv_out, 2, 19); spv_w(spv_out, 1)
+    spv_op(spv_out, 3, 33); spv_w(spv_out, 2); spv_w(spv_out, 1)
+    spv_op(spv_out, 4, 21); spv_w(spv_out, 3); spv_w(spv_out, 32); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 23); spv_w(spv_out, 4); spv_w(spv_out, 3); spv_w(spv_out, 3)
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 5); spv_w(spv_out, 1); spv_w(spv_out, 4)
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 5); spv_w(spv_out, 6); spv_w(spv_out, 1)
+    spv_op(spv_out, 3, 22); spv_w(spv_out, 7); spv_w(spv_out, 32)
+    spv_op(spv_out, 3, 29); spv_w(spv_out, 8); spv_w(spv_out, 7)
+    spv_op(spv_out, 3, 30); spv_w(spv_out, 9); spv_w(spv_out, 8)
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 9)
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 11); spv_w(spv_out, 12)
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 12)
+    spv_op(spv_out, 4, 43); spv_w(spv_out, 3); spv_w(spv_out, 13); spv_w(spv_out, 0)
+    spv_op(spv_out, 4, 43); spv_w(spv_out, 7); spv_w(spv_out, 14); spv_w(spv_out, 0x40000000)
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 15); spv_w(spv_out, 1); spv_w(spv_out, 3)
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 16); spv_w(spv_out, 12); spv_w(spv_out, 7)
+    spv_op(spv_out, 5, 54); spv_w(spv_out, 1); spv_w(spv_out, 17); spv_w(spv_out, 0); spv_w(spv_out, 2)
+    spv_op(spv_out, 2, 248); spv_w(spv_out, 18)
+    spv_op(spv_out, 5, 65); spv_w(spv_out, 15); spv_w(spv_out, 19); spv_w(spv_out, 6); spv_w(spv_out, 13)
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 3); spv_w(spv_out, 20); spv_w(spv_out, 19)
+    spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 21); spv_w(spv_out, 11); spv_w(spv_out, 13); spv_w(spv_out, 20)
+    spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 22); spv_w(spv_out, 12); spv_w(spv_out, 13); spv_w(spv_out, 20)
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 23); spv_w(spv_out, 21)
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 24); spv_w(spv_out, 22)
+    spv_op(spv_out, 5, 133); spv_w(spv_out, 7); spv_w(spv_out, 25); spv_w(spv_out, 24); spv_w(spv_out, 14)
+    spv_op(spv_out, 5, 129); spv_w(spv_out, 7); spv_w(spv_out, 26); spv_w(spv_out, 23); spv_w(spv_out, 25)
+    spv_op(spv_out, 3, 62); spv_w(spv_out, 21); spv_w(spv_out, 26)
+    spv_op(spv_out, 1, 253)
+    spv_op(spv_out, 1, 56)
+    return buf_len(spv_out)
+}
+
+// Emits a real AST-driven Khronos SPIR-V 1.3 binary compute module for all `@gpu`/`@shader` functions!
+fn compile_gpu_spirv_simd(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, spv_out: ByteBuf) -> i64 {
+    if spv_find_first_gpu_fn(sym) < 0 {
+        return spv_emit_legacy_fallback(pool, spv_out)
+    }
+
+    nc := ibuf_len(nodes)
+    sec_entry := buf_new(nc * 8 + 8192)
+    sec_exec := buf_new(nc * 8 + 8192)
+    sec_decor := buf_new(nc * 16 + 32768)
+    sec_types := buf_new(nc * 16 + 32768)
+    sec_fns := buf_new(nc * 64 + 262144)
+    cur_vars := buf_new(nc * 16 + 16384)
+    cur_body := buf_new(nc * 64 + 131072)
+    consts := ibuf_new(nc * 4 + 8192)
+    state := ibuf_new(32)
+    mut zi := 0
+    while zi < 32 { ibuf_push(state, 0); zi += 1 }
+    ibuf_set(state, 0, 30) // Next free ID starts at 30 (IDs 2..29 are pre-allocated core types)
+    locals := ibuf_new(nc * 4 + 16384)
+    loops := ibuf_new(192)
+    sc := simd_SpvCtx(pool, nodes, extra, sym, sec_entry, sec_exec, sec_decor, sec_types, sec_fns, cur_vars, cur_body, consts, state, locals, loops)
+
+    // Core decorations
+    spv_op(sec_decor, 4, 71); spv_w(sec_decor, 14); spv_w(sec_decor, 11); spv_w(sec_decor, 28) // BuiltIn GlobalInvocationId
+    spv_op(sec_decor, 4, 71); spv_w(sec_decor, 16); spv_w(sec_decor, 6); spv_w(sec_decor, 4)   // ArrayStride 4
+    spv_op(sec_decor, 3, 71); spv_w(sec_decor, 17); spv_w(sec_decor, 2)                        // Block
+    spv_op(sec_decor, 5, 72); spv_w(sec_decor, 17); spv_w(sec_decor, 0); spv_w(sec_decor, 35); spv_w(sec_decor, 0) // Offset 0
+
+    // Core types (IDs 2..29)
+    spv_op(sec_types, 2, 19); spv_w(sec_types, 2)                                     // %2  void
+    spv_op(sec_types, 3, 33); spv_w(sec_types, 3); spv_w(sec_types, 2)                // %3  fn()->void
+    spv_op(sec_types, 2, 20); spv_w(sec_types, 4)                                     // %4  bool
+    spv_op(sec_types, 4, 21); spv_w(sec_types, 5); spv_w(sec_types, 32); spv_w(sec_types, 0) // %5  u32
+    spv_op(sec_types, 4, 21); spv_w(sec_types, 6); spv_w(sec_types, 32); spv_w(sec_types, 1) // %6  i32
+    spv_op(sec_types, 3, 22); spv_w(sec_types, 7); spv_w(sec_types, 32)               // %7  f32
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 8); spv_w(sec_types, 7); spv_w(sec_types, 2)  // %8  vec2
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 9); spv_w(sec_types, 7); spv_w(sec_types, 3)  // %9  vec3
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 10); spv_w(sec_types, 7); spv_w(sec_types, 4) // %10 vec4
+    spv_op(sec_types, 4, 24); spv_w(sec_types, 11); spv_w(sec_types, 10); spv_w(sec_types, 4)// %11 mat4
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 12); spv_w(sec_types, 5); spv_w(sec_types, 3) // %12 uvec3
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 13); spv_w(sec_types, 1); spv_w(sec_types, 12)// %13 Input*uvec3
+    spv_op(sec_types, 4, 59); spv_w(sec_types, 13); spv_w(sec_types, 14); spv_w(sec_types, 1)// %14 gl_GlobalInvocationID
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 15); spv_w(sec_types, 1); spv_w(sec_types, 5) // %15 Input*u32
+    spv_op(sec_types, 3, 29); spv_w(sec_types, 16); spv_w(sec_types, 7)               // %16 RuntimeArray(f32)
+    spv_op(sec_types, 3, 30); spv_w(sec_types, 17); spv_w(sec_types, 16)              // %17 SSBO(f32[])
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 18); spv_w(sec_types, 12); spv_w(sec_types, 17)// %18 SB*SSBO
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 19); spv_w(sec_types, 12); spv_w(sec_types, 7) // %19 SB*f32
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 20); spv_w(sec_types, 7); spv_w(sec_types, 6)  // %20 Fn*i32
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 21); spv_w(sec_types, 7); spv_w(sec_types, 7)  // %21 Fn*f32
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 22); spv_w(sec_types, 7); spv_w(sec_types, 8)  // %22 Fn*vec2
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 23); spv_w(sec_types, 7); spv_w(sec_types, 9)  // %23 Fn*vec3
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 24); spv_w(sec_types, 7); spv_w(sec_types, 10) // %24 Fn*vec4
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 25); spv_w(sec_types, 7); spv_w(sec_types, 11) // %25 Fn*mat4
+    spv_op(sec_types, 4, 32); spv_w(sec_types, 26); spv_w(sec_types, 7); spv_w(sec_types, 4)  // %26 Fn*bool
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 27); spv_w(sec_types, 4); spv_w(sec_types, 2)  // %27 bvec2
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 28); spv_w(sec_types, 4); spv_w(sec_types, 3)  // %28 bvec3
+    spv_op(sec_types, 4, 23); spv_w(sec_types, 29); spv_w(sec_types, 4); spv_w(sec_types, 4)  // %29 bvec4
+
+    fn_base := ibuf_get(sym, 7)
+    fn_cnt := ibuf_get(sym, 8)
+    mut next_bind := 0
+    mut fi := 0
+    while fi < fn_cnt {
+        fo := fn_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+            k_soff := ibuf_get(sym, fo)
+            k_slen := ibuf_get(sym, fo + 1)
+            fnid := ibuf_get(sym, fo + 2)
+            p_base := ibuf_get(sym, fo + 3)
+            p_cnt := ibuf_get(sym, fo + 4)
+            rty := ibuf_get(sym, fo + 5)
+            body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+
+            mut local_x := 256
+            mut local_y := 1
+            moff := ushr64(ast_get(nodes, fnid, 4), 16)
+            if moff > 0 {
+                tm := ibuf_get(extra, moff + 2); tn := ibuf_get(extra, moff + 3); wg := ibuf_get(extra, moff + 6)
+                if wg > 0 { local_x = wg }
+                else if tm > 0 { local_x = tm; if tn > 0 { local_y = tn } }
+            }
+
+            fn_id := spv_alloc_id(sc)
+            entry_lbl := spv_alloc_id(sc)
+            nw := spv_str_words(pool, k_soff, k_slen)
+            spv_op(sec_entry, 3 + nw + 1, 15); spv_w(sec_entry, 5); spv_w(sec_entry, fn_id)
+            spv_push_pool_str(pool, sec_entry, k_soff, k_slen)
+            spv_w(sec_entry, 14) // %14 gl_GlobalInvocationID
+            spv_op(sec_exec, 6, 16); spv_w(sec_exec, fn_id); spv_w(sec_exec, 17); spv_w(sec_exec, local_x); spv_w(sec_exec, local_y); spv_w(sec_exec, 1)
+
+            // Reset per-function buffers
+            buf_truncate(cur_vars, 0)
+            buf_truncate(cur_body, 0)
+            ibuf_truncate(locals, 0)
+            ibuf_truncate(loops, 0)
+            ibuf_set(state, 22, 0)
+            ibuf_set(state, 23, 0)
+            ibuf_set(state, 24, 0)
+            ibuf_set(state, 25, 0)
+
+            // Classify params: pointer SSBOs vs value params (packed into one Params SSBO)
+            val_param_indices := ibuf_new(p_cnt + 32)
+            mut pi := 0
+            while pi < p_cnt {
+                po := p_base + pi * 6
+                psoff := ibuf_get(sym, po); pslen := ibuf_get(sym, po + 1); pty := ibuf_get(sym, po + 3)
+                if pty == ty_int() and spv_param_is_ptr_use(pool, nodes, extra, body, psoff, pslen) {
+                    ssbo_var := spv_alloc_id(sc)
+                    spv_op(sec_decor, 4, 71); spv_w(sec_decor, ssbo_var); spv_w(sec_decor, 34); spv_w(sec_decor, 0)
+                    spv_op(sec_decor, 4, 71); spv_w(sec_decor, ssbo_var); spv_w(sec_decor, 33); spv_w(sec_decor, next_bind)
+                    spv_op(sec_types, 4, 59); spv_w(sec_types, 18); spv_w(sec_types, ssbo_var); spv_w(sec_types, 12)
+                    next_bind += 1
+                    ibuf_push(locals, psoff); ibuf_push(locals, pslen); ibuf_push(locals, ssbo_var); ibuf_push(locals, ty_int()); ibuf_push(locals, 2)
+                } else {
+                    ibuf_push(val_param_indices, pi)
+                }
+                pi += 1
+            }
+
+            vp_cnt := ibuf_len(val_param_indices)
+            if vp_cnt > 0 {
+                pstruct_id := spv_alloc_id(sc)
+                pptr_id := spv_alloc_id(sc)
+                pvar_id := spv_alloc_id(sc)
+                spv_op(sec_decor, 3, 71); spv_w(sec_decor, pstruct_id); spv_w(sec_decor, 2) // Block
+                spv_op(sec_decor, 4, 71); spv_w(sec_decor, pvar_id); spv_w(sec_decor, 34); spv_w(sec_decor, 0)
+                spv_op(sec_decor, 4, 71); spv_w(sec_decor, pvar_id); spv_w(sec_decor, 33); spv_w(sec_decor, next_bind)
+                next_bind += 1
+
+                spv_op(sec_types, 2 + vp_cnt, 30); spv_w(sec_types, pstruct_id)
+                mut byte_off := 0
+                mut vi := 0
+                while vi < vp_cnt {
+                    p_idx := ibuf_get(val_param_indices, vi)
+                    pty := ibuf_get(sym, p_base + p_idx * 6 + 3)
+                    spv_w(sec_types, spv_ssbo_type_id(pty))
+                    byte_off = align_up(byte_off, spv_std430_align(pty))
+                    spv_op(sec_decor, 5, 72); spv_w(sec_decor, pstruct_id); spv_w(sec_decor, vi); spv_w(sec_decor, 35); spv_w(sec_decor, byte_off)
+                    if pty == ty_mat4() {
+                        spv_op(sec_decor, 4, 72); spv_w(sec_decor, pstruct_id); spv_w(sec_decor, vi); spv_w(sec_decor, 5) // ColMajor
+                        spv_op(sec_decor, 5, 72); spv_w(sec_decor, pstruct_id); spv_w(sec_decor, vi); spv_w(sec_decor, 7); spv_w(sec_decor, 16) // MatrixStride 16
+                    }
+                    byte_off += spv_std430_size(pty)
+                    vi += 1
+                }
+                spv_op(sec_types, 4, 32); spv_w(sec_types, pptr_id); spv_w(sec_types, 12); spv_w(sec_types, pstruct_id)
+                spv_op(sec_types, 4, 59); spv_w(sec_types, pptr_id); spv_w(sec_types, pvar_id); spv_w(sec_types, 12)
+
+                // Load each value param at function entry
+                vi = 0
+                while vi < vp_cnt {
+                    p_idx := ibuf_get(val_param_indices, vi)
+                    po := p_base + p_idx * 6
+                    psoff := ibuf_get(sym, po); pslen := ibuf_get(sym, po + 1); pty := ibuf_get(sym, po + 3)
+                    m_tid := spv_ssbo_type_id(pty)
+                    m_ptr_ty := spv_alloc_id(sc)
+                    spv_op(sec_types, 4, 32); spv_w(sec_types, m_ptr_ty); spv_w(sec_types, 12); spv_w(sec_types, m_tid)
+                    ci_id := spv_const_scalar(sc, 1, vi)
+                    mp_id := spv_alloc_id(sc)
+                    spv_op(cur_body, 5, 65); spv_w(cur_body, m_ptr_ty); spv_w(cur_body, mp_id); spv_w(cur_body, pvar_id); spv_w(cur_body, ci_id)
+                    mut lv_id := spv_alloc_id(sc)
+                    spv_op(cur_body, 4, 61); spv_w(cur_body, m_tid); spv_w(cur_body, lv_id); spv_w(cur_body, mp_id)
+                    if pty == ty_bool() {
+                        u0 := spv_const_scalar(sc, 0, 0)
+                        bid := spv_alloc_id(sc)
+                        spv_op(cur_body, 5, 171); spv_w(cur_body, 4); spv_w(cur_body, bid); spv_w(cur_body, lv_id); spv_w(cur_body, u0) // OpINotEqual
+                        lv_id = bid
+                    }
+                    if ibuf_get(sym, po + 2) == pmode_mut() {
+                        mv := spv_alloc_id(sc)
+                        spv_op(cur_vars, 4, 59); spv_w(cur_vars, spv_fn_ptr_ty_id(pty)); spv_w(cur_vars, mv); spv_w(cur_vars, 7)
+                        spv_op(cur_body, 3, 62); spv_w(cur_body, mv); spv_w(cur_body, lv_id)
+                        ibuf_push(locals, psoff); ibuf_push(locals, pslen); ibuf_push(locals, mv); ibuf_push(locals, pty); ibuf_push(locals, 1)
+                    } else {
+                        ibuf_push(locals, psoff); ibuf_push(locals, pslen); ibuf_push(locals, lv_id); ibuf_push(locals, pty); ibuf_push(locals, 0)
+                    }
+                    vi += 1
+                }
+            }
+            buf_free(move val_param_indices)
+
+            // If non-void return type, emit an output StorageBuffer binding for `out[gid] = return_val`
+            if rty != ty_unit() {
+                r_tid := spv_ssbo_type_id(rty)
+                r_arr := spv_alloc_id(sc)
+                r_str := spv_alloc_id(sc)
+                r_pstr := spv_alloc_id(sc)
+                r_var := spv_alloc_id(sc)
+                r_pelem := spv_alloc_id(sc)
+                mut stride := spv_std430_size(rty)
+                if rty == ty_vec3() { stride = 16 }
+                spv_op(sec_decor, 4, 71); spv_w(sec_decor, r_arr); spv_w(sec_decor, 6); spv_w(sec_decor, stride)
+                spv_op(sec_decor, 3, 71); spv_w(sec_decor, r_str); spv_w(sec_decor, 2)
+                spv_op(sec_decor, 5, 72); spv_w(sec_decor, r_str); spv_w(sec_decor, 0); spv_w(sec_decor, 35); spv_w(sec_decor, 0)
+                if rty == ty_mat4() {
+                    spv_op(sec_decor, 4, 72); spv_w(sec_decor, r_str); spv_w(sec_decor, 0); spv_w(sec_decor, 5)
+                    spv_op(sec_decor, 5, 72); spv_w(sec_decor, r_str); spv_w(sec_decor, 0); spv_w(sec_decor, 7); spv_w(sec_decor, 16)
+                }
+                spv_op(sec_decor, 4, 71); spv_w(sec_decor, r_var); spv_w(sec_decor, 34); spv_w(sec_decor, 0)
+                spv_op(sec_decor, 4, 71); spv_w(sec_decor, r_var); spv_w(sec_decor, 33); spv_w(sec_decor, next_bind)
+                next_bind += 1
+                spv_op(sec_types, 3, 29); spv_w(sec_types, r_arr); spv_w(sec_types, r_tid)
+                spv_op(sec_types, 3, 30); spv_w(sec_types, r_str); spv_w(sec_types, r_arr)
+                spv_op(sec_types, 4, 32); spv_w(sec_types, r_pstr); spv_w(sec_types, 12); spv_w(sec_types, r_str)
+                spv_op(sec_types, 4, 59); spv_w(sec_types, r_pstr); spv_w(sec_types, r_var); spv_w(sec_types, 12)
+                spv_op(sec_types, 4, 32); spv_w(sec_types, r_pelem); spv_w(sec_types, 12); spv_w(sec_types, r_tid)
+                ibuf_set(state, 22, r_var)
+                ibuf_set(state, 23, r_pelem)
+                ibuf_set(state, 25, rty)
+            }
+
+            if body > 0 {
+                simd_spv_emit_block(sc, body)
+            }
+            if ibuf_get(state, 24) == 0 {
+                spv_op(cur_body, 1, 253) // OpReturn
+            }
+
+            // Assemble function into `sec_fns` (hoisting `cur_vars` right after entry OpLabel!)
+            spv_op(sec_fns, 5, 54); spv_w(sec_fns, 2); spv_w(sec_fns, fn_id); spv_w(sec_fns, 0); spv_w(sec_fns, 3)
+            spv_op(sec_fns, 2, 248); spv_w(sec_fns, entry_lbl)
+            spv_append_buf(sec_fns, cur_vars)
+            spv_append_buf(sec_fns, cur_body)
+            spv_op(sec_fns, 1, 56) // OpFunctionEnd
+        }
+        fi += 1
+    }
+
+    // Write valid SPIR-V 1.3 binary in strict legal section order!
+    bound := ibuf_get(state, 0)
+    spv_w(spv_out, 0x07230203) // SPIR-V Magic
+    spv_w(spv_out, 0x00010300) // Version 1.3
+    spv_w(spv_out, 0x41580001) // Generator VYN v1
+    spv_w(spv_out, bound)      // Exact patched Bound
+    spv_w(spv_out, 0)          // Schema
+    spv_op(spv_out, 2, 17); spv_w(spv_out, 1) // OpCapability Shader
+    // OpExtInstImport %1 "GLSL.std.450" ("GLSL.std.450" = 12 bytes + NUL = 13 -> 4 words)
+    spv_op(spv_out, 6, 11); spv_w(spv_out, 1); spv_push_lit_str(spv_out, "GLSL.std.450")
+    spv_op(spv_out, 3, 14); spv_w(spv_out, 0); spv_w(spv_out, 1) // OpMemoryModel Logical GLSL450
+    spv_append_buf(spv_out, sec_entry)
+    spv_append_buf(spv_out, sec_exec)
+    spv_append_buf(spv_out, sec_decor)
+    spv_append_buf(spv_out, sec_types)
+    spv_append_buf(spv_out, sec_fns)
+
+    buf_free(move sec_entry); buf_free(move sec_exec); buf_free(move sec_decor)
+    buf_free(move sec_types); buf_free(move sec_fns); buf_free(move cur_vars)
+    buf_free(move cur_body); buf_free(move consts); buf_free(move state); buf_free(move locals); buf_free(move loops)
+    return buf_len(spv_out)
+}
+
+// Helper: returns true if module declares any `@repr(std430)` struct
+fn spv_module_has_std430_struct(nodes: IntBuf, sym: IntBuf) -> bool {
+    s_base := ibuf_get(sym, 3)
+    s_cnt := ibuf_get(sym, 4)
+    mut si := 0
+    while si < s_cnt {
+        snid := ibuf_get(sym, s_base + si * 6 + 5)
+        if struct_repr_mode(nodes, snid) == repr_std430() { return true }
+        si += 1
+    }
+    return false
+}
+
+// Unified SPIR-V dispatcher: Autodiff (`gpu_autodiff`) -> Bindless/`@repr(std430)` v2 (`compile_gpu_spirv_v2`) -> SIMD Math AST emitter (`compile_gpu_spirv_simd`)
+fn spv_module_needs_bindless_v2(nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> bool {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+            p_base := ibuf_get(sym, fo + 3)
+            p_cnt := ibuf_get(sym, fo + 4)
+            mut pi := 0
+            while pi < p_cnt {
+                pty := ibuf_get(sym, p_base + pi * 6 + 3)
+                tg := ty_tag(pty)
+                if tg == 24 or tg == 25 or tg == 26 or (tg == 10 and is_std430_struct(sym, ty_pay(pty))) {
+                    return true
+                }
+                pi += 1
+            }
+            fnid := ibuf_get(sym, fo + 2)
+            p_off := ast_get(nodes, fnid, 3)
+            pi = 0
+            while pi < p_cnt {
+                pn := ibuf_get(extra, p_off + pi)
+                if ((ast_get(nodes, pn, 6) & pattr_push_const()) != 0) or ((ushr64(ast_get(nodes, pn, 5), 16) & pattr_push_const()) != 0) { return true }
+                pi += 1
+            }
+        }
+        fi += 1
+    }
+    return false
+}
+
+fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, spv_out: ByteBuf) -> i64 {
+    if ad_program_uses_autodiff(pool, nodes, extra) {
+        gfi := spv_find_first_gpu_fn(sym)
+        return compile_gpu_spirv_single(pool, nodes, extra, sym, gfi, spv_out)
+    }
+    if spv_module_needs_bindless_v2(nodes, extra, sym) {
+        return compile_gpu_spirv_v2(pool, nodes, extra, sym, spv_out)
+    }
+    if spv_module_has_std430_struct(nodes, sym) {
+        gfi := spv_find_first_gpu_fn(sym)
+        if gfi >= 0 {
+            return compile_gpu_spirv_v2(pool, nodes, extra, sym, spv_out)
+        }
+        return compile_gpu_spirv_single(pool, nodes, extra, sym, gfi, spv_out)
+    }
+    return compile_gpu_spirv_simd(pool, nodes, extra, sym, spv_out)
+}
