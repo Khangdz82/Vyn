@@ -52,6 +52,12 @@ const GCODE_DIFF_ADD: i64 = 2
 const GCODE_MAX_LINES: i64 = 1048576
 const GCODE_MAX_UNDO: i64 = 256
 
+const GCODE_COMP_SYM: i64 = 0
+const GCODE_COMP_FN: i64 = 1
+const GCODE_COMP_TYPE: i64 = 2
+const GCODE_COMP_VAR: i64 = 3
+const GCODE_COMP_KW: i64 = 4
+
 struct GpuiCodeBuf {
     lines: StrVec
     st: GpuiSumTree
@@ -70,6 +76,11 @@ struct GpuiCodeBuf {
     comp_kinds: DynIntVec
     comp_open: bool
     comp_sel: i64
+    extra_cursors: DynIntVec // stride 2: [line, col] secondary multi-cursors
+    inlays: DynIntVec        // stride 2: [line, col] inline inlay hint anchors
+    inlay_texts: StrVec      // parallel inlay hint labels (e.g. ": f64")
+    search_query: str
+    sticky_scroll: bool
     cursor_line: i64
     cursor_col: i64
     anchor_line: i64
@@ -222,6 +233,9 @@ fn gpui_code_new(lang: i64 = GCODE_LANG_VYN, line_h: f64 = 20.0) -> GpuiCodeBuf 
         redo_meta = dvec_new(64), redo_txt = svec_new(32, 2048),
         comp_items = svec_new(16, 512), comp_kinds = dvec_new(16),
         comp_open = false, comp_sel = 0,
+        extra_cursors = dvec_new(16),
+        inlays = dvec_new(16), inlay_texts = svec_new(16, 256),
+        search_query = "", sticky_scroll = true,
         cursor_line = 0, cursor_col = 0, anchor_line = 0, anchor_col = 0,
         scroll_y = 0.0, line_h = lh, char_w = 7.15, gutter_w = 54.0, tab_size = 4, inline_blame = ""
     )
@@ -241,6 +255,9 @@ fn gpui_code_free(move ed: GpuiCodeBuf) {
     svec_free(move ed.redo_txt)
     svec_free(move ed.comp_items)
     dvec_free(move ed.comp_kinds)
+    dvec_free(move ed.extra_cursors)
+    dvec_free(move ed.inlays)
+    svec_free(move ed.inlay_texts)
 }
 
 fn gpui_code_line_count(ed: GpuiCodeBuf) -> i64 {
@@ -258,6 +275,10 @@ fn gpui_code_set_text(mut ed: GpuiCodeBuf, src: str) {
     dvec_free(move ed.line_state)
     dvec_free(move ed.git_marks)
     dvec_clear(mut ed.folds)
+    dvec_clear(mut ed.extra_cursors)
+    dvec_clear(mut ed.inlays)
+    svec_free(move ed.inlay_texts)
+    ed.inlay_texts = svec_new(16, 256)
     n := str_len(src)
     mut lines := svec_new(64, n + 64)
     mut pos := 0
@@ -807,6 +828,534 @@ fn gpui_code_find_next(ed: GpuiCodeBuf, query: str, from_line: i64, from_col: i6
     return (-1, -1)
 }
 
+// ============================================================================
+// Multi-Cursor, Selection, Inlay Hints, Sticky Scroll & Live Input Engine
+// ============================================================================
+
+fn gpui_code_set_cursor(mut ed: GpuiCodeBuf, line: i64, col: i64) {
+    lc := svec_len(ed.lines)
+    if lc <= 0 { ed.cursor_line = 0; ed.cursor_col = 0; ed.anchor_line = 0; ed.anchor_col = 0; return }
+    ln := if line < 0 { 0 } else if line >= lc { lc - 1 } else { line }
+    n := str_len(svec_get(ed.lines, ln))
+    cc := if col < 0 { 0 } else if col > n { n } else { col }
+    ed.cursor_line = ln; ed.cursor_col = cc
+    ed.anchor_line = ln; ed.anchor_col = cc
+}
+
+fn gpui_code_has_selection(ed: GpuiCodeBuf) -> bool {
+    return ed.cursor_line != ed.anchor_line or ed.cursor_col != ed.anchor_col
+}
+
+fn gpui_code_selection_bounds(ed: GpuiCodeBuf) -> (i64, i64, i64, i64) {
+    if ed.anchor_line < ed.cursor_line or (ed.anchor_line == ed.cursor_line and ed.anchor_col <= ed.cursor_col) {
+        return (ed.anchor_line, ed.anchor_col, ed.cursor_line, ed.cursor_col)
+    }
+    return (ed.cursor_line, ed.cursor_col, ed.anchor_line, ed.anchor_col)
+}
+
+fn gpui_code_selected_text(ed: GpuiCodeBuf) -> str {
+    if not gpui_code_has_selection(ed) { return "" }
+    (l0, c0, l1, c1) := gpui_code_selection_bounds(ed)
+    lc := svec_len(ed.lines)
+    if l0 < 0 or l1 >= lc { return "" }
+    if l0 == l1 {
+        s := svec_get(ed.lines, l0)
+        n := str_len(s)
+        a := if c0 < 0 { 0 } else if c0 > n { n } else { c0 }
+        b := if c1 < a { a } else if c1 > n { n } else { c1 }
+        return str_slice(s, a, b)
+    }
+    mut out := buf_new(256)
+    mut ln := l0
+    while ln <= l1 {
+        s := svec_get(ed.lines, ln)
+        n := str_len(s)
+        a := if ln == l0 { if c0 < 0 { 0 } else if c0 > n { n } else { c0 } } else { 0 }
+        b := if ln == l1 { if c1 < 0 { 0 } else if c1 > n { n } else { c1 } } else { n }
+        if b > a { buf_push_str(out, str_slice(s, a, b)) }
+        if ln < l1 { buf_push(out, 10) }
+        ln += 1
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn gpui_code_select_word_at(mut ed: GpuiCodeBuf, line: i64, col: i64) -> bool {
+    lc := svec_len(ed.lines)
+    if line < 0 or line >= lc { return false }
+    s := svec_get(ed.lines, line)
+    n := str_len(s)
+    if n == 0 { return false }
+    mut p := if col < 0 { 0 } else if col >= n { n - 1 } else { col }
+    if not _gc_is_alnum(str_byte(s, p)) and p > 0 and _gc_is_alnum(str_byte(s, p - 1)) { p -= 1 }
+    if not _gc_is_alnum(str_byte(s, p)) { return false }
+    mut c0 := p
+    while c0 > 0 and _gc_is_alnum(str_byte(s, c0 - 1)) { c0 -= 1 }
+    mut c1 := p + 1
+    while c1 < n and _gc_is_alnum(str_byte(s, c1)) { c1 += 1 }
+    ed.anchor_line = line
+    ed.anchor_col = c0
+    ed.cursor_line = line
+    ed.cursor_col = c1
+    return true
+}
+
+fn gpui_code_cursor_count(ed: GpuiCodeBuf) -> i64 {
+    return 1 + (dvec_len(ed.extra_cursors) / 2)
+}
+
+fn gpui_code_clear_extra_cursors(mut ed: GpuiCodeBuf) {
+    dvec_clear(mut ed.extra_cursors)
+}
+
+fn gpui_code_add_cursor(mut ed: GpuiCodeBuf, line: i64, col: i64) -> bool {
+    lc := svec_len(ed.lines)
+    if line < 0 or line >= lc { return false }
+    n := str_len(svec_get(ed.lines, line))
+    cc := if col < 0 { 0 } else if col > n { n } else { col }
+    if line == ed.cursor_line and cc == ed.cursor_col { return false }
+    ec := dvec_len(ed.extra_cursors) / 2
+    mut i := 0
+    while i < ec {
+        if dvec_get(ed.extra_cursors, i * 2) == line and dvec_get(ed.extra_cursors, i * 2 + 1) == cc {
+            return false
+        }
+        i += 1
+    }
+    dvec_push(mut ed.extra_cursors, line)
+    dvec_push(mut ed.extra_cursors, cc)
+    return true
+}
+
+// Authentic Zed/VS-Code `Ctrl+D`: selects word under caret if empty, else adds live multi-cursor at next occurrence!
+fn gpui_code_add_next_occurrence(mut ed: GpuiCodeBuf) -> bool {
+    if not gpui_code_has_selection(ed) {
+        return gpui_code_select_word_at(mut ed, ed.cursor_line, ed.cursor_col)
+    }
+    word := gpui_code_selected_text(ed)
+    wlen := str_len(word)
+    if wlen == 0 or str_contains(word, "\n") { return false }
+    ec := dvec_len(ed.extra_cursors) / 2
+    mut from_l := ed.cursor_line
+    mut from_c := ed.cursor_col
+    if ec > 0 {
+        from_l = dvec_get(ed.extra_cursors, (ec - 1) * 2)
+        from_c = dvec_get(ed.extra_cursors, (ec - 1) * 2 + 1)
+    }
+    (nl, nc) := gpui_code_find_next(ed, word, from_l, from_c)
+    if nl < 0 { return false }
+    return gpui_code_add_cursor(mut ed, nl, nc + wlen)
+}
+
+// Simultaneous N-cursor insert: sorts all cursors bottom-to-top, right-to-left so earlier edits never shift later offsets!
+fn gpui_code_insert_all_cursors(mut ed: GpuiCodeBuf, text: str) -> i64 {
+    tlen := str_len(text)
+    if tlen == 0 { return 0 }
+    ec := dvec_len(ed.extra_cursors) / 2
+    if ec == 0 {
+        if gpui_code_has_selection(ed) {
+            (l0, c0, l1, c1) := gpui_code_selection_bounds(ed)
+            _ := gpui_code_delete_range(mut ed, l0, c0, l1, c1)
+        }
+        ok := gpui_code_insert_at(mut ed, ed.cursor_line, ed.cursor_col, text)
+        ed.anchor_line = ed.cursor_line
+        ed.anchor_col = ed.cursor_col
+        return if ok { 1 } else { 0 }
+    }
+    // Collect `(line, col, id)` triples where `id == -1` is primary and `id >= 0` is extra cursor index
+    tot := ec + 1
+    mut arr := dvec_new(tot * 3)
+    dvec_push(mut arr, ed.cursor_line); dvec_push(mut arr, ed.cursor_col); dvec_push(mut arr, -1)
+    mut i := 0
+    while i < ec {
+        dvec_push(mut arr, dvec_get(ed.extra_cursors, i * 2))
+        dvec_push(mut arr, dvec_get(ed.extra_cursors, i * 2 + 1))
+        dvec_push(mut arr, i)
+        i += 1
+    }
+    // Insertion sort descending by `(line, col)`
+    mut a := 1
+    while a < tot {
+        kl := dvec_get(arr, a * 3); kc := dvec_get(arr, a * 3 + 1); ki := dvec_get(arr, a * 3 + 2)
+        mut b := a - 1
+        while b >= 0 {
+            bl := dvec_get(arr, b * 3); bc := dvec_get(arr, b * 3 + 1)
+            if bl > kl or (bl == kl and bc >= kc) { break }
+            dvec_set(mut arr, (b + 1) * 3, bl)
+            dvec_set(mut arr, (b + 1) * 3 + 1, bc)
+            dvec_set(mut arr, (b + 1) * 3 + 2, dvec_get(arr, b * 3 + 2))
+            b -= 1
+        }
+        dvec_set(mut arr, (b + 1) * 3, kl)
+        dvec_set(mut arr, (b + 1) * 3 + 1, kc)
+        dvec_set(mut arr, (b + 1) * 3 + 2, ki)
+        a += 1
+    }
+    mut applied := 0
+    mut k := 0
+    while k < tot {
+        cl := dvec_get(arr, k * 3)
+        cc := dvec_get(arr, k * 3 + 1)
+        cid := dvec_get(arr, k * 3 + 2)
+        if gpui_code_insert_at(mut ed, cl, cc, text) {
+            applied += 1
+            nl := ed.cursor_line
+            nc := ed.cursor_col
+            dvec_set(mut arr, k * 3, nl)
+            dvec_set(mut arr, k * 3 + 1, nc)
+            if cid >= 0 {
+                dvec_set(mut ed.extra_cursors, cid * 2, nl)
+                dvec_set(mut ed.extra_cursors, cid * 2 + 1, nc)
+            }
+            // Shift earlier-processed cursors on the SAME line right by `tlen`!
+            if str_find_byte(text, 10, 0) < 0 {
+                mut j := 0
+                while j < k {
+                    if dvec_get(arr, j * 3) == cl {
+                        nc2 := dvec_get(arr, j * 3 + 1) + tlen
+                        dvec_set(mut arr, j * 3 + 1, nc2)
+                        jid := dvec_get(arr, j * 3 + 2)
+                        if jid >= 0 {
+                            dvec_set(mut ed.extra_cursors, jid * 2 + 1, nc2)
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        k += 1
+    }
+    // Restore primary cursor position from its entry
+    mut p := 0
+    while p < tot {
+        if dvec_get(arr, p * 3 + 2) == -1 {
+            ed.cursor_line = dvec_get(arr, p * 3)
+            ed.cursor_col = dvec_get(arr, p * 3 + 1)
+            ed.anchor_line = ed.cursor_line
+            ed.anchor_col = ed.cursor_col
+            break
+        }
+        p += 1
+    }
+    dvec_free(move arr)
+    return applied
+}
+
+fn gpui_code_backspace_all_cursors(mut ed: GpuiCodeBuf) -> i64 {
+    ec := dvec_len(ed.extra_cursors) / 2
+    if ec == 0 {
+        if gpui_code_has_selection(ed) {
+            (l0, c0, l1, c1) := gpui_code_selection_bounds(ed)
+            ok := gpui_code_delete_range(mut ed, l0, c0, l1, c1)
+            ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col
+            return if ok { 1 } else { 0 }
+        }
+        if ed.cursor_col > 0 {
+            ok := gpui_code_delete_range(mut ed, ed.cursor_line, ed.cursor_col - 1, ed.cursor_line, ed.cursor_col)
+            ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col
+            return if ok { 1 } else { 0 }
+        }
+        if ed.cursor_line > 0 {
+            prev_len := str_len(svec_get(ed.lines, ed.cursor_line - 1))
+            ok := gpui_code_delete_range(mut ed, ed.cursor_line - 1, prev_len, ed.cursor_line, 0)
+            ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col
+            return if ok { 1 } else { 0 }
+        }
+        return 0
+    }
+    tot := ec + 1
+    mut arr := dvec_new(tot * 3)
+    dvec_push(mut arr, ed.cursor_line); dvec_push(mut arr, ed.cursor_col); dvec_push(mut arr, -1)
+    mut i := 0
+    while i < ec {
+        dvec_push(mut arr, dvec_get(ed.extra_cursors, i * 2))
+        dvec_push(mut arr, dvec_get(ed.extra_cursors, i * 2 + 1))
+        dvec_push(mut arr, i)
+        i += 1
+    }
+    mut a := 1
+    while a < tot {
+        kl := dvec_get(arr, a * 3); kc := dvec_get(arr, a * 3 + 1); ki := dvec_get(arr, a * 3 + 2)
+        mut b := a - 1
+        while b >= 0 {
+            bl := dvec_get(arr, b * 3); bc := dvec_get(arr, b * 3 + 1)
+            if bl > kl or (bl == kl and bc >= kc) { break }
+            dvec_set(mut arr, (b + 1) * 3, bl)
+            dvec_set(mut arr, (b + 1) * 3 + 1, bc)
+            dvec_set(mut arr, (b + 1) * 3 + 2, dvec_get(arr, b * 3 + 2))
+            b -= 1
+        }
+        dvec_set(mut arr, (b + 1) * 3, kl)
+        dvec_set(mut arr, (b + 1) * 3 + 1, kc)
+        dvec_set(mut arr, (b + 1) * 3 + 2, ki)
+        a += 1
+    }
+    mut applied := 0
+    mut k := 0
+    while k < tot {
+        cl := dvec_get(arr, k * 3)
+        cc := dvec_get(arr, k * 3 + 1)
+        cid := dvec_get(arr, k * 3 + 2)
+        if cc > 0 and gpui_code_delete_range(mut ed, cl, cc - 1, cl, cc) {
+            applied += 1
+            dvec_set(mut arr, k * 3, cl)
+            dvec_set(mut arr, k * 3 + 1, cc - 1)
+            if cid >= 0 {
+                dvec_set(mut ed.extra_cursors, cid * 2, cl)
+                dvec_set(mut ed.extra_cursors, cid * 2 + 1, cc - 1)
+            }
+            // Shift earlier-processed cursors on the SAME line left by 1!
+            mut j := 0
+            while j < k {
+                if dvec_get(arr, j * 3) == cl {
+                    nc2 := dvec_get(arr, j * 3 + 1) - 1
+                    dvec_set(mut arr, j * 3 + 1, nc2)
+                    jid := dvec_get(arr, j * 3 + 2)
+                    if jid >= 0 {
+                        dvec_set(mut ed.extra_cursors, jid * 2 + 1, nc2)
+                    }
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+    mut p := 0
+    while p < tot {
+        if dvec_get(arr, p * 3 + 2) == -1 {
+            ed.cursor_line = dvec_get(arr, p * 3)
+            ed.cursor_col = dvec_get(arr, p * 3 + 1)
+            ed.anchor_line = ed.cursor_line
+            ed.anchor_col = ed.cursor_col
+            break
+        }
+        p += 1
+    }
+    dvec_free(move arr)
+    return applied
+}
+
+fn gpui_code_add_inlay(mut ed: GpuiCodeBuf, line: i64, col: i64, label: str) {
+    if line < 0 or line >= svec_len(ed.lines) or str_len(label) == 0 { return }
+    dvec_push(mut ed.inlays, line)
+    dvec_push(mut ed.inlays, col)
+    svec_push(mut ed.inlay_texts, label)
+}
+
+fn gpui_code_clear_inlays(mut ed: GpuiCodeBuf) {
+    dvec_clear(mut ed.inlays)
+    svec_free(move ed.inlay_texts)
+    ed.inlay_texts = svec_new(16, 256)
+}
+
+fn _gc_inlay_shift_cols(ed: GpuiCodeBuf, line: i64, col: i64) -> i64 {
+    ic := dvec_len(ed.inlays) / 2
+    mut shift := 0
+    mut i := 0
+    while i < ic {
+        if dvec_get(ed.inlays, i * 2) == line and dvec_get(ed.inlays, i * 2 + 1) <= col {
+            shift += str_len(svec_get(ed.inlay_texts, i)) + 1
+        }
+        i += 1
+    }
+    return shift
+}
+
+// Sticky Scroll: returns the innermost enclosing scope header line `< top_line` whose block spans `top_line`, or `-1`.
+fn gpui_code_sticky_scope(ed: GpuiCodeBuf, top_line: i64) -> i64 {
+    if not ed.sticky_scroll or top_line <= 0 { return -1 }
+    fc := dvec_len(ed.folds) / 3
+    mut best := -1
+    mut i := 0
+    while i < fc {
+        s := dvec_get(ed.folds, i * 3)
+        e := dvec_get(ed.folds, i * 3 + 1)
+        col := dvec_get(ed.folds, i * 3 + 2)
+        if col == 0 and s < top_line and e > top_line {
+            if s > best { best = s }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn gpui_code_accept_completion(mut ed: GpuiCodeBuf) -> bool {
+    if not ed.comp_open { return false }
+    n := svec_len(ed.comp_items)
+    if n <= 0 or ed.comp_sel < 0 or ed.comp_sel >= n {
+        ed.comp_open = false
+        return false
+    }
+    item := "" + svec_get(ed.comp_items, ed.comp_sel)
+    ed.comp_open = false
+    ln := ed.cursor_line
+    s := gpui_code_line_at(ed, ln)
+    mut c0 := ed.cursor_col
+    if c0 > str_len(s) { c0 = str_len(s) }
+    mut start := c0
+    while start > 0 and _gc_is_alnum(str_byte(s, start - 1)) { start -= 1 }
+    if start < c0 {
+        _ := gpui_code_delete_range(mut ed, ln, start, ln, c0)
+    }
+    ok := gpui_code_insert_at(mut ed, ln, start, item)
+    ed.anchor_line = ed.cursor_line
+    ed.anchor_col = ed.cursor_col
+    return ok
+}
+
+fn gpui_code_hit_pos(ed: GpuiCodeBuf, x: f64, y: f64, mx: f64, my: f64) -> (i64, i64) {
+    lc := svec_len(ed.lines)
+    if lc <= 0 { return (0, 0) }
+    mut rel_y := (my - (y + 4.0)) + ed.scroll_y
+    if rel_y < 0.0 { rel_y = 0.0 }
+    (ln0, _) := gpui_sumtree_seek_y(ed.st, rel_y)
+    ln := if ln0 < 0 { 0 } else if ln0 >= lc { lc - 1 } else { ln0 }
+    code_x := x + ed.gutter_w + 12.0
+    raw_c := if ed.char_w > 1.0 { ((mx - code_x) / ed.char_w + 0.5) as i64 } else { 0 }
+    // Subtract inline inlay hint columns before hit position
+    ic := dvec_len(ed.inlays) / 2
+    mut adj_c := raw_c
+    mut ii := 0
+    while ii < ic {
+        if dvec_get(ed.inlays, ii * 2) == ln and dvec_get(ed.inlays, ii * 2 + 1) < adj_c {
+            adj_c -= str_len(svec_get(ed.inlay_texts, ii)) + 1
+        }
+        ii += 1
+    }
+    llen := str_len(svec_get(ed.lines, ln))
+    col := if adj_c < 0 { 0 } else if adj_c > llen { llen } else { adj_c }
+    return (ln, col)
+}
+
+fn gpui_code_ensure_cursor_visible(mut ed: GpuiCodeBuf, viewport_h: f64) {
+    if viewport_h <= ed.line_h * 2.0 { return }
+    cy := (ed.cursor_line as f64) * ed.line_h
+    if cy < ed.scroll_y + ed.line_h {
+        ed.scroll_y = if cy > ed.line_h { cy - ed.line_h } else { 0.0 }
+    } else if cy + ed.line_h * 2.0 > ed.scroll_y + viewport_h {
+        ed.scroll_y = cy + ed.line_h * 2.0 - viewport_h
+    }
+}
+
+// Live keyboard handler (`vk`: Win32 VK codes: Left=0x25, Up=0x26, Right=0x27, Down=0x28, Back=0x08, Tab=0x09, Enter=0x0D, Esc=0x1B, Home=0x24, End=0x23, Del=0x2E).
+fn gpui_code_handle_key(mut ed: GpuiCodeBuf, vk: i64, shift: bool, ctrl: bool) -> bool {
+    lc := svec_len(ed.lines)
+    if lc <= 0 { return false }
+    if ed.comp_open {
+        cn := svec_len(ed.comp_items)
+        if vk == 0x1B { ed.comp_open = false; return true }
+        if vk == 0x26 and cn > 0 { ed.comp_sel = if ed.comp_sel > 0 { ed.comp_sel - 1 } else { cn - 1 }; return true }
+        if vk == 0x28 and cn > 0 { ed.comp_sel = (ed.comp_sel + 1) % cn; return true }
+        if vk == 0x0D or vk == 0x09 { return gpui_code_accept_completion(mut ed) }
+    }
+    if ctrl {
+        if vk == 0x5A { return gpui_code_undo(mut ed) }
+        if vk == 0x59 { return gpui_code_redo(mut ed) }
+        if vk == 0x44 { return gpui_code_add_next_occurrence(mut ed) }
+        return false
+    }
+    if vk == 0x1B {
+        gpui_code_clear_extra_cursors(mut ed)
+        ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col
+        return true
+    }
+    if vk == 0x25 { // Left
+        if ed.cursor_col > 0 { ed.cursor_col -= 1 }
+        else if ed.cursor_line > 0 { ed.cursor_line -= 1; ed.cursor_col = str_len(svec_get(ed.lines, ed.cursor_line)) }
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x27 { // Right
+        n := str_len(svec_get(ed.lines, ed.cursor_line))
+        if ed.cursor_col < n { ed.cursor_col += 1 }
+        else if ed.cursor_line + 1 < lc { ed.cursor_line += 1; ed.cursor_col = 0 }
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x26 { // Up
+        if ed.cursor_line > 0 {
+            ed.cursor_line -= 1
+            n := str_len(svec_get(ed.lines, ed.cursor_line))
+            if ed.cursor_col > n { ed.cursor_col = n }
+        }
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x28 { // Down
+        if ed.cursor_line + 1 < lc {
+            ed.cursor_line += 1
+            n := str_len(svec_get(ed.lines, ed.cursor_line))
+            if ed.cursor_col > n { ed.cursor_col = n }
+        }
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x24 { // Home
+        ed.cursor_col = 0
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x23 { // End
+        ed.cursor_col = str_len(svec_get(ed.lines, ed.cursor_line))
+        if not shift { ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col }
+        return true
+    }
+    if vk == 0x08 { // Backspace
+        return gpui_code_backspace_all_cursors(mut ed) > 0
+    }
+    if vk == 0x2E { // Delete
+        if gpui_code_has_selection(ed) {
+            (l0, c0, l1, c1) := gpui_code_selection_bounds(ed)
+            ok := gpui_code_delete_range(mut ed, l0, c0, l1, c1)
+            ed.anchor_line = ed.cursor_line; ed.anchor_col = ed.cursor_col
+            return ok
+        }
+        n := str_len(svec_get(ed.lines, ed.cursor_line))
+        if ed.cursor_col < n {
+            return gpui_code_delete_range(mut ed, ed.cursor_line, ed.cursor_col, ed.cursor_line, ed.cursor_col + 1)
+        }
+        if ed.cursor_line + 1 < lc {
+            return gpui_code_delete_range(mut ed, ed.cursor_line, n, ed.cursor_line + 1, 0)
+        }
+        return false
+    }
+    if vk == 0x09 { // Tab -> 4 spaces
+        return gpui_code_insert_all_cursors(mut ed, "    ") > 0
+    }
+    if vk == 0x0D { // Enter with automatic leading-space indentation!
+        old_ln := ed.cursor_line
+        cur_s := gpui_code_line_at(ed, old_ln)
+        mut ind := 0
+        cn := str_len(cur_s)
+        while ind < cn and str_byte(cur_s, ind) == 32 and ind < 32 { ind += 1 }
+        if ed.cursor_col > 0 and ed.cursor_col <= cn and str_byte(cur_s, ed.cursor_col - 1) == 123 {
+            ind += ed.tab_size
+        }
+        mut nl_b := buf_new(ind + 2)
+        buf_push(nl_b, 10)
+        mut k := 0
+        while k < ind { buf_push(nl_b, 32); k += 1 }
+        nl_s := buf_to_owned_str(move nl_b)
+        ok := gpui_code_insert_all_cursors(mut ed, nl_s) > 0
+        if ok {
+            ed.cursor_line = old_ln + 1
+            ed.cursor_col = ind
+            ed.anchor_line = ed.cursor_line
+            ed.anchor_col = ed.cursor_col
+        }
+        return ok
+    }
+    return false
+}
+
+fn gpui_code_handle_char(mut ed: GpuiCodeBuf, ch: i64) -> bool {
+    if ch < 32 or ch >= 127 { return false }
+    cb := buf_new(4)
+    buf_push(cb, ch)
+    cs := "" + buf_slice_str(cb, 0, 1)
+    buf_free(move cb)
+    return gpui_code_insert_all_cursors(mut ed, cs) > 0
+}
+
 // Virtualized GPU Code Editor render (O(log N) SumTree seek -> Zed seamless gutter, indent guides, inline blame & scrollbar/minimap).
 fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, y: f64, w: f64, h: f64, show_minimap: bool = true) {
     if w <= 16.0 or h <= 16.0 { return }
@@ -835,10 +1384,43 @@ fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, 
     if ed.scroll_y > max_sc { ed.scroll_y = max_sc }
     (first_ln, first_y) := gpui_sumtree_seek_y(ed.st, ed.scroll_y)
     lc := svec_len(ed.lines)
+    code_font := if is_zed { "Cascadia Mono" } else { "Consolas" }
+    code_sz := if is_zed and ed.char_w >= 7.8 { 13.5 } else { 13.0 }
+    has_sel := gpui_code_has_selection(ed)
+    (sel_l0, sel_c0, sel_l1, sel_c1) := gpui_code_selection_bounds(ed)
+    has_q := str_len(ed.search_query) > 0
+    q_len := str_len(ed.search_query)
+    // Matching bracket pair around primary caret (`col` or `col - 1`)
+    mut br_l0 := -1; mut br_c0 := -1; mut br_l1 := -1; mut br_c1 := -1
+    if ed.cursor_line >= 0 and ed.cursor_line < lc {
+        (ml0, mc0) := gpui_code_find_matching_bracket(ed, ed.cursor_line, ed.cursor_col)
+        if ml0 >= 0 {
+            br_l0 = ed.cursor_line; br_c0 = ed.cursor_col; br_l1 = ml0; br_c1 = mc0
+        } else if ed.cursor_col > 0 {
+            (ml1, mc1) := gpui_code_find_matching_bracket(ed, ed.cursor_line, ed.cursor_col - 1)
+            if ml1 >= 0 { br_l0 = ed.cursor_line; br_c0 = ed.cursor_col - 1; br_l1 = ml1; br_c1 = mc1 }
+        }
+    }
+    // Compute Sticky Scroll scope upfront so normal lines cleanly clip below the pinned scope header!
+    scope_ln := gpui_code_sticky_scope(ed, first_ln)
+    has_sticky := scope_ln >= 0 and scope_ln < lc and ed.scroll_y > ed.line_h * 0.5
+    sh_bar := if has_sticky { ed.line_h + 4.0 } else { 0.0 }
+    lcy0 := if has_sticky { (y + sh_bar) as i64 } else { cy0 }
+    mut caret_px := code_x + 12.0
+    mut caret_py := y + 4.0
+    mut caret_vis := false
     mut spans := dvec_new(128)
     mut ln := first_ln
     mut py := y + 4.0 + (first_y - ed.scroll_y)
     guide_col := if th.id == GPUI_THEME_ZED_DARK { 0xFF363C46 } else if th.id == GPUI_THEME_ZED_LIGHT { 0xFFDFDFE0 } else { 0x16FFFFFF }
+    sel_col := if th.is_light { 0x385C78E2 } else { 0x5247679E }
+    q_bg := if th.is_light { 0x38AD6E25 } else { 0x34DEC184 }
+    q_bd := if th.is_light { 0x88AD6E25 } else { 0x99DEC184 }
+    br_bd := if th.is_light { 0x885C78E2 } else { 0x8874ADE8 }
+    inlay_bg := if th.is_light { 0xFFE6E8EE } else { 0xFF333945 }
+    inlay_fg := if th.is_light { 0xFF6B7285 } else { 0xFF788CA6 }
+    ic_cnt := dvec_len(ed.inlays) / 2
+    ec_cnt := dvec_len(ed.extra_cursors) / 2
     while ln < lc and py < y + h - 2.0 {
         lh := gpui_sumtree_item_height(ed.st, ln)
         if lh <= 0.1 { ln += 1; continue }
@@ -869,15 +1451,46 @@ fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, 
         } else {
             if ln == ed.cursor_line { th.text_primary } else if th.is_light { 0xFF94A3B8 } else { 0xFF4B5568 }
         }
-        code_font := if is_zed { "Cascadia Mono" } else { "Consolas" }
-        code_sz := if is_zed and ed.char_w >= 7.8 { 13.5 } else { 13.0 }
-        ln_sz := if is_zed { 12.0 } else { 12.0 }
-        _ := gpui_text(mut g, f"{ln + 1}", x + 4.0, py + (lh - 16.0) * 0.5, ed.gutter_w - 16.0, 16.0, ln_col, ln_sz, 400, code_font, false, 2, true, true, false, cx0, cy0, cx1, cy1, 0)
+        _ := gpui_text(mut g, f"{ln + 1}", x + 4.0, py + (lh - 16.0) * 0.5, ed.gutter_w - 16.0, 16.0, ln_col, 12.0, 400, code_font, false, 2, true, true, false, cx0, lcy0, cx1, cy1, 0)
 
         line_txt := gpui_code_line_at(ed, ln)
+        lt_n := str_len(line_txt)
+        // Text selection highlight band (single-line & multi-line!)
+        if has_sel and ln >= sel_l0 and ln <= sel_l1 {
+            sc0 := if ln == sel_l0 { sel_c0 } else { 0 }
+            sc1 := if ln == sel_l1 { sel_c1 } else { lt_n + 1 }
+            if sc1 > sc0 {
+                sh0 := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, sc0) } else { 0 }
+                sh1 := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, sc1) } else { 0 }
+                sx0 := code_x + 12.0 + ((sc0 + sh0) as f64) * ed.char_w
+                sw0 := ((sc1 - sc0 + (sh1 - sh0)) as f64) * ed.char_w
+                gpui_rect(mut g, sx0, py + 1.0, sw0, lh - 2.0, 2, sel_col, 0, 0, 0, cx0, cy0, cx1, cy1, 2)
+            }
+        }
+        // Live all-match search query highlight across visible lines
+        if has_q and lt_n >= q_len {
+            mut sp := 0
+            while sp + q_len <= lt_n {
+                hit := str_find(line_txt, ed.search_query, sp)
+                if hit < 0 { break }
+                sh_q := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, hit) } else { 0 }
+                qx := code_x + 12.0 + ((hit + sh_q) as f64) * ed.char_w
+                qw := (q_len as f64) * ed.char_w
+                gpui_rect(mut g, qx, py + 1.5, qw, lh - 3.0, 2, q_bg, 1, q_bd, 0, cx0, cy0, cx1, cy1, 2)
+                sp = hit + q_len
+            }
+        }
+        // Matching bracket pair outline box
+        if br_l0 == ln {
+            sh_b0 := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, br_c0) } else { 0 }
+            gpui_rect(mut g, code_x + 11.0 + ((br_c0 + sh_b0) as f64) * ed.char_w, py + 1.5, ed.char_w + 2.0, lh - 3.0, 2, 0x1874ADE8, 1, br_bd, 0, cx0, cy0, cx1, cy1, 2)
+        }
+        if br_l1 == ln {
+            sh_b1 := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, br_c1) } else { 0 }
+            gpui_rect(mut g, code_x + 11.0 + ((br_c1 + sh_b1) as f64) * ed.char_w, py + 1.5, ed.char_w + 2.0, lh - 3.0, 2, 0x1874ADE8, 1, br_bd, 0, cx0, cy0, cx1, cy1, 2)
+        }
         // Vertical 1px Indent Guides every `tab_size` (4 spaces) of leading whitespace
         mut lead_sp := 0
-        lt_n := str_len(line_txt)
         while lead_sp < lt_n and str_byte(line_txt, lead_sp) == 32 { lead_sp += 1 }
         if lead_sp >= ed.tab_size and ed.tab_size > 0 {
             mut gcol_idx := ed.tab_size
@@ -888,24 +1501,51 @@ fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, 
             }
         }
 
-        // Syntax-highlighted tokens (exact measured DirectWrite advance: Cascadia Mono 13.5px=7.91, Consolas 13px=7.15)
+        // Syntax-highlighted tokens (with exact inline inlay hint column offset!)
         scnt := gpui_code_tokenize_line(mut ed, ln, mut spans)
         mut si := 0
         while si < scnt {
             s0 := dvec_get(spans, si * 3)
             s1 := dvec_get(spans, si * 3 + 1)
             tk := dvec_get(spans, si * 3 + 2)
-            tx := code_x + 12.0 + (s0 as f64) * ed.char_w
+            sh_t := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, s0) } else { 0 }
+            tx := code_x + 12.0 + ((s0 + sh_t) as f64) * ed.char_w
             if tx < code_x + code_w {
                 tok_s := str_slice(line_txt, s0, s1)
                 fw_t := if not is_zed and tk == GCODE_TOK_KEYWORD { 600 } else { 400 }
-                _ := gpui_text(mut g, tok_s, tx, py + (lh - 18.0) * 0.5, code_w, 18.0, _gc_tok_color(th, tk), code_sz, fw_t, code_font, not is_zed and tk == GCODE_TOK_COMMENT, 0, true, true, false, cx0, cy0, cx1, cy1, 0)
+                _ := gpui_text(mut g, tok_s, tx, py + (lh - 18.0) * 0.5, code_w, 18.0, _gc_tok_color(th, tk), code_sz, fw_t, code_font, not is_zed and tk == GCODE_TOK_COMMENT, 0, true, true, false, cx0, lcy0, cx1, cy1, 0)
             }
             si += 1
         }
+        // Inline Inlay Type Hints (`: f64`, `: QuadNode` in Zed muted `#788ca6`!)
+        if ic_cnt > 0 {
+            mut ii := 0
+            while ii < ic_cnt {
+                if dvec_get(ed.inlays, ii * 2) == ln {
+                    icol := dvec_get(ed.inlays, ii * 2 + 1)
+                    ilbl := svec_get(ed.inlay_texts, ii)
+                    mut pre_sh := 0
+                    mut jj := 0
+                    while jj < ii {
+                        if dvec_get(ed.inlays, jj * 2) == ln and dvec_get(ed.inlays, jj * 2 + 1) <= icol {
+                            pre_sh += str_len(svec_get(ed.inlay_texts, jj)) + 1
+                        }
+                        jj += 1
+                    }
+                    ix := code_x + 12.0 + ((icol + pre_sh) as f64) * ed.char_w + 2.0
+                    iw := (str_len(ilbl) as f64) * ed.char_w + 4.0
+                    if ix + iw < code_x + code_w {
+                        gpui_rect(mut g, ix, py + 2.5, iw, lh - 5.0, 3, inlay_bg, 0, 0, 0, cx0, cy0, cx1, cy1, 3)
+                        _ := gpui_text(mut g, ilbl, ix + 2.0, py + (lh - 15.0) * 0.5, iw, 15.0, inlay_fg, 11.5, 400, code_font, false, 0, true, true, false, cx0, cy0, cx1, cy1, 0)
+                    }
+                }
+                ii += 1
+            }
+        }
         // Signature Zed Inline Git Blame Ghost Text at end of active cursor line!
         if ln == ed.cursor_line and str_len(ed.inline_blame) > 0 {
-            bx_i := code_x + 12.0 + ((lt_n + 4) as f64) * ed.char_w
+            sh_end := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, lt_n) } else { 0 }
+            bx_i := code_x + 12.0 + ((lt_n + sh_end + 4) as f64) * ed.char_w
             if bx_i + 40.0 < code_x + code_w {
                 b_col := if th.is_light { 0xFF9B9EA6 } else { 0xFF5D636F }
                 _ := gpui_text(mut g, ed.inline_blame, bx_i, py + (lh - 16.0) * 0.5, code_x + code_w - bx_i - 8.0, 16.0, b_col, 11.5, 400, "Segoe UI", false, 0, true, true, true, cx0, cy0, cx1, cy1, 0)
@@ -920,22 +1560,59 @@ fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, 
                 c1 := dvec_get(ed.diags, di * 4 + 2)
                 sev := dvec_get(ed.diags, di * 4 + 3)
                 dcol := if sev == GCODE_DIAG_ERR { th.danger } else if sev == GCODE_DIAG_WARN { th.warning } else { th.accent }
-                ux := code_x + 12.0 + (c0 as f64) * ed.char_w
+                sh_d := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, c0) } else { 0 }
+                ux := code_x + 12.0 + ((c0 + sh_d) as f64) * ed.char_w
                 uw := ((if c1 > c0 { c1 - c0 } else { 1 }) as f64) * ed.char_w
                 gpui_scene_push_underline(mut g.scene, ux, py + lh - 4.0, uw, 1.35, dcol, 2, cx0, cy0, cx1, cy1, 0, 235)
             }
             di += 1
         }
-        // Crisp 2px Caret (`players[0].cursor` #74ade8 in Zed — sharp, no glow blob!)
+        // Primary Caret + Secondary Multi-Cursors (`players[0].cursor` #74ade8!)
         if ln == ed.cursor_line {
-            car_x := code_x + 12.0 + (ed.cursor_col as f64) * ed.char_w
+            sh_c := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, ed.cursor_col) } else { 0 }
+            car_x := code_x + 12.0 + ((ed.cursor_col + sh_c) as f64) * ed.char_w
+            caret_px = car_x; caret_py = py; caret_vis = true
             if not is_zed {
                 gpui_rect(mut g, car_x - 2.0, py + 1.0, 6.0, lh - 2.0, 3, (th.accent & 0x00FFFFFF) | 0x35000000, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
             }
             gpui_rect(mut g, car_x, py + 1.5, 2.0, lh - 3.0, 0, th.accent, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
         }
+        if ec_cnt > 0 {
+            mut ei := 0
+            while ei < ec_cnt {
+                if dvec_get(ed.extra_cursors, ei * 2) == ln {
+                    ecol := dvec_get(ed.extra_cursors, ei * 2 + 1)
+                    sh_e := if ic_cnt > 0 { _gc_inlay_shift_cols(ed, ln, ecol) } else { 0 }
+                    ecx := code_x + 12.0 + ((ecol + sh_e) as f64) * ed.char_w
+                    gpui_rect(mut g, ecx, py + 1.5, 2.0, lh - 3.0, 0, th.accent, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
+                }
+                ei += 1
+            }
+        }
         py += lh
         ln += 1
+    }
+
+    // Authentic Zed Sticky Scroll Pinned Scope Header (`ref_zed_og.png`!) when scrolled inside a block
+    if has_sticky {
+        gpui_scene_push_shadow(mut g.scene, x, y + sh_bar - 2.0, w - mini_w, 4.0, 0, 8.0, 0.0, if th.is_light { 0x16000000 } else { 0x42000000 }, cx0, cy0, cx1, cy1, 0)
+        gpui_rect(mut g, x, y, w - mini_w, sh_bar, 0, ed_bg, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
+        gpui_rect(mut g, x, y + sh_bar - 1.0, w - mini_w, 1.0, 0, th.bg_hover, 0, 0, 0, cx0, cy0, cx1, cy1, 0)
+        s_ln_col := if th.is_light { 0xFF8C8D94 } else { 0xFF5D6673 }
+        _ := gpui_text(mut g, f"{scope_ln + 1}", x + 4.0, y + 3.0, ed.gutter_w - 16.0, 16.0, s_ln_col, 12.0, 400, code_font, false, 2, true, true, false, cx0, cy0, cx1, cy1, 0)
+        stxt := gpui_code_line_at(ed, scope_ln)
+        ssc := gpui_code_tokenize_line(mut ed, scope_ln, mut spans)
+        mut ssi := 0
+        while ssi < ssc {
+            ss0 := dvec_get(spans, ssi * 3)
+            ss1 := dvec_get(spans, ssi * 3 + 1)
+            stk := dvec_get(spans, ssi * 3 + 2)
+            stx := code_x + 12.0 + (ss0 as f64) * ed.char_w
+            if stx < code_x + code_w {
+                _ := gpui_text(mut g, str_slice(stxt, ss0, ss1), stx, y + 2.5, code_w, 18.0, _gc_tok_color(th, stk), code_sz, 400, code_font, false, 0, true, true, false, cx0, cy0, cx1, cy1, 0)
+            }
+            ssi += 1
+        }
     }
     dvec_free(move spans)
 
@@ -992,6 +1669,48 @@ fn gpui_code_draw(mut ed: GpuiCodeBuf, mut g: GpuiD3D11, th: GpuiTheme, x: f64, 
                 gi += 1
             }
         }
+    }
+
+    // Floating Zed LSP Autocomplete Popover (`ed.comp_open == true`, anchored cleanly to active caret!)
+    if ed.comp_open and caret_vis and svec_len(ed.comp_items) > 0 {
+        cn := svec_len(ed.comp_items)
+        vis_c := if cn > 7 { 7 } else { cn }
+        pop_w := if w > 310.0 { 286.0 } else { w - 24.0 }
+        row_h := 24.0
+        pop_h := (vis_c as f64) * row_h + 28.0
+        mut pop_x := caret_px - 24.0
+        if pop_x + pop_w > x + w - 16.0 { pop_x = x + w - pop_w - 16.0 }
+        if pop_x < code_x + 4.0 { pop_x = code_x + 4.0 }
+        mut pop_y := caret_py + ed.line_h + 4.0
+        if pop_y + pop_h > y + h - 8.0 and caret_py - pop_h - 4.0 > y {
+            pop_y = caret_py - pop_h - 4.0
+        }
+        pop_bg := if th.is_light { 0xFFF3F3F5 } else { 0xFF2F343E }
+        sel_r := if th.is_light { 0xFFDCDCDD } else { 0xFF454A56 }
+        gpui_scene_push_shadow(mut g.scene, pop_x, pop_y + 4.0, pop_w, pop_h, 6, 18.0, 0.0, if th.is_light { 0x26000000 } else { 0x6A000000 }, 0, 0, 8192, 8192, 0)
+        gpui_rect(mut g, pop_x, pop_y, pop_w, pop_h, 6, pop_bg, 1, th.border, 0, 0, 0, 8192, 8192, 6)
+        mut ci := 0
+        while ci < vis_c {
+            ry := pop_y + 4.0 + (ci as f64) * row_h
+            is_s := ci == ed.comp_sel
+            if is_s {
+                gpui_rect(mut g, pop_x + 4.0, ry, pop_w - 8.0, row_h - 2.0, 4, sel_r, 0, 0, 0, 0, 0, 8192, 8192, 4)
+            }
+            ck := if ci < dvec_len(ed.comp_kinds) { dvec_get(ed.comp_kinds, ci) } else { 0 }
+            ktag := if ck == GCODE_COMP_FN { "fn" } else if ck == GCODE_COMP_TYPE { "ty" } else if ck == GCODE_COMP_VAR { "vr" } else if ck == GCODE_COMP_KW { "kw" } else { "id" }
+            kcol := if ck == GCODE_COMP_FN { if th.is_light { 0xFF5B79E3 } else { 0xFF73ADE9 } }
+                else if ck == GCODE_COMP_TYPE { if th.is_light { 0xFF3882B7 } else { 0xFF6EB4BF } }
+                else if ck == GCODE_COMP_VAR { if th.is_light { 0xFFD3604F } else { 0xFFD07277 } }
+                else if ck == GCODE_COMP_KW { if th.is_light { 0xFFA449AB } else { 0xFFB477CF } }
+                else { th.text_muted }
+            gpui_rect(mut g, pop_x + 9.0, ry + 3.0, 22.0, 16.0, 3, (kcol & 0x00FFFFFF) | 0x26000000, 0, 0, 0, 0, 0, 8192, 8192, 3)
+            _ := gpui_text(mut g, ktag, pop_x + 9.0, ry + 4.0, 22.0, 14.0, kcol, 10.5, 600, code_font, false, 1, true, true, false, 0, 0, 8192, 8192, 0)
+            _ := gpui_text(mut g, svec_get(ed.comp_items, ci), pop_x + 37.0, ry + 3.0, pop_w - 48.0, 16.0, if is_s { th.text_primary } else { th.text_secondary }, 12.0, if is_s { 500 } else { 400 }, code_font, false, 0, true, true, true, 0, 0, 8192, 8192, 0)
+            ci += 1
+        }
+        fy := pop_y + pop_h - 21.0
+        gpui_rect(mut g, pop_x + 1.0, fy - 2.0, pop_w - 2.0, 1.0, 0, th.bg_hover, 0, 0, 0, 0, 0, 8192, 8192, 0)
+        _ := gpui_text(mut g, "↑↓ navigate · Enter accept · Esc close", pop_x + 10.0, fy + 1.0, pop_w - 20.0, 15.0, th.text_muted, 10.5, 400, "Segoe UI", false, 0, true, true, true, 0, 0, 8192, 8192, 0)
     }
 }
 
