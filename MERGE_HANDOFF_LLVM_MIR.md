@@ -12,11 +12,16 @@ Bổ sung **5 pass tối ưu MIR chuẩn LLVM 24** hoàn toàn bằng Pure Vyn (
 
 | Tệp trên nhánh này | Nội dung chính |
 | :--- | :--- |
-| `compiler/middle/mir/llvm_passes.vyn` | Module độc lập chứa 5 pass: (1) `mir_pass_llvm_instcombine` (select identities, shift chains, align-down, xor/add-cmp, GVN cho `select`/`unop`), (2) `mir_pass_known_bits` (64-bit `(kz, ko)` + LLVM `computeForAddCarry`, mask/disjoint, non-neg `div`/`mod` pow2 -> `ushr64`/`&`, cmp proving), (3) `mir_pass_bdce` (64-bit backward `DemandedBits` gồm độ rộng ghi u8/u16/u32), (4) `mir_pass_dom_cvp` (Dominator-subtree DFS Fact-Stack `ConstraintElim`-lite + transitivity 1-hop + `mop_in_range`), (5) `mir_pass_interblock_dse` (256-local CFG bitset liveness DSE, fail-closed nếu không hội tụ trong 64 vòng). |
-| `compiler/middle/mir/opt.vyn` | Chỉ thêm **16 dòng** (0 dòng xóa): `use compiler::middle::mir::llvm_passes`, helper `mopt_run_llvm_suite` tính `idom`+`uses` 1 lần, và 1 lời gọi trong `mir_optimize_fn` ngay sau `mir_pass_fusion_suite`. |
-| `tests/pass/opt_llvm_mir_passes.vyn` | Bộ test differential 3 `@test` + `main()` kiểm tra toàn bộ 5 pass gồm biên `i64::MIN`/`i64::MAX`, số âm, shared-use align-down, `pmode_mut`, `f64` NaN, và `dec`. |
-| `tests/README.md` | Tăng đếm `pass/` lên +1 (`295 -> 296`). |
-| `tests/pass.win-x64.lock` | Thêm đúng 1 dòng golden hash cho `opt_llvm_mir_passes.vyn` (không sửa bất kỳ hash cũ nào). |
+| `compiler/middle/mir/llvm_passes.vyn` | Module độc lập chứa 5 pass LLVM 24 (đã vá lỗi soundness BDCE dual-drop chỉ narrow bằng `mop_const_i64`): `mir_pass_llvm_instcombine`, `mir_pass_known_bits`, `mir_pass_bdce`, `mir_pass_dom_cvp`, `mir_pass_interblock_dse`. |
+| `compiler/middle/mir/opt.vyn` | Thêm `mopt_run_llvm_suite` (+16 dòng), vá 3 chỗ đẩy `ibuf_push(margs, ...)` thiếu kiểm tra `< 32768` (`L1231, L1265, L1436`), và khóa `L973` (`not (not inner) -> inner`) bằng `lp_is_strict_bool(insts, inner)` để không miscompile `not (not (5 and 7))`. |
+| `compiler/middle/mir/fusion_opt.vyn` | Thêm `mf_is_strict_bool` cho nhánh `not (not x) -> x` (chỉ fold khi opcode sinh chắc chắn `0`/`1`, không tin `ty_bool()` trên `mop_load_local` của `5 and 7`!). |
+| `compiler/middle/mir/vectorize.vyn` | Vá 1 dòng (`L453`): thêm kiểm tra `(fl & mflag_no_trap()) != 0` trong `hdr_clean` để không bỏ qua trap chia 0 / overflow ở vòng lặp. |
+| `compiler/middle/opt/vynir_opt.vyn` | Tách helper `ir_is_bool_expr` (`<=150` dòng): chỉ fold `not (not x) -> x` khi `inner` chắc chắn kiểu `bool` (chỉ `op_eq..op_gte` trả `true` trực tiếp; cả `op_and` nhận `i64` trả raw `rhs` lẫn `op_or` overload Result fallback đều đệ quy kiểm tra cả 2 vế). |
+| `compiler/sema/verify/fortress.vyn` | Vá 1 dòng (`L832`): dùng `ty_pay(ut)` thay `ut & 0xFFFFFFFF` (khắc phục crash `RC=101` khi chạy `--strict` trên 76 tệp). |
+| `tools/strict_gate.vyn` & `.agents/rules/vyn-no-break-rules.md` | Bịt toàn bộ lỗ hổng bypass `SG04..SG38` (đồng bộ lifetime-quote theo `lexer.vyn`, `#`/`r"..."`/`"""..."""`/f-string inner quotes, `in_hunk` SG26, `outer_depth` SG37/38), bổ sung `SG39` (fail-closed NB-107), `SG40` (hermetic ports NB-207 + raw ptr offset NB-110), `SG41` (SAST zero-regression tích hợp `std::sec_sast` + ratchet `ax-sec:ignore` + set-based HIGH diff), `SG42` (Alive2-Lite 6-flag differential fail-closed), nâng self-test lên **16 nhóm**. |
+| `std/sec_sast.vyn` & `std/{webview,actor_mesh,ai_engine,auth,crypto,mysql,tls,kv_acid,fs}.vyn` | Nâng độ chính xác `sec_sast` (đóng bypass URL/`/* */` `ax-sec:ignore`, sửa dead-code Slack/Discord webhook, tách hướng chặn trên/dưới, sửa `AX-SAST-015` exact-depth + brace-aware lookback, thêm `AX-SAST-027` kiểm tra `ffi_sym` null, cắt trailing slash cho symlink check) + vá lỗi thật về CWE-78/120/190/427/476/757/787 (`std/` đạt `HIGH=0` không cần bất kỳ `ax-sec:ignore` nào). |
+| `tests/pass/opt_llvm_mir_passes.vyn`, `tests/pass/sec_gate_and_mir_audit_regression.vyn`, `tests/pass/dbg_omni_v2_standards_perf.vyn`, `tools/alive_check.vyn` | Test differential 5 pass + bộ regression MIR/stdlib/SAST + thay tautology `str_len >= 0` bằng oracle thật + thêm regression MIR soundness vào `alive_check.vyn`. |
+| `tests/README.md` & `tests/pass.win-x64.lock` | Tăng đếm `pass/` lên +2 (`295 -> 297`) và thêm đúng 2 dòng golden hash mới (0 hash cũ bị sửa). |
 | `bin/vync.exe`, `bin/vync_jit.dll`, `bin/vync-linux-x64`, `bin/vync-macos-arm64` | 4 binary rebuild tái tạo được từ 3-stage bootstrap (`SHA256(s2) == SHA256(s3)`). |
 
 ---
@@ -32,9 +37,14 @@ Nhánh `refactor/unified-mir-pipeline` đã dời `compiler/middle/mir/* -> comp
    - Sửa đường dẫn trong comment đầu tệp -> `compiler/mir/llvm_passes.vyn`.
 3. Trong `compiler/mir/opt.vyn`:
    - Thêm `use compiler::mir::llvm_passes` ngay sau `use compiler::mir::vectorize`.
-   - Giữ nguyên helper `mopt_run_llvm_suite(blks, insts, margs, st, is_shield) -> i64` ngay trước `mir_optimize_fn`.
-   - Giữ đúng vị trí gọi trong `mir_optimize_fn`: **NGAY SAU `mir_pass_fusion_suite`** và **TRƯỚC `mir_pass_copy_prop` / `mir_pass_cfg_simplify` / `mir_pass_buf_rce` / `mir_pass_licm` / `mir_pass_auto_vectorize` / `mir_pass_dce`**. Tuyệt đối không đảo thứ tự vì `copy_prop` + `cfg_simplify` + `dce` phía sau dọn toàn bộ `mop_copy` và nhánh chết do 5 pass này sinh ra.
-4. Cập nhật danh sách module trong `compiler/README.md` (và `docs/ARCHITECTURE.md` nếu nhánh mới liệt kê từng tệp trong `compiler/mir/`) để ghi nhận `llvm_passes`.
+   - Giữ nguyên helper `mopt_run_llvm_suite(blks, insts, margs, st, is_shield) -> i64` ngay trước `mir_optimize_fn`, giữ 3 chốt chặn `and ibuf_len(margs) + 2 < 32768` trước `ibuf_push(margs, ...)` trong `mir_pass_sccp_gvn_strength`, và giữ khóa `lp_is_strict_bool(insts, inner)` ở nhánh `not (not inner)` (`mopt_fold_unop`).
+   - Giữ đúng vị trí gọi trong `mir_optimize_fn`: **NGAY SAU `mir_pass_fusion_suite`** và **TRƯỚC `mir_pass_copy_prop` / `mir_pass_cfg_simplify` / `mir_pass_buf_rce` / `mir_pass_licm` / `mir_pass_auto_vectorize` / `mir_pass_dce`**.
+4. Port 3 bản vá soundness ngắn vào các tệp đã dời sang `compiler/mir/`:
+   - `compiler/mir/fusion_opt.vyn`: thêm `mf_is_strict_bool(insts, inner)` ở nhánh `not (not x) -> x` (không dùng `ty_bool()` vì `build.vyn` gắn `ty_bool()` cho `mop_load_local` của `5 and 7` trả raw `7`!). Tương tự trong `llvm_passes.vyn` luôn giữ `lp_is_strict_bool`.
+   - `compiler/mir/vectorize.vyn`: trong `hdr_clean`, thêm `or (op == mop_binop() and (fl & mflag_no_trap()) == 0)` để không vectorize vòng có lệnh binop có thể trap ở header.
+   - `compiler/mir/opt/vynir_opt.vyn`: tách `ir_is_bool_expr` và chỉ fold `not (not x) -> x` khi `inner` là `nk_bool`/`nk_in_range`/`uop_not`/`op_eq..op_gte`, còn `op_and` và `op_or` bắt buộc đệ quy `ir_is_bool_expr(lhs) and ir_is_bool_expr(rhs)` (vì `5 and 7` trả `7` còn `res or default` trả `T`).
+5. Cập nhật danh sách module trong `compiler/README.md` (và `docs/ARCHITECTURE.md` nếu nhánh mới liệt kê từng tệp trong `compiler/mir/`) để ghi nhận `llvm_passes`.
+   *(Lưu ý: `compiler/sema/verify/fortress.vyn`, `tools/strict_gate.vyn`, `std/sec_sast.vyn`, `std/{webview,actor_mesh,ai_engine,auth,crypto,mysql,tls,kv_acid,fs}.vyn`, `.agents/rules/vyn-no-break-rules.md` đều KHÔNG xung đột với `refactor/unified-mir-pipeline`. Ngoài ra, sau khi merge, agent merge nên thêm chốt phòng thủ `f_cnt > 62` ở `compiler/mir/build.vyn` (`mir_sroa_rhs_kind`) và `cur_seg < 0 or cur_seg >= 63` ở `compiler/mir/coroutine.vyn` (`coro_analyze_cf_inline`/`coro_analyze_cf_stmt`) — 4 điểm `AX-SAST-012` được phát hiện nhưng cố tình không sửa ở nhánh này để tránh xung đột với `compiler/mir/*`.)*
 
 ### Bước 2 — Bắt buộc chuẩn hóa cho Opcode & Intrinsic mới của `refactor/unified-mir-pipeline`
 1. **BẮT BUỘC xử lý `mop_pair_hi()` (`op = 29`) trong `compiler/mir/llvm_passes.vyn`:**
