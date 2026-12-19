@@ -9,8 +9,8 @@ Counts are file counts and are checked by `strict_gate` (SG09): update them in t
 
 | Directory | Count | Contract |
 | :--- | :---: | :--- |
-| [`pass/`](pass/) | 271 | Valid `.vyn` programs: `check --json` clean, every file carries an oracle (assert / `@test` / non-zero exit guard), identical result at `-O0`, `-O3`, `-O3 --shield` |
-| [`fail_compile/`](fail_compile/) | 395 | Negative compile-time gates — every file MUST be rejected by `vync check` with exit 1 and exactly its declared diagnostics (`E0001`–`E0838`) |
+| [`pass/`](pass/) | 290 | Valid `.vyn` programs: `check --json` clean, every file carries an oracle (assert / `@test` / non-zero exit guard), identical result at `-O0`, `-O3`, `-O3 --shield` |
+| [`fail_compile/`](fail_compile/) | 426 | Negative compile-time gates — every file MUST be rejected by `vync check` with exit 1 and exactly its declared diagnostics (`E0001`–`E0838`) |
 | [`wasm/`](wasm/) | 10 | WebAssembly 2.0 + SIMD128 + W3C Threads + WASI runtime suite (`node tests/wasm/run_all_wasm_tests.mjs`) |
 | [`audit/`](audit/) | 8 | Crypto KAT / OWASP / safety certification runners, parser + MCP JSON-RPC stress fuzzers, Perceus memory-leak soak harness |
 | [`fixtures/`](fixtures/) | 1 | Non-`.vyn` test fixtures (`c_demo_header.h` for `@cImport` / JIT FFI tests) |
@@ -21,7 +21,7 @@ All test files in `pass/` and `fail_compile/` use collision-free **domain-prefix
 
 - Positive tests: `<domain>_<feature>.vyn` (e.g. `core_error_union_or.vyn`, `gpu_std430_abi_gate.vyn`, `sec_attest_ed25519.vyn`)
 - Negative tests: `<domain>_<case>[_eNNNN].vyn` (e.g. `perceus_ref_in_struct.vyn`, `smt_refinement_violated_e0701.vyn`, `com_slot_collision_e0616.vyn`)
-- Standard domain prefixes: `ai`, `app`, `arena`, `async`, `audit`, `autodiff`, `beyond`, `borrow`, `cap`, `codegen`, `com`, `core`, `dbg`, `deadlock`, `drop`, `ffi`, `fortress`, `frame_arena`, `frame_pure`, `fusion`, `game`, `gpu`, `jit`, `lexer`, `lifetime`, `mcp`, `mem`, `opt`, `perceus`, `pgo`, `py`, `py50`, `py56`, `sec`, `sema`, `smt`, `std`, `stdlib`, `systems`, `tooling`, `type`, `typestate`, `ui`, `unsafe`, `wasm`.
+- Standard domain prefixes: `ai`, `app`, `arena`, `async`, `audit`, `autodiff`, `beyond`, `borrow`, `cap`, `codegen`, `com`, `core`, `dbg`, `deadlock`, `drop`, `ffi`, `fortress`, `frame_arena`, `frame_pure`, `fusion`, `game`, `gpu`, `jit`, `lexer`, `lifetime`, `mcp`, `mem`, `opt`, `perceus`, `pgo`, `py`, `py50`, `py56`, `rust`, `sec`, `sema`, `smt`, `std`, `stdlib`, `systems`, `tooling`, `type`, `typestate`, `ui`, `unsafe`, `wasm`.
 - A new prefix is added to this line in the same change that introduces it (SG02).
 - Never place non-`.vyn` fixture files inside `pass/` or `fail_compile/` (use `tests/fixtures/`).
 

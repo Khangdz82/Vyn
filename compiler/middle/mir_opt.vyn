@@ -11,6 +11,8 @@ use compiler::frontend::ast
 use compiler::middle::mir
 use compiler::middle::mir_egraph
 use compiler::middle::mir_fusion_opt
+use compiler::middle::mir_borrow_perceus
+use compiler::middle::mir_vec
 
 fn mopt_pow2_shift(v: i64) -> i64 {
     if v < 2 or (v & (v - 1)) != 0 { return -1 }
@@ -119,9 +121,244 @@ fn mopt_set_const(insts: IntBuf, vid: i64, op_c: i64, ty_c: i64, imm: i64) {
     ibuf_set(insts, o + 5, mflag_no_trap() | mflag_pure())
 }
 
+// Cooper-Harvey-Kennedy iterative dominator tree on RPO (`bcnt <= 4096`, O(B) per iteration)
+fn mopt_dom_intersect(idom: IntBuf, rpo_rank: IntBuf, a: i64, b: i64) -> i64 {
+    mut f1 := a
+    mut f2 := b
+    mut guard := 0
+    while f1 != f2 and guard < 128 {
+        guard += 1
+        while f1 != 0 and ibuf_get(rpo_rank, f1) > ibuf_get(rpo_rank, f2) {
+            n1 := ibuf_get(idom, f1)
+            if n1 < 0 or n1 == f1 { return 0 }
+            f1 = n1
+        }
+        while f2 != 0 and ibuf_get(rpo_rank, f2) > ibuf_get(rpo_rank, f1) {
+            n2 := ibuf_get(idom, f2)
+            if n2 < 0 or n2 == f2 { return 0 }
+            f2 = n2
+        }
+        if f1 == 0 or f2 == 0 { return 0 }
+    }
+    return if f1 == f2 { f1 } else { 0 }
+}
+
+fn mopt_compute_idom(blks: IntBuf, idom: IntBuf) {
+    bcnt := ibuf_len(blks) / 8
+    ibuf_truncate(idom, 0)
+    mut bi := 0
+    while bi < bcnt { ibuf_push(idom, -1); bi += 1 }
+    if bcnt <= 0 { return }
+    ibuf_set(idom, 0, 0)
+    if bcnt == 1 or bcnt > 4096 { return }
+
+    blk_rpo := ibuf_new(bcnt + 4)
+    rpo_rank := ibuf_new(bcnt + 4)
+    mir_compute_rpo(blks, blk_rpo, rpo_rank)
+    rpo_cnt := ibuf_len(blk_rpo)
+
+    pred_cnt := ibuf_new(bcnt + 4)
+    pred_off := ibuf_new(bcnt + 4)
+    bi = 0
+    while bi < bcnt { ibuf_push(pred_cnt, 0); ibuf_push(pred_off, 0); bi += 1 }
+
+    mut ri := 0
+    while ri < rpo_cnt {
+        p := ibuf_get(blk_rpo, ri)
+        po := p * 8
+        top := ibuf_get(blks, po + 2)
+        if top == mterm_jmp() {
+            t := ibuf_get(blks, po + 3)
+            if t >= 0 and t < bcnt { ibuf_set(pred_cnt, t, ibuf_get(pred_cnt, t) + 1) }
+        } else if top == mterm_br() {
+            t1 := ibuf_get(blks, po + 4)
+            t2 := ibuf_get(blks, po + 5)
+            if t1 >= 0 and t1 < bcnt { ibuf_set(pred_cnt, t1, ibuf_get(pred_cnt, t1) + 1) }
+            if t2 >= 0 and t2 < bcnt and t2 != t1 { ibuf_set(pred_cnt, t2, ibuf_get(pred_cnt, t2) + 1) }
+        }
+        ri += 1
+    }
+
+    mut tot_e := 0
+    bi = 0
+    while bi < bcnt {
+        ibuf_set(pred_off, bi, tot_e)
+        tot_e += ibuf_get(pred_cnt, bi)
+        bi += 1
+    }
+    pred_list := ibuf_new(tot_e + 4)
+    mut zi := 0
+    while zi < tot_e { ibuf_push(pred_list, 0); zi += 1 }
+    pred_cur := ibuf_new(bcnt + 4)
+    bi = 0
+    while bi < bcnt { ibuf_push(pred_cur, ibuf_get(pred_off, bi)); bi += 1 }
+
+    ri = 0
+    while ri < rpo_cnt {
+        p := ibuf_get(blk_rpo, ri)
+        po := p * 8
+        top := ibuf_get(blks, po + 2)
+        if top == mterm_jmp() {
+            t := ibuf_get(blks, po + 3)
+            if t >= 0 and t < bcnt {
+                pos := ibuf_get(pred_cur, t)
+                ibuf_set(pred_list, pos, p)
+                ibuf_set(pred_cur, t, pos + 1)
+            }
+        } else if top == mterm_br() {
+            t1 := ibuf_get(blks, po + 4)
+            t2 := ibuf_get(blks, po + 5)
+            if t1 >= 0 and t1 < bcnt {
+                pos1 := ibuf_get(pred_cur, t1)
+                ibuf_set(pred_list, pos1, p)
+                ibuf_set(pred_cur, t1, pos1 + 1)
+            }
+            if t2 >= 0 and t2 < bcnt and t2 != t1 {
+                pos2 := ibuf_get(pred_cur, t2)
+                ibuf_set(pred_list, pos2, p)
+                ibuf_set(pred_cur, t2, pos2 + 1)
+            }
+        }
+        ri += 1
+    }
+
+    mut iter := 0
+    mut changed := true
+    while changed and iter < 64 {
+        changed = false
+        iter += 1
+        ri = 1
+        while ri < rpo_cnt {
+            b := ibuf_get(blk_rpo, ri)
+            poff := ibuf_get(pred_off, b)
+            pcnt := ibuf_get(pred_cnt, b)
+            mut new_id := -1
+            mut pi := 0
+            while pi < pcnt {
+                p := ibuf_get(pred_list, poff + pi)
+                if ibuf_get(idom, p) >= 0 {
+                    if new_id < 0 { new_id = p }
+                    else { new_id = mopt_dom_intersect(idom, rpo_rank, p, new_id) }
+                }
+                pi += 1
+            }
+            if new_id >= 0 and new_id != ibuf_get(idom, b) {
+                ibuf_set(idom, b, new_id)
+                changed = true
+            }
+            ri += 1
+        }
+    }
+    if changed {
+        // Fail-closed: if CHK did not converge on an irreducible/deep CFG, fall back to entry-only dominance.
+        mut fb := 1
+        while fb < bcnt {
+            if ibuf_get(idom, fb) >= 0 { ibuf_set(idom, fb, 0) }
+            fb += 1
+        }
+    }
+
+    buf_free(move pred_cur)
+    buf_free(move pred_list)
+    buf_free(move pred_off)
+    buf_free(move pred_cnt)
+    buf_free(move rpo_rank)
+    buf_free(move blk_rpo)
+}
+
+fn mopt_dom(idom: IntBuf, a: i64, b: i64) -> bool {
+    if a == b { return true }
+    if a < 0 or b < 0 or a >= ibuf_len(idom) or b >= ibuf_len(idom) { return false }
+    if ibuf_get(idom, a) < 0 or ibuf_get(idom, b) < 0 { return false }
+    if a == 0 { return true }
+    mut cur := b
+    mut step := 0
+    while cur != a and cur != 0 and step < 128 {
+        cur = ibuf_get(idom, cur)
+        if cur < 0 { return false }
+        step += 1
+    }
+    return cur == a
+}
+
 // ============================================================================
 // Pass 1: Mem2Reg (Entry-Dominated Single-Def Promotion + Intra-Block Forwarding)
 // ============================================================================
+
+fn mopt_mem2reg_intra_block(blks: IntBuf, insts: IntBuf, vol_mask: IntBuf, load_cnt: IntBuf, max_lid: i64) -> i64 {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    blk_off := ibuf_new(bcnt + 4)
+    blk_cnt := ibuf_new(bcnt + 4)
+    blk_order := ibuf_new(icnt + 4)
+    mir_build_blk_inst_index(blks, insts, blk_off, blk_cnt, blk_order)
+
+    cur_val := ibuf_new(max_lid + 4)
+    last_st := ibuf_new(max_lid + 4)
+    mut z := 0
+    while z <= max_lid {
+        ibuf_push(cur_val, 0)
+        ibuf_push(last_st, 0)
+        z += 1
+    }
+
+    mut rewrites := 0
+    mut bi := 0
+    while bi < bcnt {
+        boff := ibuf_get(blk_off, bi)
+        cnt := ibuf_get(blk_cnt, bi)
+        if cnt > 0 {
+            mut li := 1
+            while li < max_lid {
+                ibuf_set(cur_val, li, 0)
+                ibuf_set(last_st, li, 0)
+                li += 1
+            }
+            mut k := 0
+            while k < cnt {
+                v := ibuf_get(blk_order, boff + k)
+                vo := v * 8
+                op := ibuf_get(insts, vo)
+                if op == mop_store_local() {
+                    lid := ibuf_get(insts, vo + 2)
+                    val_v := ibuf_get(insts, vo + 3)
+                    if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 {
+                        prev_st := ibuf_get(last_st, lid)
+                        if prev_st > 0 {
+                            // Overwritten in same block before any exit -> dead store!
+                            mopt_set_nop(insts, prev_st)
+                            rewrites += 1
+                        }
+                        ibuf_set(cur_val, lid, val_v)
+                        ibuf_set(last_st, lid, v)
+                    }
+                } else if op == mop_load_local() {
+                    lid := ibuf_get(insts, vo + 2)
+                    if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 {
+                        cv := ibuf_get(cur_val, lid)
+                        if cv > 0 and cv < v {
+                            mopt_set_copy(insts, v, cv)
+                            ibuf_set(load_cnt, lid, ibuf_get(load_cnt, lid) - 1)
+                            rewrites += 1
+                        } else {
+                            // First load in block: cache SSA value so subsequent loads reuse it!
+                            ibuf_set(cur_val, lid, v)
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+        bi += 1
+    }
+
+    buf_free(move last_st)
+    buf_free(move cur_val)
+    buf_free(move blk_order)
+    buf_free(move blk_cnt)
+    buf_free(move blk_off)
+    return rewrites
+}
 
 fn mir_pass_mem2reg(blks: IntBuf, insts: IntBuf, st: IntBuf) -> i64 {
     bcnt := ibuf_len(blks) / 8
@@ -182,88 +419,34 @@ fn mir_pass_mem2reg(blks: IntBuf, insts: IntBuf, st: IntBuf) -> i64 {
 
     mut rewrites := 0
 
-    // 1b. Entry-dominated single-def promotion (entry block 0 strictly dominates every reachable block!)
+    // 1b. Dominator-tree single-def promotion (`def_blk` strictly dominates `load_blk` or entry block 0!)
+    idom_m := ibuf_new(bcnt + 4)
+    mopt_compute_idom(blks, idom_m)
     vid = 1
     while vid < icnt {
         o := vid * 8
         if ibuf_get(insts, o) == mop_load_local() {
             lid := ibuf_get(insts, o + 2)
-            if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 and ibuf_get(store_cnt, lid) == 1 and ibuf_get(def_blk, lid) == 0 {
-                sv := ibuf_get(def_vid, lid)
-                val_v := ibuf_get(def_val, lid)
-                if sv > 0 and val_v > 0 and val_v < vid and (ibuf_get(insts, o + 7) != 0 or sv < vid) {
-                    mopt_set_copy(insts, vid, val_v)
-                    ibuf_set(load_cnt, lid, ibuf_get(load_cnt, lid) - 1)
-                    rewrites += 1
+            if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 and ibuf_get(store_cnt, lid) == 1 {
+                db := ibuf_get(def_blk, lid)
+                lb := ibuf_get(insts, o + 7)
+                if db >= 0 and (db == 0 or (db != lb and mopt_dom(idom_m, db, lb))) {
+                    sv := ibuf_get(def_vid, lid)
+                    val_v := ibuf_get(def_val, lid)
+                    if sv > 0 and val_v > 0 and val_v < vid and (lb != db or sv < vid) {
+                        mopt_set_copy(insts, vid, val_v)
+                        ibuf_set(load_cnt, lid, ibuf_get(load_cnt, lid) - 1)
+                        rewrites += 1
+                    }
                 }
             }
         }
         vid += 1
     }
+    buf_free(move idom_m)
 
     // 1c. Intra-block store-to-load forwarding, redundant load elim & overwritten dead-store elim
-    blk_off := ibuf_new(bcnt + 4)
-    blk_cnt := ibuf_new(bcnt + 4)
-    blk_order := ibuf_new(icnt + 4)
-    mir_build_blk_inst_index(blks, insts, blk_off, blk_cnt, blk_order)
-
-    cur_val := ibuf_new(max_lid + 4)
-    last_st := ibuf_new(max_lid + 4)
-    z = 0
-    while z <= max_lid {
-        ibuf_push(cur_val, 0)
-        ibuf_push(last_st, 0)
-        z += 1
-    }
-
-    mut bi := 0
-    while bi < bcnt {
-        boff := ibuf_get(blk_off, bi)
-        cnt := ibuf_get(blk_cnt, bi)
-        if cnt > 0 {
-            mut li := 1
-            while li < max_lid {
-                ibuf_set(cur_val, li, 0)
-                ibuf_set(last_st, li, 0)
-                li += 1
-            }
-            mut k := 0
-            while k < cnt {
-                v := ibuf_get(blk_order, boff + k)
-                vo := v * 8
-                op := ibuf_get(insts, vo)
-                if op == mop_store_local() {
-                    lid := ibuf_get(insts, vo + 2)
-                    val_v := ibuf_get(insts, vo + 3)
-                    if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 {
-                        prev_st := ibuf_get(last_st, lid)
-                        if prev_st > 0 {
-                            // Overwritten in same block before any exit -> dead store!
-                            mopt_set_nop(insts, prev_st)
-                            rewrites += 1
-                        }
-                        ibuf_set(cur_val, lid, val_v)
-                        ibuf_set(last_st, lid, v)
-                    }
-                } else if op == mop_load_local() {
-                    lid := ibuf_get(insts, vo + 2)
-                    if lid > 0 and lid < max_lid and ibuf_get(vol_mask, lid) == 0 {
-                        cv := ibuf_get(cur_val, lid)
-                        if cv > 0 and cv < v {
-                            mopt_set_copy(insts, v, cv)
-                            ibuf_set(load_cnt, lid, ibuf_get(load_cnt, lid) - 1)
-                            rewrites += 1
-                        } else {
-                            // First load in block: cache SSA value so subsequent loads reuse it!
-                            ibuf_set(cur_val, lid, v)
-                        }
-                    }
-                }
-                k += 1
-            }
-        }
-        bi += 1
-    }
+    rewrites += mopt_mem2reg_intra_block(blks, insts, vol_mask, load_cnt, max_lid)
 
     // 1d. Eliminate stores to locals that now have ZERO remaining loads anywhere in the function
     vid = 1
@@ -279,11 +462,6 @@ fn mir_pass_mem2reg(blks: IntBuf, insts: IntBuf, st: IntBuf) -> i64 {
         vid += 1
     }
 
-    buf_free(move last_st)
-    buf_free(move cur_val)
-    buf_free(move blk_order)
-    buf_free(move blk_cnt)
-    buf_free(move blk_off)
     buf_free(move load_cnt)
     buf_free(move vol_mask)
     buf_free(move def_blk)
@@ -401,6 +579,154 @@ fn mir_pass_copy_prop(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
 
     buf_free(move alias)
     return copies
+}
+
+// ============================================================================
+// Pass 2b: Intra-Block Struct Field Forwarding, Redundant Field Load CSE & Overwritten Store DSE
+// Runs even inside functions with calls & field mutations (sound alias invalidation on clobbers)!
+// ============================================================================
+
+fn mir_pass_field_fwd(blks: IntBuf, insts: IntBuf) -> i64 {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    if bcnt <= 0 or icnt <= 2 { return 0 }
+
+    // Fast pre-scan: skip allocation entirely if function has no `mop_field`/`mop_field_store`
+    mut has_f := false
+    mut sv := 1
+    while sv < icnt {
+        sop := ibuf_get(insts, sv * 8)
+        if sop == mop_field() or sop == mop_field_store() { has_f = true; break }
+        sv += 1
+    }
+    if not has_f { return 0 }
+
+    blk_off := ibuf_new(bcnt + 4)
+    blk_cnt := ibuf_new(bcnt + 4)
+    blk_order := ibuf_new(icnt + 4)
+    mir_build_blk_inst_index(blks, insts, blk_off, blk_cnt, blk_order)
+
+    // Flat 32-entry block cache (`[base_v, f_off, val_v, st_vid, f_ty]`)
+    cache := ibuf_new(32 * 5 + 4)
+    mut cz := 0
+    while cz < 32 * 5 { ibuf_push(cache, 0); cz += 1 }
+
+    mut rewrites := 0
+    mut bi := 0
+    while bi < bcnt {
+        boff := ibuf_get(blk_off, bi)
+        cnt := ibuf_get(blk_cnt, bi)
+        mut ecnt := 0
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            fl := ibuf_get(insts, vo + 5)
+            if op == mop_field() {
+                if ibuf_get(insts, vo + 4) == 1 and (fl & mflag_volatile()) == 0 {
+                    bv := ibuf_get(insts, vo + 2)
+                    foff := ibuf_get(insts, vo + 3)
+                    fty := ibuf_get(insts, vo + 1)
+                    mut hit := -1
+                    mut ei := 0
+                    while ei < ecnt {
+                        eb := ei * 5
+                        if ibuf_get(cache, eb) == bv and ibuf_get(cache, eb + 1) == foff { hit = ei; break }
+                        ei += 1
+                    }
+                    if hit >= 0 {
+                        eb := hit * 5
+                        cval := ibuf_get(cache, eb + 2)
+                        if ibuf_get(cache, eb + 4) == fty and cval > 0 and cval < v {
+                            mopt_set_copy(insts, v, cval)
+                            rewrites += 1
+                        } else {
+                            ibuf_set(cache, eb + 2, v)
+                            ibuf_set(cache, eb + 3, 0)
+                            ibuf_set(cache, eb + 4, fty)
+                        }
+                    } else if ecnt < 32 {
+                        eb := ecnt * 5
+                        ibuf_set(cache, eb, bv)
+                        ibuf_set(cache, eb + 1, foff)
+                        ibuf_set(cache, eb + 2, v)
+                        ibuf_set(cache, eb + 3, 0)
+                        ibuf_set(cache, eb + 4, fty)
+                        ecnt += 1
+                    }
+                } else {
+                    ecnt = 0
+                }
+            } else if op == mop_field_store() {
+                if (fl & mflag_volatile()) == 0 {
+                    bv := ibuf_get(insts, vo + 2)
+                    foff := ibuf_get(insts, vo + 3)
+                    val_v := ibuf_get(insts, vo + 4)
+                    fty := ibuf_get(insts, vo + 1)
+                    mut updated := false
+                    mut ei := 0
+                    while ei < ecnt {
+                        eb := ei * 5
+                        ebv := ibuf_get(cache, eb)
+                        efoff := ibuf_get(cache, eb + 1)
+                        if ebv == bv and efoff == foff {
+                            prev_st := ibuf_get(cache, eb + 3)
+                            if prev_st > 0 {
+                                mopt_set_nop(insts, prev_st)
+                                rewrites += 1
+                            }
+                            ibuf_set(cache, eb + 2, val_v)
+                            ibuf_set(cache, eb + 3, v)
+                            ibuf_set(cache, eb + 4, fty)
+                            updated = true
+                            ei += 1
+                        } else if ebv != bv {
+                            // Aliasing XOR Mutability (`mflag_noalias()`): exclusive `pmode_mut_indir` write cannot alias another `mop_param`
+                            disjoint_na := bv > 0 and ebv > 0 and (ibuf_get(insts, bv * 8 + 5) & mflag_noalias()) != 0 and (ibuf_get(insts, ebv * 8 + 5) & mflag_noalias()) != 0 and ibuf_get(insts, bv * 8) == mop_param() and ibuf_get(insts, bv * 8 + 3) == pmode_mut_indir() and ibuf_get(insts, ebv * 8) == mop_param()
+                            if disjoint_na {
+                                ei += 1
+                            } else {
+                                last := (ecnt - 1) * 5
+                                if ei != ecnt - 1 {
+                                    mut ci_cp := 0
+                                    while ci_cp < 5 { ibuf_set(cache, eb + ci_cp, ibuf_get(cache, last + ci_cp)); ci_cp += 1 }
+                                }
+                                ecnt -= 1
+                            }
+                        } else {
+                            ei += 1
+                        }
+                    }
+                    if not updated and ecnt < 32 {
+                        eb := ecnt * 5
+                        ibuf_set(cache, eb, bv); ibuf_set(cache, eb + 1, foff); ibuf_set(cache, eb + 2, val_v); ibuf_set(cache, eb + 3, v); ibuf_set(cache, eb + 4, fty)
+                        ecnt += 1
+                    }
+                } else {
+                    ecnt = 0
+                }
+            } else if op == mop_call() or op == mop_method_call() or op == mop_drop() or op == mop_volatile_zero() or op == mop_spawn() or op == mop_await() {
+                ecnt = 0
+            } else if op == mop_intrinsic() {
+                intr := ibuf_get(insts, vo + 2)
+                if intr == mintr_buf_free() or intr == mintr_mem_free() or (intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32()) or (intr >= mintr_vec_ibuf_map2() and intr <= mintr_vec_slp4()) {
+                    ecnt = 0
+                } else if intr >= mintr_ptr_read_i64() and intr <= mintr_ptr_read_f32() {
+                    mut ei := 0
+                    while ei < ecnt { ibuf_set(cache, ei * 5 + 3, 0); ei += 1 }
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+
+    buf_free(move cache)
+    buf_free(move blk_order)
+    buf_free(move blk_cnt)
+    buf_free(move blk_off)
+    return rewrites
 }
 
 // ============================================================================
@@ -528,7 +854,7 @@ fn mopt_inst_mutates_mem(insts: IntBuf, o: i64) -> bool {
     }
     if op == mop_intrinsic() {
         intr := ibuf_get(insts, o + 2)
-        if intr == mintr_buf_free() or intr == mintr_mem_free() or (intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32()) {
+        if intr == mintr_buf_free() or intr == mintr_mem_free() or (intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32()) or (intr >= mintr_vec_ibuf_map2() and intr <= mintr_vec_slp4()) {
             return true
         }
     }
@@ -549,6 +875,126 @@ fn mopt_inst_mutates_len(insts: IntBuf, o: i64) -> bool {
     return false
 }
 
+fn mopt_sccp_intrinsic(insts: IntBuf, margs: IntBuf, idom_g: IntBuf, gvn_tab: IntBuf, gvn_mask: i64, vid: i64, ty: i64, fl: i64, ob: i64) -> i64 {
+    o := vid * 8
+    intr := ibuf_get(insts, o + 2)
+    cmeta := ibuf_get(insts, o + 4)
+    moff := cmeta >> 16
+    mcnt := cmeta & 0xFFFF
+    if intr == mintr_ushr64() and mcnt == 2 {
+        x_v := ibuf_get(margs, moff)
+        k_v := ibuf_get(margs, moff + 1)
+        xop := ibuf_get(insts, x_v * 8)
+        kop := ibuf_get(insts, k_v * 8)
+        if kop == mop_const_i64() {
+            kv := ibuf_get(insts, k_v * 8 + 2)
+            if kv == 0 {
+                mopt_set_copy(insts, vid, x_v)
+                return 1
+            }
+            if xop == mop_const_i64() and kv >= 0 and kv <= 63 {
+                mopt_set_const(insts, vid, mop_const_i64(), ty_int(), ushr64(ibuf_get(insts, x_v * 8 + 2), kv))
+                return 1
+            }
+        }
+    } else if intr == mintr_popcnt64() and mcnt == 1 {
+        x_v := ibuf_get(margs, moff)
+        if ibuf_get(insts, x_v * 8) == mop_const_i64() {
+            mopt_set_const(insts, vid, mop_const_i64(), ty_int(), popcnt64(ibuf_get(insts, x_v * 8 + 2)))
+            return 1
+        }
+    } else if (intr == mintr_f64_from_bits() or intr == mintr_f64_to_bits()) and mcnt == 1 {
+        x_v := ibuf_get(margs, moff)
+        xo := x_v * 8
+        inv_i := if intr == mintr_f64_from_bits() { mintr_f64_to_bits() } else { mintr_f64_from_bits() }
+        if ibuf_get(insts, xo) == mop_intrinsic() and ibuf_get(insts, xo + 2) == inv_i {
+            inner_m := ibuf_get(insts, xo + 4) >> 16
+            inner_v := ibuf_get(margs, inner_m)
+            if inner_v > 0 and inner_v < vid {
+                mopt_set_copy(insts, vid, inner_v)
+                return 1
+            }
+        }
+    }
+    // GVN for pure 1-arg and 2-arg intrinsics (`ushr64`, `popcnt64`, `sqrt_f64`, `abs_f64`, `rol*`)
+    if mir_intr_is_pure(intr) and (fl & mflag_no_trap()) != 0 and (mcnt == 1 or mcnt == 2) {
+        ia0 := ibuf_get(margs, moff)
+        ia1 := if mcnt == 2 { ibuf_get(margs, moff + 1) } else { 0 }
+        hi := ((intr *% 65599) ^ (ia0 *% 2654435761) ^ (ia1 *% 40503) ^ 0x3C79) & gvn_mask
+        mut pi_g := 0
+        mut found_i := 0
+        while pi_g < 8 {
+            sl_i := (hi + pi_g) & gvn_mask
+            cand_i := ibuf_get(gvn_tab, sl_i)
+            if cand_i == 0 { ibuf_set(gvn_tab, sl_i, vid); break }
+            co_i := cand_i * 8
+            cb_i := ibuf_get(insts, co_i + 7)
+            if (cb_i == 0 or cb_i == ob or mopt_dom(idom_g, cb_i, ob)) and ibuf_get(insts, co_i) == mop_intrinsic() and ibuf_get(insts, co_i + 2) == intr and ibuf_get(insts, co_i + 1) == ty {
+                cm_i := ibuf_get(insts, co_i + 4)
+                if (cm_i & 0xFFFF) == mcnt {
+                    cm_off := cm_i >> 16
+                    if ibuf_get(margs, cm_off) == ia0 and (mcnt == 1 or ibuf_get(margs, cm_off + 1) == ia1) {
+                        found_i = cand_i; break
+                    }
+                }
+            }
+            pi_g += 1
+        }
+        if found_i > 0 and found_i < vid {
+            mopt_set_copy(insts, vid, found_i)
+            return 1
+        }
+    }
+    return 0
+}
+
+fn mopt_sccp_unop(insts: IntBuf, vid: i64, is_shield: bool) -> i64 {
+    o := vid * 8
+    a := ibuf_get(insts, o + 2)
+    uop := ibuf_get(insts, o + 3)
+    ao := a * 8
+    aop := ibuf_get(insts, ao)
+    if aop == mop_const_bool() and uop == uop_not() {
+        bv := if ibuf_get(insts, ao + 2) != 0 { 0 } else { 1 }
+        mopt_set_const(insts, vid, mop_const_bool(), ty_bool(), bv)
+        return 1
+    }
+    if aop == mop_const_i64() and uop == uop_neg() {
+        av := ibuf_get(insts, ao + 2)
+        if not is_shield or av != (1 << 63) {
+            mopt_set_const(insts, vid, mop_const_i64(), ty_int(), 0 -% av)
+            return 1
+        }
+    }
+    // Double negation / double logical-not + `not (cmp)` inversion
+    if aop == mop_unop() and ibuf_get(insts, ao + 3) == uop {
+        inner := ibuf_get(insts, ao + 2)
+        if uop == uop_not() and ibuf_get(insts, inner * 8 + 1) == ty_bool() {
+            mopt_set_copy(insts, vid, inner)
+            return 1
+        }
+        if uop == uop_neg() and not is_shield {
+            mopt_set_copy(insts, vid, inner)
+            return 1
+        }
+    }
+    if uop == uop_not() and aop == mop_binop() {
+        inv := mopt_invert_cmp_op(ibuf_get(insts, ao + 4))
+        c_lhs_ty := ibuf_get(insts, ibuf_get(insts, ao + 2) * 8 + 1)
+        c_rhs_ty := ibuf_get(insts, ibuf_get(insts, ao + 3) * 8 + 1)
+        if inv != 0 and c_lhs_ty != ty_float() and c_rhs_ty != ty_float() {
+            ibuf_set(insts, o, mop_binop())
+            ibuf_set(insts, o + 1, ty_bool())
+            ibuf_set(insts, o + 2, ibuf_get(insts, ao + 2))
+            ibuf_set(insts, o + 3, ibuf_get(insts, ao + 3))
+            ibuf_set(insts, o + 4, inv)
+            ibuf_set(insts, o + 5, mflag_no_trap() | mflag_pure())
+            return 1
+        }
+    }
+    return 0
+}
+
 fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shield: bool) -> i64 {
     bcnt := ibuf_len(blks) / 8
     icnt := ibuf_len(insts) / 8
@@ -556,6 +1002,8 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
 
     uses := ibuf_new(icnt + 4)
     mopt_count_uses(blks, insts, margs, uses)
+    idom_g := ibuf_new(bcnt + 4)
+    mopt_compute_idom(blks, idom_g)
 
     // Pre-scan memory-clobbering ops so `mop_field` GVN never reuses stale loads across calls/stores/ptr_writes!
     mut fn_mutates_mem := false
@@ -601,7 +1049,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                 if cand_f == 0 { ibuf_set(gvn_tab, sl_f, vid); break }
                 co_f := cand_f * 8
                 cb_f := ibuf_get(insts, co_f + 7)
-                if (cb_f == 0 or cb_f == ob) and ibuf_get(insts, co_f) == mop_field() and ibuf_get(insts, co_f + 2) == fa and ibuf_get(insts, co_f + 3) == fb and ibuf_get(insts, co_f + 4) == 1 and ibuf_get(insts, co_f + 1) == ty {
+                if (cb_f == 0 or cb_f == ob or mopt_dom(idom_g, cb_f, ob)) and ibuf_get(insts, co_f) == mop_field() and ibuf_get(insts, co_f + 2) == fa and ibuf_get(insts, co_f + 3) == fb and ibuf_get(insts, co_f + 4) == 1 and ibuf_get(insts, co_f + 1) == ty {
                     fv_g = cand_f; break
                 }
                 pr_f += 1
@@ -634,74 +1082,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
         }
 
         if op == mop_intrinsic() {
-            intr := ibuf_get(insts, o + 2)
-            cmeta := ibuf_get(insts, o + 4)
-            moff := cmeta >> 16
-            mcnt := cmeta & 0xFFFF
-            if intr == mintr_ushr64() and mcnt == 2 {
-                x_v := ibuf_get(margs, moff)
-                k_v := ibuf_get(margs, moff + 1)
-                xop := ibuf_get(insts, x_v * 8)
-                kop := ibuf_get(insts, k_v * 8)
-                if kop == mop_const_i64() {
-                    kv := ibuf_get(insts, k_v * 8 + 2)
-                    if kv == 0 {
-                        mopt_set_copy(insts, vid, x_v)
-                        rewrites += 1; vid += 1; continue
-                    }
-                    if xop == mop_const_i64() and kv >= 0 and kv <= 63 {
-                        mopt_set_const(insts, vid, mop_const_i64(), ty_int(), ushr64(ibuf_get(insts, x_v * 8 + 2), kv))
-                        rewrites += 1; vid += 1; continue
-                    }
-                }
-            } else if intr == mintr_popcnt64() and mcnt == 1 {
-                x_v := ibuf_get(margs, moff)
-                if ibuf_get(insts, x_v * 8) == mop_const_i64() {
-                    mopt_set_const(insts, vid, mop_const_i64(), ty_int(), popcnt64(ibuf_get(insts, x_v * 8 + 2)))
-                    rewrites += 1; vid += 1; continue
-                }
-            } else if (intr == mintr_f64_from_bits() or intr == mintr_f64_to_bits()) and mcnt == 1 {
-                x_v := ibuf_get(margs, moff)
-                xo := x_v * 8
-                inv_i := if intr == mintr_f64_from_bits() { mintr_f64_to_bits() } else { mintr_f64_from_bits() }
-                if ibuf_get(insts, xo) == mop_intrinsic() and ibuf_get(insts, xo + 2) == inv_i {
-                    inner_m := ibuf_get(insts, xo + 4) >> 16
-                    inner_v := ibuf_get(margs, inner_m)
-                    if inner_v > 0 and inner_v < vid {
-                        mopt_set_copy(insts, vid, inner_v)
-                        rewrites += 1; vid += 1; continue
-                    }
-                }
-            }
-            // GVN for pure 1-arg and 2-arg intrinsics (`ushr64`, `popcnt64`, `sqrt_f64`, `abs_f64`, `rol*`)
-            if mir_intr_is_pure(intr) and (fl & mflag_no_trap()) != 0 and (mcnt == 1 or mcnt == 2) {
-                ia0 := ibuf_get(margs, moff)
-                ia1 := if mcnt == 2 { ibuf_get(margs, moff + 1) } else { 0 }
-                hi := ((intr *% 65599) ^ (ia0 *% 2654435761) ^ (ia1 *% 40503) ^ 0x3C79) & gvn_mask
-                mut pi_g := 0
-                mut found_i := 0
-                while pi_g < 8 {
-                    sl_i := (hi + pi_g) & gvn_mask
-                    cand_i := ibuf_get(gvn_tab, sl_i)
-                    if cand_i == 0 { ibuf_set(gvn_tab, sl_i, vid); break }
-                    co_i := cand_i * 8
-                    cb_i := ibuf_get(insts, co_i + 7)
-                    if (cb_i == 0 or cb_i == ob) and ibuf_get(insts, co_i) == mop_intrinsic() and ibuf_get(insts, co_i + 2) == intr and ibuf_get(insts, co_i + 1) == ty {
-                        cm_i := ibuf_get(insts, co_i + 4)
-                        if (cm_i & 0xFFFF) == mcnt {
-                            cm_off := cm_i >> 16
-                            if ibuf_get(margs, cm_off) == ia0 and (mcnt == 1 or ibuf_get(margs, cm_off + 1) == ia1) {
-                                found_i = cand_i; break
-                            }
-                        }
-                    }
-                    pi_g += 1
-                }
-                if found_i > 0 and found_i < vid {
-                    mopt_set_copy(insts, vid, found_i)
-                    rewrites += 1
-                }
-            }
+            rewrites += mopt_sccp_intrinsic(insts, margs, idom_g, gvn_tab, gvn_mask, vid, ty, fl, ob)
             vid += 1; continue
         }
 
@@ -724,63 +1105,24 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                 mopt_set_copy(insts, vid, pick)
                 rewrites += 1; vid += 1; continue
             }
+            // `select(not(c), t, f) -> select(c, f, t)` when `c` is `ty_bool()`
+            if cop == mop_unop() and ibuf_get(insts, cond_v * 8 + 3) == uop_not() {
+                inner_c := ibuf_get(insts, cond_v * 8 + 2)
+                if inner_c > 0 and ibuf_get(insts, inner_c * 8 + 1) == ty_bool() {
+                    ibuf_set(insts, o + 2, inner_c)
+                    ibuf_set(insts, o + 3, fv)
+                    ibuf_set(insts, o + 4, tv)
+                    rewrites += 1; vid += 1; continue
+                }
+            }
             vid += 1; continue
         }
 
         if op == mop_unop() {
-            a := ibuf_get(insts, o + 2)
-            uop := ibuf_get(insts, o + 3)
-            ao := a * 8
-            aop := ibuf_get(insts, ao)
-            if aop == mop_const_bool() and uop == uop_not() {
-                bv := if ibuf_get(insts, ao + 2) != 0 { 0 } else { 1 }
-                mopt_set_const(insts, vid, mop_const_bool(), ty_bool(), bv)
-                rewrites += 1
-                vid += 1
-                continue
-            }
-            if aop == mop_const_i64() and uop == uop_neg() {
-                av := ibuf_get(insts, ao + 2)
-                if not is_shield or av != (1 << 63) {
-                    mopt_set_const(insts, vid, mop_const_i64(), ty_int(), 0 -% av)
-                    rewrites += 1
-                    vid += 1
-                    continue
-                }
-            }
-            // Double negation / double logical-not + `not (cmp)` inversion
-            if aop == mop_unop() and ibuf_get(insts, ao + 3) == uop {
-                inner := ibuf_get(insts, ao + 2)
-                if uop == uop_not() and ibuf_get(insts, inner * 8 + 1) == ty_bool() {
-                    mopt_set_copy(insts, vid, inner)
-                    rewrites += 1
-                    vid += 1
-                    continue
-                }
-                if uop == uop_neg() and not is_shield {
-                    mopt_set_copy(insts, vid, inner)
-                    rewrites += 1
-                    vid += 1
-                    continue
-                }
-            }
-            if uop == uop_not() and aop == mop_binop() {
-                inv := mopt_invert_cmp_op(ibuf_get(insts, ao + 4))
-                c_lhs_ty := ibuf_get(insts, ibuf_get(insts, ao + 2) * 8 + 1)
-                c_rhs_ty := ibuf_get(insts, ibuf_get(insts, ao + 3) * 8 + 1)
-                if inv != 0 and c_lhs_ty != ty_float() and c_rhs_ty != ty_float() {
-                    ibuf_set(insts, o, mop_binop())
-                    ibuf_set(insts, o + 1, ty_bool())
-                    ibuf_set(insts, o + 2, ibuf_get(insts, ao + 2))
-                    ibuf_set(insts, o + 3, ibuf_get(insts, ao + 3))
-                    ibuf_set(insts, o + 4, inv)
-                    ibuf_set(insts, o + 5, mflag_no_trap() | mflag_pure())
-                    rewrites += 1
-                    vid += 1
-                    continue
-                }
-            }
-        } else if op == mop_binop() {
+            rewrites += mopt_sccp_unop(insts, vid, is_shield)
+            vid += 1; continue
+        }
+        if op == mop_binop() {
             mut a := ibuf_get(insts, o + 2)
             mut b := ibuf_get(insts, o + 3)
             mut bop := ibuf_get(insts, o + 4)
@@ -809,7 +1151,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                 }
             }
 
-            ao2 := a * 8
+            mut ao2 := a * 8
             bo2 := b * 8
             ac_ok := (ibuf_get(insts, ao2) == mop_const_i64() or ibuf_get(insts, ao2) == mop_const_bool())
             bc_ok := (ibuf_get(insts, bo2) == mop_const_i64() or ibuf_get(insts, bo2) == mop_const_bool())
@@ -958,6 +1300,35 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                     mopt_set_const(insts, vid, mop_const_i64(), ty_int(), 0)
                     rewrites += 1; vid += 1; continue
                 }
+                // Boolean comparison cleanup: `(b == 1)/(b != 0) -> b`, `(b == 0)/(b != 1) -> not(b)`
+                if (bop == op_eq() or bop == op_neq()) and ibuf_get(insts, ao2 + 1) == ty_bool() {
+                    if (bop == op_eq() and bc == 1) or (bop == op_neq() and bc == 0) {
+                        mopt_set_copy(insts, vid, a)
+                        rewrites += 1; vid += 1; continue
+                    }
+                    if (bop == op_eq() and bc == 0) or (bop == op_neq() and bc == 1) {
+                        ibuf_set(insts, o, mop_unop())
+                        ibuf_set(insts, o + 1, ty_bool())
+                        ibuf_set(insts, o + 2, a)
+                        ibuf_set(insts, o + 3, uop_not())
+                        ibuf_set(insts, o + 4, 0)
+                        ibuf_set(insts, o + 5, mflag_no_trap() | mflag_pure())
+                        rewrites += 1; vid += 1; continue
+                    }
+                }
+                // `(x - y) == 0 -> x == y`, `(x - y) != 0 -> x != y` (when wrapping or non-shield!)
+                if (bop == op_eq() or bop == op_neq()) and bc == 0 and ibuf_get(insts, ao2) == mop_binop() {
+                    sub_op := ibuf_get(insts, ao2 + 4)
+                    if sub_op == op_wrap_sub() or (sub_op == op_sub() and not is_shield) {
+                        sx := ibuf_get(insts, ao2 + 2)
+                        sy := ibuf_get(insts, ao2 + 3)
+                        if ibuf_get(insts, sx * 8 + 1) != ty_float() and ibuf_get(insts, sy * 8 + 1) != ty_float() {
+                            ibuf_set(insts, o + 2, sx)
+                            ibuf_set(insts, o + 3, sy)
+                            rewrites += 1; vid += 1; continue
+                        }
+                    }
+                }
 
                 // 3c. Strength reduction & reassociation (requires single-use RHS const so `b < vid` SSA order is preserved!)
                 if ibuf_get(uses, b) == 1 and ibuf_get(insts, bo2) == mop_const_i64() {
@@ -983,6 +1354,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                                 ibuf_set(insts, bo2 + 2, c1 + bc)
                                 ibuf_set(insts, o + 2, ia)
                                 a = ia
+                                ao2 = a * 8
                                 bc = c1 + bc
                                 rewrites += 1
                             }
@@ -1003,7 +1375,39 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                                 ibuf_set(insts, bo2 + 2, nc)
                                 ibuf_set(insts, o + 2, ia)
                                 a = ia
+                                ao2 = a * 8
+                                bc = nc
                                 rewrites += 1
+                            }
+                        }
+                    }
+                    // Mixed `+`/`-` constant reassociation when wrapping or non-shield: `(x+c1)-c2`, `(x-c1)+c2`, `(x-c1)-c2`
+                    if bop == op_wrap_add() or bop == op_wrap_sub() or (not is_shield and (bop == op_add() or bop == op_sub())) {
+                        if ibuf_get(insts, ao2) == mop_binop() {
+                            iop := ibuf_get(insts, ao2 + 4)
+                            is_ia_add := iop == op_wrap_add() or (not is_shield and iop == op_add())
+                            is_ia_sub := iop == op_wrap_sub() or (not is_shield and iop == op_sub())
+                            if is_ia_add or is_ia_sub {
+                                ia := ibuf_get(insts, ao2 + 2)
+                                ib := ibuf_get(insts, ao2 + 3)
+                                if ibuf_get(insts, ib * 8) == mop_const_i64() {
+                                    c1 := ibuf_get(insts, ib * 8 + 2)
+                                    is_out_sub := bop == op_sub() or bop == op_wrap_sub()
+                                    if is_ia_add and is_out_sub {
+                                        ibuf_set(insts, bo2 + 2, c1 -% bc)
+                                        ibuf_set(insts, o + 2, ia)
+                                        ibuf_set(insts, o + 4, if bop == op_wrap_sub() { op_wrap_add() } else { op_add() })
+                                        a = ia; ao2 = a * 8; bop = ibuf_get(insts, o + 4); bc = c1 -% bc; rewrites += 1
+                                    } else if is_ia_sub and not is_out_sub {
+                                        ibuf_set(insts, bo2 + 2, bc -% c1)
+                                        ibuf_set(insts, o + 2, ia)
+                                        a = ia; ao2 = a * 8; bc = bc -% c1; rewrites += 1
+                                    } else if is_ia_sub and is_out_sub {
+                                        ibuf_set(insts, bo2 + 2, c1 +% bc)
+                                        ibuf_set(insts, o + 2, ia)
+                                        a = ia; ao2 = a * 8; bc = c1 +% bc; rewrites += 1
+                                    }
+                                }
                             }
                         }
                     }
@@ -1061,7 +1465,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
                     }
                     co := cand * 8
                     cblk := ibuf_get(insts, co + 7)
-                    if (cblk == 0 or cblk == ob) and ibuf_get(insts, co) == mop_binop() and ibuf_get(insts, co + 2) == ca and ibuf_get(insts, co + 3) == cb and ibuf_get(insts, co + 4) == cc and ibuf_get(insts, co + 1) == ty {
+                    if (cblk == 0 or cblk == ob or mopt_dom(idom_g, cblk, ob)) and ibuf_get(insts, co) == mop_binop() and ibuf_get(insts, co + 2) == ca and ibuf_get(insts, co + 3) == cb and ibuf_get(insts, co + 4) == cc and ibuf_get(insts, co + 1) == ty {
                         found_v = cand
                         break
                     }
@@ -1097,6 +1501,7 @@ fn mir_pass_sccp_gvn_strength(blks: IntBuf, insts: IntBuf, margs: IntBuf, is_shi
         bi += 1
     }
 
+    buf_free(move idom_g)
     buf_free(move gvn_tab)
     buf_free(move uses)
     return rewrites
@@ -1697,18 +2102,12 @@ fn mir_compute_rpo(blks: IntBuf, blk_rpo: IntBuf, rpo_rank: IntBuf) {
 // Pass 7: Entry-Dominated Loop-Invariant Code Motion (`mir_pass_licm`)
 // ============================================================================
 
-fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
-    bcnt := ibuf_len(blks) / 8
-    icnt := ibuf_len(insts) / 8
-    if bcnt <= 1 or icnt <= 2 { return 0 }
-
-    // Detect loop bodies via true RPO back-edges (`rpo_rank[dst] <= rpo_rank[src]`)
+fn mopt_licm_mark_loops(blks: IntBuf, bcnt: i64, in_loop: IntBuf) -> bool {
     blk_rpo := ibuf_new(bcnt + 4)
     rpo_rank := ibuf_new(bcnt + 4)
     mir_compute_rpo(blks, blk_rpo, rpo_rank)
     rpo_cnt := ibuf_len(blk_rpo)
 
-    in_loop := ibuf_new(bcnt + 4)
     mut bi := 0
     while bi < bcnt { ibuf_push(in_loop, 0); bi += 1 }
     mut has_loop := false
@@ -1741,7 +2140,17 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
     }
     buf_free(move rpo_rank)
     buf_free(move blk_rpo)
-    if not has_loop {
+    return has_loop
+}
+
+fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    if bcnt <= 1 or icnt <= 2 { return 0 }
+
+    // Detect loop bodies via true RPO back-edges (`rpo_rank[dst] <= rpo_rank[src]`)
+    in_loop := ibuf_new(bcnt + 4)
+    if not mopt_licm_mark_loops(blks, bcnt, in_loop) {
         buf_free(move in_loop)
         return 0
     }
@@ -1750,6 +2159,7 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
     mut entry_has_call := false
     mut any_mutates_len := false
     mut any_mutates_mem := false
+    mut any_opaque_mem := false
     entry_nn_licm := ibuf_new(icnt + 4)
     mut enz := 0
     while enz <= icnt { ibuf_push(entry_nn_licm, 0); enz += 1 }
@@ -1764,7 +2174,17 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
         }
         if cob >= 0 and cob < bcnt {
             if mopt_inst_mutates_len(insts, co) { any_mutates_len = true }
-            if mopt_inst_mutates_mem(insts, co) { any_mutates_mem = true }
+            if mopt_inst_mutates_mem(insts, co) {
+                any_mutates_mem = true
+                mut is_disjoint_fst := false
+                if cop == mop_field_store() {
+                    fbv := ibuf_get(insts, co + 2)
+                    if fbv > 0 and fbv < icnt and (ibuf_get(insts, fbv * 8 + 5) & mflag_noalias()) != 0 and ibuf_get(insts, fbv * 8) == mop_param() and ibuf_get(insts, fbv * 8 + 3) == pmode_mut_indir() {
+                        is_disjoint_fst = true
+                    }
+                }
+                if not is_disjoint_fst { any_opaque_mem = true }
+            }
             if cob == 0 {
                 if cop == mop_alloc_buf() or cop == mop_stack_buf() {
                     ibuf_set(entry_nn_licm, cv_i, 1)
@@ -1805,9 +2225,16 @@ fn mir_pass_licm(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
                 } else if op == mop_unop() or op == mop_cast() {
                     a := ibuf_get(insts, o + 2)
                     if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 { inv = true }
-                } else if not any_mutates_mem and op == mop_field() and ibuf_get(insts, o + 4) == 1 {
+                } else if op == mop_field() and ibuf_get(insts, o + 4) == 1 {
                     a := ibuf_get(insts, o + 2)
-                    if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 { inv = true }
+                    if a > 0 and ibuf_get(insts, a * 8 + 7) == 0 {
+                        if not any_mutates_mem {
+                            inv = true
+                        } else if not any_opaque_mem and (fl & mflag_noalias()) != 0 and ibuf_get(insts, a * 8) == mop_param() and ibuf_get(insts, a * 8 + 3) == pmode_indir() {
+                            // Immutable `pmode_indir` param field cannot alias `pmode_mut_indir` stores -> safe to hoist!
+                            inv = true
+                        }
+                    }
                 } else if op == mop_binop() {
                     a := ibuf_get(insts, o + 2)
                     b := ibuf_get(insts, o + 3)
@@ -2160,6 +2587,11 @@ fn mir_optimize_fn(blks: IntBuf, insts: IntBuf, margs: IntBuf, st: IntBuf, is_sh
         delta += mir_pass_mem2reg(blks, insts, st)
         delta += mir_pass_copy_prop(blks, insts, margs)
         if round == 0 {
+            // Stamp Perceus `mflag_noalias()` provenance & FBIP reuse flags before field-forwarding & LICM!
+            delta += mir_pass_borrow_perceus(blks, insts, margs)
+        }
+        delta += mir_pass_field_fwd(blks, insts)
+        if round == 0 {
             // Run E-Graph saturation on the cleanly Mem2Reg-promoted SSA IR!
             delta += bt_mir_egraph_optimize_fn(blks, insts, is_shield)
         }
@@ -2170,6 +2602,7 @@ fn mir_optimize_fn(blks: IntBuf, insts: IntBuf, margs: IntBuf, st: IntBuf, is_sh
         delta += mir_pass_cfg_simplify(blks, insts)
         delta += mir_pass_buf_rce(blks, insts, margs, st)
         delta += mir_pass_licm(blks, insts, margs)
+        delta += mir_pass_auto_vectorize(blks, insts, margs, is_shield)
         delta += mir_pass_dce(blks, insts, margs)
         tot += delta
         if delta == 0 { break }

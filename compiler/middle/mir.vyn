@@ -71,6 +71,7 @@ fn mflag_pure() -> i64      { return 8 }
 fn mflag_stack_buf() -> i64 { return 16 }
 fn mflag_nonnull() -> i64     { return 32 }
 fn mflag_callee_fast() -> i64 { return 64 }
+fn mflag_noalias() -> i64     { return 128 }
 
 // First-class AxMIR Intrinsic IDs (`mop_intrinsic` operand `a`)
 fn mintr_ushr64() -> i64        { return 1 }
@@ -113,12 +114,19 @@ fn mintr_ctz64() -> i64         { return 37 }
 fn mintr_bswap32() -> i64       { return 38 }
 fn mintr_bswap64() -> i64       { return 39 }
 fn mintr_mulhi_u64() -> i64     { return 40 }
+// Phase 4B Portable MIR Auto-Vectorizer SIMD Intrinsics (`compiler/middle/mir_vec.vyn`)
+fn mintr_vec_ibuf_reduce() -> i64    { return 41 } // (buf, start, end, init_acc) -> i64; b = 0:ADD, 1:XOR, 2:OR, 3:AND
+fn mintr_vec_ibuf_map2() -> i64      { return 42 } // (dst, a, b, start, end) -> unit; b = 0:ADD, 1:SUB, 2:XOR, 3:OR, 4:AND
+fn mintr_vec_ibuf_scale_add() -> i64 { return 43 } // (dst, a, k, start, end) -> unit; b = 0:ADD, 1:XOR, 2:OR, 3:AND, 4:SUB
+fn mintr_vec_slp4() -> i64           { return 44 } // (dst_ptr, src_ptr) -> unit; b = 0..4:i64, 5..7:f64(+,-,*)
 
 // Local metadata flags packed in upper bits `40..47` of `locals[idx + 3]`
 fn mir_lflag_indir() -> i64      { return 1 }
 fn mir_lflag_mut_indir() -> i64  { return 2 }
 fn mir_lflag_mut_param() -> i64  { return 4 }
 fn mir_lflag_owned_drop() -> i64 { return 8 }
+fn mir_lflag_sroa() -> i64       { return 16 }
+fn mir_lflag_str2() -> i64       { return 32 }
 
 fn mir_loc_ty(entry: i64) -> i64    { return entry & 0xFFFFFFFF }
 fn mir_loc_flags(entry: i64) -> i64 { return ushr64(entry, 40) & 255 }
@@ -156,6 +164,144 @@ fn mir_struct_is_zeroize(nodes: IntBuf, extra: IntBuf, sym: IntBuf, s_idx: i64, 
     return false
 }
 
+// Phase 2 SROA: returns field count (`1..8`) iff struct `sidx` has contiguous 1-slot scalar fields with no std430/COM/zeroize.
+fn mir_struct_sroa_fcnt(nodes: IntBuf, extra: IntBuf, sym: IntBuf, sidx: i64) -> i64 {
+    if sidx < 0 or sidx >= ibuf_get(sym, 4) { return 0 }
+    if is_std430_struct(sym, sidx) or struct_has_com(sym, sidx) or mir_struct_is_zeroize(nodes, extra, sym, sidx, 0) {
+        return 0
+    }
+    so := ibuf_get(sym, 3) + sidx * 6
+    tot_slots := ibuf_get(sym, so + 2)
+    f_base := ibuf_get(sym, so + 3)
+    f_cnt := ibuf_get(sym, so + 4)
+    if f_cnt < 1 or f_cnt > 8 or tot_slots != f_cnt { return 0 }
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 4
+        if ibuf_get(sym, fo + 2) != fi { return 0 }
+        fty := mir_unwrap_ty(sym, ibuf_get(sym, fo + 3))
+        if not mir_is_1slot_ty(sym, fty) { return 0 }
+        fi += 1
+    }
+    return f_cnt
+}
+
+// Pre-check whether `rhs_nid` is a clean SROA-lowerable struct value of type `sidx` (ctor, SROA copy, or x86_64 indir copy).
+fn mir_sroa_rhs_kind(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, locals: IntBuf, st: IntBuf, rhs_nid: i64, sidx: i64, f_cnt: i64) -> i64 {
+    if rhs_nid <= 0 or sidx < 0 or f_cnt <= 0 { return 0 }
+    rk := ast_kind(nodes, rhs_nid)
+    if rk == nk_call() {
+        csoff := ast_get(nodes, rhs_nid, 1)
+        cslen := ast_get(nodes, rhs_nid, 2)
+        if find_struct_idx(pool, sym, csoff, cslen) != sidx { return 0 }
+        aoff := ast_get(nodes, rhs_nid, 3)
+        acnt := ast_get(nodes, rhs_nid, 4)
+        if acnt != f_cnt { return 0 }
+        mut seen := 0
+        mut ai := 0
+        while ai < acnt {
+            ca := ibuf_get(extra, aoff + ai)
+            am := ast_get(nodes, ca, 1)
+            if am == pmode_mut() or am == pmode_ref() or ast_get(nodes, ca, 4) <= 0 { return 0 }
+            ns := ast_get(nodes, ca, 2)
+            nl := ast_get(nodes, ca, 3)
+            fi := if ns >= 0 { find_struct_col_idx(pool, sym, sidx, (ns & 0xFFFFFFFF) | (nl << 32)) } else { ai }
+            if fi < 0 or fi >= f_cnt or (seen & (1 << fi)) != 0 { return 0 }
+            seen = seen | (1 << fi)
+            ai += 1
+        }
+        return if seen == ((1 << f_cnt) - 1) { 1 } else { 0 }
+    }
+    if rk == nk_ident() or rk == nk_move_ident() {
+        lidx := mir_local_find_idx(pool, locals, ast_get(nodes, rhs_nid, 1), ast_get(nodes, rhs_nid, 2))
+        if lidx < 0 { return 0 }
+        ent := ibuf_get(locals, lidx + 3)
+        lty := mir_unwrap_ty(sym, mir_loc_ty(ent))
+        lfl := mir_loc_flags(ent)
+        if ty_tag(lty) != 10 or ty_pay(lty) != sidx { return 0 }
+        if (lfl & mir_lflag_sroa()) != 0 { return 2 }
+        if ibuf_get(st, 9) == 0 and (lfl & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 { return 3 }
+    }
+    return 0
+}
+
+// Lower a pre-validated SROA RHS (`kind` 1=ctor, 2=SROA copy, 3=indir copy) in source order into `out_vids[0..f_cnt-1]`.
+fn mir_lower_sroa_rhs(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, rhs_nid: i64, sidx: i64, f_cnt: i64, kind: i64, out_vids: IntBuf) -> bool {
+    so := ibuf_get(sym, 3) + sidx * 6
+    f_base := ibuf_get(sym, so + 3)
+    ibuf_truncate(out_vids, 0)
+    mut zi := 0
+    while zi < f_cnt { ibuf_push(out_vids, 0); zi += 1 }
+
+    if kind == 1 {
+        // Match Vyn's AST struct constructor evaluation order (field declaration order `fi = 0..f_cnt-1`)!
+        aoff := ast_get(nodes, rhs_nid, 3)
+        acnt := ast_get(nodes, rhs_nid, 4)
+        mut fi := 0
+        while fi < f_cnt {
+            fo := f_base + fi * 4
+            fn_soff := ibuf_get(sym, fo)
+            fn_slen := ibuf_get(sym, fo + 1)
+            mut matched_ca := 0
+            mut ai := 0
+            while ai < acnt {
+                ca := ibuf_get(extra, aoff + ai)
+                ns := ast_get(nodes, ca, 2)
+                nl := ast_get(nodes, ca, 3)
+                if ns >= 0 and nl == fn_slen and pool_str_eq2(pool, ns, nl, fn_soff) {
+                    matched_ca = ca; break
+                }
+                ai += 1
+            }
+            if matched_ca == 0 and fi < acnt {
+                cand := ibuf_get(extra, aoff + fi)
+                if ast_get(nodes, cand, 2) < 0 { matched_ca = cand }
+            }
+            if matched_ca <= 0 { return false }
+            f_ty := mir_unwrap_ty(sym, ibuf_get(sym, fo + 3))
+            if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+            mut av := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, matched_ca, 4))
+            if mir_should_abort(st, blks, insts, margs, locals) or av <= 0 { return false }
+            av_ty := ibuf_get(insts, av * 8 + 1)
+            if f_ty == ty_float() and av_ty == ty_int() {
+                av = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), av, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), rhs_nid)
+            } else if av_ty != f_ty {
+                mir_mark_inelig(st, 1)
+            }
+            ibuf_set(out_vids, fi, av)
+            fi += 1
+        }
+        return true
+    }
+    lidx := mir_local_find_idx(pool, locals, ast_get(nodes, rhs_nid, 1), ast_get(nodes, rhs_nid, 2))
+    if lidx < 0 { return false }
+    src_lid := ibuf_get(locals, lidx + 2)
+    if kind == 2 {
+        mut fi := 0
+        while fi < f_cnt {
+            f_ty := mir_unwrap_ty(sym, ibuf_get(sym, f_base + fi * 4 + 3))
+            if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+            lv := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), f_ty, src_lid + fi, 0, 0, mflag_no_trap() | mflag_pure(), rhs_nid)
+            ibuf_set(out_vids, fi, lv)
+            fi += 1
+        }
+        return true
+    }
+    // kind == 3: copy fields from `pmode_indir`/`pmode_mut_indir` struct handle
+    lfl := mir_loc_flags(ibuf_get(locals, lidx + 3))
+    bv := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_make(10, sidx), src_lid, 0, 0, mflag_no_trap() | mflag_pure(), rhs_nid)
+    ffl := if (lfl & mir_lflag_mut_indir()) == 0 { mflag_no_trap() | mflag_pure() } else { mflag_no_trap() }
+    mut fi := 0
+    while fi < f_cnt {
+        f_ty := mir_unwrap_ty(sym, ibuf_get(sym, f_base + fi * 4 + 3))
+        if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+        fv := mir_emit(blks, insts, ibuf_get(st, 0), mop_field(), f_ty, bv, fi, 1, ffl, rhs_nid)
+        ibuf_set(out_vids, fi, fv)
+        fi += 1
+    }
+    return true
+}
+
 fn mir_arm_fn_is_fast_abi(sym: IntBuf, fo: i64) -> bool {
     p_base := ibuf_get(sym, fo + 3)
     p_cnt := ibuf_get(sym, fo + 4)
@@ -178,6 +324,7 @@ fn mir_intr_has_side_effect(intr: i64) -> bool {
     if intr == mintr_clock_ns() { return true }
     if intr >= mintr_buf_set() and intr <= mintr_mem_free() { return true }
     if intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32() { return true }
+    if intr >= mintr_vec_ibuf_map2() and intr <= mintr_vec_slp4() { return true }
     return false
 }
 
@@ -226,6 +373,27 @@ fn mir_set_term(blks: IntBuf, bid: i64, top: i64, ta: i64, tb: i64, tc: i64) {
         ibuf_set(blks, bo + 4, tb)
         ibuf_set(blks, bo + 5, tc)
     }
+}
+
+fn mir_overwrite_term(blks: IntBuf, bid: i64, top: i64, ta: i64, tb: i64, tc: i64) {
+    bo := bid * 8
+    ibuf_set(blks, bo + 2, top)
+    ibuf_set(blks, bo + 3, ta)
+    ibuf_set(blks, bo + 4, tb)
+    ibuf_set(blks, bo + 5, tc)
+}
+
+fn mir_fn_has_type_generics(nodes: IntBuf, extra: IntBuf, fnid: i64) -> bool {
+    moff := ushr64(ast_get(nodes, fnid, 4), 16)
+    if moff <= 0 { return false }
+    goff := ibuf_get(extra, moff + 7)
+    gcnt := ibuf_get(extra, moff + 8)
+    mut gi := 0
+    while gi < gcnt {
+        if ibuf_get(extra, goff + gi * 4) == 0 { return true }
+        gi += 1
+    }
+    return false
 }
 
 fn mir_emit(blks: IntBuf, insts: IntBuf, cur_bid: i64, op: i64, ty: i64, a: i64, b: i64, c: i64, flags: i64, ast_nid: i64) -> i64 {
@@ -459,6 +627,663 @@ fn mir_expr_is_tiny_inline_ok(nodes: IntBuf, extra: IntBuf, nid: i64, budget: In
     return false
 }
 
+fn mir_pack_intr(id: i64, extra_v: i64, rty_code: i64, special: i64) -> i64 {
+    return 1 | (id << 1) | (extra_v << 9) | (rty_code << 17) | (special << 21)
+}
+
+fn mir_match_call_intrinsic(pool: ByteBuf, csoff: i64, cslen: i64, acnt: i64) -> i64 {
+    b0 := if cslen > 0 { buf_get(pool, csoff) } else { 0 }
+    if b0 == 117 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ushr64") { return mir_pack_intr(mintr_ushr64(), 0, 0, 0) }
+    if b0 == 112 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "popcnt64") { return mir_pack_intr(mintr_popcnt64(), 0, 0, 0) }
+    if b0 == 97 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "abs_f64") { return mir_pack_intr(mintr_abs_f64(), 0, 1, 0) }
+    if b0 == 115 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "sqrt_f64") { return mir_pack_intr(mintr_sqrt_f64(), 0, 1, 0) }
+    if b0 == 102 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "f64_to_bits") { return mir_pack_intr(mintr_f64_to_bits(), 0, 0, 0) }
+    if b0 == 102 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "f64_from_bits") { return mir_pack_intr(mintr_f64_from_bits(), 0, 1, 0) }
+    if b0 == 99 and acnt == 0 and pool_str_eq_lit(pool, csoff, cslen, "clock_ns") { return mir_pack_intr(mintr_clock_ns(), 0, 0, 0) }
+    if b0 == 116 and acnt == 0 and pool_str_eq_lit(pool, csoff, cslen, "time_ns") { return mir_pack_intr(mintr_clock_ns(), 0, 0, 0) }
+    if b0 == 99 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "clz64") { return mir_pack_intr(mintr_clz64(), 0, 0, 0) }
+    if b0 == 99 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "ctz64") { return mir_pack_intr(mintr_ctz64(), 0, 0, 0) }
+    if b0 == 98 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "bswap32") { return mir_pack_intr(mintr_bswap32(), 0, 0, 0) }
+    if b0 == 98 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "bswap64") { return mir_pack_intr(mintr_bswap64(), 0, 0, 0) }
+    if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotl64") { return mir_pack_intr(mintr_rol64(), 0, 0, 0) }
+    if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotl32") { return mir_pack_intr(mintr_rol32(), 0, 0, 0) }
+    if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotr64") { return mir_pack_intr(mintr_ror64(), 0, 0, 0) }
+    if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotr32") { return mir_pack_intr(mintr_ror32(), 0, 0, 0) }
+    if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "mulhi_u64") { return mir_pack_intr(mintr_mulhi_u64(), 0, 0, 0) }
+    if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "min_i64") { return mir_pack_intr(0, 0, 0, 1) }
+    if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "max_i64") { return mir_pack_intr(0, 0, 0, 2) }
+    if b0 == 99 and acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "cmov_i64") { return mir_pack_intr(0, 0, 0, 3) }
+    if b0 == 108 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "len") { return mir_pack_intr(0, 0, 0, 4) }
+    if b0 == 98 or b0 == 105 {
+        if acnt == 1 and (pool_str_eq_lit(pool, csoff, cslen, "buf_len") or pool_str_eq_lit(pool, csoff, cslen, "ibuf_len")) { return mir_pack_intr(mintr_buf_len(), 0, 0, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_get") { return mir_pack_intr(mintr_buf_get(), 0, 0, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_get") { return mir_pack_intr(mintr_ibuf_get(), 0, 0, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_set") { return mir_pack_intr(mintr_buf_set(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_set") { return mir_pack_intr(mintr_ibuf_set(), 0, 2, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push") { return mir_pack_intr(mintr_buf_push(), 1, 2, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u16") { return mir_pack_intr(mintr_buf_push(), 2, 2, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u32") { return mir_pack_intr(mintr_buf_push(), 4, 2, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u64") { return mir_pack_intr(mintr_buf_push(), 8, 2, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_push") { return mir_pack_intr(mintr_ibuf_push(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_put_u32") { return mir_pack_intr(mintr_buf_put_u(), 4, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_put_u64") { return mir_pack_intr(mintr_buf_put_u(), 8, 2, 0) }
+        if acnt == 2 and (pool_str_eq_lit(pool, csoff, cslen, "buf_truncate") or pool_str_eq_lit(pool, csoff, cslen, "ibuf_truncate")) { return mir_pack_intr(mintr_buf_trunc(), 0, 2, 0) }
+        if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "buf_new") { return mir_pack_intr(mintr_buf_new(), 0, 3, 0) }
+        if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_new") { return mir_pack_intr(mintr_buf_new(), 1, 4, 0) }
+        if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "buf_free") { return mir_pack_intr(mintr_buf_free(), 0, 2, 0) }
+    } else if b0 == 109 and acnt == 1 {
+        if pool_str_eq_lit(pool, csoff, cslen, "mem_alloc_aligned") { return mir_pack_intr(mintr_mem_alloc(), 0, 0, 0) }
+        if pool_str_eq_lit(pool, csoff, cslen, "mem_alloc_raw") { return mir_pack_intr(mintr_mem_alloc(), 1, 0, 0) }
+        if pool_str_eq_lit(pool, csoff, cslen, "mem_free_aligned") { return mir_pack_intr(mintr_mem_free(), 0, 2, 0) }
+    } else if b0 == 112 and cslen >= 11 {
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_i64") { return mir_pack_intr(mintr_ptr_read_i64(), 0, 0, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_u8") { return mir_pack_intr(mintr_ptr_read_u8(), 0, 0, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_u32") { return mir_pack_intr(mintr_ptr_read_u32(), 0, 0, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_f64") { return mir_pack_intr(mintr_ptr_read_f64(), 0, 1, 0) }
+        if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_f32") { return mir_pack_intr(mintr_ptr_read_f32(), 0, 1, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_i64") { return mir_pack_intr(mintr_ptr_write_i64(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_u8") { return mir_pack_intr(mintr_ptr_write_u8(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_u32") { return mir_pack_intr(mintr_ptr_write_u32(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_f64") { return mir_pack_intr(mintr_ptr_write_f64(), 0, 2, 0) }
+        if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_f32") { return mir_pack_intr(mintr_ptr_write_f32(), 0, 2, 0) }
+    }
+    return 0
+}
+
+fn mir_lower_expr_call_intrinsic(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64, aoff: i64, acnt: i64, sh_flag: i64, packed: i64) -> i64 {
+    intr_id := (packed >> 1) & 255
+    intr_extra := (packed >> 9) & 255
+    rty_code := (packed >> 17) & 15
+    intr_special := (packed >> 21) & 15
+    intr_rty := if rty_code == 1 { ty_float() } else if rty_code == 2 { ty_unit() } else if rty_code == 3 { ty_bytebuf() } else if rty_code == 4 { ty_intbuf() } else { ty_int() }
+    mut intr_free_lid := 0
+    if intr_id == mintr_buf_free() and acnt == 1 {
+        fa0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+        if fa0 > 0 and (ast_kind(nodes, fa0) == nk_ident() or ast_kind(nodes, fa0) == nk_move_ident()) {
+            fidx_l := mir_local_find_idx(pool, locals, ast_get(nodes, fa0, 1), ast_get(nodes, fa0, 2))
+            if fidx_l >= 0 and (mir_loc_flags(ibuf_get(locals, fidx_l + 3)) & mir_lflag_owned_drop()) != 0 {
+                intr_free_lid = ibuf_get(locals, fidx_l + 2)
+            }
+        }
+    }
+    // Fast-path `len(s)` on `nk_str()` or `mir_lflag_str2()` local (x86_64) before lowering args!
+    if intr_special == 4 and ibuf_get(st, 9) == 0 and acnt == 1 {
+        la0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+        if la0 > 0 and ast_kind(nodes, la0) == nk_str() {
+            return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, la0, 2), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+        }
+        if la0 > 0 and ast_kind(nodes, la0) == nk_ident() {
+            lidx_l := mir_local_find_idx(pool, locals, ast_get(nodes, la0, 1), ast_get(nodes, la0, 2))
+            if lidx_l >= 0 and (mir_loc_flags(ibuf_get(locals, lidx_l + 3)) & mir_lflag_str2()) != 0 {
+                return mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), ibuf_get(locals, lidx_l + 2) + 1, 0, 0, mflag_no_trap() | mflag_pure(), enid)
+            }
+        }
+    }
+    tmp_iv := ibuf_new(acnt + 4)
+    mut ai_i := 0
+    while ai_i < acnt {
+        ca_i := ibuf_get(extra, aoff + ai_i)
+        av_i := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca_i, 4))
+        ibuf_push(tmp_iv, av_i)
+        ai_i += 1
+    }
+    if intr_special == 1 or intr_special == 2 {
+        a0 := ibuf_get(tmp_iv, 0); a1 := ibuf_get(tmp_iv, 1)
+        buf_free(move tmp_iv)
+        if ibuf_get(insts, a0 * 8 + 1) != ty_int() or ibuf_get(insts, a1 * 8 + 1) != ty_int() { mir_mark_inelig(st, 1) }
+        cmp_op := if intr_special == 1 { op_lt() } else { op_gt() }
+        cv_m := mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), ty_bool(), a0, a1, cmp_op, mflag_no_trap() | mflag_pure(), enid)
+        return mir_emit(blks, insts, ibuf_get(st, 0), mop_select(), ty_int(), cv_m, a0, a1, mflag_no_trap() | mflag_pure(), enid)
+    }
+    if intr_special == 3 {
+        a0 := ibuf_get(tmp_iv, 0); a1 := ibuf_get(tmp_iv, 1); a2 := ibuf_get(tmp_iv, 2)
+        buf_free(move tmp_iv)
+        t1 := ibuf_get(insts, a1 * 8 + 1); t2 := ibuf_get(insts, a2 * 8 + 1)
+        if t1 != t2 or not mir_is_1slot_ty(sym, t1) { mir_mark_inelig(st, 1) }
+        if t1 == ty_float() { mir_mark_inelig(st, 2) }
+        return mir_emit(blks, insts, ibuf_get(st, 0), mop_select(), t1, a0, a1, a2, mflag_no_trap() | mflag_pure(), enid)
+    }
+    if intr_special == 4 {
+        a0 := ibuf_get(tmp_iv, 0)
+        buf_free(move tmp_iv)
+        t0 := ibuf_get(insts, a0 * 8 + 1)
+        if t0 != ty_bytebuf() and t0 != ty_intbuf() {
+            mir_mark_inelig(st, 1)
+        }
+        return mir_emit_intr1(blks, insts, margs, ibuf_get(st, 0), mintr_buf_len(), 1, ty_int(), a0, mflag_no_trap(), enid)
+    }
+    // Validate float operand types for dual_f32 guard (`abs_f64`/`sqrt_f64` reject dual_f32!)
+    if (intr_id == mintr_abs_f64() or intr_id == mintr_sqrt_f64() or intr_id == mintr_f64_to_bits()) and ibuf_get(insts, ibuf_get(tmp_iv, 0) * 8 + 1) != ty_float() {
+        mir_mark_inelig(st, 1)
+    }
+    if intr_rty == ty_float() or intr_id == mintr_ptr_write_f64() or intr_id == mintr_ptr_write_f32() or intr_id == mintr_f64_to_bits() {
+        mir_mark_inelig(st, 2)
+    }
+    if intr_id == mintr_ptr_write_f64() or intr_id == mintr_ptr_write_f32() {
+        vty_w := ibuf_get(insts, ibuf_get(tmp_iv, 2) * 8 + 1)
+        if vty_w == ty_int() {
+            cv_w := mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), ibuf_get(tmp_iv, 2), ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+            ibuf_set(tmp_iv, 2, cv_w)
+        } else if vty_w != ty_float() {
+            mir_mark_inelig(st, 1)
+        }
+    }
+    if intr_id == mintr_buf_get() or intr_id == mintr_ibuf_get() or intr_id == mintr_buf_set() or intr_id == mintr_ibuf_set() or intr_id == mintr_buf_push() or intr_id == mintr_ibuf_push() or intr_id == mintr_buf_put_u() or intr_id == mintr_buf_trunc() or intr_id == mintr_buf_len() or intr_id == mintr_buf_free() {
+        bty_0 := ibuf_get(insts, ibuf_get(tmp_iv, 0) * 8 + 1)
+        if bty_0 != ty_bytebuf() and bty_0 != ty_intbuf() { mir_mark_inelig(st, 1) }
+    }
+    moff_i := ibuf_len(margs)
+    ai_i = 0
+    while ai_i < acnt { ibuf_push(margs, ibuf_get(tmp_iv, ai_i)); ai_i += 1 }
+    buf_free(move tmp_iv)
+    mut ifl := sh_flag
+    if mir_intr_is_pure(intr_id) {
+        ifl = ifl | mflag_pure()
+        if intr_id != mintr_ushr64() or sh_flag == 0 { ifl = ifl | mflag_no_trap() }
+    } else if intr_id >= mintr_ptr_read_i64() and intr_id <= mintr_ptr_read_f32() {
+        // Raw pointer dereferences can fault on NULL/unmapped addresses; never mark `mflag_no_trap()`.
+    }
+    res_iv := mir_emit(blks, insts, ibuf_get(st, 0), mop_intrinsic(), intr_rty, intr_id, intr_extra, (moff_i << 16) | (acnt & 0xFFFF), ifl, enid)
+    if intr_free_lid > 0 {
+        z0f := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0, 0, 0, mflag_no_trap() | mflag_pure(), enid)
+        _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), intr_free_lid, z0f, 0, mflag_no_trap(), enid)
+    }
+    return res_iv
+}
+
+fn mir_lower_call_args(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64, cfo: i64, start_pi: i64, callee_has_mut: bool, init_flags: i64, tmp_vids: IntBuf) -> i64 {
+    cp_base := ibuf_get(sym, cfo + 3)
+    cp_cnt := ibuf_get(sym, cfo + 4)
+    aoff := if start_pi == 0 { ast_get(nodes, enid, 3) } else { ast_get(nodes, enid, 4) }
+    acnt := if start_pi == 0 { ast_get(nodes, enid, 4) } else { ast_get(nodes, enid, 5) }
+    is_arm := if start_pi == 0 { ibuf_get(st, 9) != 0 } else { false }
+    mut arg_mut_mask := init_flags & 0xFFFFFFFF
+    mut call_ok := ((init_flags >> 33) & 1) != 0
+    mut has_str_arg := false
+    mut pi := start_pi
+    while pi < cp_cnt {
+        po := cp_base + pi * 6
+        pm := ibuf_get(sym, po + 2)
+        pty := mir_unwrap_ty(sym, ibuf_get(sym, po + 3))
+        is_p_ind := (not is_arm) and (pm == pmode_indir() or pm == pmode_mut_indir())
+        is_p_str := (not is_arm) and (pm == pmode_val() or pm == pmode_move()) and pty == ty_str()
+        if ty_tag(pty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(pty), 0) {
+            call_ok = false
+        }
+        if not is_p_ind and not is_p_str {
+            if pm != pmode_val() and pm != pmode_move() { call_ok = false }
+            if pty == ty_float() { mir_mark_inelig(st, 2) }
+            else if not mir_is_1slot_ty(sym, pty) { call_ok = false }
+        }
+        // Match named argument or positional slot
+        mut matched_ca := 0
+        mut ai := 0
+        while ai < acnt {
+            ca := ibuf_get(extra, aoff + ai)
+            ns := ast_get(nodes, ca, 2)
+            nl := ast_get(nodes, ca, 3)
+            if ns >= 0 and nl == ibuf_get(sym, po + 1) and pool_str_eq2(pool, ns, nl, ibuf_get(sym, po)) {
+                matched_ca = ca; break
+            }
+            ai += 1
+        }
+        pos_i := pi - start_pi
+        if matched_ca == 0 and pos_i < acnt {
+            cand := ibuf_get(extra, aoff + pos_i)
+            if ast_get(nodes, cand, 2) < 0 { matched_ca = cand }
+        }
+        if is_p_str {
+            has_str_arg = true
+            mut ae_s := 0
+            if matched_ca > 0 {
+                am_s := ast_get(nodes, matched_ca, 1)
+                if am_s == pmode_mut() or am_s == pmode_ref() { call_ok = false }
+                ae_s = ast_get(nodes, matched_ca, 4)
+            } else {
+                ae_s = ibuf_get(sym, po + 5)
+            }
+            mut str_done := false
+            if ae_s > 0 and ast_kind(nodes, ae_s) == nk_str() {
+                sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_str(), ty_int(), ast_get(nodes, ae_s, 1), ast_get(nodes, ae_s, 2), 0, mflag_no_trap() | mflag_pure(), ae_s)
+                sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, ae_s, 2), 0, 0, mflag_no_trap() | mflag_pure(), ae_s)
+                ibuf_push(tmp_vids, sp_v); ibuf_push(tmp_vids, sl_v)
+                str_done = true
+            } else if ae_s > 0 and (ast_kind(nodes, ae_s) == nk_ident() or ast_kind(nodes, ae_s) == nk_move_ident()) {
+                lidx_st := mir_local_find_idx(pool, locals, ast_get(nodes, ae_s, 1), ast_get(nodes, ae_s, 2))
+                if lidx_st >= 0 and (mir_loc_flags(ibuf_get(locals, lidx_st + 3)) & mir_lflag_str2()) != 0 {
+                    slid_st := ibuf_get(locals, lidx_st + 2)
+                    sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), slid_st, 0, 0, mflag_no_trap() | mflag_pure(), ae_s)
+                    sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), slid_st + 1, 0, 0, mflag_no_trap() | mflag_pure(), ae_s)
+                    ibuf_push(tmp_vids, sp_v); ibuf_push(tmp_vids, sl_v)
+                    str_done = true
+                }
+            }
+            if not str_done {
+                call_ok = false
+                z_s := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0, 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                ibuf_push(tmp_vids, z_s); ibuf_push(tmp_vids, z_s)
+            }
+        } else if matched_ca > 0 {
+            amode := ast_get(nodes, matched_ca, 1)
+            ae_c := ast_get(nodes, matched_ca, 4)
+            if is_p_ind {
+                // Allow passthrough of an existing `pmode_indir`/`pmode_mut_indir` struct local!
+                mut ind_ok := false
+                if ae_c > 0 and ast_kind(nodes, ae_c) == nk_ident() {
+                    lidx_i := mir_local_find_idx(pool, locals, ast_get(nodes, ae_c, 1), ast_get(nodes, ae_c, 2))
+                    if lidx_i >= 0 {
+                        lf_i := mir_loc_flags(ibuf_get(locals, lidx_i + 3))
+                        // Never forward a mutable indirect local as `pmode_indir` when callee also has a `mut` param (AST snapshot required!)
+                        if pm == pmode_indir() and ((lf_i & mir_lflag_indir()) != 0 or ((lf_i & mir_lflag_mut_indir()) != 0 and not callee_has_mut)) { ind_ok = true }
+                        if pm == pmode_mut_indir() and (lf_i & mir_lflag_mut_indir()) != 0 { ind_ok = true }
+                        if (lf_i & mir_lflag_mut_indir()) != 0 and pi < 32 { arg_mut_mask = arg_mut_mask | (1 << pi) }
+                    }
+                }
+                if not ind_ok { call_ok = false }
+                ibuf_push(tmp_vids, mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ae_c))
+            } else {
+                if amode == pmode_mut() or amode == pmode_ref() { call_ok = false }
+                av_c := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ae_c)
+                av_ty := ibuf_get(insts, av_c * 8 + 1)
+                if pty == ty_float() and av_ty == ty_int() {
+                    cv_a := mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), av_c, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+                    ibuf_push(tmp_vids, cv_a)
+                } else {
+                    ibuf_push(tmp_vids, av_c)
+                }
+            }
+        } else {
+            def_e := ibuf_get(sym, po + 5)
+            if def_e > 0 and not is_p_ind {
+                mut dv_c := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, def_e)
+                if pty == ty_float() and dv_c > 0 and ibuf_get(insts, dv_c * 8 + 1) == ty_int() {
+                    dv_c = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), dv_c, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+                }
+                ibuf_push(tmp_vids, dv_c)
+            } else {
+                call_ok = false
+                ibuf_push(tmp_vids, mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0, 0, 0, mflag_no_trap() | mflag_pure(), enid))
+            }
+        }
+        pi += 1
+    }
+    return (arg_mut_mask & 0xFFFFFFFF) | (if has_str_arg { 1 << 32 } else { 0 }) | (if call_ok { 1 << 33 } else { 0 })
+}
+
+fn mir_try_inline_leaf_call(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, drops: IntBuf, st: IntBuf, cfo: i64, tmp_vids: IntBuf, arg_mut_mask: i64, inl_budget: i64, enid: i64) -> i64 {
+    cfnid := ibuf_get(sym, cfo + 2)
+    cp_base := ibuf_get(sym, cfo + 3)
+    cp_cnt := ibuf_get(sym, cfo + 4)
+    cret_ty := mir_unwrap_ty(sym, ibuf_get(sym, cfo + 5))
+    cbody_i := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
+    if cbody_i > 0 and ast_kind(nodes, cbody_i) == nk_block() and ast_get(nodes, cbody_i, 2) == 1 {
+        cs0_i := ibuf_get(extra, ast_get(nodes, cbody_i, 1))
+        if cs0_i > 0 and ast_kind(nodes, cs0_i) == nk_return() and ast_get(nodes, cs0_i, 1) > 0 {
+            cre_i := ast_get(nodes, cs0_i, 1)
+            b_bud := ibuf_new(2); ibuf_push(b_bud, inl_budget)
+            can_inl := mir_expr_is_tiny_inline_ok(nodes, extra, cre_i, b_bud)
+            buf_free(move b_bud)
+            if can_inl {
+                // Bind callee params in an isolated temporary local scope (no caller var leakage!)
+                inl_locals := ibuf_new(cp_cnt * 4 + 8)
+                mut pi := 0
+                while pi < cp_cnt {
+                    po_i := cp_base + pi * 6
+                    pm_i := ibuf_get(sym, po_i + 2)
+                    pty_i := mir_unwrap_ty(sym, ibuf_get(sym, po_i + 3))
+                    mut lfl_i := 0
+                    if pm_i == pmode_mut_indir() or ((arg_mut_mask >> pi) & 1) != 0 { lfl_i = mir_lflag_mut_indir() }
+                    else if pm_i == pmode_indir() { lfl_i = mir_lflag_indir() }
+                    ilid := mir_local_declare(inl_locals, st, ibuf_get(sym, po_i), ibuf_get(sym, po_i + 1), pty_i | (lfl_i << 40))
+                    _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), pty_i, ilid, ibuf_get(tmp_vids, pi), 0, mflag_no_trap(), enid)
+                    pi += 1
+                }
+                old_id := ibuf_get(st, 15)
+                ibuf_set(st, 15, old_id + 1)
+                mut inl_res := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, inl_locals, drops, st, cre_i)
+                ibuf_set(st, 15, old_id)
+                buf_free(move inl_locals)
+                if cret_ty == ty_float() and inl_res > 0 and ibuf_get(insts, inl_res * 8 + 1) == ty_int() {
+                    inl_res = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), inl_res, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+                }
+                return inl_res
+            }
+        }
+    }
+    return -1
+}
+
+fn mir_lower_expr_call(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64, sh_flag: i64) -> i64 {
+    csoff := ast_get(nodes, enid, 1)
+    cslen := ast_get(nodes, enid, 2)
+    aoff := ast_get(nodes, enid, 3)
+    acnt := ast_get(nodes, enid, 4)
+
+    // 1. Hardware & Core Intrinsics FIRST (matches `is_intrinsic_override_name` priority!)
+    packed := mir_match_call_intrinsic(pool, csoff, cslen, acnt)
+    if packed != 0 {
+        return mir_lower_expr_call_intrinsic(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, aoff, acnt, sh_flag, packed)
+    }
+
+    // 2. Direct User Function Calls
+    fidx := mir_find_fn_idx(pool, sym, csoff, cslen)
+    if fidx >= 0 {
+        cfo := ibuf_get(sym, 7) + fidx * 10
+        cfnid := ibuf_get(sym, cfo + 2)
+        cp_base := ibuf_get(sym, cfo + 3)
+        cp_cnt := ibuf_get(sym, cfo + 4)
+        cret_ty := mir_unwrap_ty(sym, ibuf_get(sym, cfo + 5))
+        cfast := ibuf_get(sym, cfo + 8)
+        cflags := ibuf_get(sym, cfo + 9)
+        is_arm := ibuf_get(st, 9) != 0
+        c_is_fast := if is_arm { mir_arm_fn_is_fast_abi(sym, cfo) } else { cfast == 1 }
+        // Wave 16B: Constant-fold pure 0-arg scalar constant-return callees (int/bool/float)
+        if acnt == 0 and cp_cnt == 0 and (cret_ty == ty_int() or cret_ty == ty_bool() or cret_ty == ty_float()) and (cflags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_export() | fnflag_hot_swap() | fnflag_record_tt())) == 0 {
+            cbody := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
+            if cbody > 0 and ast_kind(nodes, cbody) == nk_block() and ast_get(nodes, cbody, 2) == 1 {
+                cs0 := ibuf_get(extra, ast_get(nodes, cbody, 1))
+                if cs0 > 0 and ast_kind(nodes, cs0) == nk_return() {
+                    cre := ast_get(nodes, cs0, 1)
+                    if cre > 0 {
+                        crk := ast_kind(nodes, cre)
+                        if crk == nk_int() and cret_ty == ty_int() {
+                            return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                        }
+                        if crk == nk_bool() and cret_ty == ty_bool() {
+                            return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_bool(), ty_bool(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                        }
+                        if crk == nk_float() and cret_ty == ty_float() {
+                            mir_mark_inelig(st, 2)
+                            return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_f64(), ty_float(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                        }
+                        if crk == nk_unary() and ast_get(nodes, cre, 1) == uop_neg() and cret_ty == ty_int() {
+                            csub := ast_get(nodes, cre, 2)
+                            if csub > 0 and ast_kind(nodes, csub) == nk_int() {
+                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0 -% ast_get(nodes, csub, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        max_p := if c_is_fast { (if is_arm { 8 } else { 12 }) } else { 32 }
+        c_tot_slots := ibuf_get(sym, cfo + 7)
+        c_bad_fl := fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_nan_guard() | fnflag_frame_arena() | fnflag_rt_audio() | fnflag_adjoint() | fnflag_gpu_tile() | fnflag_multiversion() | fnflag_hot_swap() | fnflag_record_tt()
+        mut call_ok := (cp_cnt <= max_p) and (c_tot_slots <= max_p) and ((cflags & c_bad_fl) == 0)
+        if cret_ty == ty_float() { mir_mark_inelig(st, 2) }
+        else if cret_ty != ty_unit() and not mir_is_1slot_ty(sym, cret_ty) { call_ok = false }
+        if call_ok {
+            tmp_vids := ibuf_new(cp_cnt * 2 + 4)
+            mut callee_has_mut := false
+            mut cmi := 0
+            while cmi < cp_cnt {
+                cpm := ibuf_get(sym, cp_base + cmi * 6 + 2)
+                if cpm == pmode_mut_indir() or cpm == pmode_mut() { callee_has_mut = true; break }
+                cmi += 1
+            }
+            aflags := mir_lower_call_args(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, cfo, 0, callee_has_mut, 1 << 33, tmp_vids)
+            arg_mut_mask := aflags & 0xFFFFFFFF
+            has_str_arg := ((aflags >> 32) & 1) != 0
+            call_ok = ((aflags >> 33) & 1) != 0
+            // MIR-Level Tiny Single-Return Leaf Inlining (zero `CALL` overhead for `ty_tag`, `ast_kind`, `er_slot`, etc.!)
+            // Skip when `st[8] == 0` (Miri-v2 mode) so Miri-v2 intercepts `ptr_retag_*` & `atomic_*_ord`!
+            if call_ok and ibuf_get(st, 8) != 0 and not has_str_arg and fidx != ibuf_get(st, 11) and ibuf_get(st, 15) < 2 and cp_cnt <= 4 and cret_ty != ty_unit() {
+                inl_v := mir_try_inline_leaf_call(pool, nodes, extra, sym, blks, insts, margs, drops, st, cfo, tmp_vids, arg_mut_mask, 9, enid)
+                if inl_v >= 0 {
+                    buf_free(move tmp_vids)
+                    return inl_v
+                }
+            }
+            if not call_ok {
+                mir_mark_inelig(st, 1)
+            } else if not c_is_fast {
+                c_ab := if ibuf_get(sym, cfo + 7) > 0 { ibuf_get(sym, cfo + 7) } else { 1 }
+                if c_ab > ibuf_get(st, 13) { ibuf_set(st, 13, c_ab) }
+            }
+            moff := ibuf_len(margs)
+            n_margs := ibuf_len(tmp_vids)
+            mut pi := 0
+            while pi < n_margs { ibuf_push(margs, ibuf_get(tmp_vids, pi)); pi += 1 }
+            buf_free(move tmp_vids)
+            call_fl := sh_flag | (if c_is_fast { mflag_callee_fast() } else { 0 })
+            return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), cret_ty, csoff, cslen, (moff << 16) | (n_margs & 0xFFFF), call_fl, enid)
+        }
+    }
+    mir_mark_inelig(st, 1)
+    // Fallback lowering for builtins / complex calls (still produces valid MIR for `mir_verify_fn`)
+    tmp_vids := ibuf_new(acnt + 4)
+    mut i := 0
+    while i < acnt {
+        ca := ibuf_get(extra, aoff + i)
+        av := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca, 4))
+        ibuf_push(tmp_vids, av)
+        i += 1
+    }
+    moff := ibuf_len(margs)
+    i = 0
+    while i < acnt { ibuf_push(margs, ibuf_get(tmp_vids, i)); i += 1 }
+    buf_free(move tmp_vids)
+    return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), 0, csoff, cslen, (moff << 16) | (acnt & 0xFFFF), sh_flag, enid)
+}
+
+fn mir_lower_expr_method_sroa(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64, rlid: i64, rty: i64, sidx_m: i64, cfo: i64) -> i64 {
+    cfnid := ibuf_get(sym, cfo + 2)
+    cp_base := ibuf_get(sym, cfo + 3)
+    cp_cnt := ibuf_get(sym, cfo + 4)
+    cret_ty := mir_unwrap_ty(sym, ibuf_get(sym, cfo + 5))
+    aoff := ast_get(nodes, enid, 4)
+    acnt := ast_get(nodes, enid, 5)
+    cbody_s := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
+    if cbody_s > 0 and ast_kind(nodes, cbody_s) == nk_block() and ast_get(nodes, cbody_s, 2) == 1 {
+        cs0_s := ibuf_get(extra, ast_get(nodes, cbody_s, 1))
+        if cs0_s > 0 and ast_kind(nodes, cs0_s) == nk_return() and ast_get(nodes, cs0_s, 1) > 0 {
+            cre_s := ast_get(nodes, cs0_s, 1)
+            b_bud_s := ibuf_new(2); ibuf_push(b_bud_s, 24)
+            can_inl_s := mir_expr_is_tiny_inline_ok(nodes, extra, cre_s, b_bud_s)
+            buf_free(move b_bud_s)
+            if can_inl_s {
+                mut s_args_ok := true
+                mut pi := 1
+                while pi < cp_cnt and s_args_ok {
+                    po := cp_base + pi * 6
+                    pm := ibuf_get(sym, po + 2)
+                    pty := mir_unwrap_ty(sym, ibuf_get(sym, po + 3))
+                    if (pm != pmode_val() and pm != pmode_move()) or not mir_is_1slot_ty(sym, pty) { s_args_ok = false; break }
+                    mut matched_ca := 0
+                    mut ai := 0
+                    while ai < acnt {
+                        ca := ibuf_get(extra, aoff + ai)
+                        ns := ast_get(nodes, ca, 2)
+                        nl := ast_get(nodes, ca, 3)
+                        if ns >= 0 and nl == ibuf_get(sym, po + 1) and pool_str_eq2(pool, ns, nl, ibuf_get(sym, po)) { matched_ca = ca; break }
+                        ai += 1
+                    }
+                    if matched_ca == 0 and (pi - 1) < acnt {
+                        cand := ibuf_get(extra, aoff + (pi - 1))
+                        if ast_get(nodes, cand, 2) < 0 { matched_ca = cand }
+                    }
+                    if matched_ca > 0 {
+                        am := ast_get(nodes, matched_ca, 1)
+                        if am == pmode_mut() or am == pmode_ref() { s_args_ok = false }
+                    } else if ibuf_get(sym, po + 5) <= 0 {
+                        s_args_ok = false
+                    }
+                    pi += 1
+                }
+                if s_args_ok {
+                    if cret_ty == ty_float() { mir_mark_inelig(st, 2) }
+                    // Snapshot by-value SROA receiver fields BEFORE evaluating method args (prevents arg side-effects mutating `self`!)
+                    so_snap := ibuf_get(sym, 3) + sidx_m * 6
+                    fmeta_snap := ibuf_get(sym, so_snap + 3)
+                    fcnt_snap := ibuf_get(sym, so_snap + 4)
+                    snap_blid := ibuf_get(st, 5)
+                    ibuf_set(st, 5, snap_blid + fcnt_snap)
+                    mut sfi := 0
+                    while sfi < fcnt_snap {
+                        sfty := mir_unwrap_ty(sym, ibuf_get(sym, fmeta_snap + sfi * 4 + 2))
+                        sfv := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), sfty, rlid + sfi, 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                        _sst := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), sfty, snap_blid + sfi, sfv, 0, mflag_no_trap(), enid)
+                        sfi += 1
+                    }
+                    tmp_sv := ibuf_new(cp_cnt + 4)
+                    pi = 1
+                    while pi < cp_cnt {
+                        po := cp_base + pi * 6
+                        pty := mir_unwrap_ty(sym, ibuf_get(sym, po + 3))
+                        if pty == ty_float() { mir_mark_inelig(st, 2) }
+                        mut matched_ca := 0
+                        mut ai := 0
+                        while ai < acnt {
+                            ca := ibuf_get(extra, aoff + ai)
+                            ns := ast_get(nodes, ca, 2)
+                            nl := ast_get(nodes, ca, 3)
+                            if ns >= 0 and nl == ibuf_get(sym, po + 1) and pool_str_eq2(pool, ns, nl, ibuf_get(sym, po)) { matched_ca = ca; break }
+                            ai += 1
+                        }
+                        if matched_ca == 0 and (pi - 1) < acnt {
+                            cand := ibuf_get(extra, aoff + (pi - 1))
+                            if ast_get(nodes, cand, 2) < 0 { matched_ca = cand }
+                        }
+                        ae_s := if matched_ca > 0 { ast_get(nodes, matched_ca, 4) } else { ibuf_get(sym, po + 5) }
+                        mut av_s := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ae_s)
+                        if pty == ty_float() and av_s > 0 and ibuf_get(insts, av_s * 8 + 1) == ty_int() {
+                            av_s = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), av_s, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+                        }
+                        ibuf_push(tmp_sv, av_s)
+                        pi += 1
+                    }
+                    inl_locals := ibuf_new(cp_cnt * 4 + 8)
+                    ibuf_push(inl_locals, ibuf_get(sym, cp_base))
+                    ibuf_push(inl_locals, ibuf_get(sym, cp_base + 1))
+                    ibuf_push(inl_locals, snap_blid)
+                    ibuf_push(inl_locals, rty | (mir_lflag_sroa() << 40))
+                    pi = 1
+                    while pi < cp_cnt {
+                        po_s := cp_base + pi * 6
+                        pty_s := mir_unwrap_ty(sym, ibuf_get(sym, po_s + 3))
+                        ilid := mir_local_declare(inl_locals, st, ibuf_get(sym, po_s), ibuf_get(sym, po_s + 1), pty_s)
+                        _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), pty_s, ilid, ibuf_get(tmp_sv, pi - 1), 0, mflag_no_trap(), enid)
+                        pi += 1
+                    }
+                    buf_free(move tmp_sv)
+                    old_id := ibuf_get(st, 15)
+                    ibuf_set(st, 15, old_id + 1)
+                    mut inl_res := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, inl_locals, drops, st, cre_s)
+                    ibuf_set(st, 15, old_id)
+                    buf_free(move inl_locals)
+                    if cret_ty == ty_float() and inl_res > 0 and ibuf_get(insts, inl_res * 8 + 1) == ty_int() {
+                        inl_res = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), inl_res, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
+                    }
+                    return inl_res
+                }
+            }
+        }
+    }
+    return -1
+}
+
+fn mir_lower_expr_method(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64, sh_flag: i64) -> i64 {
+    recv_n := ast_get(nodes, enid, 1)
+    msoff := ast_get(nodes, enid, 2)
+    mslen := ast_get(nodes, enid, 3)
+    aoff := ast_get(nodes, enid, 4)
+    acnt := ast_get(nodes, enid, 5)
+    if recv_n > 0 and ast_kind(nodes, recv_n) == nk_ident() {
+        ridx := mir_local_find_idx(pool, locals, ast_get(nodes, recv_n, 1), ast_get(nodes, recv_n, 2))
+        if ridx >= 0 {
+            rlid := ibuf_get(locals, ridx + 2)
+            rent := ibuf_get(locals, ridx + 3)
+            rty := mir_unwrap_ty(sym, mir_loc_ty(rent))
+            rlf := mir_loc_flags(rent)
+            if ty_tag(rty) == 10 {
+                sidx_m := ty_pay(rty)
+                mfidx := find_struct_method_idx(pool, sym, sidx_m, msoff, mslen)
+                if mfidx >= 0 {
+                    cfo := ibuf_get(sym, 7) + mfidx * 10
+                    cp_base := ibuf_get(sym, cfo + 3)
+                    cp_cnt := ibuf_get(sym, cfo + 4)
+                    cret_ty := mir_unwrap_ty(sym, ibuf_get(sym, cfo + 5))
+                    cfast := ibuf_get(sym, cfo + 8)
+                    cflags := ibuf_get(sym, cfo + 9)
+                    is_arm := ibuf_get(st, 9) != 0
+                    c_is_fast := if is_arm { mir_arm_fn_is_fast_abi(sym, cfo) } else { cfast == 1 }
+                    c_bad_fl := fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_nan_guard() | fnflag_frame_arena() | fnflag_rt_audio() | fnflag_adjoint() | fnflag_gpu_tile() | fnflag_multiversion() | fnflag_hot_swap() | fnflag_record_tt()
+                    pm0 := if cp_cnt >= 1 { ibuf_get(sym, cp_base + 2) } else { -1 }
+
+                    // Branch A: Direct `mop_call` / tiny leaf inline on `pmode_indir`/`pmode_mut_indir` receiver (x86_64)
+                    if not is_arm and (rlf & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 and cp_cnt >= 1 {
+                        max_p := if c_is_fast { 12 } else { 32 }
+                        c_tot_slots := ibuf_get(sym, cfo + 7)
+                        self_ok := (pm0 == pmode_indir()) or (pm0 == pmode_mut_indir() and (rlf & mir_lflag_mut_indir()) != 0)
+                        mut mcall_ok := self_ok and (cp_cnt <= max_p) and (c_tot_slots <= max_p) and ((cflags & c_bad_fl) == 0) and not mir_struct_is_zeroize(nodes, extra, sym, sidx_m, 0)
+                        if cret_ty == ty_float() { mir_mark_inelig(st, 2) }
+                        else if cret_ty != ty_unit() and not mir_is_1slot_ty(sym, cret_ty) { mcall_ok = false }
+                        if mcall_ok {
+                            tmp_vids := ibuf_new(cp_cnt * 2 + 4)
+                            init_mut := if (rlf & mir_lflag_mut_indir()) != 0 { 1 } else { 0 }
+                            mut mcallee_has_mut := pm0 == pmode_mut_indir() or pm0 == pmode_mut()
+                            mut mcmi := 1
+                            while mcmi < cp_cnt and not mcallee_has_mut {
+                                mcpm := ibuf_get(sym, cp_base + mcmi * 6 + 2)
+                                if mcpm == pmode_mut_indir() or mcpm == pmode_mut() { mcallee_has_mut = true }
+                                mcmi += 1
+                            }
+                            if pm0 == pmode_indir() and (rlf & mir_lflag_mut_indir()) != 0 and mcallee_has_mut { mcall_ok = false }
+                            ibuf_push(tmp_vids, mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, recv_n))
+                            init_fl := init_mut | (if mcall_ok { 1 << 33 } else { 0 })
+                            aflags := mir_lower_call_args(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, cfo, 1, mcallee_has_mut, init_fl, tmp_vids)
+                            arg_mut_mask := aflags & 0xFFFFFFFF
+                            has_str_arg := ((aflags >> 32) & 1) != 0
+                            mcall_ok = ((aflags >> 33) & 1) != 0
+                            if mcall_ok and not has_str_arg and mfidx != ibuf_get(st, 11) and ibuf_get(st, 15) < 2 and cp_cnt <= 4 and cret_ty != ty_unit() {
+                                inl_v := mir_try_inline_leaf_call(pool, nodes, extra, sym, blks, insts, margs, drops, st, cfo, tmp_vids, arg_mut_mask, 12, enid)
+                                if inl_v >= 0 {
+                                    buf_free(move tmp_vids)
+                                    return inl_v
+                                }
+                            }
+                            if not mcall_ok {
+                                mir_mark_inelig(st, 1)
+                            } else if not c_is_fast {
+                                c_ab := if ibuf_get(sym, cfo + 7) > 0 { ibuf_get(sym, cfo + 7) } else { 1 }
+                                if c_ab > ibuf_get(st, 13) { ibuf_set(st, 13, c_ab) }
+                            }
+                            moff := ibuf_len(margs)
+                            n_margs := ibuf_len(tmp_vids)
+                            mut pi := 0
+                            while pi < n_margs { ibuf_push(margs, ibuf_get(tmp_vids, pi)); pi += 1 }
+                            buf_free(move tmp_vids)
+                            call_fl := sh_flag | (if c_is_fast { mflag_callee_fast() } else { 0 })
+                            return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), cret_ty, ibuf_get(sym, cfo), ibuf_get(sym, cfo + 1), (moff << 16) | (n_margs & 0xFFFF), call_fl, enid)
+                        }
+                    }
+
+                    // Branch B: Zero-allocation tiny leaf method inlining directly over SROA local struct fields (x86_64 + ARM64!)
+                    if (rlf & mir_lflag_sroa()) != 0 and mfidx != ibuf_get(st, 11) and ibuf_get(st, 15) < 2 and cp_cnt >= 1 and cp_cnt <= 5 and cret_ty != ty_unit() and mir_is_1slot_ty(sym, cret_ty) and ((cflags & c_bad_fl) == 0) and pm0 != pmode_mut() and pm0 != pmode_mut_indir() {
+                        inl_s := mir_lower_expr_method_sroa(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, rlid, rty, sidx_m, cfo)
+                        if inl_s >= 0 { return inl_s }
+                    }
+                }
+            }
+        }
+    }
+    mir_mark_inelig(st, 1)
+    rv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, recv_n)
+    tmp_vids := ibuf_new(acnt + 4)
+    mut i := 0
+    while i < acnt {
+        ca := ibuf_get(extra, aoff + i)
+        av := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca, 4))
+        ibuf_push(tmp_vids, av)
+        i += 1
+    }
+    moff := ibuf_len(margs)
+    i = 0
+    while i < acnt { ibuf_push(margs, ibuf_get(tmp_vids, i)); i += 1 }
+    buf_free(move tmp_vids)
+    return mir_emit(blks, insts, ibuf_get(st, 0), mop_method_call(), 0, rv, msoff, (moff << 16) | (acnt & 0xFFFF), sh_flag, enid)
+}
+
 fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, enid: i64) -> i64 {
     if enid <= 0 {
         return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_unit(), 0, 0, 0, mflag_no_trap() | mflag_pure(), 0)
@@ -520,7 +1345,9 @@ fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
             lid = mir_local_declare(locals, st, isoff, islen, 0)
         }
         if lty == ty_float() { mir_mark_inelig(st, 2) }
-        else if (lfl & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 {
+        else if (lfl & (mir_lflag_sroa() | mir_lflag_str2())) != 0 {
+            mir_mark_inelig(st, 1)
+        } else if (lfl & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 {
             // Valid 1-slot indirect struct handle pointer
         } else if not mir_is_1slot_ty(sym, lty) {
             mir_mark_inelig(st, 1)
@@ -630,436 +1457,34 @@ fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
         return mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), rty, lv, rv, op, fl, enid)
     }
     if k == nk_call() {
-        csoff := ast_get(nodes, enid, 1)
-        cslen := ast_get(nodes, enid, 2)
-        aoff := ast_get(nodes, enid, 3)
-        acnt := ast_get(nodes, enid, 4)
-
-        // 1. Hardware & Core Intrinsics FIRST (matches `is_intrinsic_override_name` priority!)
-        mut intr_id := 0
-        mut intr_extra := 0
-        mut intr_rty := ty_int()
-        mut intr_ok := false
-        mut intr_special := 0 // 1=min_i64, 2=max_i64, 3=cmov_i64, 4=len
-        mut intr_free_lid := 0
-        b0 := if cslen > 0 { buf_get(pool, csoff) } else { 0 }
-
-        if b0 == 117 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ushr64") {
-            intr_id = mintr_ushr64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 112 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "popcnt64") {
-            intr_id = mintr_popcnt64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 97 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "abs_f64") {
-            intr_id = mintr_abs_f64(); intr_rty = ty_float(); intr_ok = true
-        } else if b0 == 115 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "sqrt_f64") {
-            intr_id = mintr_sqrt_f64(); intr_rty = ty_float(); intr_ok = true
-        } else if b0 == 102 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "f64_to_bits") {
-            intr_id = mintr_f64_to_bits(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 102 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "f64_from_bits") {
-            intr_id = mintr_f64_from_bits(); intr_rty = ty_float(); intr_ok = true
-        } else if b0 == 99 and acnt == 0 and pool_str_eq_lit(pool, csoff, cslen, "clock_ns") {
-            intr_id = mintr_clock_ns(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 116 and acnt == 0 and pool_str_eq_lit(pool, csoff, cslen, "time_ns") {
-            intr_id = mintr_clock_ns(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 99 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "clz64") {
-            intr_id = mintr_clz64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 99 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "ctz64") {
-            intr_id = mintr_ctz64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 98 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "bswap32") {
-            intr_id = mintr_bswap32(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 98 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "bswap64") {
-            intr_id = mintr_bswap64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotl64") {
-            intr_id = mintr_rol64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotl32") {
-            intr_id = mintr_rol32(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotr64") {
-            intr_id = mintr_ror64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 114 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "rotr32") {
-            intr_id = mintr_ror32(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "mulhi_u64") {
-            intr_id = mintr_mulhi_u64(); intr_rty = ty_int(); intr_ok = true
-        } else if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "min_i64") {
-            intr_special = 1; intr_ok = true
-        } else if b0 == 109 and acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "max_i64") {
-            intr_special = 2; intr_ok = true
-        } else if b0 == 99 and acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "cmov_i64") {
-            intr_special = 3; intr_ok = true
-        } else if b0 == 108 and acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "len") {
-            intr_special = 4; intr_ok = true
-        } else if b0 == 98 or b0 == 105 {
-            if acnt == 1 and (pool_str_eq_lit(pool, csoff, cslen, "buf_len") or pool_str_eq_lit(pool, csoff, cslen, "ibuf_len")) {
-                intr_id = mintr_buf_len(); intr_extra = 0; intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_get") {
-                intr_id = mintr_buf_get(); intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_get") {
-                intr_id = mintr_ibuf_get(); intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_set") {
-                intr_id = mintr_buf_set(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_set") {
-                intr_id = mintr_ibuf_set(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push") {
-                intr_id = mintr_buf_push(); intr_extra = 1; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u16") {
-                intr_id = mintr_buf_push(); intr_extra = 2; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u32") {
-                intr_id = mintr_buf_push(); intr_extra = 4; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "buf_push_u64") {
-                intr_id = mintr_buf_push(); intr_extra = 8; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_push") {
-                intr_id = mintr_ibuf_push(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_put_u32") {
-                intr_id = mintr_buf_put_u(); intr_extra = 4; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "buf_put_u64") {
-                intr_id = mintr_buf_put_u(); intr_extra = 8; intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 2 and (pool_str_eq_lit(pool, csoff, cslen, "buf_truncate") or pool_str_eq_lit(pool, csoff, cslen, "ibuf_truncate")) {
-                intr_id = mintr_buf_trunc(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "buf_new") {
-                intr_id = mintr_buf_new(); intr_extra = 0; intr_rty = ty_bytebuf(); intr_ok = true
-            } else if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "ibuf_new") {
-                intr_id = mintr_buf_new(); intr_extra = 1; intr_rty = ty_intbuf(); intr_ok = true
-            } else if acnt == 1 and pool_str_eq_lit(pool, csoff, cslen, "buf_free") {
-                intr_id = mintr_buf_free(); intr_rty = ty_unit(); intr_ok = true
-                fa0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
-                if fa0 > 0 and (ast_kind(nodes, fa0) == nk_ident() or ast_kind(nodes, fa0) == nk_move_ident()) {
-                    fidx_l := mir_local_find_idx(pool, locals, ast_get(nodes, fa0, 1), ast_get(nodes, fa0, 2))
-                    if fidx_l >= 0 and (mir_loc_flags(ibuf_get(locals, fidx_l + 3)) & mir_lflag_owned_drop()) != 0 {
-                        intr_free_lid = ibuf_get(locals, fidx_l + 2)
-                    }
-                }
-            }
-        } else if b0 == 109 and acnt == 1 {
-            if pool_str_eq_lit(pool, csoff, cslen, "mem_alloc_aligned") {
-                intr_id = mintr_mem_alloc(); intr_extra = 0; intr_rty = ty_int(); intr_ok = true
-            } else if pool_str_eq_lit(pool, csoff, cslen, "mem_alloc_raw") {
-                intr_id = mintr_mem_alloc(); intr_extra = 1; intr_rty = ty_int(); intr_ok = true
-            } else if pool_str_eq_lit(pool, csoff, cslen, "mem_free_aligned") {
-                intr_id = mintr_mem_free(); intr_rty = ty_unit(); intr_ok = true
-            }
-        } else if b0 == 112 and cslen >= 11 {
-            if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_i64") {
-                intr_id = mintr_ptr_read_i64(); intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_u8") {
-                intr_id = mintr_ptr_read_u8(); intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_u32") {
-                intr_id = mintr_ptr_read_u32(); intr_rty = ty_int(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_f64") {
-                intr_id = mintr_ptr_read_f64(); intr_rty = ty_float(); intr_ok = true
-            } else if acnt == 2 and pool_str_eq_lit(pool, csoff, cslen, "ptr_read_f32") {
-                intr_id = mintr_ptr_read_f32(); intr_rty = ty_float(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_i64") {
-                intr_id = mintr_ptr_write_i64(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_u8") {
-                intr_id = mintr_ptr_write_u8(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_u32") {
-                intr_id = mintr_ptr_write_u32(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_f64") {
-                intr_id = mintr_ptr_write_f64(); intr_rty = ty_unit(); intr_ok = true
-            } else if acnt == 3 and pool_str_eq_lit(pool, csoff, cslen, "ptr_write_f32") {
-                intr_id = mintr_ptr_write_f32(); intr_rty = ty_unit(); intr_ok = true
-            }
-        }
-
-        if intr_ok {
-            tmp_iv := ibuf_new(acnt + 4)
-            mut ai_i := 0
-            while ai_i < acnt {
-                ca_i := ibuf_get(extra, aoff + ai_i)
-                av_i := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca_i, 4))
-                ibuf_push(tmp_iv, av_i)
-                ai_i += 1
-            }
-            if intr_special == 1 or intr_special == 2 {
-                a0 := ibuf_get(tmp_iv, 0); a1 := ibuf_get(tmp_iv, 1)
-                buf_free(move tmp_iv)
-                if ibuf_get(insts, a0 * 8 + 1) != ty_int() or ibuf_get(insts, a1 * 8 + 1) != ty_int() { mir_mark_inelig(st, 1) }
-                cmp_op := if intr_special == 1 { op_lt() } else { op_gt() }
-                cv_m := mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), ty_bool(), a0, a1, cmp_op, mflag_no_trap() | mflag_pure(), enid)
-                return mir_emit(blks, insts, ibuf_get(st, 0), mop_select(), ty_int(), cv_m, a0, a1, mflag_no_trap() | mflag_pure(), enid)
-            }
-            if intr_special == 3 {
-                a0 := ibuf_get(tmp_iv, 0); a1 := ibuf_get(tmp_iv, 1); a2 := ibuf_get(tmp_iv, 2)
-                buf_free(move tmp_iv)
-                t1 := ibuf_get(insts, a1 * 8 + 1); t2 := ibuf_get(insts, a2 * 8 + 1)
-                if t1 != t2 or not mir_is_1slot_ty(sym, t1) { mir_mark_inelig(st, 1) }
-                if t1 == ty_float() { mir_mark_inelig(st, 2) }
-                return mir_emit(blks, insts, ibuf_get(st, 0), mop_select(), t1, a0, a1, a2, mflag_no_trap() | mflag_pure(), enid)
-            }
-            if intr_special == 4 {
-                a0 := ibuf_get(tmp_iv, 0)
-                buf_free(move tmp_iv)
-                t0 := ibuf_get(insts, a0 * 8 + 1)
-                if t0 != ty_bytebuf() and t0 != ty_intbuf() {
-                    mir_mark_inelig(st, 1)
-                }
-                return mir_emit_intr1(blks, insts, margs, ibuf_get(st, 0), mintr_buf_len(), 1, ty_int(), a0, mflag_no_trap(), enid)
-            }
-            // Validate float operand types for dual_f32 guard (`abs_f64`/`sqrt_f64` reject dual_f32!)
-            if (intr_id == mintr_abs_f64() or intr_id == mintr_sqrt_f64() or intr_id == mintr_f64_to_bits()) and ibuf_get(insts, ibuf_get(tmp_iv, 0) * 8 + 1) != ty_float() {
-                mir_mark_inelig(st, 1)
-            }
-            if intr_rty == ty_float() or intr_id == mintr_ptr_write_f64() or intr_id == mintr_ptr_write_f32() or intr_id == mintr_f64_to_bits() {
-                mir_mark_inelig(st, 2)
-            }
-            if intr_id == mintr_ptr_write_f64() or intr_id == mintr_ptr_write_f32() {
-                vty_w := ibuf_get(insts, ibuf_get(tmp_iv, 2) * 8 + 1)
-                if vty_w == ty_int() {
-                    cv_w := mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), ibuf_get(tmp_iv, 2), ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
-                    ibuf_set(tmp_iv, 2, cv_w)
-                } else if vty_w != ty_float() {
-                    mir_mark_inelig(st, 1)
-                }
-            }
-            if intr_id == mintr_buf_get() or intr_id == mintr_ibuf_get() or intr_id == mintr_buf_set() or intr_id == mintr_ibuf_set() or intr_id == mintr_buf_push() or intr_id == mintr_ibuf_push() or intr_id == mintr_buf_put_u() or intr_id == mintr_buf_trunc() or intr_id == mintr_buf_len() or intr_id == mintr_buf_free() {
-                bty_0 := ibuf_get(insts, ibuf_get(tmp_iv, 0) * 8 + 1)
-                if bty_0 != ty_bytebuf() and bty_0 != ty_intbuf() { mir_mark_inelig(st, 1) }
-            }
-            moff_i := ibuf_len(margs)
-            ai_i = 0
-            while ai_i < acnt { ibuf_push(margs, ibuf_get(tmp_iv, ai_i)); ai_i += 1 }
-            buf_free(move tmp_iv)
-            mut ifl := sh_flag
-            if mir_intr_is_pure(intr_id) {
-                ifl = ifl | mflag_pure()
-                if intr_id != mintr_ushr64() or sh_flag == 0 { ifl = ifl | mflag_no_trap() }
-            } else if intr_id >= mintr_ptr_read_i64() and intr_id <= mintr_ptr_read_f32() {
-                // Raw pointer dereferences can fault on NULL/unmapped addresses; never mark `mflag_no_trap()`.
-            }
-            res_iv := mir_emit(blks, insts, ibuf_get(st, 0), mop_intrinsic(), intr_rty, intr_id, intr_extra, (moff_i << 16) | (acnt & 0xFFFF), ifl, enid)
-            if intr_free_lid > 0 {
-                z0f := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0, 0, 0, mflag_no_trap() | mflag_pure(), enid)
-                _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), intr_free_lid, z0f, 0, mflag_no_trap(), enid)
-            }
-            return res_iv
-        }
-
-        // 2. Direct User Function Calls
-        fidx := mir_find_fn_idx(pool, sym, csoff, cslen)
-        if fidx >= 0 {
-            cfo := ibuf_get(sym, 7) + fidx * 10
-            cfnid := ibuf_get(sym, cfo + 2)
-            cp_base := ibuf_get(sym, cfo + 3)
-            cp_cnt := ibuf_get(sym, cfo + 4)
-            cret_ty := mir_unwrap_ty(sym, ibuf_get(sym, cfo + 5))
-            cfast := ibuf_get(sym, cfo + 8)
-            cflags := ibuf_get(sym, cfo + 9)
-            is_arm := ibuf_get(st, 9) != 0
-            c_is_fast := if is_arm { mir_arm_fn_is_fast_abi(sym, cfo) } else { cfast == 1 }
-            // Wave 16B: Constant-fold pure 0-arg scalar constant-return callees (int/bool/float)
-            if acnt == 0 and cp_cnt == 0 and (cret_ty == ty_int() or cret_ty == ty_bool() or cret_ty == ty_float()) and (cflags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_export() | fnflag_hot_swap() | fnflag_record_tt())) == 0 {
-                cbody := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
-                if cbody > 0 and ast_kind(nodes, cbody) == nk_block() and ast_get(nodes, cbody, 2) == 1 {
-                    cs0 := ibuf_get(extra, ast_get(nodes, cbody, 1))
-                    if cs0 > 0 and ast_kind(nodes, cs0) == nk_return() {
-                        cre := ast_get(nodes, cs0, 1)
-                        if cre > 0 {
-                            crk := ast_kind(nodes, cre)
-                            if crk == nk_int() and cret_ty == ty_int() {
-                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
-                            }
-                            if crk == nk_bool() and cret_ty == ty_bool() {
-                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_bool(), ty_bool(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
-                            }
-                            if crk == nk_float() and cret_ty == ty_float() {
-                                mir_mark_inelig(st, 2)
-                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_f64(), ty_float(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
-                            }
-                            if crk == nk_unary() and ast_get(nodes, cre, 1) == uop_neg() and cret_ty == ty_int() {
-                                csub := ast_get(nodes, cre, 2)
-                                if csub > 0 and ast_kind(nodes, csub) == nk_int() {
-                                    return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0 -% ast_get(nodes, csub, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            max_p := if c_is_fast { (if is_arm { 8 } else { 12 }) } else { 24 }
-            c_bad_fl := fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_nan_guard() | fnflag_frame_arena() | fnflag_rt_audio() | fnflag_adjoint() | fnflag_gpu_tile() | fnflag_multiversion() | fnflag_hot_swap() | fnflag_record_tt()
-            mut call_ok := (cp_cnt <= max_p) and ((cflags & c_bad_fl) == 0)
-            if cret_ty == ty_float() { mir_mark_inelig(st, 2) }
-            else if cret_ty != ty_unit() and not mir_is_1slot_ty(sym, cret_ty) { call_ok = false }
-            if call_ok {
-                tmp_vids := ibuf_new(cp_cnt + 4)
-                mut arg_mut_mask := 0
-                mut pi := 0
-                while pi < cp_cnt {
-                    po := cp_base + pi * 6
-                    pm := ibuf_get(sym, po + 2)
-                    pty := mir_unwrap_ty(sym, ibuf_get(sym, po + 3))
-                    is_p_ind := (not is_arm) and (pm == pmode_indir() or pm == pmode_mut_indir())
-                    if ty_tag(pty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(pty), 0) {
-                        call_ok = false
-                    }
-                    if not is_p_ind {
-                        if pm != pmode_val() and pm != pmode_move() { call_ok = false }
-                        if pty == ty_float() { mir_mark_inelig(st, 2) }
-                        else if not mir_is_1slot_ty(sym, pty) { call_ok = false }
-                    }
-                    // Match named argument or positional slot
-                    mut matched_ca := 0
-                    mut ai := 0
-                    while ai < acnt {
-                        ca := ibuf_get(extra, aoff + ai)
-                        ns := ast_get(nodes, ca, 2)
-                        nl := ast_get(nodes, ca, 3)
-                        if ns >= 0 and nl == ibuf_get(sym, po + 1) and pool_str_eq2(pool, ns, nl, ibuf_get(sym, po)) {
-                            matched_ca = ca
-                            break
-                        }
-                        ai += 1
-                    }
-                    if matched_ca == 0 and pi < acnt {
-                        cand := ibuf_get(extra, aoff + pi)
-                        if ast_get(nodes, cand, 2) < 0 { matched_ca = cand }
-                    }
-                    if matched_ca > 0 {
-                        amode := ast_get(nodes, matched_ca, 1)
-                        ae_c := ast_get(nodes, matched_ca, 4)
-                        if is_p_ind {
-                            // Allow passthrough of an existing `pmode_indir`/`pmode_mut_indir` struct local!
-                            mut ind_ok := false
-                            if ae_c > 0 and ast_kind(nodes, ae_c) == nk_ident() {
-                                lidx_i := mir_local_find_idx(pool, locals, ast_get(nodes, ae_c, 1), ast_get(nodes, ae_c, 2))
-                                if lidx_i >= 0 {
-                                    lf_i := mir_loc_flags(ibuf_get(locals, lidx_i + 3))
-                                    if pm == pmode_indir() and (lf_i & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 { ind_ok = true }
-                                    if pm == pmode_mut_indir() and (lf_i & mir_lflag_mut_indir()) != 0 { ind_ok = true }
-                                    if (lf_i & mir_lflag_mut_indir()) != 0 and pi < 63 {
-                                        arg_mut_mask = arg_mut_mask | (1 << pi)
-                                    }
-                                }
-                            }
-                            if not ind_ok { call_ok = false }
-                            ibuf_push(tmp_vids, mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ae_c))
-                        } else {
-                            if amode == pmode_mut() or amode == pmode_ref() { call_ok = false }
-                            av_c := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ae_c)
-                            av_ty := ibuf_get(insts, av_c * 8 + 1)
-                            if pty == ty_float() and av_ty == ty_int() {
-                                cv_a := mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), av_c, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), enid)
-                                ibuf_push(tmp_vids, cv_a)
-                            } else {
-                                ibuf_push(tmp_vids, av_c)
-                            }
-                        }
-                    } else {
-                        def_e := ibuf_get(sym, po + 5)
-                        if def_e > 0 and not is_p_ind {
-                            ibuf_push(tmp_vids, mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, def_e))
-                        } else {
-                            call_ok = false
-                            ibuf_push(tmp_vids, mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0, 0, 0, mflag_no_trap() | mflag_pure(), enid))
-                        }
-                    }
-                    pi += 1
-                }
-                // MIR-Level Tiny Single-Return Leaf Inlining (zero `CALL` overhead for `ty_tag`, `ast_kind`, `er_slot`, etc.!)
-                if call_ok and fidx != ibuf_get(st, 11) and ibuf_get(st, 15) < 2 and cp_cnt <= 4 and cret_ty != ty_unit() {
-                    cbody_i := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
-                    if cbody_i > 0 and ast_kind(nodes, cbody_i) == nk_block() and ast_get(nodes, cbody_i, 2) == 1 {
-                        cs0_i := ibuf_get(extra, ast_get(nodes, cbody_i, 1))
-                        if cs0_i > 0 and ast_kind(nodes, cs0_i) == nk_return() and ast_get(nodes, cs0_i, 1) > 0 {
-                            cre_i := ast_get(nodes, cs0_i, 1)
-                            b_bud := ibuf_new(2); ibuf_push(b_bud, 9)
-                            can_inl := mir_expr_is_tiny_inline_ok(nodes, extra, cre_i, b_bud)
-                            buf_free(move b_bud)
-                            if can_inl {
-                                // Bind callee params in an isolated temporary local scope (no caller var leakage!)
-                                inl_locals := ibuf_new(cp_cnt * 4 + 8)
-                                pi = 0
-                                while pi < cp_cnt {
-                                    po_i := cp_base + pi * 6
-                                    pm_i := ibuf_get(sym, po_i + 2)
-                                    pty_i := mir_unwrap_ty(sym, ibuf_get(sym, po_i + 3))
-                                    mut lfl_i := 0
-                                    if pm_i == pmode_mut_indir() or ((arg_mut_mask >> pi) & 1) != 0 { lfl_i = mir_lflag_mut_indir() }
-                                    else if pm_i == pmode_indir() { lfl_i = mir_lflag_indir() }
-                                    ilid := mir_local_declare(inl_locals, st, ibuf_get(sym, po_i), ibuf_get(sym, po_i + 1), pty_i | (lfl_i << 40))
-                                    _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), pty_i, ilid, ibuf_get(tmp_vids, pi), 0, mflag_no_trap(), enid)
-                                    pi += 1
-                                }
-                                buf_free(move tmp_vids)
-                                old_id := ibuf_get(st, 15)
-                                ibuf_set(st, 15, old_id + 1)
-                                inl_res := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, inl_locals, drops, st, cre_i)
-                                ibuf_set(st, 15, old_id)
-                                buf_free(move inl_locals)
-                                return inl_res
-                            }
-                        }
-                    }
-                }
-                if not call_ok {
-                    mir_mark_inelig(st, 1)
-                } else if not c_is_fast {
-                    c_ab := if ibuf_get(sym, cfo + 7) > 0 { ibuf_get(sym, cfo + 7) } else { 1 }
-                    if c_ab > ibuf_get(st, 13) { ibuf_set(st, 13, c_ab) }
-                }
-                moff := ibuf_len(margs)
-                pi = 0
-                while pi < cp_cnt {
-                    ibuf_push(margs, ibuf_get(tmp_vids, pi))
-                    pi += 1
-                }
-                buf_free(move tmp_vids)
-                call_fl := sh_flag | (if c_is_fast { mflag_callee_fast() } else { 0 })
-                return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), cret_ty, csoff, cslen, (moff << 16) | (cp_cnt & 0xFFFF), call_fl, enid)
-            }
-        }
-        mir_mark_inelig(st, 1)
-        // Fallback lowering for builtins / complex calls (still produces valid MIR for `mir_verify_fn`)
-        tmp_vids := ibuf_new(acnt + 4)
-        mut i := 0
-        while i < acnt {
-            ca := ibuf_get(extra, aoff + i)
-            av := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca, 4))
-            ibuf_push(tmp_vids, av)
-            i += 1
-        }
-        moff := ibuf_len(margs)
-        i = 0
-        while i < acnt {
-            ibuf_push(margs, ibuf_get(tmp_vids, i))
-            i += 1
-        }
-        buf_free(move tmp_vids)
-        return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), 0, csoff, cslen, (moff << 16) | (acnt & 0xFFFF), sh_flag, enid)
+        return mir_lower_expr_call(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, sh_flag)
     }
     if k == nk_method_call() {
-        mir_mark_inelig(st, 1)
-        rv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, enid, 1))
-        msoff := ast_get(nodes, enid, 2)
-        aoff := ast_get(nodes, enid, 4)
-        acnt := ast_get(nodes, enid, 5)
-        tmp_vids := ibuf_new(acnt + 4)
-        mut i := 0
-        while i < acnt {
-            ca := ibuf_get(extra, aoff + i)
-            av := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, ca, 4))
-            ibuf_push(tmp_vids, av)
-            i += 1
-        }
-        moff := ibuf_len(margs)
-        i = 0
-        while i < acnt {
-            ibuf_push(margs, ibuf_get(tmp_vids, i))
-            i += 1
-        }
-        buf_free(move tmp_vids)
-        return mir_emit(blks, insts, ibuf_get(st, 0), mop_method_call(), 0, rv, msoff, (moff << 16) | (acnt & 0xFFFF), sh_flag, enid)
+        return mir_lower_expr_method(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, enid, sh_flag)
     }
     if k == nk_field() {
         base_n := ast_get(nodes, enid, 1)
         fsoff := ast_get(nodes, enid, 2)
         fslen := ast_get(nodes, enid, 3)
-        // Direct 1-slot field load from `pmode_indir`/`pmode_mut_indir` struct handle on x86_64!
-        if ibuf_get(st, 9) == 0 and base_n > 0 and ast_kind(nodes, base_n) == nk_ident() {
+        if base_n > 0 and ast_kind(nodes, base_n) == nk_ident() {
             lidx_f := mir_local_find_idx(pool, locals, ast_get(nodes, base_n, 1), ast_get(nodes, base_n, 2))
             if lidx_f >= 0 {
                 ent_f := ibuf_get(locals, lidx_f + 3)
                 lf_f := mir_loc_flags(ent_f)
                 bty_f := mir_unwrap_ty(sym, mir_loc_ty(ent_f))
-                if (lf_f & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 and ty_tag(bty_f) == 10 {
+                // Phase 2 SROA: Direct scalar SSA load from decomposed local struct field (x86_64 + ARM64!)
+                if (lf_f & mir_lflag_sroa()) != 0 and ty_tag(bty_f) == 10 {
+                    sidx_f := ty_pay(bty_f)
+                    col_f := find_struct_col_idx(pool, sym, sidx_f, (fsoff & 0xFFFFFFFF) | (fslen << 32))
+                    if col_f >= 0 {
+                        so_f := ibuf_get(sym, 3) + sidx_f * 6
+                        f_ty := mir_unwrap_ty(sym, ibuf_get(sym, ibuf_get(sym, so_f + 3) + col_f * 4 + 3))
+                        if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+                        return mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), f_ty, ibuf_get(locals, lidx_f + 2) + col_f, 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                    }
+                }
+                // Direct 1-slot field load from `pmode_indir`/`pmode_mut_indir` struct handle on x86_64!
+                if ibuf_get(st, 9) == 0 and (lf_f & (mir_lflag_indir() | mir_lflag_mut_indir())) != 0 and ty_tag(bty_f) == 10 {
                     fmeta := find_struct_field(pool, sym, ty_pay(bty_f), (fsoff & 0xFFFFFFFF) | (fslen << 32))
                     if fmeta >= 0 {
                         f_off := ibuf_get(sym, fmeta + 2)
@@ -1315,6 +1740,398 @@ fn mir_lower_cond(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
     }
 }
 
+fn mir_lower_var_decl_sroa(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64, vsoff: i64, vslen: i64, ty_nid: i64, init_e: i64) -> bool {
+    // Phase 2 SROA: Decompose local `str` (`nk_str()` or `mir_lflag_str2()` copy) into 2 scalar SSA locals (ptr, len) on x86_64!
+    if ibuf_get(st, 9) == 0 {
+        ik_s := ast_kind(nodes, init_e)
+        mut str_ann_ok := true
+        if ty_nid > 0 {
+            ibuf_set(sym, 13, ty_nid)
+            if mir_unwrap_ty(sym, resolve_typespec(pool, nodes, extra, sym)) != ty_str() { str_ann_ok = false }
+        }
+        if str_ann_ok and ik_s == nk_str() {
+            sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_str(), ty_int(), ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2), 0, mflag_no_trap() | mflag_pure(), init_e)
+            sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, init_e, 2), 0, 0, mflag_no_trap() | mflag_pure(), init_e)
+            base_lid := ibuf_get(st, 5)
+            ibuf_set(st, 5, base_lid + 2)
+            ibuf_push(locals, vsoff); ibuf_push(locals, vslen); ibuf_push(locals, base_lid)
+            ibuf_push(locals, ty_str() | (mir_lflag_str2() << 40))
+            _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_lid, sp_v, 0, mflag_no_trap(), snid)
+            _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_lid + 1, sl_v, 0, mflag_no_trap(), snid)
+            return true
+        }
+        if str_ann_ok and (ik_s == nk_ident() or ik_s == nk_move_ident()) {
+            lidx_st := mir_local_find_idx(pool, locals, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2))
+            if lidx_st >= 0 and (mir_loc_flags(ibuf_get(locals, lidx_st + 3)) & mir_lflag_str2()) != 0 {
+                src_sl := ibuf_get(locals, lidx_st + 2)
+                sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), src_sl, 0, 0, mflag_no_trap() | mflag_pure(), init_e)
+                sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), src_sl + 1, 0, 0, mflag_no_trap() | mflag_pure(), init_e)
+                base_lid := ibuf_get(st, 5)
+                ibuf_set(st, 5, base_lid + 2)
+                ibuf_push(locals, vsoff); ibuf_push(locals, vslen); ibuf_push(locals, base_lid)
+                ibuf_push(locals, ty_str() | (mir_lflag_str2() << 40))
+                _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_lid, sp_v, 0, mflag_no_trap(), snid)
+                _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_lid + 1, sl_v, 0, mflag_no_trap(), snid)
+                return true
+            }
+        }
+    }
+    mut cand_sidx := -1
+    ik := ast_kind(nodes, init_e)
+    if ik == nk_call() {
+        cand_sidx = find_struct_idx(pool, sym, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2))
+    } else if ik == nk_ident() or ik == nk_move_ident() {
+        lidx_s := mir_local_find_idx(pool, locals, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2))
+        if lidx_s >= 0 {
+            lty_s := mir_unwrap_ty(sym, mir_loc_ty(ibuf_get(locals, lidx_s + 3)))
+            if ty_tag(lty_s) == 10 { cand_sidx = ty_pay(lty_s) }
+        }
+    }
+    if cand_sidx >= 0 and ty_nid > 0 {
+        ibuf_set(sym, 13, ty_nid)
+        ann_s := mir_unwrap_ty(sym, resolve_typespec(pool, nodes, extra, sym))
+        if ann_s != ty_make(10, cand_sidx) { cand_sidx = -1 }
+    }
+    if cand_sidx >= 0 {
+        sf_cnt := mir_struct_sroa_fcnt(nodes, extra, sym, cand_sidx)
+        skind := if sf_cnt > 0 { mir_sroa_rhs_kind(pool, nodes, extra, sym, locals, st, init_e, cand_sidx, sf_cnt) } else { 0 }
+        if skind > 0 {
+            out_vids := ibuf_new(sf_cnt + 2)
+            ok_sr := mir_lower_sroa_rhs(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, init_e, cand_sidx, sf_cnt, skind, out_vids)
+            if ok_sr {
+                base_lid := ibuf_get(st, 5)
+                ibuf_set(st, 5, base_lid + sf_cnt)
+                ibuf_push(locals, vsoff)
+                ibuf_push(locals, vslen)
+                ibuf_push(locals, base_lid)
+                ibuf_push(locals, ty_make(10, cand_sidx) | (mir_lflag_sroa() << 40))
+                so_s := ibuf_get(sym, 3) + cand_sidx * 6
+                f_base_s := ibuf_get(sym, so_s + 3)
+                mut fi := 0
+                while fi < sf_cnt {
+                    f_ty := mir_unwrap_ty(sym, ibuf_get(sym, f_base_s + fi * 4 + 3))
+                    _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), f_ty, base_lid + fi, ibuf_get(out_vids, fi), 0, mflag_no_trap(), snid)
+                    fi += 1
+                }
+            } else {
+                mir_mark_inelig(st, 1)
+            }
+            buf_free(move out_vids)
+            return true
+        }
+    }
+    return false
+}
+
+fn mir_lower_stmt_var_decl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64) {
+    vsoff := ast_get(nodes, snid, 1)
+    vslen := ast_get(nodes, snid, 2)
+    vfl := ast_get(nodes, snid, 3)
+    init_e := ast_get(nodes, snid, 5)
+    ptag := ast_get(nodes, snid, 6)
+    need_drop := (ptag & 1) != 0
+    is_sbuf := (ptag & 2) != 0
+    donor_nid := ptag >> 2
+    if is_sbuf and init_e > 0 and ast_kind(nodes, init_e) == nk_call() and ast_get(nodes, init_e, 4) == 1 {
+        mir_mark_inelig(st, 1)
+        lid := mir_local_declare(locals, st, vsoff, vslen, 0)
+        cap_e := ast_get(nodes, ibuf_get(extra, ast_get(nodes, init_e, 3)), 4)
+        cap_imm := if cap_e > 0 and ast_kind(nodes, cap_e) == nk_int() { ast_get(nodes, cap_e, 1) } else { 16 }
+        is_ib := if pool_str_eq_lit(pool, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2), "ibuf_new") { 1 } else { 0 }
+        sv := mir_emit(blks, insts, ibuf_get(st, 0), mop_stack_buf(), 0, cap_imm, is_ib, 0, mflag_no_trap() | mflag_stack_buf(), snid)
+        _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), 0, lid, sv, 0, mflag_no_trap() | mflag_stack_buf(), snid)
+        return
+    }
+    if is_sbuf or donor_nid > 0 { mir_mark_inelig(st, 1) }
+    ty_nid := ast_get(nodes, snid, 4)
+    // Phase 2 SROA: Decompose local 1..8-field scalar structs into consecutive SSA scalar locals (0 stack allocs!)
+    if not is_sbuf and donor_nid == 0 and not need_drop and (vfl & 2) == 0 and init_e > 0 {
+        if mir_lower_var_decl_sroa(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, snid, vsoff, vslen, ty_nid, init_e) { return }
+    }
+    // Evaluate initializer BEFORE binding variable so `x := x + 1` reads outer `x` hygienically!
+    mut iv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, init_e)
+    mut iv_ty := ibuf_get(insts, iv * 8 + 1)
+    if ty_nid > 0 {
+        ibuf_set(sym, 13, ty_nid)
+        ann_ty := mir_unwrap_ty(sym, resolve_typespec(pool, nodes, extra, sym))
+        if ty_tag(ann_ty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(ann_ty), 0) {
+            mir_mark_inelig(st, 1)
+        }
+        if ann_ty == ty_float() and iv_ty == ty_int() {
+            iv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), iv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
+            iv_ty = ty_float()
+        } else if ann_ty != iv_ty or not mir_is_1slot_ty(sym, ann_ty) {
+            mir_mark_inelig(st, 1)
+        }
+    }
+    if ty_tag(iv_ty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(iv_ty), 0) {
+        mir_mark_inelig(st, 1)
+    }
+    if iv_ty == ty_float() { mir_mark_inelig(st, 2) }
+    else if not mir_is_1slot_ty(sym, iv_ty) { mir_mark_inelig(st, 1) }
+    mut lfl := 0
+    if need_drop {
+        if iv_ty == ty_bytebuf() or iv_ty == ty_intbuf() {
+            lfl = mir_lflag_owned_drop()
+            mir_mark_inelig(st, 16)
+        } else {
+            mir_mark_inelig(st, 1)
+        }
+    }
+    lid := mir_local_declare(locals, st, vsoff, vslen, iv_ty | (lfl << 40))
+    if (lfl & mir_lflag_owned_drop()) != 0 {
+        ibuf_push(drops, lid)
+    }
+    mut fl := mflag_no_trap()
+    if (vfl & 2) != 0 {
+        mir_mark_inelig(st, 1)
+        fl = fl | mflag_volatile() // @secret variable
+    }
+    _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), iv_ty, lid, iv, 0, fl, snid)
+}
+
+fn mir_lower_assign_sroa_whole(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64, tgt: i64, rhs_a: i64) -> bool {
+    idx_sr := mir_local_find_idx(pool, locals, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2))
+    if idx_sr >= 0 and (mir_loc_flags(ibuf_get(locals, idx_sr + 3)) & mir_lflag_str2()) != 0 {
+        base_sl := ibuf_get(locals, idx_sr + 2)
+        if rhs_a > 0 and ast_kind(nodes, rhs_a) == nk_str() {
+            sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_str(), ty_int(), ast_get(nodes, rhs_a, 1), ast_get(nodes, rhs_a, 2), 0, mflag_no_trap() | mflag_pure(), rhs_a)
+            sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, rhs_a, 2), 0, 0, mflag_no_trap() | mflag_pure(), rhs_a)
+            _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_sl, sp_v, 0, mflag_no_trap(), snid)
+            _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_sl + 1, sl_v, 0, mflag_no_trap(), snid)
+            return true
+        }
+        if rhs_a > 0 and (ast_kind(nodes, rhs_a) == nk_ident() or ast_kind(nodes, rhs_a) == nk_move_ident()) {
+            ridx_st := mir_local_find_idx(pool, locals, ast_get(nodes, rhs_a, 1), ast_get(nodes, rhs_a, 2))
+            if ridx_st >= 0 and (mir_loc_flags(ibuf_get(locals, ridx_st + 3)) & mir_lflag_str2()) != 0 {
+                src_sl := ibuf_get(locals, ridx_st + 2)
+                sp_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), src_sl, 0, 0, mflag_no_trap() | mflag_pure(), rhs_a)
+                sl_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), ty_int(), src_sl + 1, 0, 0, mflag_no_trap() | mflag_pure(), rhs_a)
+                _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_sl, sp_v, 0, mflag_no_trap(), snid)
+                _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ty_int(), base_sl + 1, sl_v, 0, mflag_no_trap(), snid)
+                return true
+            }
+        }
+        mir_mark_inelig(st, 1)
+        _rv_s := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, rhs_a)
+        return true
+    }
+    if idx_sr >= 0 and (mir_loc_flags(ibuf_get(locals, idx_sr + 3)) & mir_lflag_sroa()) != 0 {
+        lty_sr := mir_unwrap_ty(sym, mir_loc_ty(ibuf_get(locals, idx_sr + 3)))
+        sidx_sr := ty_pay(lty_sr)
+        sf_cnt := mir_struct_sroa_fcnt(nodes, extra, sym, sidx_sr)
+        skind := if sf_cnt > 0 { mir_sroa_rhs_kind(pool, nodes, extra, sym, locals, st, rhs_a, sidx_sr, sf_cnt) } else { 0 }
+        if skind > 0 {
+            out_vids := ibuf_new(sf_cnt + 2)
+            ok_sr := mir_lower_sroa_rhs(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, rhs_a, sidx_sr, sf_cnt, skind, out_vids)
+            if ok_sr {
+                base_lid := ibuf_get(locals, idx_sr + 2)
+                so_sr := ibuf_get(sym, 3) + sidx_sr * 6
+                f_base_sr := ibuf_get(sym, so_sr + 3)
+                mut fi := 0
+                while fi < sf_cnt {
+                    f_ty := mir_unwrap_ty(sym, ibuf_get(sym, f_base_sr + fi * 4 + 3))
+                    _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), f_ty, base_lid + fi, ibuf_get(out_vids, fi), 0, mflag_no_trap(), snid)
+                    fi += 1
+                }
+            } else {
+                mir_mark_inelig(st, 1)
+            }
+            buf_free(move out_vids)
+            return true
+        }
+        mir_mark_inelig(st, 1)
+        _rv_f := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, rhs_a)
+        return true
+    }
+    return false
+}
+
+fn mir_lower_assign_field(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64, aop: i64, tgt: i64, rv_in: i64) {
+    mut rv := rv_in
+    base_n := ast_get(nodes, tgt, 1)
+    fsoff := ast_get(nodes, tgt, 2)
+    fslen := ast_get(nodes, tgt, 3)
+    mut f_done := false
+    if base_n > 0 and ast_kind(nodes, base_n) == nk_ident() {
+        lidx_f := mir_local_find_idx(pool, locals, ast_get(nodes, base_n, 1), ast_get(nodes, base_n, 2))
+        if lidx_f >= 0 {
+            ent_f := ibuf_get(locals, lidx_f + 3)
+            lf_f := mir_loc_flags(ent_f)
+            bty_f := mir_unwrap_ty(sym, mir_loc_ty(ent_f))
+            // Phase 2 SROA: Direct scalar local store / compound update for decomposed struct field (x86_64 + ARM64!)
+            if (lf_f & mir_lflag_sroa()) != 0 and ty_tag(bty_f) == 10 {
+                sidx_f := ty_pay(bty_f)
+                col_f := find_struct_col_idx(pool, sym, sidx_f, (fsoff & 0xFFFFFFFF) | (fslen << 32))
+                if col_f >= 0 {
+                    so_f := ibuf_get(sym, 3) + sidx_f * 6
+                    f_ty := mir_unwrap_ty(sym, ibuf_get(sym, ibuf_get(sym, so_f + 3) + col_f * 4 + 3))
+                    flid := ibuf_get(locals, lidx_f + 2) + col_f
+                    if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+                    if f_ty == ty_float() and ibuf_get(insts, rv * 8 + 1) == ty_int() {
+                        rv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), rv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
+                    }
+                    if ibuf_get(insts, rv * 8 + 1) == f_ty {
+                        mut sv_f := rv
+                        if aop != aop_eq() {
+                            cur_f := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), f_ty, flid, 0, 0, mflag_no_trap() | mflag_pure(), snid)
+                            mut bop_f := op_add()
+                            if aop == aop_sub() { bop_f = op_sub() }
+                            else if aop == aop_mul() { bop_f = op_mul() }
+                            else if aop == aop_div() { bop_f = op_div() }
+                            else if aop == aop_mod() { bop_f = op_mod(); if f_ty == ty_float() { mir_mark_inelig(st, 1) } }
+                            else if aop == aop_pow() { mir_mark_inelig(st, 1) }
+                            sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
+                            mut bfl_f := mflag_pure() | sh_flag
+                            if f_ty == ty_float() or (bop_f != op_div() and bop_f != op_mod() and (sh_flag == 0 or (bop_f != op_add() and bop_f != op_sub() and bop_f != op_mul()))) {
+                                bfl_f = bfl_f | mflag_no_trap()
+                            }
+                            sv_f = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), f_ty, cur_f, rv, bop_f, bfl_f, snid)
+                        }
+                        _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), f_ty, flid, sv_f, 0, mflag_no_trap(), snid)
+                        f_done = true
+                    }
+                }
+            } else if ibuf_get(st, 9) == 0 and (lf_f & mir_lflag_mut_indir()) != 0 and ty_tag(bty_f) == 10 {
+                fmeta := find_struct_field(pool, sym, ty_pay(bty_f), (fsoff & 0xFFFFFFFF) | (fslen << 32))
+                if fmeta >= 0 {
+                    f_off := ibuf_get(sym, fmeta + 2)
+                    f_ty := mir_unwrap_ty(sym, ibuf_get(sym, fmeta + 3))
+                    if mir_is_1slot_ty(sym, f_ty) {
+                        if f_ty == ty_float() { mir_mark_inelig(st, 2) }
+                        if f_ty == ty_float() and ibuf_get(insts, rv * 8 + 1) == ty_int() {
+                            rv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), rv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
+                        }
+                        if ibuf_get(insts, rv * 8 + 1) == f_ty {
+                            bv_f := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, base_n)
+                            mut sv_f := rv
+                            if aop != aop_eq() {
+                                cur_f := mir_emit(blks, insts, ibuf_get(st, 0), mop_field(), f_ty, bv_f, f_off, 1, mflag_no_trap(), snid)
+                                mut bop_f := op_add()
+                                if aop == aop_sub() { bop_f = op_sub() }
+                                else if aop == aop_mul() { bop_f = op_mul() }
+                                else if aop == aop_div() { bop_f = op_div() }
+                                else if aop == aop_mod() { bop_f = op_mod(); if f_ty == ty_float() { mir_mark_inelig(st, 1) } }
+                                else if aop == aop_pow() { mir_mark_inelig(st, 1) }
+                                sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
+                                mut bfl_f := mflag_pure() | sh_flag
+                                if f_ty == ty_float() or (bop_f != op_div() and bop_f != op_mod() and (sh_flag == 0 or (bop_f != op_add() and bop_f != op_sub() and bop_f != op_mul()))) {
+                                    bfl_f = bfl_f | mflag_no_trap()
+                                }
+                                sv_f = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), f_ty, cur_f, rv, bop_f, bfl_f, snid)
+                            }
+                            _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_field_store(), f_ty, bv_f, f_off, sv_f, mflag_no_trap(), snid)
+                            f_done = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if not f_done {
+        mir_mark_inelig(st, 1)
+        _tv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, tgt)
+    }
+}
+
+fn mir_lower_stmt_assign(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64) {
+    aop := ast_get(nodes, snid, 1)
+    tgt := ast_get(nodes, snid, 2)
+    rhs_a := ast_get(nodes, snid, 3)
+    // Phase 2 SROA: Whole-struct or `str` reassignment (`p = Point(...)` / `s = "abc"`) into decomposed scalar locals
+    if aop == aop_eq() and tgt > 0 and ast_kind(nodes, tgt) == nk_ident() {
+        if mir_lower_assign_sroa_whole(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, snid, tgt, rhs_a) { return }
+    }
+    mut rv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, rhs_a)
+    if tgt > 0 and ast_kind(nodes, tgt) == nk_ident() {
+        idx := mir_local_find_idx(pool, locals, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2))
+        mut lid := 0
+        mut lty := 0
+        if idx >= 0 {
+            lid = ibuf_get(locals, idx + 2)
+            lty = mir_unwrap_ty(sym, mir_loc_ty(ibuf_get(locals, idx + 3)))
+        } else {
+            mir_mark_inelig(st, 1)
+            lid = mir_local_declare(locals, st, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2), 0)
+        }
+        mut rv_ty := ibuf_get(insts, rv * 8 + 1)
+        if lty == ty_float() and rv_ty == ty_int() {
+            rv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), rv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
+            rv_ty = ty_float()
+        }
+        if lty != rv_ty { mir_mark_inelig(st, 1) }
+        if aop == aop_eq() {
+            _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), lty, lid, rv, 0, mflag_no_trap(), snid)
+        } else {
+            // Lower compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`) to explicit SSA load -> binop -> store!
+            mut bop := op_add()
+            if aop == aop_sub() { bop = op_sub() }
+            else if aop == aop_mul() { bop = op_mul() }
+            else if aop == aop_div() { bop = op_div() }
+            else if aop == aop_mod() {
+                bop = op_mod()
+                if lty == ty_float() { mir_mark_inelig(st, 1) }
+            }
+            else if aop == aop_pow() { bop = op_pow() }
+            sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
+            cur_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), lty, lid, 0, 0, mflag_no_trap() | mflag_pure(), snid)
+            mut nv := 0
+            if bop == op_pow() {
+                if lty == ty_int() {
+                    nv = mir_emit_intr2(blks, insts, margs, ibuf_get(st, 0), mintr_pow_i64(), 0, ty_int(), cur_v, rv, sh_flag, snid)
+                } else {
+                    mir_mark_inelig(st, 1)
+                    nv = cur_v
+                }
+            } else {
+                mut bfl := mflag_pure() | sh_flag
+                if lty == ty_float() {
+                    bfl = bfl | mflag_no_trap()
+                } else if bop != op_div() and bop != op_mod() {
+                    if sh_flag == 0 or (bop != op_add() and bop != op_sub() and bop != op_mul()) {
+                        bfl = bfl | mflag_no_trap()
+                    }
+                }
+                nv = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), lty, cur_v, rv, bop, bfl, snid)
+            }
+            _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), lty, lid, nv, 0, mflag_no_trap(), snid)
+        }
+    } else if tgt > 0 and ast_kind(nodes, tgt) == nk_index() {
+        bv_a := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, tgt, 1))
+        iv_a := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, tgt, 2))
+        bty_a := ibuf_get(insts, bv_a * 8 + 1)
+        ity_a := ibuf_get(insts, iv_a * 8 + 1)
+        if (bty_a == ty_bytebuf() or bty_a == ty_intbuf()) and ity_a == ty_int() and ibuf_get(insts, rv * 8 + 1) == ty_int() {
+            sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
+            get_i := if bty_a == ty_bytebuf() { mintr_buf_get() } else { mintr_ibuf_get() }
+            set_i := if bty_a == ty_bytebuf() { mintr_buf_set() } else { mintr_ibuf_set() }
+            mut sv_a := rv
+            if aop != aop_eq() {
+                cur_e := mir_emit_intr2(blks, insts, margs, ibuf_get(st, 0), get_i, 0, ty_int(), bv_a, iv_a, sh_flag, snid)
+                mut bop_a := op_add()
+                if aop == aop_sub() { bop_a = op_sub() }
+                else if aop == aop_mul() { bop_a = op_mul() }
+                else if aop == aop_div() { bop_a = op_div() }
+                else if aop == aop_mod() { bop_a = op_mod() }
+                else if aop == aop_pow() { mir_mark_inelig(st, 1) }
+                mut bfl_a := mflag_pure() | sh_flag
+                if bop_a != op_div() and bop_a != op_mod() and (sh_flag == 0 or (bop_a != op_add() and bop_a != op_sub() and bop_a != op_mul())) {
+                    bfl_a = bfl_a | mflag_no_trap()
+                }
+                sv_a = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), ty_int(), cur_e, rv, bop_a, bfl_a, snid)
+            }
+            _ := mir_emit_intr3(blks, insts, margs, ibuf_get(st, 0), set_i, 0, ty_unit(), bv_a, iv_a, sv_a, sh_flag, snid)
+        } else {
+            mir_mark_inelig(st, 1)
+        }
+    } else if tgt > 0 and ast_kind(nodes, tgt) == nk_field() {
+        mir_lower_assign_field(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, snid, aop, tgt, rv)
+    } else {
+        mir_mark_inelig(st, 1)
+        _tv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, tgt)
+    }
+}
+
 fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, drops: IntBuf, st: IntBuf, snid: i64) {
     if snid <= 0 { return }
     if mir_blk_is_terminated(blks, ibuf_get(st, 0)) { return }
@@ -1324,73 +2141,46 @@ fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
     k := ast_kind(nodes, snid)
 
     if k == nk_var_decl() {
-        vsoff := ast_get(nodes, snid, 1)
-        vslen := ast_get(nodes, snid, 2)
-        vfl := ast_get(nodes, snid, 3)
-        init_e := ast_get(nodes, snid, 5)
-        ptag := ast_get(nodes, snid, 6)
-        need_drop := (ptag & 1) != 0
-        is_sbuf := (ptag & 2) != 0
-        donor_nid := ptag >> 2
-        if is_sbuf and init_e > 0 and ast_kind(nodes, init_e) == nk_call() and ast_get(nodes, init_e, 4) == 1 {
-            mir_mark_inelig(st, 1)
-            lid := mir_local_declare(locals, st, vsoff, vslen, 0)
-            cap_e := ast_get(nodes, ibuf_get(extra, ast_get(nodes, init_e, 3)), 4)
-            cap_imm := if cap_e > 0 and ast_kind(nodes, cap_e) == nk_int() { ast_get(nodes, cap_e, 1) } else { 16 }
-            is_ib := if pool_str_eq_lit(pool, ast_get(nodes, init_e, 1), ast_get(nodes, init_e, 2), "ibuf_new") { 1 } else { 0 }
-            sv := mir_emit(blks, insts, ibuf_get(st, 0), mop_stack_buf(), 0, cap_imm, is_ib, 0, mflag_no_trap() | mflag_stack_buf(), snid)
-            _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), 0, lid, sv, 0, mflag_no_trap() | mflag_stack_buf(), snid)
-            return
-        }
-        if is_sbuf or donor_nid > 0 { mir_mark_inelig(st, 1) }
-        // Evaluate initializer BEFORE binding variable so `x := x + 1` reads outer `x` hygienically!
-        ty_nid := ast_get(nodes, snid, 4)
-        mut iv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, init_e)
-        mut iv_ty := ibuf_get(insts, iv * 8 + 1)
-        if ty_nid > 0 {
-            ibuf_set(sym, 13, ty_nid)
-            ann_ty := mir_unwrap_ty(sym, resolve_typespec(pool, nodes, extra, sym))
-            if ty_tag(ann_ty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(ann_ty), 0) {
-                mir_mark_inelig(st, 1)
-            }
-            if ann_ty == ty_float() and iv_ty == ty_int() {
-                iv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), iv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
-                iv_ty = ty_float()
-            } else if ann_ty != iv_ty or not mir_is_1slot_ty(sym, ann_ty) {
-                mir_mark_inelig(st, 1)
-            }
-        }
-        if ty_tag(iv_ty) == 10 and mir_struct_is_zeroize(nodes, extra, sym, ty_pay(iv_ty), 0) {
-            mir_mark_inelig(st, 1)
-        }
-        if iv_ty == ty_float() { mir_mark_inelig(st, 2) }
-        else if not mir_is_1slot_ty(sym, iv_ty) { mir_mark_inelig(st, 1) }
-        mut lfl := 0
-        if need_drop {
-            if iv_ty == ty_bytebuf() or iv_ty == ty_intbuf() {
-                lfl = mir_lflag_owned_drop()
-                mir_mark_inelig(st, 16)
-            } else {
-                mir_mark_inelig(st, 1)
-            }
-        }
-        lid := mir_local_declare(locals, st, vsoff, vslen, iv_ty | (lfl << 40))
-        if (lfl & mir_lflag_owned_drop()) != 0 {
-            ibuf_push(drops, lid)
-        }
-        mut fl := mflag_no_trap()
-        if (vfl & 2) != 0 {
-            mir_mark_inelig(st, 1)
-            fl = fl | mflag_volatile() // @secret variable
-        }
-        _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), iv_ty, lid, iv, 0, fl, snid)
+        mir_lower_stmt_var_decl(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, snid)
         return
     }
     if k == nk_tuple_destruct() {
-        mir_mark_inelig(st, 1)
-        iv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, snid, 3))
         noff := ast_get(nodes, snid, 1)
         ncnt := ast_get(nodes, snid, 2)
+        rhs_t := ast_get(nodes, snid, 3)
+        // Phase 2 SROA: Lower `(a, b) := (e1, e2)` scalar tuple literals directly to scalar SSA locals!
+        if rhs_t > 0 and ast_kind(nodes, rhs_t) == nk_tuple() and ast_get(nodes, rhs_t, 2) == ncnt and ncnt >= 1 and ncnt <= 16 {
+            toff := ast_get(nodes, rhs_t, 1)
+            tvids := ibuf_new(ncnt + 4)
+            mut tup_ok := true
+            mut ti := 0
+            while ti < ncnt {
+                tv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ibuf_get(extra, toff + ti))
+                if mir_should_abort(st, blks, insts, margs, locals) or tv <= 0 { tup_ok = false; break }
+                ety := ibuf_get(insts, tv * 8 + 1)
+                if ety == ty_float() { mir_mark_inelig(st, 2) }
+                else if ety != ty_int() and ety != ty_bool() { tup_ok = false }
+                ibuf_push(tvids, tv)
+                ti += 1
+            }
+            if not tup_ok {
+                mir_mark_inelig(st, 1)
+            }
+            if ibuf_len(tvids) == ncnt {
+                ti = 0
+                while ti < ncnt {
+                    tv := ibuf_get(tvids, ti)
+                    ety := ibuf_get(insts, tv * 8 + 1)
+                    lid := mir_local_declare(locals, st, ibuf_get(extra, noff + ti * 2), ibuf_get(extra, noff + ti * 2 + 1), ety)
+                    _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), ety, lid, tv, 0, mflag_no_trap(), snid)
+                    ti += 1
+                }
+            }
+            buf_free(move tvids)
+            return
+        }
+        mir_mark_inelig(st, 1)
+        iv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, rhs_t)
         mut i := 0
         while i < ncnt {
             lid := mir_local_declare(locals, st, ibuf_get(extra, noff + i * 2), ibuf_get(extra, noff + i * 2 + 1), 0)
@@ -1401,145 +2191,7 @@ fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
         return
     }
     if k == nk_assign() {
-        aop := ast_get(nodes, snid, 1)
-        tgt := ast_get(nodes, snid, 2)
-        mut rv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, snid, 3))
-        if tgt > 0 and ast_kind(nodes, tgt) == nk_ident() {
-            idx := mir_local_find_idx(pool, locals, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2))
-            mut lid := 0
-            mut lty := 0
-            if idx >= 0 {
-                lid = ibuf_get(locals, idx + 2)
-                lty = mir_unwrap_ty(sym, mir_loc_ty(ibuf_get(locals, idx + 3)))
-            } else {
-                mir_mark_inelig(st, 1)
-                lid = mir_local_declare(locals, st, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2), 0)
-            }
-            mut rv_ty := ibuf_get(insts, rv * 8 + 1)
-            if lty == ty_float() and rv_ty == ty_int() {
-                rv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), rv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
-                rv_ty = ty_float()
-            }
-            if lty != rv_ty { mir_mark_inelig(st, 1) }
-            if aop == aop_eq() {
-                _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), lty, lid, rv, 0, mflag_no_trap(), snid)
-            } else {
-                // Lower compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`) to explicit SSA load -> binop -> store!
-                mut bop := op_add()
-                if aop == aop_sub() { bop = op_sub() }
-                else if aop == aop_mul() { bop = op_mul() }
-                else if aop == aop_div() { bop = op_div() }
-                else if aop == aop_mod() {
-                    bop = op_mod()
-                    if lty == ty_float() { mir_mark_inelig(st, 1) }
-                }
-                else if aop == aop_pow() { bop = op_pow() }
-                sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
-                cur_v := mir_emit(blks, insts, ibuf_get(st, 0), mop_load_local(), lty, lid, 0, 0, mflag_no_trap() | mflag_pure(), snid)
-                mut nv := 0
-                if bop == op_pow() {
-                    if lty == ty_int() {
-                        nv = mir_emit_intr2(blks, insts, margs, ibuf_get(st, 0), mintr_pow_i64(), 0, ty_int(), cur_v, rv, sh_flag, snid)
-                    } else {
-                        mir_mark_inelig(st, 1)
-                        nv = cur_v
-                    }
-                } else {
-                    mut bfl := mflag_pure() | sh_flag
-                    if lty == ty_float() {
-                        bfl = bfl | mflag_no_trap()
-                    } else if bop != op_div() and bop != op_mod() {
-                        if sh_flag == 0 or (bop != op_add() and bop != op_sub() and bop != op_mul()) {
-                            bfl = bfl | mflag_no_trap()
-                        }
-                    }
-                    nv = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), lty, cur_v, rv, bop, bfl, snid)
-                }
-                _st := mir_emit(blks, insts, ibuf_get(st, 0), mop_store_local(), lty, lid, nv, 0, mflag_no_trap(), snid)
-            }
-        } else if tgt > 0 and ast_kind(nodes, tgt) == nk_index() {
-            bv_a := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, tgt, 1))
-            iv_a := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, ast_get(nodes, tgt, 2))
-            bty_a := ibuf_get(insts, bv_a * 8 + 1)
-            ity_a := ibuf_get(insts, iv_a * 8 + 1)
-            if (bty_a == ty_bytebuf() or bty_a == ty_intbuf()) and ity_a == ty_int() and ibuf_get(insts, rv * 8 + 1) == ty_int() {
-                sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
-                get_i := if bty_a == ty_bytebuf() { mintr_buf_get() } else { mintr_ibuf_get() }
-                set_i := if bty_a == ty_bytebuf() { mintr_buf_set() } else { mintr_ibuf_set() }
-                mut sv_a := rv
-                if aop != aop_eq() {
-                    cur_e := mir_emit_intr2(blks, insts, margs, ibuf_get(st, 0), get_i, 0, ty_int(), bv_a, iv_a, sh_flag, snid)
-                    mut bop_a := op_add()
-                    if aop == aop_sub() { bop_a = op_sub() }
-                    else if aop == aop_mul() { bop_a = op_mul() }
-                    else if aop == aop_div() { bop_a = op_div() }
-                    else if aop == aop_mod() { bop_a = op_mod() }
-                    else if aop == aop_pow() { mir_mark_inelig(st, 1) }
-                    mut bfl_a := mflag_pure() | sh_flag
-                    if bop_a != op_div() and bop_a != op_mod() and (sh_flag == 0 or (bop_a != op_add() and bop_a != op_sub() and bop_a != op_mul())) {
-                        bfl_a = bfl_a | mflag_no_trap()
-                    }
-                    sv_a = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), ty_int(), cur_e, rv, bop_a, bfl_a, snid)
-                }
-                _ := mir_emit_intr3(blks, insts, margs, ibuf_get(st, 0), set_i, 0, ty_unit(), bv_a, iv_a, sv_a, sh_flag, snid)
-            } else {
-                mir_mark_inelig(st, 1)
-            }
-        } else if tgt > 0 and ast_kind(nodes, tgt) == nk_field() and ibuf_get(st, 9) == 0 {
-            base_n := ast_get(nodes, tgt, 1)
-            fsoff := ast_get(nodes, tgt, 2)
-            fslen := ast_get(nodes, tgt, 3)
-            mut f_done := false
-            if base_n > 0 and ast_kind(nodes, base_n) == nk_ident() {
-                lidx_f := mir_local_find_idx(pool, locals, ast_get(nodes, base_n, 1), ast_get(nodes, base_n, 2))
-                if lidx_f >= 0 {
-                    ent_f := ibuf_get(locals, lidx_f + 3)
-                    lf_f := mir_loc_flags(ent_f)
-                    bty_f := mir_unwrap_ty(sym, mir_loc_ty(ent_f))
-                    if (lf_f & mir_lflag_mut_indir()) != 0 and ty_tag(bty_f) == 10 {
-                        fmeta := find_struct_field(pool, sym, ty_pay(bty_f), (fsoff & 0xFFFFFFFF) | (fslen << 32))
-                        if fmeta >= 0 {
-                            f_off := ibuf_get(sym, fmeta + 2)
-                            f_ty := mir_unwrap_ty(sym, ibuf_get(sym, fmeta + 3))
-                            if mir_is_1slot_ty(sym, f_ty) {
-                                if f_ty == ty_float() { mir_mark_inelig(st, 2) }
-                                if f_ty == ty_float() and ibuf_get(insts, rv * 8 + 1) == ty_int() {
-                                    rv = mir_emit(blks, insts, ibuf_get(st, 0), mop_cast(), ty_float(), rv, ty_float(), ty_int(), mflag_no_trap() | mflag_pure(), snid)
-                                }
-                                if ibuf_get(insts, rv * 8 + 1) == f_ty {
-                                    bv_f := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, base_n)
-                                    mut sv_f := rv
-                                    if aop != aop_eq() {
-                                        cur_f := mir_emit(blks, insts, ibuf_get(st, 0), mop_field(), f_ty, bv_f, f_off, 1, mflag_no_trap(), snid)
-                                        mut bop_f := op_add()
-                                        if aop == aop_sub() { bop_f = op_sub() }
-                                        else if aop == aop_mul() { bop_f = op_mul() }
-                                        else if aop == aop_div() { bop_f = op_div() }
-                                        else if aop == aop_mod() { bop_f = op_mod(); if f_ty == ty_float() { mir_mark_inelig(st, 1) } }
-                                        else if aop == aop_pow() { mir_mark_inelig(st, 1) }
-                                        sh_flag := if ibuf_get(st, 3) != 0 { mflag_shield() } else { 0 }
-                                        mut bfl_f := mflag_pure() | sh_flag
-                                        if f_ty == ty_float() or (bop_f != op_div() and bop_f != op_mod() and (sh_flag == 0 or (bop_f != op_add() and bop_f != op_sub() and bop_f != op_mul()))) {
-                                            bfl_f = bfl_f | mflag_no_trap()
-                                        }
-                                        sv_f = mir_emit(blks, insts, ibuf_get(st, 0), mop_binop(), f_ty, cur_f, rv, bop_f, bfl_f, snid)
-                                    }
-                                    _ := mir_emit(blks, insts, ibuf_get(st, 0), mop_field_store(), f_ty, bv_f, f_off, sv_f, mflag_no_trap(), snid)
-                                    f_done = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if not f_done {
-                mir_mark_inelig(st, 1)
-                _tv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, tgt)
-            }
-        } else {
-            mir_mark_inelig(st, 1)
-            _tv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, tgt)
-        }
+        mir_lower_stmt_assign(pool, nodes, extra, sym, blks, insts, margs, locals, drops, st, snid)
         return
     }
     if k == nk_return() {
@@ -1784,19 +2436,19 @@ fn mir_lower_fn_target(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
     body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
 
     fn_is_fast := if is_arm64 { mir_arm_fn_is_fast_abi(sym, fo) } else { fast_abi_x64 == 1 }
-    max_p := if fn_is_fast { (if is_arm64 { 8 } else { 12 }) } else { 24 }
+    max_p := if fn_is_fast { (if is_arm64 { 8 } else { 12 }) } else { 32 }
+    tot_p_slots := ibuf_get(sym, fo + 7)
 
     mut inelig := 0
-    if p_cnt > max_p { inelig = inelig | 1 }
+    if p_cnt > max_p or tot_p_slots > max_p { inelig = inelig | 1 }
     if not fn_is_fast { inelig = inelig | 4 }
     if (flags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_gpu() | fnflag_shader() | fnflag_whitebox() | fnflag_shield() | fnflag_nan_guard() | fnflag_frame_arena() | fnflag_c_abi() | fnflag_extern_callback() | fnflag_rt_audio() | fnflag_export() | fnflag_adjoint() | fnflag_gpu_tile() | fnflag_multiversion() | fnflag_hot_swap() | fnflag_record_tt())) != 0 {
         inelig = inelig | 1
     }
     if ret_ty == ty_float() { inelig = inelig | 2 }
     else if ret_ty != ty_unit() and not mir_is_1slot_ty(sym, ret_ty) { inelig = inelig | 1 }
-    // Disqualify functions with symbolic/comptime generic tensor shape bindings
-    moff := ushr64(ast_get(nodes, fnid, 4), 16)
-    if moff > 0 and ibuf_get(extra, moff + 8) > 0 { inelig = inelig | 1 }
+    // Disqualify functions with unmonomorphized TYPE generics (`gkind == 0`); erased `'a` lifetimes (`gkind == 1`) ARE MIR-eligible!
+    if mir_fn_has_type_generics(nodes, extra, fnid) { inelig = inelig | 1 }
 
     entry := mir_new_block(blks)
     ibuf_push(st, entry) // [0] cur_bid
@@ -1833,9 +2485,12 @@ fn mir_lower_fn_target(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
             mir_mark_inelig(st, 1)
         }
         is_p_ind := (not is_arm64) and (pmode == pmode_indir() or pmode == pmode_mut_indir())
+        is_p_str := (not is_arm64) and (pmode == pmode_val() or pmode == pmode_move()) and pty == ty_str()
         if is_p_ind {
             if pmode == pmode_indir() { lfl = mir_lflag_indir() }
             else { lfl = mir_lflag_mut_indir() }
+        } else if is_p_str {
+            lfl = mir_lflag_str2()
         } else if pmode == pmode_mut() and not fn_is_fast {
             lfl = mir_lflag_mut_param()
             mir_mark_inelig(st, 8)
@@ -1846,18 +2501,38 @@ fn mir_lower_fn_target(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
             if pty == ty_float() { mir_mark_inelig(st, 2) }
             else if not mir_is_1slot_ty(sym, pty) { mir_mark_inelig(st, 1) }
         }
-        _lid := mir_local_declare(locals, st, psoff, pslen, pty | (lfl << 40))
-        // `mop_param`: a = arg_slot_off (for exact fast/arg_buf indexing!), b = pmode, c = param_idx
-        _pv := mir_emit(blks, insts, entry, mop_param(), pty, arg_off, pmode, pi, mflag_no_trap(), fnid)
+        if is_p_str {
+            blid := ibuf_get(st, 5)
+            ibuf_set(st, 5, blid + 2)
+            ibuf_push(locals, psoff); ibuf_push(locals, pslen); ibuf_push(locals, blid)
+            ibuf_push(locals, ty_str() | (mir_lflag_str2() << 40))
+            _pv0 := mir_emit(blks, insts, entry, mop_param(), ty_int(), arg_off, pmode, pi, mflag_no_trap(), fnid)
+            _pv1 := mir_emit(blks, insts, entry, mop_param(), ty_int(), arg_off + 1, pmode, pi, mflag_no_trap(), fnid)
+        } else {
+            _lid := mir_local_declare(locals, st, psoff, pslen, pty | (lfl << 40))
+            // `mop_param`: a = arg_slot_off (for exact fast/arg_buf indexing!), b = pmode, c = param_idx
+            _pv := mir_emit(blks, insts, entry, mop_param(), pty, arg_off, pmode, pi, mflag_no_trap(), fnid)
+        }
         pi += 1
     }
+    mut cur_plid := p_first_lid
+    mut cur_pvid := p_first_vid
     pi = 0
     while pi < p_cnt {
         po := p_base + pi * 6
         pmode := ibuf_get(sym, po + 2)
         pty := mir_unwrap_ty(sym, ibuf_get(sym, po + 3))
-        st_fl := if pmode == pmode_mut() { mflag_no_trap() | mflag_volatile() } else { mflag_no_trap() }
-        _st := mir_emit(blks, insts, entry, mop_store_local(), pty, p_first_lid + pi, p_first_vid + pi, 0, st_fl, fnid)
+        if (not is_arm64) and (pmode == pmode_val() or pmode == pmode_move()) and pty == ty_str() {
+            _st0 := mir_emit(blks, insts, entry, mop_store_local(), ty_int(), cur_plid, cur_pvid, 0, mflag_no_trap(), fnid)
+            _st1 := mir_emit(blks, insts, entry, mop_store_local(), ty_int(), cur_plid + 1, cur_pvid + 1, 0, mflag_no_trap(), fnid)
+            cur_plid += 2
+            cur_pvid += 2
+        } else {
+            st_fl := if pmode == pmode_mut() { mflag_no_trap() | mflag_volatile() } else { mflag_no_trap() }
+            _st := mir_emit(blks, insts, entry, mop_store_local(), pty, cur_plid, cur_pvid, 0, st_fl, fnid)
+            cur_plid += 1
+            cur_pvid += 1
+        }
         pi += 1
     }
 
@@ -1890,8 +2565,8 @@ fn mir_fn_meta_eligible_target(nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
     flags := ibuf_get(sym, fo + 9)
     body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
     fn_is_fast := if is_arm64 { mir_arm_fn_is_fast_abi(sym, fo) } else { fast_abi_x64 == 1 }
-    max_p := if fn_is_fast { (if is_arm64 { 8 } else { 12 }) } else { 24 }
-    if body_nid <= 0 or p_cnt > max_p { return false }
+    max_p := if fn_is_fast { (if is_arm64 { 8 } else { 12 }) } else { 32 }
+    if body_nid <= 0 or p_cnt > max_p or ibuf_get(sym, fo + 7) > max_p { return false }
     if (flags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_gpu() | fnflag_shader() | fnflag_whitebox() | fnflag_shield() | fnflag_nan_guard() | fnflag_frame_arena() | fnflag_c_abi() | fnflag_extern_callback() | fnflag_rt_audio() | fnflag_export() | fnflag_adjoint() | fnflag_gpu_tile() | fnflag_multiversion() | fnflag_hot_swap() | fnflag_record_tt())) != 0 {
         return false
     }
@@ -1900,8 +2575,7 @@ fn mir_fn_meta_eligible_target(nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
     } else if ret_ty != ty_unit() and not mir_is_1slot_ty(sym, ret_ty) {
         return false
     }
-    moff := ushr64(ast_get(nodes, fnid, 4), 16)
-    if moff > 0 and ibuf_get(extra, moff + 8) > 0 { return false }
+    if mir_fn_has_type_generics(nodes, extra, fnid) { return false }
     mut pi := 0
     while pi < p_cnt {
         po := p_base + pi * 6
@@ -1911,7 +2585,8 @@ fn mir_fn_meta_eligible_target(nodes: IntBuf, extra: IntBuf, sym: IntBuf, fidx: 
             return false
         }
         is_p_ind := (not is_arm64) and (pm == pmode_indir() or pm == pmode_mut_indir())
-        if not is_p_ind {
+        is_p_str := (not is_arm64) and (pm == pmode_val() or pm == pmode_move()) and pty == ty_str()
+        if not is_p_ind and not is_p_str {
             if pm == pmode_mut() {
                 if fn_is_fast { return false }
             } else if pm != pmode_val() and pm != pmode_move() {

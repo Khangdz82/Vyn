@@ -1228,6 +1228,248 @@ fn emit_extern_callback_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
     return w_start
 }
 
+// Emit `dyn Trait` vtable thunk helper: loads `[RAX + disp]` into Vyn fast-ABI arg register `ridx` (`0..11`).
+fn emit_dyn_load_argreg_from_rax(c: ByteBuf, ridx: i64, disp: i64) {
+    if ridx == 0      { mc_load_reg_from_base_disp(c, 1, 0, 0, 0, disp) } // RCX
+    else if ridx == 1 { mc_load_reg_from_base_disp(c, 2, 0, 0, 0, disp) } // RDX
+    else if ridx == 2 { mc_load_reg_from_base_disp(c, 0, 1, 0, 0, disp) } // R8
+    else if ridx == 3 { mc_load_reg_from_base_disp(c, 1, 1, 0, 0, disp) } // R9
+    else if ridx == 4 { mc_load_reg_from_base_disp(c, 2, 1, 0, 0, disp) } // R10
+    else if ridx == 5 { mc_load_reg_from_base_disp(c, 3, 1, 0, 0, disp) } // R11
+    else {
+        xk := (ridx - 6) & 7
+        mc_b3(c, 0xF2, 0x0F, 0x10) // MOVSD XMMk, [RAX + disp]
+        if disp == 0 {
+            mc_b1(c, xk << 3)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b2(c, 0x40 | (xk << 3), disp & 255)
+        } else {
+            mc_b1(c, 0x80 | (xk << 3))
+            mc_u32(c, disp)
+        }
+    }
+}
+
+// Emits a canonical CET (`ENDBR64`) + SEH-valid (`PUSH RBP; MOV RBP, RSP; SUB RSP, frame`) `dyn Trait` vtable thunk.
+// Uniform thunk ABI: `RCX = dyn_arg_buf ([0]=data_ptr, [1..]=args ascending)`, `RDX = dyn_ret_buf (ascending)`.
+fn emit_dyn_thunk_fast_x64(
+    cg: CodegenCtx, fidx: i64, p_base: i64, p_cnt: i64, rslots: i64, s_slots: i64, pm0: i64, indir_slots: IntBuf
+) {
+    c := cg.code
+    // Load extra params `pi = 1..p_cnt-1` FIRST into `arg_off..` using `RAX = dyn_arg_buf` (zero clobber!)
+    mut in_off := 1
+    mut pi := 1
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        arg_off := ibuf_get(cg.sym, po + 4)
+        ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+        isl := ibuf_get(indir_slots, pi)
+        if isl > 0 {
+            mc_lea_argreg(c, arg_off, isl)
+        } else {
+            mc_b4(c, 0x48, 0x8B, 0x45, 0xF8) // MOV RAX, [RBP - 8]
+            mut k := 0
+            while k < ps {
+                emit_dyn_load_argreg_from_rax(c, arg_off + k, (in_off + k) * 8)
+                k += 1
+            }
+        }
+        in_off += ps
+        pi += 1
+    }
+    // Load param 0 (`self`) LAST into `RCX..`
+    mc_b4(c, 0x48, 0x8B, 0x45, 0xF8) // MOV RAX, [RBP - 8]
+    mc_b3(c, 0x48, 0x8B, 0x00)       // MOV RAX, [RAX + 0] (data_ptr)
+    if pm0 == pmode_indir() or pm0 == pmode_mut_indir() {
+        mc_b3(c, 0x48, 0x89, 0xC1)   // MOV RCX, RAX
+    } else {
+        mut k := 0
+        while k < s_slots {
+            emit_dyn_load_argreg_from_rax(c, k, 0 - k * 8)
+            k += 1
+        }
+    }
+    cg_call_fn(cg, fidx)
+    mc_b4(c, 0x4C, 0x8B, 0x55, 0xF0) // MOV R10, [RBP - 16] (dyn_ret_buf)
+    if rslots >= 1 { mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0) }
+    if rslots >= 2 { mc_store_reg_to_base_disp(c, 2, 0, 2, 1, 8) }
+    if rslots >= 3 { mc_store_reg_to_base_disp(c, 0, 1, 2, 1, 16) }
+    if rslots >= 4 { mc_store_reg_to_base_disp(c, 1, 1, 2, 1, 24) }
+}
+
+fn emit_dyn_thunk_slow_x64(
+    cg: CodegenCtx, fidx: i64, p_base: i64, p_cnt: i64, rslots: i64, s_slots: i64, pm0: i64, shadow: i64, indir_slots: IntBuf
+) {
+    c := cg.code
+    // `fast_abi == 0`: stage args ascending at `[RSP + shadow]` (`R8`), return directly into `dyn_ret_buf` (`RDX`)
+    mc_lea_rsp_off(c, 1, 0, shadow)  // LEA R8, [RSP + shadow] (call_ab)
+    mc_b4(c, 0x4C, 0x8B, 0x4D, 0xF8) // MOV R9, [RBP - 8] (dyn_arg_buf)
+    mc_load_reg_from_base_disp(c, 2, 1, 1, 1, 0) // MOV R10, [R9 + 0] (data_ptr)
+    mut out_off := 0
+    if pm0 == pmode_indir() or pm0 == pmode_mut_indir() {
+        mc_store_reg_to_base_disp(c, 2, 1, 0, 1, 0) // MOV [R8 + 0], R10
+        out_off = 1
+    } else {
+        mut k := 0
+        while k < s_slots {
+            mc_load_reg_from_base_disp(c, 0, 0, 2, 1, 0 - k * 8) // MOV RAX, [R10 - k*8]
+            mc_store_reg_to_base_disp(c, 0, 0, 0, 1, k * 8)      // MOV [R8 + k*8], RAX
+            k += 1
+        }
+        out_off = s_slots
+    }
+    mut in_off := 1
+    mut pi := 1
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+        isl := ibuf_get(indir_slots, pi)
+        if isl > 0 {
+            mc_lea_rax(c, isl, 0)
+            mc_store_reg_to_base_disp(c, 0, 0, 0, 1, out_off * 8)
+            out_off += 1
+        } else {
+            mut k := 0
+            while k < ps {
+                mc_load_reg_from_base_disp(c, 0, 0, 1, 1, (in_off + k) * 8) // MOV RAX, [R9 + (in_off+k)*8]
+                mc_store_reg_to_base_disp(c, 0, 0, 0, 1, (out_off + k) * 8) // MOV [R8 + (out_off+k)*8], RAX
+                k += 1
+            }
+            out_off += ps
+        }
+        in_off += ps
+        pi += 1
+    }
+    mc_b3(c, 0x4C, 0x89, 0xC1)       // MOV RCX, R8 (call_ab)
+    mc_b4(c, 0x48, 0x8B, 0x55, 0xF0) // MOV RDX, [RBP - 16] (dyn_ret_buf)
+    cg_call_fn(cg, fidx)
+    if rslots == 1 {
+        mc_b4(c, 0x4C, 0x8B, 0x55, 0xF0) // MOV R10, [RBP - 16]
+        mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0)
+    }
+    if pm0 == pmode_mut() {
+        // Write mutated small `mut self` slots from `call_ab[0..s_slots-1]` back in-place to `[data_ptr - k*8]`!
+        mc_lea_rsp_off(c, 1, 0, shadow)  // LEA R8, [RSP + shadow]
+        mc_b4(c, 0x4C, 0x8B, 0x4D, 0xF8) // MOV R9, [RBP - 8]
+        mc_load_reg_from_base_disp(c, 2, 1, 1, 1, 0) // MOV R10, [R9 + 0] (data_ptr)
+        mut k := 0
+        while k < s_slots {
+            mc_load_reg_from_base_disp(c, 0, 0, 0, 1, k * 8)      // MOV RAX, [R8 + k*8]
+            mc_store_reg_to_base_disp(c, 0, 0, 2, 1, 0 - k * 8)   // MOV [R10 - k*8], RAX
+            k += 1
+        }
+    }
+}
+
+// Adapts seamlessly to BOTH `fast_abi == 1` and `fast_abi == 0`, BOTH `pmode_indir`/`pmode_mut_indir` and `pmode_val`/`pmode_mut`!
+fn emit_dyn_thunk_x64(cg: CodegenCtx, sidx: i64, fidx: i64) -> i64 {
+    c := cg.code
+    mc_align16(c)
+    t_start := buf_len(c)
+    f_off := ibuf_get(cg.sym, 7) + fidx * 10
+    p_base := ibuf_get(cg.sym, f_off + 3)
+    p_cnt := ibuf_get(cg.sym, f_off + 4)
+    rslots := ibuf_get(cg.sym, f_off + 6)
+    tot_arg_slots := ibuf_get(cg.sym, f_off + 7)
+    fast_abi := ibuf_get(cg.sym, f_off + 8)
+    s_slots := type_slots(cg.sym, ty_make(10, sidx))
+    pm0 := if p_cnt >= 1 { ibuf_get(cg.sym, p_base + 2) } else { pmode_val() }
+
+    // Pre-assign local descending stack slots for any extra `pi >= 1` `pmode_indir`/`pmode_mut_indir` parameters
+    indir_slots := ibuf_new(p_cnt + 4)
+    mut next_slot := 3
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        pm := ibuf_get(cg.sym, po + 2)
+        pty := ibuf_get(cg.sym, po + 3)
+        if pi >= 1 and (pm == pmode_indir() or pm == pmode_mut_indir()) {
+            ps := type_slots(cg.sym, pty)
+            ibuf_push(indir_slots, next_slot)
+            next_slot += ps
+        } else {
+            ibuf_push(indir_slots, 0)
+        }
+        pi += 1
+    }
+
+    shadow := if cg_is_win64(cg) { 32 } else { 0 }
+    ab_cnt := if fast_abi == 0 { if tot_arg_slots > 1 { tot_arg_slots } else { 1 } } else { 0 }
+    mut frame_bytes := align_up(shadow + ab_cnt * 8 + (next_slot + 2) * 8, 16)
+    if frame_bytes < 64 { frame_bytes = 64 }
+
+    // Canonical Win64 SEH + CET prologue (0 S1 violations, auto-registered in CFG GFIDS!)
+    mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA) // ENDBR64
+    mc_b4(c, 0x55, 0x48, 0x89, 0xE5) // PUSH RBP; MOV RBP, RSP
+    if frame_bytes <= 127 {
+        mc_b4(c, 0x48, 0x83, 0xEC, frame_bytes)
+    } else {
+        mc_b3(c, 0x48, 0x81, 0xEC); mc_u32(c, frame_bytes)
+    }
+    mc_b4(c, 0x48, 0x89, 0x4D, 0xF8) // MOV [RBP - 8], RCX  (dyn_arg_buf)
+    mc_b4(c, 0x48, 0x89, 0x55, 0xF0) // MOV [RBP - 16], RDX (dyn_ret_buf)
+
+    // Materialize any extra `pi >= 1` indirect-struct params into descending local slots `[RBP - (base + k)*8]`
+    mut in_off := 1
+    pi = 1
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        ps := type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+        isl := ibuf_get(indir_slots, pi)
+        if isl > 0 {
+            mc_b4(c, 0x4C, 0x8B, 0x55, 0xF8) // MOV R10, [RBP - 8] (dyn_arg_buf)
+            mut k := 0
+            while k < ps {
+                mc_load_reg_from_base_disp(c, 0, 0, 2, 1, (in_off + k) * 8) // MOV RAX, [R10 + (in_off+k)*8]
+                mc_store_rax(c, isl, k)                                     // MOV [RBP - (isl+k)*8], RAX
+                k += 1
+            }
+        }
+        in_off += ps
+        pi += 1
+    }
+
+    if fast_abi == 1 {
+        emit_dyn_thunk_fast_x64(cg, fidx, p_base, p_cnt, rslots, s_slots, pm0, indir_slots)
+    } else {
+        emit_dyn_thunk_slow_x64(cg, fidx, p_base, p_cnt, rslots, s_slots, pm0, shadow, indir_slots)
+    }
+
+    mc_b2(c, 0xC9, 0xC3) // LEAVE; RET
+    ibuf_push(cg.fn_ranges, t_start)
+    ibuf_push(cg.fn_ranges, buf_len(c))
+    buf_free(move indir_slots)
+    return t_start
+}
+
+fn emit_all_dyn_vtable_thunks_x64(cg: CodegenCtx, live: IntBuf, dyn_patches: IntBuf, start_vi: i64) -> i64 {
+    vcnt := ibuf_len(cg.dyn_vtables) / 4
+    mut vi := start_vi
+    while vi < vcnt {
+        vb := vi * 4
+        sidx := ibuf_get(cg.dyn_vtables, vb)
+        iidx := ibuf_get(cg.dyn_vtables, vb + 1)
+        vt_off := ibuf_get(cg.dyn_vtables, vb + 2)
+        im_cnt := ibuf_get(cg.dyn_vtables, vb + 3)
+        inid := ibuf_get(cg.sym, ibuf_get(cg.sym, 5) + iidx * 4 + 3)
+        im_off := ast_get(cg.nodes, inid, 3)
+        mut mi := 0
+        while mi < im_cnt {
+            mnid := ibuf_get(cg.extra, im_off + mi)
+            fidx := find_mangled_method_fn(cg, sidx, ast_get(cg.nodes, mnid, 1), ast_get(cg.nodes, mnid, 2))
+            if fidx >= 0 and ibuf_get(live, fidx) >= 1 {
+                thunk_off := emit_dyn_thunk_x64(cg, sidx, fidx)
+                ibuf_push(dyn_patches, vt_off)
+                ibuf_push(dyn_patches, vt_off + (4 + mi) * 8)
+                ibuf_push(dyn_patches, thunk_off)
+            }
+            mi += 1
+        }
+        vi += 1
+    }
+    return vcnt
+}
+
 // Emits native `@test` runner entry point at `.text + 0` when `vync test` is invoked!
 fn emit_test_runner_entry(cg: CodegenCtx) {
     c := cg.code
@@ -1454,7 +1696,7 @@ fn scan_calls_expr_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
                 tail := fnoff + fnlen - ml
                 if buf_get(pool, tail - 1) == 95 and buf_get(pool, tail - 2) == 95 {
                     if pool_str_eq2(pool, tail, ml, ms) {
-                        enqueue_pinned_fn_ax(live, queue, fi)
+                        enqueue_live_fn_ax(live, queue, fi)
                     }
                 }
             }
@@ -1775,6 +2017,114 @@ fn cg_patch_unix_fixups(cg: CodegenCtx, text_va: i64, rdata_va: i64, data_va: i6
     }
 }
 
+fn driver_x64_icf_partition_bolt_order(cg: CodegenCtx, sym: IntBuf, live: IntBuf, bolt_order: IntBuf, f_base: i64, f_cnt: i64, icf_disallowed: i64) {
+    icf_leaf := ibuf_new(f_cnt + 4)
+    icf_nonleaf := ibuf_new(f_cnt + 4)
+    mut oi_p := 0
+    while oi_p < f_cnt {
+        fn_p := ibuf_get(bolt_order, oi_p)
+        fo_p := f_base + fn_p * 10
+        fl_p := ibuf_get(sym, fo_p + 9)
+        lv_p := ibuf_get(live, fn_p)
+        fnid_p := ibuf_get(sym, fo_p + 2)
+        body_p := if fnid_p > 0 { ast_get(cg.nodes, fnid_p, 6) & 0xFFFFFFFF } else { 0 }
+        if lv_p == 1 and (fl_p & (fnflag_extern() | fnflag_comptime() | icf_disallowed)) == 0 and body_p > 0 and not scan_ast_has_real_call_ax(cg, body_p) {
+            ibuf_push(icf_leaf, fn_p)
+        } else {
+            ibuf_push(icf_nonleaf, fn_p)
+        }
+        oi_p += 1
+    }
+    ibuf_truncate(bolt_order, 0)
+    oi_p = 0
+    while oi_p < ibuf_len(icf_leaf) { ibuf_push(bolt_order, ibuf_get(icf_leaf, oi_p)); oi_p += 1 }
+    oi_p = 0
+    while oi_p < ibuf_len(icf_nonleaf) { ibuf_push(bolt_order, ibuf_get(icf_nonleaf, oi_p)); oi_p += 1 }
+    buf_free(move icf_nonleaf)
+    buf_free(move icf_leaf)
+}
+
+fn driver_x64_emit_rdata_symtab(cg: CodegenCtx, pool: ByteBuf, sym: IntBuf, fn_sym_meta: IntBuf, f_base: i64, emitted_fns: i64) {
+    strip_symtab := (ibuf_get(sym, 38) & 1) != 0
+    if not (cg_is_helper_used(cg, h_sec_trap()) and emitted_fns > 0 and not strip_symtab) {
+        return
+    }
+    if buf_len(cg.rdata) == 0 { buf_push(cg.rdata, 0) }
+    symtab_off := buf_len(cg.rdata)
+    mut prev_end := 0
+    mut prev_soff := 0
+    mut prev_slen := 0
+    mut si_bt := 0
+    while si_bt < emitted_fns {
+        fst := ibuf_get(fn_sym_meta, si_bt * 3)
+        fen := ibuf_get(fn_sym_meta, si_bt * 3 + 1)
+        bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
+        bfo := f_base + bfni * 10
+        nsoff := ibuf_get(sym, bfo)
+        mut nslen := ibuf_get(sym, bfo + 1)
+        if nslen > 250 { nslen = 250 }
+        mut flen_bt := fen - fst
+        if flen_bt < 1 { flen_bt = 1 }
+        mut gap := fst - prev_end
+        if gap < 0 { gap = 0 }
+        // ULEB128(gap)
+        mut uv := gap
+        while uv >= 128 {
+            buf_push(cg.rdata, (uv & 127) | 128)
+            uv = uv >> 7
+        }
+        buf_push(cg.rdata, uv & 127)
+        // ULEB128(fn_len)
+        uv = flen_bt
+        while uv >= 128 {
+            buf_push(cg.rdata, (uv & 127) | 128)
+            uv = uv >> 7
+        }
+        buf_push(cg.rdata, uv & 127)
+        // Count exact `k_save` (0..7) callee-saved PUSHes before `PUSH RBP; MOV RBP, RSP` -> packed in top 3 bits of `pfx`!
+        mut ks_bt := 0
+        mut kp := fst
+        mut k_lim := fst + 32
+        if k_lim > fen { k_lim = fen }
+        if kp + 4 <= k_lim and (buf_get(cg.code, kp) & 255) == 0xF3 and (buf_get(cg.code, kp + 1) & 255) == 0x0F and (buf_get(cg.code, kp + 2) & 255) == 0x1E and (buf_get(cg.code, kp + 3) & 255) == 0xFA {
+            kp += 4
+        }
+        if kp + 6 <= k_lim and (buf_get(cg.code, kp + 1) & 255) == 0x39 and (buf_get(cg.code, kp + 4) & 255) == 0x01 and (buf_get(cg.code, kp + 5) & 255) == 0xC3 {
+            kp += 6
+        }
+        while kp < k_lim and ks_bt < 7 {
+            kb := buf_get(cg.code, kp) & 255
+            if kb == 0x53 or kb == 0x56 or kb == 0x57 {
+                ks_bt += 1; kp += 1
+            } else if kb == 0x41 and kp + 1 < k_lim {
+                kb2 := buf_get(cg.code, kp + 1) & 255
+                if kb2 >= 0x54 and kb2 <= 0x57 { ks_bt += 1; kp += 2 } else { break }
+            } else {
+                break
+            }
+        }
+        // Prefix-delta name: [u8 (ks_bt<<5)|pfx_len(0..31)][u8 sfx_len][sfx_bytes]
+        mut pfx := 0
+        while pfx < prev_slen and pfx < nslen and pfx < 31 {
+            if buf_get(pool, prev_soff + pfx) != buf_get(pool, nsoff + pfx) { break }
+            pfx += 1
+        }
+        sfx := nslen - pfx
+        buf_push(cg.rdata, (ks_bt << 5) | pfx)
+        buf_push(cg.rdata, sfx)
+        if sfx > 0 {
+            buf_push_str(cg.rdata, buf_slice_str(pool, nsoff + pfx, nsoff + pfx + sfx))
+        }
+        prev_end = fst + flen_bt
+        prev_soff = nsoff
+        prev_slen = nslen
+        si_bt += 1
+    }
+    buf_push(cg.rdata, 0)
+    buf_push(cg.rdata, 0)
+    ibuf_set(cg.state, 22, symtab_off)
+}
+
 // Unified v7.0 x86_64 Native Compiler & Multi-OS Binary Builder (`PE32+ .exe/.dll/.pyd`, `ELF64`, `Mach-O 64`, `Unikernel`)!
 // `simd_mode`: `-1 = Auto CPUID`, `0 = Scalar SSE2`, `1 = AVX2+FMA3`, `2 = AVX-512F EVEX`.
 // `link_libs`: pairs `[path_soff, path_slen]` in `pool` for static Win64 COFF `.obj` / `!<arch>\n` `.lib` archives!
@@ -1856,7 +2206,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     code := buf_new(code_cap)
     rdata := buf_new(rdata_cap)
     fixups := ibuf_new(fix_cap)
-    fn_ranges := ibuf_new(live_cnt * 4 + 256)
+    fn_ranges := ibuf_new(live_cnt * 4 + ibuf_get(sym, 4) * 8 + 1024)
     interns := ibuf_new(int_cap)
     str_ht := cg_str_ht_new(int_cap / 4 + 32)
     state_need := f_cnt * 2 + 576
@@ -1876,7 +2226,8 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     if test_mode { ibuf_set(state, 19, 1) }
     if is_gui { ibuf_set(state, 240, 1) }
 
-    cg := CodegenCtx(pool, nodes, extra, sym, code, rdata, fixups, fn_ranges, interns, state, str_ht)
+    dyn_vtables := ibuf_new(ibuf_get(sym, 4) * 16 + 1024)
+    cg := CodegenCtx(pool, nodes, extra, sym, code, rdata, fixups, fn_ranges, interns, state, str_ht, dyn_vtables)
 
     if test_mode {
         emit_test_runner_entry(cg)
@@ -1907,6 +2258,12 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     isl_spots := ibuf_new(if do_relax { if fn_tier >= 3 { 12288 } else if fn_tier >= 1 { 8192 } else if fn_tier == 0 { 4096 } else { 512 } } else { 16 })
     jt_recs := ibuf_new(if do_relax { if fn_tier >= 3 { 12288 } else if fn_tier >= 1 { 8192 } else if fn_tier == 0 { 2048 } else { 256 } } else { 16 })
     icf_tab := ibuf_new(if do_icf { if tier >= 3 { 32768 } else if tier >= 2 { 16384 } else if tier == 1 { 8192 } else if tier == 0 { 2048 } else { 512 } } else { 16 })
+    icf_canon := ibuf_new(if do_icf { f_cnt + 8 } else { 4 })
+    if do_icf {
+        mut ici := 0
+        while ici < f_cnt { ibuf_push(icf_canon, ici); ici += 1 }
+    }
+    mut icf_folded_cnt := 0
     call_ev_stk := ibuf_new(if fn_tier >= 2 { 16384 } else if fn_tier >= 0 { 4096 } else { 512 })
     call_com_stk := ibuf_new(if fn_tier < 0 { 256 } else { 1024 })
     cond_jmp_stk1 := ibuf_new(if fn_tier >= 2 { 4096 } else if fn_tier >= 0 { 1024 } else { 256 })
@@ -1956,6 +2313,10 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     bolt_order := ibuf_new(f_cnt + 8)
     bt_pgo_compute_bolt_order(sym, bolt_order)
     pgo_bolt_active := bt_ext_get(sym, btext_pgo_base()) > 0
+    // Phase 5B: Partition leaf pointer-shape helpers first (when PGO/BOLT is inactive) so transitive generic callers fold in 1 pass!
+    if do_icf and not pgo_bolt_active and f_cnt > 1 {
+        driver_x64_icf_partition_bolt_order(cg, sym, live, bolt_order, f_base, f_cnt, icf_disallowed)
+    }
 
     // Pillar 4B: Sound High-Hitrate O(1) Per-Function Native Machine-Code Incremental Cache (`--incremental`)
     incr_active := bt_flag_has(sym, btflag_incremental()) and not emit_dbg
@@ -2017,8 +2378,9 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
                     incr_reused += 1
                     fix_end_rp := ibuf_len(cg.fixups)
                     if do_icf and lv != 2 and (flags & icf_disallowed) == 0 {
-                        if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_rp) >= 0 {
+                        if mc_icf_try_fold(cg, icf_tab, icf_canon, fni, fn_start, fn_end, fix_mark, fix_end_rp) >= 0 {
                             folded = true
+                            icf_folded_cnt += 1
                         }
                     }
                 } else {
@@ -2040,8 +2402,9 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
                     }
                     fix_end_real := ibuf_len(cg.fixups)
                     if do_icf and lv != 2 and (flags & icf_disallowed) == 0 and ibuf_get(cg.state, fb_m + 152) == 0 {
-                        if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
+                        if mc_icf_try_fold(cg, icf_tab, icf_canon, fni, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
                             folded = true
+                            icf_folded_cnt += 1
                         }
                     }
                 }
@@ -2137,17 +2500,22 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     buf_free(move mc_hashes); buf_free(move mc_fix); buf_free(move mc_code); buf_free(move mc_idx)
     buf_free(move bolt_order)
 
-    // Fixed-point worklist: emit any deferred `@inline` function referenced by a non-inlined `CALL` OR an outlined call thunk!
+    // Fixed-point worklist: emit `dyn Trait` vtable thunks AND any deferred `@inline` function referenced by `CALL` or outlined thunk!
+    dyn_patches := ibuf_new(ibuf_len(cg.dyn_vtables) * 16 + 2048)
+    mut dyn_vi_done := emit_all_dyn_vtable_thunks_x64(cg, live, dyn_patches, 0)
     mut fx_scan := 0
     mut ol_scan := 0
-    while fx_scan < ibuf_len(cg.fixups) or (do_outline and ol_scan < ibuf_len(ol_meta)) {
+    while fx_scan < ibuf_len(cg.fixups) or (do_outline and ol_scan < ibuf_len(ol_meta)) or dyn_vi_done < ibuf_len(cg.dyn_vtables) / 4 {
+        if dyn_vi_done < ibuf_len(cg.dyn_vtables) / 4 {
+            dyn_vi_done = emit_all_dyn_vtable_thunks_x64(cg, live, dyn_patches, dyn_vi_done)
+        }
         mut tgt_f := -1
         if fx_scan < ibuf_len(cg.fixups) {
             if ibuf_get(cg.fixups, fx_scan + 2) == fx_fn() {
                 tgt_f = ibuf_get(cg.fixups, fx_scan + 3)
             }
             fx_scan += 4
-        } else {
+        } else if do_outline and ol_scan < ibuf_len(ol_meta) {
             if ibuf_get(ol_meta, ol_scan + 4) < 0 {
                 tgt_f = ibuf_get(ol_meta, ol_scan + 1)
             }
@@ -2183,8 +2551,9 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
                 fix_end_real := ibuf_len(cg.fixups)
                 mut folded := false
                 if do_icf and (tflags & icf_disallowed) == 0 and ibuf_get(cg.state, fb_m2 + 152) == 0 {
-                    if mc_icf_try_fold(cg, icf_tab, tgt_f, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
+                    if mc_icf_try_fold(cg, icf_tab, icf_canon, tgt_f, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
                         folded = true
+                        icf_folded_cnt += 1
                     }
                 }
                 if not folded {
@@ -2199,7 +2568,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         }
     }
     if bt_flag_has(sym, btflag_mir_verbose()) {
-        println(f"[VYNC MIR-CODEGEN] x86_64: {ibuf_get(mir_arena.stats, 0)}/{emitted_fns} fns | MIR+E-Graph rewrites={ibuf_get(mir_arena.stats, 1)} | peak={ibuf_get(mir_arena.stats, 3)}/11 GPRs + {ibuf_get(mir_arena.stats, 4)} XMMs, spills={ibuf_get(mir_arena.stats, 2)} — 0 errors")
+        println(f"[VYNC MIR-CODEGEN] x86_64: {ibuf_get(mir_arena.stats, 0)}/{emitted_fns} fns | ICF folded={icf_folded_cnt} | MIR+E-Graph rewrites={ibuf_get(mir_arena.stats, 1)} | peak={ibuf_get(mir_arena.stats, 3)}/11 GPRs + {ibuf_get(mir_arena.stats, 4)} XMMs, spills={ibuf_get(mir_arena.stats, 2)} — 0 errors")
     }
     mir_arena_free(move mir_arena)
     ibuf_set(state, stk_b, 0)
@@ -2212,6 +2581,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     buf_free(move cond_jmp_stk1)
     buf_free(move call_com_stk)
     buf_free(move call_ev_stk)
+    buf_free(move icf_canon)
     buf_free(move icf_tab)
     buf_free(move isl_spots)
     buf_free(move jt_recs)
@@ -2269,83 +2639,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     }
 
     // Phase 11B: Emit PIE-safe Compact Delta-ULEB128 + Prefix-Compressed `.rdata` symbol table for runtime backtraces (`h_sec_trap`), unless `--strip`!
-    strip_symtab := (ibuf_get(sym, 38) & 1) != 0
-    if cg_is_helper_used(cg, h_sec_trap()) and emitted_fns > 0 and not strip_symtab {
-        if buf_len(cg.rdata) == 0 { buf_push(cg.rdata, 0) }
-        symtab_off := buf_len(cg.rdata)
-        mut prev_end := 0
-        mut prev_soff := 0
-        mut prev_slen := 0
-        mut si_bt := 0
-        while si_bt < emitted_fns {
-            fst := ibuf_get(fn_sym_meta, si_bt * 3)
-            fen := ibuf_get(fn_sym_meta, si_bt * 3 + 1)
-            bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
-            bfo := f_base + bfni * 10
-            nsoff := ibuf_get(sym, bfo)
-            mut nslen := ibuf_get(sym, bfo + 1)
-            if nslen > 250 { nslen = 250 }
-            mut flen_bt := fen - fst
-            if flen_bt < 1 { flen_bt = 1 }
-            mut gap := fst - prev_end
-            if gap < 0 { gap = 0 }
-            // ULEB128(gap)
-            mut uv := gap
-            while uv >= 128 {
-                buf_push(cg.rdata, (uv & 127) | 128)
-                uv = uv >> 7
-            }
-            buf_push(cg.rdata, uv & 127)
-            // ULEB128(fn_len)
-            uv = flen_bt
-            while uv >= 128 {
-                buf_push(cg.rdata, (uv & 127) | 128)
-                uv = uv >> 7
-            }
-            buf_push(cg.rdata, uv & 127)
-            // Count exact `k_save` (0..7) callee-saved PUSHes before `PUSH RBP; MOV RBP, RSP` -> packed in top 3 bits of `pfx`!
-            mut ks_bt := 0
-            mut kp := fst
-            mut k_lim := fst + 32
-            if k_lim > fen { k_lim = fen }
-            if kp + 4 <= k_lim and (buf_get(cg.code, kp) & 255) == 0xF3 and (buf_get(cg.code, kp + 1) & 255) == 0x0F and (buf_get(cg.code, kp + 2) & 255) == 0x1E and (buf_get(cg.code, kp + 3) & 255) == 0xFA {
-                kp += 4
-            }
-            if kp + 6 <= k_lim and (buf_get(cg.code, kp + 1) & 255) == 0x39 and (buf_get(cg.code, kp + 4) & 255) == 0x01 and (buf_get(cg.code, kp + 5) & 255) == 0xC3 {
-                kp += 6
-            }
-            while kp < k_lim and ks_bt < 7 {
-                kb := buf_get(cg.code, kp) & 255
-                if kb == 0x53 or kb == 0x56 or kb == 0x57 {
-                    ks_bt += 1; kp += 1
-                } else if kb == 0x41 and kp + 1 < k_lim {
-                    kb2 := buf_get(cg.code, kp + 1) & 255
-                    if kb2 >= 0x54 and kb2 <= 0x57 { ks_bt += 1; kp += 2 } else { break }
-                } else {
-                    break
-                }
-            }
-            // Prefix-delta name: [u8 (ks_bt<<5)|pfx_len(0..31)][u8 sfx_len][sfx_bytes]
-            mut pfx := 0
-            while pfx < prev_slen and pfx < nslen and pfx < 31 {
-                if buf_get(pool, prev_soff + pfx) != buf_get(pool, nsoff + pfx) { break }
-                pfx += 1
-            }
-            sfx := nslen - pfx
-            buf_push(cg.rdata, (ks_bt << 5) | pfx)
-            buf_push(cg.rdata, sfx)
-            if sfx > 0 {
-                buf_push_str(cg.rdata, buf_slice_str(pool, nsoff + pfx, nsoff + pfx + sfx))
-            }
-            prev_end = fst + flen_bt
-            prev_soff = nsoff
-            prev_slen = nslen
-            si_bt += 1
-        }
-        buf_push(cg.rdata, 0)
-        buf_push(cg.rdata, 0)
-        ibuf_set(cg.state, 22, symtab_off)
-    }
+    driver_x64_emit_rdata_symtab(cg, pool, sym, fn_sym_meta, f_base, emitted_fns)
     buf_free(move fn_sym_meta)
 
     if do_outline {
@@ -2518,6 +2812,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         prepare_pe_rdata_v7(pool, rdata_rva, cg.fixups, ext_imports, exports, rdata_full, pe_info)
 
         user_rdata_rva := ibuf_get(pe_info, 4)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, pe_text_rva(), user_rdata_rva)
         rlen := buf_len(cg.rdata)
         if rlen > 0 {
             pe_append_buf(rdata_full, cg.rdata, rlen)
@@ -2576,6 +2871,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         }
 
         if bt_flag_has(sym, btflag_emit_obj()) {
+            if ibuf_len(cg.dyn_vtables) > 0 { bt_record_err(sym, 0, 411) }
             // Pillar 3B: Emit standard Win64 COFF relocatable `.obj` with real `IMAGE_REL_AMD64_REL32*` relocations
             obj_syms := ibuf_new(f_cnt * 3 + 16)
             mut ofi := 0
@@ -2617,8 +2913,10 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         lay := ibuf_new(8)
         elf64_compute_layout_aligned(buf_len(cg.code), buf_len(cg.rdata), 0x1000, lay)
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         if bt_flag_has(sym, btflag_emit_obj()) {
+            if ibuf_len(cg.dyn_vtables) > 0 { bt_record_err(sym, 0, 411) }
             obj_syms := ibuf_new(f_cnt * 3 + 16)
             mut ofi := 0
             while ofi < f_cnt {
@@ -2657,6 +2955,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         lay := ibuf_new(8)
         macho64_compute_layout(buf_len(cg.code), buf_len(cg.rdata), lay)
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         build_macho64_executable(cg.code, cg.rdata, data_sec, false, out_buf)
     } else {
@@ -2668,6 +2967,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
             freestanding_compute_layout(buf_len(cg.code), buf_len(cg.rdata), lay)
         }
         cg_patch_unix_fixups(cg, ibuf_get(lay, 0), ibuf_get(lay, 1), ibuf_get(lay, 2), cb_tramp_base, ol_offs)
+        cg_patch_dyn_vtable_rel64(cg.rdata, dyn_patches, ibuf_get(lay, 0), ibuf_get(lay, 1))
         buf_free(move lay)
         if target_id == tgt_unikernel_x64() {
             build_unikernel_multiboot2(cg.code, cg.rdata, data_sec, out_buf)
@@ -2677,6 +2977,8 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     }
 
     ibuf_set(sym, 40, (clock_ns() - t_link0) / 1000)
+    buf_free(move dyn_patches)
+    buf_free(move dyn_vtables)
     buf_free(move data_sec)
     buf_free(move exports)
     buf_free(move live)
