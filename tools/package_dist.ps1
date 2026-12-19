@@ -1,7 +1,7 @@
 # Packaging script for Vyn Ultra-Lightweight Toolchain Distribution
 param(
     [ValidateSet("win-x64", "linux-x64", "linux-arm64", "macos-arm64", "macos-x64")][string]$Target = "win-x64",
-    [string]$Version = "1.2.6"
+    [string]$Version = "1.2.7"
 )
 $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$') {

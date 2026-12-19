@@ -1,4 +1,4 @@
-// Vyn v1.2.6 — Ultra-Fast Parallel WebAssembly Full Verification Runner
+// Vyn v1.2.7 — Ultra-Fast Parallel WebAssembly Full Verification Runner
 // Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
 // W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.vyn` in parallel!
 import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
@@ -57,6 +57,7 @@ const NATIVE_ONLY = new Set([
   "perceus_memory_leak_stress.vyn",
   "stdlib_db_auth_negotiation.vyn",
   "stdlib_subprocess_relpath_spawn.vyn",
+  "rust_miri_v2_tree_borrows_and_atomics_gate.vyn",
   "sec_apex_secret_sandbox_cap.vyn",
   "stdlib_fullstack_net_tls_db_grpc.vyn",
 ]);

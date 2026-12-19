@@ -7,7 +7,7 @@
 set -eu
 (set -o pipefail) 2>/dev/null && set -o pipefail
 
-VYN_VERSION="${VYN_VERSION:-1.2.6}"
+VYN_VERSION="${VYN_VERSION:-1.2.7}"
 VYN_REPO="${VYN_REPO:-Khangdz82/Vyn}"
 VYN_ROOT="${VYN_HOME:-${HOME}/.vyn}"
 INSTALL_BIN="${VYN_ROOT}/bin"

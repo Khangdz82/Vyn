@@ -1,9 +1,9 @@
-# Vyn Programming Language (`.vyn`) — v1.2.6
+# Vyn Programming Language (`.vyn`) — v1.2.7
 
 **Self-hosted multi-OS native systems, WebAssembly 3.0 (`Relaxed SIMD` + `Tail Calls` + `WIT` + `vync.wasm`), Zero-HTML Native GPU UI (`std::gpui`) & Lumina v7 Desktop UI, Omni-Debugger (DWARF5/PDB + Time-Travel + Whyline + DAP/MCP), MIR-Primary Backend, Rust+Vyn Fusion Core + Vyn Fortress (`E0830–E0837`, `@zeroize`), Strict Borrow Checker V3 (`E0201–E0216`), GPU (`SPIR-V` / `PTX` / `Metal` / `WGSL`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `vync lsp`, and 22-tool `vync mcp`.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release: v1.2.6](https://img.shields.io/badge/Release-v1.2.6-blue.svg)](https://github.com/Khangdz82/Vyn/releases/tag/v1.2.6)
+[![Release: v1.2.7](https://img.shields.io/badge/Release-v1.2.7-blue.svg)](https://github.com/Khangdz82/Vyn/releases/tag/v1.2.7)
 [![CI Protect](https://github.com/Khangdz82/Vyn/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Vyn/actions/workflows/ci-protect.yml)
 [![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_3.0_Studio-orange.svg)](https://khangdz82.github.io/Vyn/)
 [![Compiler: Self-Hosted Vyn](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Vyn%20(94%20files)-blueviolet.svg)](compiler/README.md)
@@ -24,9 +24,9 @@
 
 ---
 
-## Verified Engineering Status (`v1.2.6`)
+## Verified Engineering Status (`v1.2.7`)
 
-Every verification gate below is directly reproducible from this repository (verified live on `v1.2.6`, Intel Core i5-10400F, Windows 10 x64):
+Every verification gate below is directly reproducible from this repository (verified live on `v1.2.7`, Intel Core i5-10400F, Windows 10 x64):
 
 | Verification Gate | Command | Verified Result |
 | :--- | :--- | :--- |
@@ -36,7 +36,7 @@ Every verification gate below is directly reproducible from this repository (ver
 | **Deep Red-Team, Trap & Diff Audit** | `vync run tests/audit/deep_security_diff_trap_runner.vyn` | **PASS** — `opt_diff_fails=0 \| trap_fails=0 \| compiler_crashes=0 (20/20) \| active_vuln_findings=0 (9/9)` |
 | **Vyn Fortress & Miri-Lite Gates** | `vync check --fortress` & `vync miri` | **PASS** — `E0830–E0837` + `@zeroize` clean, `0` UB (`47` MIR blocks), `-O3 --shield` clean |
 | **Optimization & Fuzz Gates** | `tools/alive_check.vyn`, `tools/vynsmith_fuzz.vyn` | **PASS** (`Alive2-lite` 6-config bit-exact + `VynSmith` `20/20 × 6` differential) |
-| **WebAssembly 3.0 & Studio Gate** | `node tests/wasm/run_all_wasm_tests.mjs` & `docs/wasm-demo/dist/` | **PASS** — **`208 / 208`** WASM suites (`vync_wasm_version = 10206`, WIT `@1.2.6`) |
+| **WebAssembly 3.0 & Studio Gate** | `node tests/wasm/run_all_wasm_tests.mjs` & `docs/wasm-demo/dist/` | **PASS** — **`208 / 208`** WASM suites (`vync_wasm_version = 10207`, WIT `@1.2.7`) |
 | **Hygiene, Zero-Legacy & Audit** | `check_repo_hygiene.py`, `migrate_to_vyn.py --verify`, `vync audit` | **PASS** — `0` errors across `1,152` files, `0` legacy `.ax` files, `0` compiler audit errors |
 
 ---

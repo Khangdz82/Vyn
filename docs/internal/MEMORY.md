@@ -1,29 +1,29 @@
-# MEMORY.md — Persistent Architecture, Compiler, `VynIR`/`VynMIR`, Perceus, Perf & Security Reference (`vync` v1.2.6)
+# MEMORY.md — Persistent Architecture, Compiler, `VynIR`/`VynMIR`, Perceus, Perf & Security Reference (`vync` v1.2.7)
 
 > Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Vyn compiler (`compiler/`), standard library (`std/`), `vyn-anything` porting suite, Lumina v4 UI, WebAssembly 3.0 Studio, and native applications.
 
 ---
 
-## 1. Golden Project Invariants (`vync v1.2.6`)
+## 1. Golden Project Invariants (`vync v1.2.7`)
 
 1. **100% Pure Vyn Self-Hosting & Zero Legacy Brand Drift:**
    - Every compiler module ([`compiler/`](../../compiler/) — **`102` files**, every file `<= 4,797` LOC, organized in **Rust-style layered subsystems**) and standard library module ([`std/`](../../std/) — **`310` files: `250` core `std/*.vyn` + `60` `std/py/*.vyn`**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
    - **Zero Legacy Brand Lock:** Enforced permanently by `tools/check_repo_hygiene.py` (`check_no_legacy_brand`) — `0` legacy brand tokens across tracked filenames, source/docs, `bin/vync*`, and `docs/wasm-demo/dist/*`. Canonical repo URL: `https://github.com/Khangdz82/Vyn`, Live Studio: `https://khangdz82.github.io/Vyn/`.
-2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.6`, `master` `bb6bc4d`):** Any edit to `compiler/**/*.vyn` MUST pass:
+2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.7`):** Any edit to `compiler/**/*.vyn` MUST pass:
    ```powershell
    .\bin\vync.exe build compiler/main.vyn -Os -o s1.exe
    .\s1.exe build compiler/main.vyn -Os --verify-ir -o s2.exe
    .\s2.exe build compiler/main.vyn -Os --verify-ir -o s3.exe
    ```
-   - Verified `-Os --verify-ir` (`4,029` fns, `113,560` BBs, `853,279` SSA insts, **`0` IR errors**, `722,400` MIR+E-Graph rewrites, `12,273` RegAlloc spills down `-80.8%` from `63,894`): `SHA256(s2.exe) == SHA256(s3.exe) == SHA256(bin/vync.exe) = 90825793DCC61D0DF507EA41BBE0C42B171716379078EEECD141D6D0721B6AE9` (`3,477,504` B `win-x64`, `~2.85s` self-host build; `0 S1` across `3,039` Win64 SEH `RUNTIME_FUNCTION`s, `159` unique UNWIND_INFOs).
+   - Verified `-Os --verify-ir` (`4,032` fns, `113,587` BBs, `853,393` SSA insts, **`0` IR errors**, `722,494` MIR+E-Graph rewrites, `12,277` RegAlloc spills down `-80.8%` from `63,894`): `SHA256(s2.exe) == SHA256(s3.exe) == SHA256(bin/vync.exe) = 6ED6563E93AF20BD58E0834393503439218CC77C010192BC4CBC36117320AAB0` (`3,479,040` B `win-x64`, `~2.59s` self-host build; `0 S1` Win64 SEH).
    - Cross-compiled & JIT artifacts (rebuilt from deterministic Stage 3 `s3.exe`):
-     - `bin/vync_jit.dll`: `2,204,160` B (`SHA256=0722B17F60DBA53CC7E7ADDACD5B3A952E3A9786A783D1D730EB9E6739082812`)
-     - `bin/vync-linux-x64`: `3,429,720` B (`SHA256=C021FE287593871C819CAC86C0480B52BB67687DB6AEE4F451C3039F2DA7389B`)
-     - `bin/vync-macos-arm64`: `4,045,664` B (`SHA256=A3AD39FBEA881FA97818B437E495B6C2B98575AAA13CE40B103FD167A6874131`)
+     - `bin/vync_jit.dll`: `2,204,160` B (`SHA256=100D366D70B243E58AFD8394E6CF8CBFBE18FB05563D93746FC58B7F30373533`)
+     - `bin/vync-linux-x64`: `3,431,288` B (`SHA256=183B99806A47FEB74F45F664A4C3B55E8C4339436287CA0F8BDA633603894B2B`)
+     - `bin/vync-macos-arm64`: `4,045,664` B (`SHA256=E782AC0B00AD25F26B0B49BB737E0C0CAFB0096CB4EA1CC78F5707487FF71DF4`)
 3. **Full Regression & Verification Gate:**
    - [`tests/pass/*.vyn`](../../tests/pass/): **`291 / 291`** pass (verified via `verify_gate.vyn` + `strict_gate.vyn -- --exec --repro`, `findings=0`, incl. all Rust-parity & architecture upgrade suites, 25 GPUI D3D11 suites serialized post-shard, and 51 wired security `@test`s).
    - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`429 / 429`** rejected with exact `E0xxx` enforcement & zero compiler crashes (`rc!=101`), locked verbatim (`code@line:col`, emission order) in `tests/fail_compile.lock`.
-   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`230 / 230`** WebAssembly 3.0 suites (6/6 dedicated + 224/224 portable stdlib/test suites, incl. `ui_gpui_code_dock_term_suite.vyn` & `ui_gpui_canvas_widgets_pro_suite.vyn`).
+   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`251 / 251`** WebAssembly 3.0 suites (6/6 dedicated + 245/245 portable stdlib/test suites, incl. `dyn Trait` fat-pointer dispatch/upcasting, tuple destructuring, `ui_gpui_code_dock_term_suite.vyn` & `ui_gpui_canvas_widgets_pro_suite.vyn`).
    - **1.1M+ Vibe-Safe Stress, Security & Leak Suite (Pure Vyn):** `1,100,000` real cases × 2 configs (`-O2 --shield` `17.0s`, Final RSS `54.8 MB`, Cat 1 RSS delta `+16 KB`; `-O3` `12.5s`, Cat 1 RSS delta `+40 KB`) -> **`2,200,000` executions, `0` fails**.
    - **VynProbe `vyn_check` (`security_audit` + `review`):** **`674 / 674`** files across `compiler/` (97), `std/` (303), `tools/` (8), `tests/pass/` (266) -> **`APPROVED_100%` (`100/100`, `0` C/H/M/L bugs)**.
    - **International Security & Compliance Automated Test Suites (`tests/audit/cert_*.vyn`, `156 / 156 PASS`):** Pillar 1 NIST FIPS/RFC/PQC KATs (`77/77`), Pillar 2 OWASP ASVS/CWE/Protocol/LLM/Fuzz (`41/41`), Pillar 3 `--shield` FIPS 140-3 Dudect / PCI-DSS / Win64 CFG+CET+W^X / Compiler Gates / Self-SAST (`38/38`).
@@ -45,7 +45,7 @@
 | **`jit/`** | 4 | `core.vyn` (15-class slab drain in `jit_wx_free_slab` with `--shield` Safe-Linking demangle, `W^X` JIT), `dll_api.vyn` (`bin/vync_jit.dll`), `hot_swap.vyn`, `merkle_cache.vyn` |
 | **`security/`** | 3 | `sha256.vyn` (FIPS 180-4), `supply_chain.vyn` (Lockfile v2, CycloneDX v1.5 SBOM), `attest.vyn` (Ed25519 SLSA-4 attestation `E0726`–`E0727` + CWE-226 key/nonce wipe) |
 | **`tooling/`** | 4 | `vynpm.vyn` (`vyn.toml`/`vyn.lock`, symlink & fail-closed hashing), `pkg_mcp.vyn` (22-tool JSON-RPC MCP server + `vync fmt`/`doc`/`advise`), `lsp_doc.vyn` (semantic LSP), `span_patch.vyn` (`vync hot-compile`) |
-| **`debug/`** | 10 | `os_native.vyn`, `omni_trace.vyn`, `dap_mcp.vyn`, `tui_cli.vyn`, `expr_eval.vyn`, `x86_disasm.vyn`, `dbg_sym.vyn`, `dbg_emit.vyn`, `dbg_io.vyn`, `dbg_flags.vyn` (Omni-Debugger `vyndbg` v1.2.6, Time-Travel, Whyline, DAP + 4 AI-MCP debug tools, `@secret` CWE-200 redaction) |
+| **`debug/`** | 10 | `os_native.vyn`, `omni_trace.vyn`, `dap_mcp.vyn`, `tui_cli.vyn`, `expr_eval.vyn`, `x86_disasm.vyn`, `dbg_sym.vyn`, `dbg_emit.vyn`, `dbg_io.vyn`, `dbg_flags.vyn` (Omni-Debugger `vyndbg` v1.2.7, Time-Travel, Whyline, DAP + 4 AI-MCP debug tools, `@secret` CWE-200 redaction) |
 
 ---
 
@@ -223,5 +223,5 @@ python tools/migrate_to_vyn.py --verify
 ### Pending Next Steps (Prioritized Backlog)
 1. **MIR Coverage & SSA Phi Mem2Reg:** Implement true SSA Phi (`mop_blk_arg`) in `compiler/middle/mir/opt.vyn::mir_pass_mem2reg`, lower `mop_stack_buf`/`T ! E`/`dyn Trait`/`str` expressions & ARM64 `pmode_indir` natively in MIR to raise MIR codegen coverage and cut remaining AST fallbacks.
 2. **Single Unified `LayoutTable`:** Consolidate remaining `sym[36]`/`raw_type_info`/`ct_layout_typespec` layout paths into `compiler/sema/ty/layout.vyn` and expand enum niche optimization to `ty_niche_null_ptr` / `ty_niche_str_len`.
-3. **Workspace Hygiene & LOC Headroom:** Prune stale merged local worktrees (`Languague-{anti-crack,borrow-v4,code-review,dbg-v2,egraph-rules,gpui-fix,prodfix,rust-parity}`) and merged local branches when ready; split `compiler/codegen/x86_64/expr.vyn` (`4,797/4,800` LOC) before adding new x86-64 AST features.
+3. **LOC Headroom:** Split `compiler/codegen/x86_64/expr.vyn` (`4,797/4,800` LOC) before adding new x86-64 AST features. (All 8 stale worktrees and 9 merged local branches removed in v1.2.7.)
 4. **ARM64 & WASI Parity:** Implement `emit_test_runner_entry` (`@test` / `vync test`) on ARM64; delegate `odbg_remove_file` (`compiler/debug/dbg_io.vyn`) to `sys_fs_remove` for WASI temp cleanup.

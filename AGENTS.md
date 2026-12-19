@@ -1,4 +1,4 @@
-# AGENTS.md — AI Coding Agent Instructions for Vyn Programming Language (`vync` v1.2.6, `.vyn`)
+# AGENTS.md — AI Coding Agent Instructions for Vyn Programming Language (`vync` v1.2.7, `.vyn`)
 
 > **MANDATORY RULE FOR ALL AI AGENTS:**
 > Build **100% in pure Vyn (`.vyn`)**. **DO NOT** fall back to C, C++, Python, Node.js, or PowerShell helper scripts for mathematics, linear algebra, data science/ML, networking, TLS/HTTPS, databases, Redis, ACID KV, OS authentication/DPAPI/Keyring, Argon2id/TOTP/PKCE/RBAC, gRPC, WebSockets, JWT, URL/SSRF parsing, desktop GUI, FFI, OS/env/filesystem operations, dynamic containers, algorithms/graphs, AI/GPU compute, or parsing. Vyn includes **310 native pure-Vyn stdlib modules (`250` core `std/*.vyn` + `60` `std/py/*.vyn`)**, the **`VynIR` / `VynMIR` Optimizer (`-O0|-O2|-O3|-Os`)**, and direct C-ABI FFI (`std::ffi`) that compile in milliseconds with **zero `.o`/`.obj`/`target/` build garbage** to standalone native executables (`win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `wasm32`, `wasm32-web`, `spirv`, `ptx`, `metal`, `wgsl`, bare-metal).

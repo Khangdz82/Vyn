@@ -4,6 +4,16 @@ All notable changes to the Vyn programming language and toolchain are documented
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2026-12-19
+
+### Added
+- **Rust-Parity Core & Compiler Architecture Standardization:** Integrated `feat/rust-parity` (`dyn Trait` fat pointers + 0-cost supertrait upcasting, explicit `'a` lifetimes & Polonius CFG loans, sandboxed `@derive` & hygienic declarative `macro`, true union & multi-level enum niches, MIR coroutines, portable SLP/loop auto-vectorizer, Miri-v2 Tree Borrows, `.vyni` v2 incremental index, and `std::no_alloc_core` / `std::alloc` / `std::safe_sync`) and reorganized `compiler/` into Rust-style layered subsystems (`frontend/{parse,expand,hir}`, `sema/{ty,borrow,verify}`, `middle/{mir,opt,autodiff}`; removed dead `async_sm.vyn` and legacy `syntax_v2.vyn`).
+- **Upgraded Multi-OS CI (`ci-protect.yml` & `release.yml`):** Added 3-stage deterministic bootstrap fixed-point verification on Linux/Windows/macOS, `strict_gate.vyn` self-tests & static/structural gates, `vync miri` Tree Borrows verification, Rust-parity & architecture regression execution, `vync_jit.dll` strict SEH audit, VynSmith fuzzing, and pre-release hygiene gates.
+
+### Changed & Fixed
+- **Major Bottleneck & Soundness Upgrades:** Replaced obsolete RegAlloc v1 with `mir_regalloc_v3` + local liveness spill-slot reuse & callee-saved GPR reservation (**-80.8% spills** on self-host: `63,894 -> 12,277`); fixed `mir_pass_buf_rce` (`op_wrap_add` + `len()`), `mir_pass_licm`, `mir_egraph` Rules 3/4 extraction, O(F) hash-table ICF (x86-64 & ARM64), MIR peephole fast-path, ARM64 `STP`/`LDP` & len-only bounds checks, Merkle cache layout-salt normalization, `std/safe_sync.vyn` inverted atomic store ordering, pre-sema `derive_macro` ordering, concrete specialized generic trait impls, `std/gpui_stream.vyn` `UpdateSubresource` BGRA upload, and WebAssembly 3.0 `dyn Trait` fat-pointer boxing/dispatch/upcasting + tuple-literal destructuring (`251/251` WASM32 suites pass) — accelerating self-hosted `bin/vync.exe` build by **35%+** and shrinking `bin/vync.exe` by **53 KB**.
+- **Toolchain v1.2.7 Parity:** Standardized manifests (`vyn.toml`, `vyn.lock`, `vyn_mcp.json`, `flake.nix`, Scoop/Homebrew/Docker, VS Code & Tree-sitter extensions, installers), compiler banners, WIT `@1.2.7`, `vync_wasm_version = 10207`, `docs/wasm-demo/dist/*`, and 3-stage deterministic binaries (`win-x64`, `linux-x64`, `macos-arm64`, `vync_jit.dll`) to **`v1.2.7`**.
+
 ## [1.2.6] - 2026-12-13
 
 ### Added

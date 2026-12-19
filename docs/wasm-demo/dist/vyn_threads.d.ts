@@ -1,4 +1,4 @@
-// Auto-generated TypeScript declarations by Vyn v1.2.6 (`--emit-js` — WebAssembly 3.0)
+// Auto-generated TypeScript declarations by Vyn v1.2.7 (`--emit-js` — WebAssembly 3.0)
 
 export interface WasmFeatureSupport {
   simd128: boolean;

@@ -1,4 +1,4 @@
-; Vyn v1.2.6 Locals / Scoping Queries
+; Vyn v1.2.7 Locals / Scoping Queries
 (function_declaration) @local.scope
 (block) @local.scope
 (for_statement) @local.scope

@@ -3,27 +3,27 @@
 class Vyn < Formula
   desc "Self-hosted Pythonic native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP"
   homepage "https://github.com/Khangdz82/Vyn"
-  version "1.2.6"
+  version "1.2.7"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-macos-arm64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.7/vyn-v1.2.7-macos-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64"
     end
     on_intel do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-macos-x64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.7/vyn-v1.2.7-macos-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_X64"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-linux-x64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.7/vyn-v1.2.7-linux-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_X64"
     end
     on_arm do
-      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.6/vyn-v1.2.6-linux-arm64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.7/vyn-v1.2.7-linux-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_ARM64"
     end
   end
@@ -38,7 +38,7 @@ class Vyn < Formula
   end
 
   test do
-    assert_match "vync 1.2.6", shell_output("#{bin}/vync version")
+    assert_match "vync 1.2.7", shell_output("#{bin}/vync version")
     (testpath/"hello.vyn").write <<~EOS
       use std::str
       fn main() -> i32 {

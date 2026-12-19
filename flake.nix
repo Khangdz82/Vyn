@@ -1,5 +1,5 @@
 {
-  description = "Vyn v1.2.6 — Self-hosted multi-OS native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP";
+  description = "Vyn v1.2.7 — Self-hosted multi-OS native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -17,7 +17,7 @@
         in {
           default = pkgs.stdenvNoCC.mkDerivation {
             pname = "vyn";
-            version = "1.2.6";
+            version = "1.2.7";
             src = ./.;
             installPhase = ''
               mkdir -p $out/bin $out/std

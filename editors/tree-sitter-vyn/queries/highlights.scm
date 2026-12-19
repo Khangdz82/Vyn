@@ -1,4 +1,4 @@
-; Vyn v1.2.6 Tree-sitter Highlight Queries (GitHub Linguist / Neovim / Zed / Helix)
+; Vyn v1.2.7 Tree-sitter Highlight Queries (GitHub Linguist / Neovim / Zed / Helix)
 
 (line_comment) @comment
 (block_comment) @comment

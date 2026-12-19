@@ -1,11 +1,11 @@
-// Vyn v1.2.6 — WebAssembly 3.0 End-to-End Verification & Benchmark Suite
+// Vyn v1.2.7 — WebAssembly 3.0 End-to-End Verification & Benchmark Suite
 // Runs on BOTH Node.js 24 (V8) and Bun 1.4 (JSC)!
 // Verifies:
 //   1. Wasm 3.0 Relaxed SIMD (`f32x4.relaxed_madd`, `f64x2.relaxed_madd`, `i32x4.relaxed_dot_i8x16_i7x16_add_s`, `i8x16.relaxed_swizzle`)
 //   2. Wasm 3.0 Native Tail Calls (`0x12 return_call` 1M depth + `0x13 return_call_indirect` 200K depth)
 //   3. Custom `"name"` section (`--emit-names`) + stripping under `-Os`
 //   4. W3C Component Model WIT (`--emit-wit`) + Streaming ESM `.mjs` + `.d.ts` bindings (`--emit-js`)
-//   5. Self-Hosted Browser Compiler (`vync.wasm` v1.2.6) compiling & running Vyn -> Wasm 3.0 INSIDE WebAssembly!
+//   5. Self-Hosted Browser Compiler (`vync.wasm` v1.2.7) compiling & running Vyn -> Wasm 3.0 INSIDE WebAssembly!
 //   6. Live speed & binary-size comparison: Wasm 3.0 (`-O3 --wasm-3`) vs Wasm 2.0 (`-O2`) vs Scalar (`--simd=scalar`)
 
 import { readFileSync, writeFileSync, rmSync, mkdirSync, existsSync } from "node:fs";
@@ -109,7 +109,7 @@ try {
   const mjsPath = resolve(outDir, "w3.mjs");
   assert(existsSync(witPath) && existsSync(dtsPath) && existsSync(mjsPath), "missing .wit / .d.ts / .mjs sidecars");
   const witTxt = readFileSync(witPath, "utf8");
-  assert(witTxt.includes("package vyn:w3@1.2.6;"), "invalid WIT package header");
+  assert(witTxt.includes("package vyn:w3@1.2.7;"), "invalid WIT package header");
   assert(witTxt.includes("wasm3-mutual-tco: func(depth: s64) -> s64;"), "missing WIT mutual-tco signature");
   assert(witTxt.includes("wasm3-greet: func(name: string) -> string;"), "missing WIT string signature");
   assert(witTxt.includes("world w3 {"), "missing WIT world block");
@@ -131,7 +131,7 @@ try {
   ].join("\n"));
   execFileSync(vync, ["build", witEdgeAx, "--target", "wasm32-web", "--emit-wit", "-o", witEdgeWasm], { stdio: "pipe" });
   const witEdgeTxt = readFileSync(resolve(outDir, "05_wit_edge.wit"), "utf8");
-  assert(witEdgeTxt.includes("package vyn:m05-wit-edge@1.2.6;"), `WIT leading-digit sanitize failed: ${witEdgeTxt}`);
+  assert(witEdgeTxt.includes("package vyn:m05-wit-edge@1.2.7;"), `WIT leading-digit sanitize failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("mat4x4: func(%from: s64, %type: s64, %error-context: s64) -> s64;"), `WIT keyword/digit sanitize failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("leading-trailing: func(%result: s64) -> s64;"), `WIT dash collapse/trim failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("world m05-wit-edge {"), `WIT world sanitize failed: ${witEdgeTxt}`);
@@ -234,13 +234,13 @@ try {
   const msScGemm = performance.now() - t3;
   const speedupGemm = msScGemm / Math.max(msW3Gemm, 0.01);
 
-  // 6. Self-Hosted Browser Compiler (`vync.wasm` v1.2.6) compiling Vyn -> Wasm 3.0 INSIDE WebAssembly!
+  // 6. Self-Hosted Browser Compiler (`vync.wasm` v1.2.7) compiling Vyn -> Wasm 3.0 INSIDE WebAssembly!
   const shSrc = resolve(root, "compiler/backend/wasm_selfhost.vyn");
   const vyncWasmPath = resolve(outDir, "vync_selfhost.wasm");
   execFileSync(vync, ["build", shSrc, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "-o", vyncWasmPath], { stdio: "pipe" });
   const shLoader = await import(pathToFileURL(resolve(outDir, "vync_selfhost.mjs")).href);
   const shVync = await shLoader.instantiate(new Uint8Array(readFileSync(vyncWasmPath)));
-  assert(shVync.vync_wasm_version() === 10206n, `expected vync_wasm_version=10206, got ${shVync.vync_wasm_version()}`);
+  assert(shVync.vync_wasm_version() === 10207n, `expected vync_wasm_version=10207, got ${shVync.vync_wasm_version()}`);
 
   const innerSrc = [
     "@export",
@@ -263,7 +263,7 @@ try {
   assert(innerInst.exports.sum_sq(10n) === 385n, `inner selfhost sum_sq(10) != 385, got ${innerInst.exports.sum_sq(10n)}`);
 
   console.log(
-    `[PASS] WebAssembly 3.0 Supercharged (v1.2.6) | relaxed_ops=${w3Info.relaxedSimdTotal} tail_calls=${w3Info.tailCallTotal} | ` +
+    `[PASS] WebAssembly 3.0 Supercharged (v1.2.7) | relaxed_ops=${w3Info.relaxedSimdTotal} tail_calls=${w3Info.tailCallTotal} | ` +
     `size(w3=${w3Bytes.length}B, w2=${w2Bytes.length}B, -Os=${osBytes.length}B) | ` +
     `INT8-Relaxed ${speedupI8.toFixed(2)}x (${msW3I8.toFixed(1)}ms vs ${msScI8.toFixed(1)}ms) | ` +
     `GEMM-f64 ${speedupGemm.toFixed(2)}x (${msW3Gemm.toFixed(1)}ms vs ${msScGemm.toFixed(1)}ms) | ` +
