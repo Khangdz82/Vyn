@@ -1,6 +1,6 @@
 # AI Agent Master Guide for Vyn (`docs/guides/AGENT_MASTER_GUIDE.md`)
 
-> **Standard library lookup matrix, error dictionary and full-stack templates (`vync` v1.2.6).**
+> **Standard library lookup matrix, error dictionary and full-stack templates (`vync` v1.2.7).**
 > Read this guide to generate first-try compiling, leak-free, memory-safe pure Vyn (`.vyn`). Product code (compiler, stdlib, tools, examples, tests) is written in Vyn, never in C, Python, Node.js or PowerShell helper scripts; shell commands that only *run or verify* Vyn (as below) are fine.
 >
 > **Precedence:** this guide is a convenience view. The canonical grammar rules are [`AGENTS.md` §3](../../AGENTS.md), the mandatory gates are [`.agents/rules/vyn-no-break-rules.md`](../../.agents/rules/vyn-no-break-rules.md), and live module/error counts are in `AGENTS.md`. If this guide disagrees with them, they win and this guide has a bug.

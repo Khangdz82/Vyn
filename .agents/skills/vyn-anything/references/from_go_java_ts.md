@@ -2,7 +2,7 @@
 
 ## 1. Backend, Auth & Database Mapping
 
-| Go / Java / TypeScript | Pure Vyn (`v1.2.6`) |
+| Go / Java / TypeScript | Pure Vyn (`v1.2.7`) |
 |---|---|
 | `if err != nil { return err }` / `try-catch` | `res := op() or return` (on `T ! i64` functions) |
 | `&&`, `||`, `!` | `and`, `or`, `not` |

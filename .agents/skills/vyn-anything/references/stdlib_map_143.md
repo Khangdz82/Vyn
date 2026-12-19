@@ -1,4 +1,4 @@
-# Vyn `v1.2.6` 143-Module Ecosystem Mapping (`references/stdlib_map_143.md`)
+# Vyn `v1.2.7` 143-Module Ecosystem Mapping (`references/stdlib_map_143.md`)
 
 Complete 1-to-1 lookup from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, and systems libraries** to Vyn's **143 native `std/*.vyn` modules** (`0` external C/Python fallbacks allowed).
 

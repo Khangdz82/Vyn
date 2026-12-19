@@ -1,6 +1,6 @@
 # Vyn Porting Rules for AI Coding Agents (`.agents/rules/vyn-porting-rules.md`)
 
-> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.6; live module count in [`AGENTS.md`](../../AGENTS.md)):**
+> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`vync` v1.2.7; live module count in [`AGENTS.md`](../../AGENTS.md)):**
 > These rules ADD porting gates on top of [`AGENTS.md`](../../AGENTS.md) and [`vyn-no-break-rules.md`](vyn-no-break-rules.md); they never relax them. Grammar below is a porting-focused summary of `AGENTS.md` §3, which wins on any disagreement.
 > When translating, migrating, or porting ANY codebase or algorithm from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, or Lua** into Vyn (`.vyn`), you MUST write **100% pure Vyn** using Vyn's built-in 230 `std/*.vyn` modules and `std::ffi`.
 > - **NEVER** shell out to Python/Node/C helper scripts to implement ported logic.

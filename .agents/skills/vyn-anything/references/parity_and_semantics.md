@@ -6,7 +6,7 @@
 
 ## 1. Cross-Language Semantic Trap Matrix
 
-| Semantic Area | Legacy Behavior | Vyn `v1.2.6` Behavior | Exact Parity Fix |
+| Semantic Area | Legacy Behavior | Vyn `v1.2.7` Behavior | Exact Parity Fix |
 |---|---|---|---|
 | **Integer Division (`/` vs `//`)** | **Python/Ruby:** `(-7) // 2 == -4` (floor toward $-\infty$). **JS:** `/` is always `f64`. | `i64 / i64` truncates toward `0` (`-7 / 2 == -3`, like C/Rust/Go/Java). | For Python `//`: `fn py_floordiv(a: i64, b: i64) -> i64 { q := a / b; r := a % b; if r != 0 and ((r < 0) != (b < 0)) { return q - 1 }; return q }` |
 | **Integer Modulo (`%`)** | **Python/Ruby:** `(-7) % 2 == 1` (sign of divisor). **C/Rust/Go/Java/JS:** `(-7) % 2 == -1` (sign of dividend). | `i64 % i64` takes sign of dividend (`-7 % 2 == -1`). | For Python `%`: `fn py_mod(a: i64, b: i64) -> i64 { r := a % b; if r != 0 and ((r < 0) != (b < 0)) { return r + b }; return r }` |

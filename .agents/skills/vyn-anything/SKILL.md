@@ -1,9 +1,9 @@
 ---
 name: vyn-anything
-description: Autonomous, zero-drift, 10x+ speedup code migration & porting engine from ANY language (Python/NumPy/Pandas/Scikit-Learn, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, Lua) into 100% Pure Vyn (`.vyn` v1.2.6). Activate whenever the user asks to port, rewrite, translate, migrate, or accelerate code/repos into Vyn.
+description: Autonomous, zero-drift, 10x+ speedup code migration & porting engine from ANY language (Python/NumPy/Pandas/Scikit-Learn, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, Lua) into 100% Pure Vyn (`.vyn` v1.2.7). Activate whenever the user asks to port, rewrite, translate, migrate, or accelerate code/repos into Vyn.
 ---
 
-# `vyn-anything` v1.2.6 — Zero-Drift, 10x-Speedup Universal Porting Engine (`vync` v1.2.6)
+# `vyn-anything` v1.2.7 — Zero-Drift, 10x-Speedup Universal Porting Engine (`vync` v1.2.7)
 
 Deterministic **8-Stage Measure-First Porting Pipeline** (`ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL`) backed by Vyn's **native `std/*.vyn` + `std/py/*.vyn` modules** (live count in `AGENTS.md`), `VynIR` (`-O2`/`-O3`/`-Os`, `SRoA`, `MagicDiv`, `RCE`, `Auto-SIMD` AVX2/NEON/WASM), Perceus 0-GC ownership verifier, and `--shield` runtime safety traps.
 

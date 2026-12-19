@@ -1,4 +1,4 @@
-# Vyn Language Specification & Stability Policy (`v1.2.6`)
+# Vyn Language Specification & Stability Policy (`v1.2.7`)
 
 This document defines the normative core grammar, static type and ownership model, security boundaries, ABI guarantees, and SemVer stability tiers of the Vyn programming language (`.vyn`).
 

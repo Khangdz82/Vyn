@@ -1,6 +1,6 @@
-# Vyn v1.2.6 Standard Library Architecture (Two-Tier Design)
+# Vyn v1.2.7 Standard Library Architecture (Two-Tier Design)
 
-Vyn v1.2.6 ships **`218` pure-Vyn standard library modules** (`168` core `std/*.vyn` modules + `50` `std/py/*.vyn` scientific/AI/Python-ecosystem modules, `133,810` total lines) with zero external C/Python runtime dependencies.
+Vyn v1.2.7 ships **`218` pure-Vyn standard library modules** (`168` core `std/*.vyn` modules + `50` `std/py/*.vyn` scientific/AI/Python-ecosystem modules, `133,810` total lines) with zero external C/Python runtime dependencies.
 
 To ensure clean ergonomics and SemVer API stability while retaining zero-dependency batteries-included coverage, the standard library is organized into **two tiers**:
 

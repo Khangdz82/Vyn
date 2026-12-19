@@ -1,6 +1,6 @@
-# Vyn Core Standard Library Reference (`v1.2.6`)
+# Vyn Core Standard Library Reference (`v1.2.7`)
 
-> **Core API Reference Snapshot:** Documents core `std/*.vyn` modules. The full `v1.2.6` repository ships **`229` total pure-Vyn modules** (`179` core `std/*.vyn` + `50` `std/py/*.vyn`, `140,182` lines). See [`std/README.md`](../std/README.md) and [`specs/PY50_CATALOG.md`](specs/PY50_CATALOG.md) for the 50 `std/py/*` libraries, or run `vync doc std` to inspect live source signatures.
+> **Core API Reference Snapshot:** Documents core `std/*.vyn` modules. The full `v1.2.7` repository ships **`229` total pure-Vyn modules** (`179` core `std/*.vyn` + `50` `std/py/*.vyn`, `140,182` lines). See [`std/README.md`](../std/README.md) and [`specs/PY50_CATALOG.md`](specs/PY50_CATALOG.md) for the 50 `std/py/*` libraries, or run `vync doc std` to inspect live source signatures.
 >
 > Import any module cleanly using Vyn Flow dot-path (`use std.str`), classic path (`use std::str`), or grouped import (`use std.{str, math, ds}`).
 
@@ -268,7 +268,7 @@ sqlite_close(db)
 | [`std.taint`](../std/taint.vyn) | 86 | — | `sanitize_sql_id`, `sanitize_shell_arg`, `sanitize_subpath` | Vyn v7.0 Compile-Time Taint Sanitization Library (`std/taint.vyn`) |
 | [`std.shield`](../std/shield.vyn) | 216 | `ShieldMesh` | `shield_hensel_inv64`, `shield_mba_add`, `shield_mba_sub`, `shield_mba_seal`, `shield_mba_unseal`, `shield_mba_verify_eq` *(+11 more)* | Vyn Standard Library: Expert Anti-Crack, 2-Adic Hensel MBA Vault & Integrity Mesh (`std/shield.vyn`) |
 | [`std.sec_test`](../std/sec_test.vyn) | 564 | `SecReport` | `SEC_SEV_INFO`, `SEC_SEV_LOW`, `SEC_SEV_MEDIUM`, `SEC_SEV_HIGH`, `SEC_SEV_CRITICAL`, `SEC_CONF_MEDIUM` *(+28 more)* | Vyn Deep Security & Bug-Finding Testing Library — Umbrella API & Detailed Reporter (`std/sec_test.vyn`) |
-| [`std.sec_fuzz`](../std/sec_fuzz.vyn) | 1508 | `SecFuzzer`, `SecGen`, `SecSeqFuzzer`, `ShrinkSeq` *(+2)* | `fuzz_mutate_bytes`, `fuzz_splice_bytes`, `fuzz_new`, `fuzz_free`, `fuzz_add_seed`, `fuzz_add_corpus` *(+71 more)* | Vyn Deep Security Testing Library — Bug Hunter v1.2.6 Engine (`std/sec_fuzz.vyn`) |
+| [`std.sec_fuzz`](../std/sec_fuzz.vyn) | 1508 | `SecFuzzer`, `SecGen`, `SecSeqFuzzer`, `ShrinkSeq` *(+2)* | `fuzz_mutate_bytes`, `fuzz_splice_bytes`, `fuzz_new`, `fuzz_free`, `fuzz_add_seed`, `fuzz_add_corpus` *(+71 more)* | Vyn Deep Security Testing Library — Bug Hunter v1.2.7 Engine (`std/sec_fuzz.vyn`) |
 | [`std.sec_oracle`](../std/sec_oracle.vyn) | 983 | `DudectCtx`, `DudectResult`, `ComplexityCtx`, `ComplexityResult` *(+6)* | `sec_log2_f64`, `dudect_new`, `dudect_free`, `dudect_rdtsc`, `dudect_next_class`, `dudect_record` *(+27 more)* | Vyn Deep Security Testing Library — Statistical, Complexity, Memory & Process Oracles (`std/sec_oracle.vyn`) |
 | [`std.sec_sast`](../std/sec_sast.vyn) | 861 | `SastResults` | `SAST_CONF_MEDIUM`, `SAST_CONF_HIGH`, `sast_results_new`, `sast_results_free`, `sast_scan_source`, `sast_scan_file` *(+1 more)* | Vyn Deep Security Testing Library — Token & Intra-Procedural Data-Flow SAST v2 (`std/sec_sast.vyn`) |
 | [`std.sec_corpus`](../std/sec_corpus.vyn) | 457 | — | `corpus_i64_boundaries`, `sec_f64_from_bits`, `sec_f64_to_bits`, `corpus_f64_edge_bits`, `corpus_sqli`, `corpus_cmd_injection` *(+10 more)* | Vyn Deep Security Testing Library — Adversarial Attack Corpora & Boundary Generators (`std/sec_corpus.vyn`) |

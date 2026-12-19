@@ -1,6 +1,6 @@
 # Learn Vyn from Zero to Expert (`docs/guides/LEARN_VYN_HUMAN.md`)
 
-> Complete hands-on textbook & curriculum for developers learning **Vyn (`.vyn` v1.2.6)** — from your first 5-line script to zero-GC systems engineering, full-stack web/JWT/WebSockets/SQL, native HTML5/Tailwind desktop apps, and AVX2/GPU AI compute.
+> Complete hands-on textbook & curriculum for developers learning **Vyn (`.vyn` v1.2.7)** — from your first 5-line script to zero-GC systems engineering, full-stack web/JWT/WebSockets/SQL, native HTML5/Tailwind desktop apps, and AVX2/GPU AI compute.
 
 ---
 

@@ -1,6 +1,6 @@
 # Giáo Trình Học Vyn Toàn Diện — Từ Cơ Bản Đến Nâng Cao (`LEARN_VYN_VI.md`)
 
-> **Phiên bản Vyn Flow Syntax (`v1.2.6`)** — Cú pháp riêng độc đáo, **dễ học hơn cả Python**, không lỗi thụt lề (`IndentationError`), biên dịch trong ~15 ms ra mã máy native AVX2/FMA3/NEON/WASM-SIMD128 với **Perceus 0-GC**, bảo mật **Fail-Closed** và **143 thư viện chuẩn thuần Vyn (`3,208` hàm public)**.
+> **Phiên bản Vyn Flow Syntax (`v1.2.7`)** — Cú pháp riêng độc đáo, **dễ học hơn cả Python**, không lỗi thụt lề (`IndentationError`), biên dịch trong ~15 ms ra mã máy native AVX2/FMA3/NEON/WASM-SIMD128 với **Perceus 0-GC**, bảo mật **Fail-Closed** và **143 thư viện chuẩn thuần Vyn (`3,208` hàm public)**.
 
 ---
 
@@ -670,7 +670,7 @@ Vyn đưa các lớp phòng thủ bảo mật thẳng vào trình biên dịch:
 use std.{prelude, str, fmt, uuid, datetime}
 
 t0 := stopwatch_ns()
-s := str_trim("   Vyn v1.2.6   ")
+s := str_trim("   Vyn v1.2.7   ")
 dt := dt_from_unix(1764280000)
 show `s='{s}', hex=0x{fmt_hex(255, true, 4)}, commas={fmt_commas(9876543)}`
 show `year={dt.year}, elapsed={elapsed_ms(t0)} ms`

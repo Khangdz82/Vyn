@@ -1,4 +1,4 @@
-# Vyn v1.2.6 — Memory Architecture & Zero-Leak Guide
+# Vyn v1.2.7 — Memory Architecture & Zero-Leak Guide
 
 Vyn achieves **zero garbage-collector pauses** and **0 B memory leaks** through compile-time **Perceus linear ownership** paired with deterministic runtime memory primitives in [`std/mem_guard.vyn`](../std/mem_guard.vyn).
 
