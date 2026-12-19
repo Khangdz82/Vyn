@@ -1,10 +1,11 @@
 // Vyn Production PostgreSQL Driver (`std/postgres.vyn`)
 // Dual-mode production PostgreSQL support:
-//   1. 100% Pure-Vyn PostgreSQL Wire Protocol v3.0 over live TCP (`std::net`):
-//      StartupMessage, Cleartext/MD5 auth, Simple Query (`Q`), Parameterized Extended Query
-//      (`Parse`/`Bind`/`Execute`/`Sync` - SQL-injection proof), RowDescription (`T`), DataRow (`D`),
-//      CommandComplete (`C`), ErrorResponse (`E`), ReadyForQuery (`Z`), Terminate (`X`).
-//   2. Native `libpq` dynamic FFI bridge (`libpq.dll` / `libpq.so.5` / `libpq.dylib`) for SSL/SCRAM/GSSAPI.
+//   1. 100% Pure-Vyn PostgreSQL Wire Protocol v3.0 over live TCP/TLS (`std::net`, `std::tls`):
+//      StartupMessage, SCRAM-SHA-256 (RFC 5802 / RFC 7677) & opt-in Cleartext auth (MD5 refused),
+//      Simple Query (`Q`), Parameterized Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`),
+//      RowDescription (`T`), DataRow (`D`), CommandComplete (`C`), ErrorResponse (`E`),
+//      ReadyForQuery (`Z`), Terminate (`X`), SSLRequest TLS upgrade with strict CA pinning.
+//   2. Native `libpq` dynamic FFI bridge (`libpq.dll` / `libpq.so.5` / `libpq.dylib`).
 
 use std::ffi
 use std::net
@@ -14,6 +15,7 @@ use std::auth
 use std::os_auth
 use std::encoding
 use std::str
+use std::sys
 
 struct PgConn {
     sock: TcpStream
@@ -35,6 +37,15 @@ struct PgResult {
     col_names: ByteBuf
     col_offs: IntBuf
     col_lens: IntBuf
+}
+
+fn pg_result_free(move res: PgResult) {
+    buf_free(move res.cell_data)
+    buf_free(move res.cell_offs)
+    buf_free(move res.cell_lens)
+    buf_free(move res.col_names)
+    buf_free(move res.col_offs)
+    buf_free(move res.col_lens)
 }
 
 fn _pg_push_be32(b: ByteBuf, v: i64) {
@@ -74,6 +85,18 @@ fn _pg_push_cstr(b: ByteBuf, s: str) {
     buf_push(b, 0)
 }
 
+// Helper: backpatch 4-byte big-endian message length at `len_off` (prevents NUL-stripping wire desync CWE-131)
+fn _pg_patch_be32(pkt: ByteBuf, len_off: i64, val: i64) {
+    if len_off < 0 or len_off + 4 > buf_len(pkt) { return }
+    unsafe {
+        pp := (pkt as i64) + 16 + len_off
+        ptr_write_u8(pp, 0, (val >> 24) & 255)
+        ptr_write_u8(pp, 1, (val >> 16) & 255)
+        ptr_write_u8(pp, 2, (val >> 8) & 255)
+        ptr_write_u8(pp, 3, val & 255)
+    }
+}
+
 // Build PostgreSQL Wire v3.0 StartupMessage (`[len:4][196608:4]["user\0...\0database\0...\0\0"]`)
 fn pg_encode_startup(user: str, database: str) -> ByteBuf {
     pkt := buf_new(str_len(user) + str_len(database) + 72)
@@ -83,26 +106,8 @@ fn pg_encode_startup(user: str, database: str) -> ByteBuf {
     _pg_push_cstr(pkt, "database"); _pg_push_cstr(pkt, database)
     _pg_push_cstr(pkt, "client_encoding"); _pg_push_cstr(pkt, "UTF8")
     buf_push(pkt, 0)
-    total := buf_len(pkt)
-    unsafe {
-    pp := (pkt as i64) + 16
-    ptr_write_u8(pp, 0, (total >> 24) & 255)
-    ptr_write_u8(pp, 1, (total >> 16) & 255)
-    ptr_write_u8(pp, 2, (total >> 8) & 255)
-    ptr_write_u8(pp, 3, total & 255)
-    }
+    _pg_patch_be32(pkt, 0, buf_len(pkt))
     return pkt
-}
-
-// Helper: backpatch 4-byte big-endian message length at `len_off` (prevents NUL-stripping wire desync CWE-131)
-fn _pg_patch_be32(pkt: ByteBuf, len_off: i64, val: i64) {
-    unsafe {
-    pp := (pkt as i64) + 16 + len_off
-    ptr_write_u8(pp, 0, (val >> 24) & 255)
-    ptr_write_u8(pp, 1, (val >> 16) & 255)
-    ptr_write_u8(pp, 2, (val >> 8) & 255)
-    ptr_write_u8(pp, 3, val & 255)
-    }
 }
 
 // Build Simple Query message (`['Q'][len:4][sql\0]`)
@@ -128,10 +133,10 @@ fn pg_encode_password(pw: str) -> ByteBuf {
 }
 
 // Standard RFC 4648 Section 4 Base64 (`+`, `/`, `=`) required by PostgreSQL SCRAM-SHA-256 (`s=`, `p=`, `v=`).
-// Strictly rejects control/whitespace bytes (`ch <= 32`), mid-string `=`, excess padding, and non-canonical trailing bits.
+// Strictly requires canonical 4-char padded length and rejects control/whitespace, mid-string `=`, and non-zero trailing bits.
 fn _pg_b64_decode_bytes(s: str) -> ByteBuf ! i64 {
     n := str_len(s)
-    if n == 0 or (n & 3) == 1 { return err(400) }
+    if n == 0 or n > 4096 or (n & 3) != 0 { return err(400) }
     out := buf_new((n * 3) / 4 + 8)
     mut acc := 0
     mut bits := 0
@@ -160,7 +165,7 @@ fn _pg_b64_decode_bytes(s: str) -> ByteBuf ! i64 {
             i += 1
         }
     }
-    if pad > 0 and ((n & 3) != 0 or bits != pad * 2) {
+    if pad > 0 and bits != pad * 2 {
         buf_free(move out)
         return err(400)
     }
@@ -222,60 +227,117 @@ fn _pg_wipe_buf(b: ByteBuf) {
     if n > 0 { unsafe { mem_set((b as i64) + 16, 0, n) } }
 }
 
-// Computes RFC 5802 / PostgreSQL 14-17 `SCRAM-SHA-256` `client-final-message` + expected `ServerSignature`!
-fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: str, server_first: str, out_server_sig: ByteBuf) -> str ! i64 {
-    // Parse `r=<r_full>,s=<salt_b64>,i=<iters>` with strict digit validation & DoS cap (CWE-400 / CWE-190)
+// RFC 5802 §7 `printable` (`%x21-2B / %x2D-7E`): rejects empty, comma, space, NUL, controls, and non-ASCII.
+fn _pg_is_scram_printable(s: str) -> bool {
+    n := str_len(s)
+    mut ok_p := n > 0
+    mut i := 0
+    while i < n and ok_p {
+        c := str_byte(s, i)
+        if c < 33 or c > 126 or c == 44 { ok_p = false }
+        i += 1
+    }
+    return ok_p
+}
+
+// RFC 4013 SASLprep (RFC 7677 §4): maps Unicode non-ASCII spaces (NBSP U+00A0, U+2000..U+200A, U+3000) to ASCII 0x20,
+// strips commonly mapped-to-nothing (soft hyphen U+00AD, ZWSP U+200B), and rejects ASCII controls (C.2.1).
+fn _pg_saslprep(pw: str) -> ByteBuf ! i64 {
+    n := str_len(pw)
+    out := buf_new(n + 8)
+    mut i := 0
+    while i < n {
+        b0 := str_byte(pw, i)
+        if b0 < 32 or b0 == 127 {
+            _pg_wipe_buf(out); buf_free(move out)
+            return err(-306)
+        }
+        if b0 == 0xC2 and i + 1 < n {
+            b1 := str_byte(pw, i + 1)
+            if b1 == 0xA0 { buf_push(out, 32); i += 2; continue } // NBSP -> ASCII space
+            if b1 == 0xAD { i += 2; continue }                    // Soft hyphen -> mapped to nothing
+            if b1 >= 0x80 and b1 <= 0x9F { _pg_wipe_buf(out); buf_free(move out); return err(-306) } // C.2.2 C1 control
+        }
+        if b0 == 0xE2 and i + 2 < n {
+            b1 := str_byte(pw, i + 1)
+            b2 := str_byte(pw, i + 2)
+            if b1 == 0x80 and b2 >= 0x80 and b2 <= 0x8A { buf_push(out, 32); i += 3; continue } // U+2000..U+200A
+            if b1 == 0x80 and (b2 == 0x8B or b2 == 0x8C or b2 == 0x8D) { i += 3; continue }     // ZWSP/ZWNJ/ZWJ
+        }
+        if b0 == 0xE3 and i + 2 < n and str_byte(pw, i + 1) == 0x80 and str_byte(pw, i + 2) == 0x80 {
+            buf_push(out, 32); i += 3; continue // U+3000 Ideographic space
+        }
+        buf_push(out, b0)
+        i += 1
+    }
+    return ok(out)
+}
+
+// Strict RFC 5802 §5.1 / §7 parser for `server-first-message` (`r=<nonce>,s=<b64>,i=<posit-number>[,<ext>]`).
+// Enforces length ceiling (blocks 16x `str_split_ranges` DoS), strict order, rejects `m=`, empty/garbage/duplicate attrs, and leading-zero `i=`.
+fn _pg_parse_scram_server_first(server_first: str, cn_len: i64) -> (bool, str, str, i64) {
+    sf_len := str_len(server_first)
+    if sf_len == 0 or sf_len > 4096 or cn_len < 16 { return (false, "", "", 0) }
     ranges := str_split_ranges(server_first, 44)
     cnt := str_split_count(ranges)
+    if cnt < 3 or cnt > 16 { buf_free(move ranges); return (false, "", "", 0) }
     mut r_full := ""
     mut s_b64 := ""
     mut iters := 0
-    mut seen_r := false
-    mut seen_s := false
-    mut seen_i := false
-    mut bad_iter := false
+    mut ok_sf := true
     mut k := 0
     while k < cnt {
         part := str_split_at(server_first, ranges, k)
-        if str_len(part) > 2 and str_byte(part, 1) == 61 {
-            tag := str_byte(part, 0)
-            val := str_slice(part, 2, str_len(part))
-            if tag == 114 {
-                if seen_r { bad_iter = true; break }
-                seen_r = true; r_full = val
-            } else if tag == 115 {
-                if seen_s { bad_iter = true; break }
-                seen_s = true; s_b64 = val
-            } else if tag == 105 {
-                if seen_i { bad_iter = true; break }
-                seen_i = true
-                vlen := str_len(val)
-                if vlen <= 0 or vlen > 7 {
-                    bad_iter = true
-                } else {
-                    mut p := 0
-                    iters = 0
-                    while p < vlen {
-                        ch := str_byte(val, p)
-                        if ch < 48 or ch > 57 { bad_iter = true; break }
-                        iters = iters * 10 + (ch - 48)
-                        p += 1
-                    }
-                }
+        plen := str_len(part)
+        if plen < 3 or str_byte(part, 1) != 61 { ok_sf = false; break }
+        tag := str_byte(part, 0)
+        val := str_slice(part, 2, plen)
+        if tag == 109 { ok_sf = false; break } // RFC 5802 §5.1: `m=` mandatory extension MUST reject
+        if k == 0 {
+            if tag != 114 or str_len(val) > 512 or not _pg_is_scram_printable(val) { ok_sf = false; break }
+            r_full = val
+        } else if k == 1 {
+            if tag != 115 or str_len(val) > 256 { ok_sf = false; break }
+            s_b64 = val
+        } else if k == 2 {
+            vlen := str_len(val)
+            if tag != 105 or vlen <= 0 or vlen > 7 or str_byte(val, 0) == 48 { ok_sf = false; break }
+            mut p := 0
+            iters = 0
+            while p < vlen {
+                ch := str_byte(val, p)
+                if ch < 48 or ch > 57 { ok_sf = false; break }
+                iters = iters * 10 + (ch - 48)
+                p += 1
+            }
+            if not ok_sf { break }
+        } else {
+            // Optional RFC 5802 §7 extension: single ASCII alpha != r/s/i/m, printable value
+            is_alpha := (tag >= 97 and tag <= 122) or (tag >= 65 and tag <= 90)
+            if (not is_alpha) or tag == 114 or tag == 115 or tag == 105 or not _pg_is_scram_printable(val) {
+                ok_sf = false; break
             }
         }
         k += 1
     }
     buf_free(move ranges)
+    if (not ok_sf) or str_len(r_full) <= cn_len or str_len(s_b64) == 0 or iters < 4096 or iters > 1000000 {
+        return (false, "", "", 0)
+    }
+    return (true, r_full, s_b64, iters)
+}
+
+// Computes RFC 5802 / RFC 7677 / PostgreSQL 14-17 `SCRAM-SHA-256` `client-final-message` + expected `ServerSignature`.
+fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: str, server_first: str, out_server_sig: ByteBuf) -> str ! i64 {
+    if str_len(client_first_bare) > 1024 or str_len(password) > 4096 { return err(-306) }
     cn_len := str_len(client_nonce)
-    // Enforce RFC 7677 / PG minimum 4096 iterations, <= 1,000,000 DoS ceiling, and >= 16-char client nonce
-    if bad_iter or not seen_r or not seen_s or not seen_i or cn_len < 16 or str_len(r_full) <= cn_len or str_len(s_b64) == 0 or iters < 4096 or iters > 1000000 { return err(-306) }
+    (ok_sf, r_full, s_b64, iters) := _pg_parse_scram_server_first(server_first, cn_len)
+    if not ok_sf { return err(-306) }
     if not str_eq(str_slice(r_full, 0, cn_len), client_nonce) { return err(-307) }
 
-    salt_b := _pg_b64_decode_bytes(s_b64) or return err(-306)
-    if buf_len(salt_b) < 8 { buf_free(move salt_b); return err(-306) }
-    pw_b := buf_new(str_len(password) + 8)
-    if str_len(password) > 0 { buf_push_str(pw_b, password) }
+    pw_b := _pg_saslprep(password) or return err(-306)
+    salt_b := _pg_b64_decode_bytes(s_b64) or buf_new(0)
+    if buf_len(salt_b) < 8 { _pg_wipe_buf(pw_b); buf_free(move pw_b); buf_free(move salt_b); return err(-306) }
     salted_pw := pbkdf2_hmac_sha256_bytes(pw_b, salt_b, iters, 32)
     _pg_wipe_buf(pw_b); buf_free(move pw_b); buf_free(move salt_b)
 
@@ -327,30 +389,34 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
     return ok(cf_no_proof + ",p=" + proof_b64)
 }
 
-// Build Parameterized Extended Query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
-// `params_csv`: NUL-separated or newline-separated parameter values (`param_vals` / `param_offs` / `param_lens`)
-fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, param_lens: IntBuf) -> ByteBuf {
-    mut pcnt := ibuf_len(param_offs)
-    if ibuf_len(param_lens) < pcnt { pcnt = ibuf_len(param_lens) }
-    if pcnt > 65535 { pcnt = 65535 }
-
-    // Compute exact Bind payload length before allocating pkt (blocks CWE-122 overflow on overlapping slices)
+fn _pg_ext_calc_bind_len(param_buf: ByteBuf, param_offs: IntBuf, param_lens: IntBuf) -> i64 ! i64 {
+    pcnt := ibuf_len(param_offs)
+    if ibuf_len(param_lens) != pcnt or pcnt < 0 or pcnt > 65535 { return err(-314) }
     pbuf_len := buf_len(param_buf)
     mut bind_len := 4 + 1 + 1 + 2 + 2 + 2
     mut i := 0
     while i < pcnt {
         po := ibuf_get(param_offs, i)
         pl := ibuf_get(param_lens, i)
-        if pl < 0 or po < 0 or po > pbuf_len or pl > pbuf_len - po {
-            if bind_len > 67108864 - 4 { return buf_new(0) }
+        if pl == -1 {
+            if bind_len > 67108864 - 4 { return err(-314) }
             bind_len += 4
         } else {
-            if pl > 67108864 - bind_len - 4 { return buf_new(0) }
+            if pl < 0 or po < 0 or po > pbuf_len or pl > pbuf_len - po { return err(-314) }
+            if pl > 67108864 - bind_len - 4 { return err(-314) }
             bind_len += 4 + pl
         }
         i += 1
     }
-    if bind_len < 0 or bind_len > 67108864 { return buf_new(0) }
+    if bind_len < 0 or bind_len > 67108864 { return err(-314) }
+    return ok(bind_len)
+}
+
+// Build Parameterized Extended Query (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`).
+// Only `pl == -1` encodes SQL NULL; invalid OOB slices or mismatched param arrays fail closed (empty buf).
+fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, param_lens: IntBuf) -> ByteBuf {
+    bind_len := _pg_ext_calc_bind_len(param_buf, param_offs, param_lens) or return buf_new(0)
+    pcnt := ibuf_len(param_offs)
     pkt := buf_new(str_len(sql) + bind_len + 128)
 
     // 1. Parse ('P'): stmt="", sql, 0 param oids (backpatch exact length after NUL-stripping)
@@ -368,19 +434,19 @@ fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, pa
     buf_push(pkt, 0); buf_push(pkt, 0)
     _pg_push_be16(pkt, 0)
     _pg_push_be16(pkt, pcnt)
-    i = 0
+    mut i := 0
     while i < pcnt {
         po := ibuf_get(param_offs, i)
         pl := ibuf_get(param_lens, i)
-        if pl < 0 or po < 0 or po > pbuf_len or pl > pbuf_len - po {
+        if pl == -1 {
             _pg_push_be32(pkt, -1) // SQL NULL
         } else {
             _pg_push_be32(pkt, pl)
             if pl > 0 {
                 unsafe {
-                cur := buf_len(pkt)
-                mem_copy((pkt as i64) + 16 + cur, (param_buf as i64) + 16 + po, pl)
-                ptr_write_i64(pkt as i64, 0, cur + pl)
+                    cur := buf_len(pkt)
+                    mem_copy((pkt as i64) + 16 + cur, (param_buf as i64) + 16 + po, pl)
+                    ptr_write_i64(pkt as i64, 0, cur + pl)
                 }
             }
         }
@@ -414,6 +480,57 @@ fn _pg_read_msg(sock: TcpStream, out_type: IntBuf) -> ByteBuf ! i64 {
     return ok(body)
 }
 
+// Checks whether the NUL-terminated mechanism list in `AuthenticationSASL` (`payload[4..]`) includes `SCRAM-SHA-256`.
+fn _pg_sasl_offers_scram256(payload: ByteBuf) -> bool {
+    plen := buf_len(payload)
+    if plen <= 5 or plen > 4096 { return false }
+    mut pos := 4
+    while pos < plen {
+        ms := pos
+        while pos < plen and buf_get(payload, pos) != 0 { pos += 1 }
+        if pos >= plen { return false } // missing NUL terminator
+        if pos == ms { break }          // empty string terminates mechanism list
+        if str_eq(buf_slice_str(payload, ms, pos), "SCRAM-SHA-256") { return true }
+        pos += 1
+    }
+    return false
+}
+
+// Verifies RFC 5802 §7 `server-final-message` (`v=<sig>[,<ext>]`) in constant time; rejects `m=` and malformed extensions.
+fn _pg_verify_sasl_final(fin_str: str, exp_sig: ByteBuf) -> bool {
+    flen := str_len(fin_str)
+    if flen == 0 or flen > 4096 or buf_len(exp_sig) <= 0 { return false }
+    exp_v := "v=" + buf_slice_str(exp_sig, 0, buf_len(exp_sig))
+    comma := str_find_byte(fin_str, 44, 0)
+    v_part := if comma < 0 { fin_str } else { str_slice(fin_str, 0, comma) }
+    if not ct_eq_str(v_part, exp_v) { return false }
+    if comma < 0 { return true }
+    if str_byte(fin_str, flen - 1) == 44 { return false } // RFC 5802 §7 forbids trailing comma / empty extension
+    // Validate optional comma-separated extensions per RFC 5802 §5.1 / §7
+    mut pos := comma + 1
+    while pos < flen {
+        mut end := str_find_byte(fin_str, 44, pos)
+        if end < 0 { end = flen }
+        seg := str_slice(fin_str, pos, end)
+        slen := str_len(seg)
+        if slen < 3 or str_byte(seg, 1) != 61 { return false }
+        tag := str_byte(seg, 0)
+        is_alpha := (tag >= 97 and tag <= 122) or (tag >= 65 and tag <= 90)
+        if (not is_alpha) or tag == 109 or tag == 118 or tag == 101 { return false } // disallow `m=`, dup `v=`, `e=`
+        if not _pg_is_scram_printable(str_slice(seg, 2, slen)) { return false }
+        pos = end + 1
+    }
+    return true
+}
+
+fn _pg_auth_cleanup(sock: TcpStream, move payload: ByteBuf, move mtype_box: IntBuf, move scram_exp_sig: ByteBuf) {
+    _pg_wipe_buf(scram_exp_sig)
+    buf_free(move payload)
+    buf_free(move mtype_box)
+    buf_free(move scram_exp_sig)
+    tcp_close(sock)
+}
+
 // `allow_cleartext`: AuthenticationCleartextPassword over this unencrypted socket would
 // hand the password to any MITM or rogue server; refused (-309) unless explicitly allowed.
 fn pg_connect(host: str, port: i64, user: str, password: str, database: str, allow_cleartext: bool = false) -> PgConn ! i64 {
@@ -445,106 +562,96 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str, all
         ibuf_set(mtype_box, 0, 0)
         payload := _pg_read_msg(sock, mtype_box) or buf_new(0)
         if ibuf_len(mtype_box) == 0 or ibuf_get(mtype_box, 0) == 0 {
-            _pg_wipe_buf(scram_exp_sig)
-            buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+            _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
             return err(-302)
         }
         mt := ibuf_get(mtype_box, 0)
         if mt == 82 { // 'R' Authentication
-            if buf_len(payload) < 4 {
-                _pg_wipe_buf(scram_exp_sig)
-                buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
-                return err(-303)
+            if authed or buf_len(payload) < 4 {
+                _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
+                return err(if authed { -308 } else { -303 })
             }
             auth_kind := _pg_read_be32(payload, 0)
             if auth_kind == 0 {
-                // Enforce SCRAM mutual auth state machine (CWE-287): reject AuthenticationOk if SASLFinal (12) was skipped!
                 if pg_scram_next_stage(scram_stage, 0, buf_len(scram_exp_sig), false) < 0 {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                     return err(-308)
                 }
                 authed = true
             } else if auth_kind == 3 {
-                // Refuse cleartext downgrade if SCRAM already began (CWE-757) or not explicitly allowed (CWE-319)
                 if scram_stage != 0 or not allow_cleartext {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                     return err(if scram_stage != 0 { -308 } else { -309 })
                 }
                 pw_pkt := pg_encode_password(password)
-                _ := tcp_send_bytes(sock, pw_pkt) or -1
+                ws := tcp_send_bytes(sock, pw_pkt) or -1
                 _pg_wipe_buf(pw_pkt); buf_free(move pw_pkt)
+                if ws < 0 { _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig); return err(-301) }
             } else if auth_kind == 10 {
-                // AuthenticationSASL (`SCRAM-SHA-256`) — enforce state 0 -> 1 & fail closed if OS CSPRNG unavailable (CWE-330)
                 ns10 := pg_scram_next_stage(scram_stage, 10, 0, false)
-                if ns10 < 0 {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
-                    return err(-308)
+                if ns10 < 0 or not _pg_sasl_offers_scram256(payload) {
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
+                    return err(if ns10 < 0 { -308 } else { -303 })
                 }
                 rnd_b := os_csprng_bytes(18) or buf_new(0)
                 if buf_len(rnd_b) < 18 {
-                    _pg_wipe_buf(rnd_b); _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move rnd_b); buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    _pg_wipe_buf(rnd_b); buf_free(move rnd_b)
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                     return err(-307)
                 }
                 scram_nonce = base64_encode_bytes(rnd_b)
                 _pg_wipe_buf(rnd_b); buf_free(move rnd_b)
                 scram_cfb = "n=,r=" + scram_nonce
                 init_pkt := pg_encode_sasl_initial("SCRAM-SHA-256", "n,," + scram_cfb)
-                _ := tcp_send_bytes(sock, init_pkt) or -1
+                ws := tcp_send_bytes(sock, init_pkt) or -1
                 buf_free(move init_pkt)
+                if ws < 0 { _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig); return err(-301) }
                 scram_stage = ns10
             } else if auth_kind == 11 {
-                // AuthenticationSASLContinue: enforce state 1 -> 2
                 ns11 := pg_scram_next_stage(scram_stage, 11, 0, false)
-                if ns11 < 0 {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
-                    return err(-308)
+                if ns11 < 0 or buf_len(payload) > 4100 {
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
+                    return err(if ns11 < 0 { -308 } else { -306 })
                 }
                 sf_str := if buf_len(payload) > 4 { "" + buf_slice_str(payload, 4, buf_len(payload)) } else { "" }
                 cf_msg := pg_scram_compute_final(password, scram_nonce, scram_cfb, sf_str, scram_exp_sig) or ""
                 if str_len(cf_msg) == 0 or buf_len(scram_exp_sig) == 0 {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                     return err(-306)
                 }
                 resp_pkt := pg_encode_sasl_response(cf_msg)
-                _ := tcp_send_bytes(sock, resp_pkt) or -1
+                ws := tcp_send_bytes(sock, resp_pkt) or -1
                 _pg_wipe_buf(resp_pkt); buf_free(move resp_pkt)
+                if ws < 0 { _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig); return err(-301) }
                 scram_stage = ns11
             } else if auth_kind == 12 {
-                // AuthenticationSASLFinal (`v=<server_sig_b64>`): enforce state 2 -> 3 & non-empty expected signature!
+                if buf_len(payload) > 4100 {
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
+                    return err(-308)
+                }
                 fin_str := if buf_len(payload) > 4 { "" + buf_slice_str(payload, 4, buf_len(payload)) } else { "" }
-                exp_v := "v=" + buf_slice_str(scram_exp_sig, 0, buf_len(scram_exp_sig))
-                sig_ok := buf_len(scram_exp_sig) > 0 and ct_eq_str(fin_str, exp_v)
+                sig_ok := _pg_verify_sasl_final(fin_str, scram_exp_sig)
                 ns12 := pg_scram_next_stage(scram_stage, 12, buf_len(scram_exp_sig), sig_ok)
                 if ns12 < 0 {
-                    _pg_wipe_buf(scram_exp_sig)
-                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                     return err(-308)
                 }
                 scram_stage = ns12
             } else {
-                _pg_wipe_buf(scram_exp_sig)
-                buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
                 return err(-303)
             }
         } else if mt == 75 { // 'K' BackendKeyData
-            if buf_len(payload) >= 8 {
-                pid = _pg_read_be32(payload, 0)
-                skey = _pg_read_be32(payload, 4)
-            }
+            if buf_len(payload) >= 8 { pid = _pg_read_be32(payload, 0); skey = _pg_read_be32(payload, 4) }
         } else if mt == 90 { // 'Z' ReadyForQuery
-            if buf_len(payload) >= 1 { tx = buf_get(payload, 0) }
-            saw_ready = true
+            if buf_len(payload) == 1 {
+                tb := buf_get(payload, 0)
+                if tb == 73 or tb == 84 or tb == 69 { tx = tb; saw_ready = true }
+            }
             buf_free(move payload)
             break
         } else if mt == 69 { // 'E' ErrorResponse
-            _pg_wipe_buf(scram_exp_sig)
-            buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+            _pg_auth_cleanup(sock, move payload, move mtype_box, move scram_exp_sig)
             return err(-304)
         }
         buf_free(move payload)
@@ -552,11 +659,104 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str, all
     _pg_wipe_buf(scram_exp_sig)
     buf_free(move scram_exp_sig)
     buf_free(move mtype_box)
-    if not authed or not saw_ready { tcp_close(sock); return err(-305) }
+    if not authed or not saw_ready or (scram_stage != 0 and scram_stage != 3) {
+        tcp_close(sock)
+        return err(-305)
+    }
     return ok(PgConn(sock = sock, server_pid = pid, secret_key = skey, tx_status = tx, connected = true))
 }
 
-fn _pg_read_query_result(sock: TcpStream) -> PgResult ! i64 {
+// Strict Wire v3 `RowDescription` ('T') parser: rejects truncated headers, missing NUL, truncated 18B metadata, >128 cols, or >2048B names.
+fn _pg_parse_row_desc(payload: ByteBuf, col_names: ByteBuf, col_offs: IntBuf, col_lens: IntBuf) -> (bool, i64) {
+    plen := buf_len(payload)
+    buf_truncate(col_names, 0)
+    ibuf_truncate(col_offs, 0)
+    ibuf_truncate(col_lens, 0)
+    if plen < 2 { return (false, 0) }
+    declared := _pg_read_be16(payload, 0)
+    if declared > 128 { return (false, 0) }
+    mut pos := 2
+    mut ci := 0
+    while ci < declared {
+        if pos >= plen { return (false, ibuf_len(col_offs)) }
+        ns := pos
+        while pos < plen and buf_get(payload, pos) != 0 { pos += 1 }
+        if pos >= plen or pos + 19 > plen { return (false, ibuf_len(col_offs)) } // missing NUL or 18B metadata
+        nlen := pos - ns
+        rem_cn := 2048 - buf_len(col_names)
+        if nlen > rem_cn { return (false, ibuf_len(col_offs)) }
+        ibuf_push(col_offs, buf_len(col_names))
+        ibuf_push(col_lens, nlen)
+        mut k := 0
+        while k < nlen { buf_push(col_names, buf_get(payload, ns + k)); k += 1 }
+        pos += 19 // NUL + 18 bytes column metadata
+        ci += 1
+    }
+    return (pos == plen, declared)
+}
+
+// Strict Wire v3 `DataRow` ('D') parser: distinguishes SQL NULL (`-1`), empty (`0`), and rejects `< -1` / truncated / overflow rows.
+// Returns `(row_appended, fatal_or_ovf)`.
+fn _pg_parse_data_row(payload: ByteBuf, ncols: i64, cell_data: ByteBuf, cell_offs: IntBuf, cell_lens: IntBuf) -> (bool, bool) {
+    plen := buf_len(payload)
+    if plen < 2 { return (false, true) }
+    fcnt := _pg_read_be16(payload, 0)
+    if fcnt != ncols { return (false, true) }
+    if fcnt == 0 {
+        if plen != 2 { return (false, true) }
+        return (true, false)
+    }
+    if fcnt > 4096 - ibuf_len(cell_offs) { return (false, true) }
+    start_cells := ibuf_len(cell_offs)
+    start_cd := buf_len(cell_data)
+    mut pos := 2
+    mut ci := 0
+    mut bad := false
+    while ci < fcnt {
+        if pos + 4 > plen { bad = true; break }
+        flen := ffi_sext32(_pg_read_be32(payload, pos))
+        pos += 4
+        if flen < -1 { bad = true; break } // invalid negative protocol length
+        ibuf_push(cell_offs, buf_len(cell_data))
+        if flen == -1 {
+            ibuf_push(cell_lens, -1) // SQL NULL sentinel
+        } else if flen == 0 {
+            ibuf_push(cell_lens, 0)  // non-NULL empty string
+        } else {
+            if flen > plen - pos or flen > 65536 - buf_len(cell_data) { bad = true; break }
+            ibuf_push(cell_lens, flen)
+            mut k := 0
+            while k < flen { buf_push(cell_data, buf_get(payload, pos + k)); k += 1 }
+            pos += flen
+        }
+        ci += 1
+    }
+    if bad or pos != plen {
+        ibuf_truncate(cell_offs, start_cells)
+        ibuf_truncate(cell_lens, start_cells)
+        buf_truncate(cell_data, start_cd)
+        return (false, true)
+    }
+    return (true, false)
+}
+
+fn _pg_parse_err_msg(payload: ByteBuf) -> str {
+    plen := buf_len(payload)
+    mut err_msg := ""
+    mut pos := 0
+    while pos < plen {
+        ft := buf_get(payload, pos)
+        if ft == 0 { break }
+        pos += 1
+        vs := pos
+        while pos < plen and buf_get(payload, pos) != 0 { pos += 1 }
+        if ft == 77 { err_msg = "" + buf_slice_str(payload, vs, pos) } // 'M' message
+        pos += 1
+    }
+    return err_msg
+}
+
+fn _pg_read_query_result(sock: TcpStream, tx_out: IntBuf) -> PgResult ! i64 {
     cell_data := buf_new(65536)
     cell_offs := ibuf_new(4096)
     cell_lens := ibuf_new(4096)
@@ -568,7 +768,9 @@ fn _pg_read_query_result(sock: TcpStream) -> PgResult ! i64 {
     mut ncols := 0
     mut nrows := 0
     mut ok_f := true
+    mut data_ovf := false
     mut saw_ready := false
+    mut copy_abort := false
     mut cmd_tag := ""
     mut err_msg := ""
 
@@ -582,86 +784,24 @@ fn _pg_read_query_result(sock: TcpStream) -> PgResult ! i64 {
             buf_free(move payload); buf_free(move mtype_box)
             buf_free(move cell_data); buf_free(move cell_offs); buf_free(move cell_lens)
             buf_free(move col_names); buf_free(move col_offs); buf_free(move col_lens)
+            tcp_close(sock)
             return err(-310)
         }
         plen := buf_len(payload)
-        if mt == 84 { // 'T' RowDescription
-            if plen >= 2 {
-                buf_truncate(col_names, 0)
-                unsafe {
-                    ptr_write_i64(col_offs as i64, 0, 0)
-                    ptr_write_i64(col_lens as i64, 0, 0)
-                }
-                ncols = _pg_read_be16(payload, 0)
-                if ncols > 128 { ncols = 128 }
-                mut pos := 2
-                mut ci := 0
-                while ci < ncols and pos < plen and ibuf_len(col_offs) < 128 {
-                    ns := pos
-                    while pos < plen and buf_get(payload, pos) != 0 { pos += 1 }
-                    mut nlen := pos - ns
-                    rem_cn := 2048 - buf_len(col_names)
-                    if nlen > rem_cn { nlen = rem_cn }
-                    ibuf_push(col_offs, buf_len(col_names))
-                    ibuf_push(col_lens, nlen)
-                    mut k := 0
-                    while k < nlen { buf_push(col_names, buf_get(payload, ns + k)); k += 1 }
-                    pos += 1 + 18 // NUL + 18 bytes column metadata
-                    ci += 1
-                }
-                ncols = ibuf_len(col_offs)
-            }
+        if mt == 84 { // 'T' RowDescription — reset prior statement rows so multi-statement stride stays exact
+            nrows = 0
+            data_ovf = false
+            buf_truncate(cell_data, 0)
+            ibuf_truncate(cell_offs, 0)
+            ibuf_truncate(cell_lens, 0)
+            (t_ok, t_nc) := _pg_parse_row_desc(payload, col_names, col_offs, col_lens)
+            ncols = t_nc
+            if not t_ok { ok_f = false }
         } else if mt == 68 { // 'D' DataRow
-            if plen >= 2 {
-                fcnt := _pg_read_be16(payload, 0)
-                if fcnt != ncols {
-                    ok_f = false
-                } else if fcnt > 0 and ibuf_len(cell_offs) + fcnt <= 4096 {
-                    start_cells := ibuf_len(cell_offs)
-                    start_cd := buf_len(cell_data)
-                    mut row_ovf := false
-                    mut pos := 2
-                    mut ci := 0
-                    while ci < fcnt and pos + 4 <= plen {
-                        flen := ffi_sext32(_pg_read_be32(payload, pos))
-                        pos += 4
-                        ibuf_push(cell_offs, buf_len(cell_data))
-                        if flen <= 0 {
-                            ibuf_push(cell_lens, 0)
-                        } else {
-                            if flen > plen - pos {
-                                row_ovf = true
-                                break
-                            }
-                            rem_cd := 65536 - buf_len(cell_data)
-                            if flen > rem_cd {
-                                row_ovf = true
-                                break
-                            }
-                            ibuf_push(cell_lens, flen)
-                            unsafe {
-                                cur_cd := buf_len(cell_data)
-                                mem_copy((cell_data as i64) + 16 + cur_cd, (payload as i64) + 16 + pos, flen)
-                                ptr_write_i64(cell_data as i64, 0, cur_cd + flen)
-                            }
-                            pos += flen
-                        }
-                        ci += 1
-                    }
-                    if ci == fcnt and not row_ovf {
-                        nrows += 1
-                    } else {
-                        // Roll back partial/truncated row so subsequent rows stay column-aligned!
-                        unsafe {
-                            ptr_write_i64(cell_offs as i64, 0, start_cells)
-                            ptr_write_i64(cell_lens as i64, 0, start_cells)
-                            ptr_write_i64(cell_data as i64, 0, start_cd)
-                        }
-                        ok_f = false
-                    }
-                } else if fcnt > 0 {
-                    ok_f = false
-                }
+            if not data_ovf {
+                (added, is_ovf) := _pg_parse_data_row(payload, ncols, cell_data, cell_offs, cell_lens)
+                if added { nrows += 1 }
+                if is_ovf { ok_f = false; data_ovf = true }
             }
         } else if mt == 67 { // 'C' CommandComplete
             mut end := plen
@@ -669,30 +809,30 @@ fn _pg_read_query_result(sock: TcpStream) -> PgResult ! i64 {
             cmd_tag = "" + buf_slice_str(payload, 0, end)
         } else if mt == 69 { // 'E' ErrorResponse
             ok_f = false
-            mut pos := 0
-            while pos < plen {
-                ft := buf_get(payload, pos)
-                if ft == 0 { break }
-                pos += 1
-                vs := pos
-                while pos < plen and buf_get(payload, pos) != 0 { pos += 1 }
-                if ft == 77 { // 'M' message
-                    err_msg = "" + buf_slice_str(payload, vs, pos)
-                }
-                pos += 1
-            }
+            err_msg = _pg_parse_err_msg(payload)
+        } else if mt == 71 or mt == 87 { // 'G' CopyInResponse / 'W' CopyBothResponse -> fail fast instead of 30s hang
+            copy_abort = true
+            buf_free(move payload)
+            break
         } else if mt == 90 { // 'Z' ReadyForQuery
-            saw_ready = true
+            if plen == 1 {
+                tb := buf_get(payload, 0)
+                if tb == 73 or tb == 84 or tb == 69 {
+                    if ibuf_len(tx_out) > 0 { ibuf_set(tx_out, 0, tb) }
+                    saw_ready = true
+                }
+            }
             buf_free(move payload)
             break
         }
         buf_free(move payload)
     }
     buf_free(move mtype_box)
-    if not saw_ready {
+    if copy_abort or not saw_ready {
         buf_free(move cell_data); buf_free(move cell_offs); buf_free(move cell_lens)
         buf_free(move col_names); buf_free(move col_offs); buf_free(move col_lens)
-        return err(-312)
+        tcp_close(sock)
+        return err(if copy_abort { -313 } else { -312 })
     }
     return ok(PgResult(
         col_count = ncols, row_count = nrows, ok_flag = ok_f,
@@ -702,12 +842,64 @@ fn _pg_read_query_result(sock: TcpStream) -> PgResult ! i64 {
     ))
 }
 
-fn pg_query(conn: PgConn, sql: str) -> PgResult ! i64 {
+fn pg_query(mut conn: PgConn, sql: str) -> PgResult ! i64 {
+    if not conn.connected { return err(-311) }
+    if str_find_byte(sql, 0, 0) >= 0 { return err(-300) }
     pkt := pg_encode_query(sql)
     sr := tcp_send_bytes(conn.sock, pkt) or -1
     buf_free(move pkt)
-    if sr < 0 { return err(-311) }
-    return _pg_read_query_result(conn.sock)
+    if sr < 0 { tcp_close(conn.sock); conn.connected = false; return err(-311) }
+    mut tx_box := ibuf_new(4)
+    ibuf_push(tx_box, conn.tx_status)
+    res := _pg_read_query_result(conn.sock, tx_box) or PgResult(
+        col_count = -1, row_count = 0, ok_flag = false, cmd_tag = "", err_msg = "",
+        cell_data = buf_new(0), cell_offs = ibuf_new(0), cell_lens = ibuf_new(0),
+        col_names = buf_new(0), col_offs = ibuf_new(0), col_lens = ibuf_new(0)
+    )
+    if res.col_count < 0 {
+        pg_result_free(move res)
+        buf_free(move tx_box)
+        conn.connected = false
+        return err(-312)
+    }
+    conn.tx_status = ibuf_get(tx_box, 0)
+    buf_free(move tx_box)
+    return ok(res)
+}
+
+// Parameterized Extended Query execution over a live `PgConn` (rejects embedded NULs & invalid param slices).
+fn pg_query_params(mut conn: PgConn, sql: str, param_buf: ByteBuf, param_offs: IntBuf, param_lens: IntBuf) -> PgResult ! i64 {
+    if not conn.connected { return err(-311) }
+    if str_find_byte(sql, 0, 0) >= 0 { return err(-300) }
+    _ := _pg_ext_calc_bind_len(param_buf, param_offs, param_lens) or return err(-314)
+    pkt := pg_encode_extended_query(sql, param_buf, param_offs, param_lens)
+    if buf_len(pkt) == 0 { buf_free(move pkt); return err(-314) }
+    sr := tcp_send_bytes(conn.sock, pkt) or -1
+    buf_free(move pkt)
+    if sr < 0 { tcp_close(conn.sock); conn.connected = false; return err(-311) }
+    mut tx_box := ibuf_new(4)
+    ibuf_push(tx_box, conn.tx_status)
+    res := _pg_read_query_result(conn.sock, tx_box) or PgResult(
+        col_count = -1, row_count = 0, ok_flag = false, cmd_tag = "", err_msg = "",
+        cell_data = buf_new(0), cell_offs = ibuf_new(0), cell_lens = ibuf_new(0),
+        col_names = buf_new(0), col_offs = ibuf_new(0), col_lens = ibuf_new(0)
+    )
+    if res.col_count < 0 {
+        pg_result_free(move res)
+        buf_free(move tx_box)
+        conn.connected = false
+        return err(-312)
+    }
+    conn.tx_status = ibuf_get(tx_box, 0)
+    buf_free(move tx_box)
+    return ok(res)
+}
+
+fn pg_result_is_null(res: PgResult, row: i64, col: i64) -> bool {
+    if row < 0 or row >= res.row_count or col < 0 or col >= res.col_count { return false }
+    idx := row * res.col_count + col
+    if idx < 0 or idx >= ibuf_len(res.cell_lens) { return false }
+    return ibuf_get(res.cell_lens, idx) < 0
 }
 
 fn pg_result_get(res: PgResult, row: i64, col: i64) -> str {
@@ -717,7 +909,7 @@ fn pg_result_get(res: PgResult, row: i64, col: i64) -> str {
     off := ibuf_get(res.cell_offs, idx)
     ln := ibuf_get(res.cell_lens, idx)
     if off < 0 or ln < 0 or off + ln > buf_len(res.cell_data) { return "" }
-    return buf_slice_str(res.cell_data, off, off + ln)
+    return "" + buf_slice_str(res.cell_data, off, off + ln)
 }
 
 fn pg_result_col_name(res: PgResult, col: i64) -> str {
@@ -725,16 +917,17 @@ fn pg_result_col_name(res: PgResult, col: i64) -> str {
     off := ibuf_get(res.col_offs, col)
     ln := ibuf_get(res.col_lens, col)
     if off < 0 or ln < 0 or off + ln > buf_len(res.col_names) { return "" }
-    return buf_slice_str(res.col_names, off, off + ln)
+    return "" + buf_slice_str(res.col_names, off, off + ln)
 }
 
-fn pg_close(conn: PgConn) {
+fn pg_close(mut conn: PgConn) {
     if conn.connected {
         pkt := buf_new(8)
         buf_push(pkt, 88); _pg_push_be32(pkt, 4) // 'X' Terminate
         _ := tcp_send_bytes(conn.sock, pkt) or 0
         buf_free(move pkt)
         tcp_close(conn.sock)
+        conn.connected = false
     }
 }
 
@@ -752,31 +945,57 @@ struct LibPqApi {
     fn_errmsg: i64
 }
 
+fn libpq_close(move api: LibPqApi) {
+    if api.lib != 0 {
+        unsafe { ffi_close(api.lib) }
+    }
+}
+
 fn libpq_load() -> LibPqApi ! i64 {
-    mut lib := ffi_open_safe("libpq.dll")
-    if lib == 0 { lib = ffi_open("", "libpq.so.5", "libpq.dylib") }
-    if lib == 0 { return err(-320) }
+    mut lib := 0
+    mut f_conn := 0
+    mut f_stat := 0
+    mut f_exec := 0
+    mut f_ntup := 0
+    mut f_nfld := 0
+    mut f_gval := 0
+    mut f_clr := 0
+    mut f_fin := 0
+    mut f_err := 0
+    unsafe {
+        if sys_target_os() == 1 {
+            lib = ffi_open_safe("libpq.dll")
+        } else {
+            lib = ffi_open("", "libpq.so.5", "libpq.dylib")
+        }
+        if lib == 0 { return err(-320) }
+        f_conn = ffi_sym(lib, "PQconnectdb")
+        f_stat = ffi_sym(lib, "PQstatus")
+        f_exec = ffi_sym(lib, "PQexec")
+        f_ntup = ffi_sym(lib, "PQntuples")
+        f_nfld = ffi_sym(lib, "PQnfields")
+        f_gval = ffi_sym(lib, "PQgetvalue")
+        f_clr = ffi_sym(lib, "PQclear")
+        f_fin = ffi_sym(lib, "PQfinish")
+        f_err = ffi_sym(lib, "PQerrorMessage")
+        if f_conn == 0 or f_stat == 0 or f_exec == 0 or f_ntup == 0 or f_nfld == 0 or f_gval == 0 or f_clr == 0 or f_fin == 0 or f_err == 0 {
+            ffi_close(lib)
+            return err(-321)
+        }
+    }
     return ok(LibPqApi(
         lib = lib,
-        fn_connectdb = ffi_sym(lib, "PQconnectdb"),
-        fn_status = ffi_sym(lib, "PQstatus"),
-        fn_exec = ffi_sym(lib, "PQexec"),
-        fn_ntuples = ffi_sym(lib, "PQntuples"),
-        fn_nfields = ffi_sym(lib, "PQnfields"),
-        fn_getvalue = ffi_sym(lib, "PQgetvalue"),
-        fn_clear = ffi_sym(lib, "PQclear"),
-        fn_finish = ffi_sym(lib, "PQfinish"),
-        fn_errmsg = ffi_sym(lib, "PQerrorMessage")
+        fn_connectdb = f_conn, fn_status = f_stat, fn_exec = f_exec,
+        fn_ntuples = f_ntup, fn_nfields = f_nfld, fn_getvalue = f_gval,
+        fn_clear = f_clr, fn_finish = f_fin, fn_errmsg = f_err
     ))
 }
 
 fn libpq_available() -> bool {
     api := libpq_load() or return false
-    if api.lib != 0 {
-        unsafe { ffi_close(api.lib) }
-        return true
-    }
-    return false
+    ok_l := api.lib != 0
+    libpq_close(move api)
+    return ok_l
 }
 
 // ============================================================================
@@ -805,7 +1024,38 @@ fn pg_tls_close(mut conn: PgTlsConn) {
     }
 }
 
+fn _pg_tls_recv_exact(tls: TlsStream, n: i64) -> ByteBuf ! i64 {
+    if n <= 0 or n > 67108864 { return err(-335) }
+    out := buf_new(n + 8)
+    mut rem := n
+    while rem > 0 {
+        want := if rem > 65536 { 65536 } else { rem }
+        chunk := tls_read(tls, want) or buf_new(0)
+        cl := buf_len(chunk)
+        if cl <= 0 { buf_free(move chunk); buf_free(move out); return err(-335) }
+        mut k := 0
+        while k < cl { buf_push(out, buf_get(chunk, k)); k += 1 }
+        buf_free(move chunk)
+        rem -= cl
+    }
+    return ok(out)
+}
+
+fn _pg_tls_read_msg(tls: TlsStream, out_type: IntBuf) -> ByteBuf ! i64 {
+    if ibuf_len(out_type) == 0 { ibuf_push(out_type, 0) } else { ibuf_set(out_type, 0, 0) }
+    hdr := _pg_tls_recv_exact(tls, 5) or return err(-335)
+    mtype := buf_get(hdr, 0)
+    mlen := _pg_read_be32(hdr, 1)
+    buf_free(move hdr)
+    if mlen < 4 or mlen > 67108864 { return err(-300) }
+    if mlen == 4 { ibuf_set(out_type, 0, mtype); return ok(buf_new(0)) }
+    body := _pg_tls_recv_exact(tls, mlen - 4) or return err(-335)
+    ibuf_set(out_type, 0, mtype)
+    return ok(body)
+}
+
 // Upgrades an existing PostgreSQL TCP socket to verified TLS 1.2/1.3 (owns TlsCtx -> zero SSL_CTX leak!).
+// When `ca_file` is provided, pins verification strictly to `ca_file` without appending default system CAs (CWE-295).
 // Fails closed (err -331) if server declines SSL ('N') or TLS handshake/cert check fails!
 fn pg_upgrade_tls(sock: TcpStream, sni_host: str, ca_file: str = "") -> PgTlsConn ! i64 {
     req := pg_encode_ssl_request()
@@ -816,8 +1066,9 @@ fn pg_upgrade_tls(sock: TcpStream, sni_host: str, ca_file: str = "") -> PgTlsCon
     ans := buf_get(resp, 0)
     buf_free(move resp)
     if ans != 83 { return err(-331) } // Must be 'S' (83); refuse plaintext downgrade on 'N' (78)!
-    ctx := tls_ctx_client() or return err(-332)
-    if str_len(ca_file) > 0 {
+    use_def := str_len(ca_file) == 0
+    ctx := tls_ctx_client(use_def) or return err(-332)
+    if not use_def {
         if not tls_ctx_set_verify_peer(ctx, ca_file) {
             tls_ctx_free(ctx)
             return err(-333)
@@ -829,4 +1080,72 @@ fn pg_upgrade_tls(sock: TcpStream, sni_host: str, ca_file: str = "") -> PgTlsCon
         return err(-334)
     }
     return ok(PgTlsConn(tls = ts, ctx = ctx, connected = true))
+}
+
+// Executes a Simple Query over an authenticated `PgTlsConn` (closes TLS session cleanly on wire desync).
+fn pg_tls_query(mut conn: PgTlsConn, sql: str) -> PgResult ! i64 {
+    if not conn.connected { return err(-311) }
+    if str_find_byte(sql, 0, 0) >= 0 { return err(-300) }
+    pkt := pg_encode_query(sql)
+    sr := tls_write_bytes(conn.tls, pkt) or -1
+    buf_free(move pkt)
+    if sr < 0 { pg_tls_close(mut conn); return err(-311) }
+    cell_data := buf_new(65536); cell_offs := ibuf_new(4096); cell_lens := ibuf_new(4096)
+    col_names := buf_new(2048); col_offs := ibuf_new(128); col_lens := ibuf_new(128)
+    mtype_box := ibuf_new(4); ibuf_push(mtype_box, 0)
+    mut ncols := 0; mut nrows := 0; mut ok_f := true; mut data_ovf := false; mut saw_ready := false
+    mut cmd_tag := ""; mut err_msg := ""
+    mut guard := 0
+    while guard < 100000 {
+        guard += 1
+        ibuf_set(mtype_box, 0, 0)
+        payload := _pg_tls_read_msg(conn.tls, mtype_box) or buf_new(0)
+        mt := ibuf_get(mtype_box, 0)
+        if mt == 0 {
+            buf_free(move payload); buf_free(move mtype_box)
+            buf_free(move cell_data); buf_free(move cell_offs); buf_free(move cell_lens)
+            buf_free(move col_names); buf_free(move col_offs); buf_free(move col_lens)
+            pg_tls_close(mut conn)
+            return err(-310)
+        }
+        if mt == 84 {
+            nrows = 0; data_ovf = false; buf_truncate(cell_data, 0); ibuf_truncate(cell_offs, 0); ibuf_truncate(cell_lens, 0)
+            (t_ok, t_nc) := _pg_parse_row_desc(payload, col_names, col_offs, col_lens)
+            ncols = t_nc
+            if not t_ok { ok_f = false }
+        } else if mt == 68 {
+            if not data_ovf {
+                (added, is_ovf) := _pg_parse_data_row(payload, ncols, cell_data, cell_offs, cell_lens)
+                if added { nrows += 1 }
+                if is_ovf { ok_f = false; data_ovf = true }
+            }
+        } else if mt == 67 {
+            mut end := buf_len(payload)
+            if end > 0 and buf_get(payload, end - 1) == 0 { end -= 1 }
+            cmd_tag = "" + buf_slice_str(payload, 0, end)
+        } else if mt == 69 {
+            ok_f = false; err_msg = _pg_parse_err_msg(payload)
+        } else if mt == 71 or mt == 87 {
+            buf_free(move payload); break
+        } else if mt == 90 {
+            if buf_len(payload) == 1 {
+                tb := buf_get(payload, 0)
+                if tb == 73 or tb == 84 or tb == 69 { saw_ready = true }
+            }
+            buf_free(move payload); break
+        }
+        buf_free(move payload)
+    }
+    buf_free(move mtype_box)
+    if not saw_ready {
+        buf_free(move cell_data); buf_free(move cell_offs); buf_free(move cell_lens)
+        buf_free(move col_names); buf_free(move col_offs); buf_free(move col_lens)
+        pg_tls_close(mut conn)
+        return err(-312)
+    }
+    return ok(PgResult(
+        col_count = ncols, row_count = nrows, ok_flag = ok_f, cmd_tag = cmd_tag, err_msg = err_msg,
+        cell_data = cell_data, cell_offs = cell_offs, cell_lens = cell_lens,
+        col_names = col_names, col_offs = col_offs, col_lens = col_lens
+    ))
 }
