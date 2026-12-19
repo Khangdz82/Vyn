@@ -7,22 +7,22 @@
 ## 1. Golden Project Invariants (`vync v1.2.6`)
 
 1. **100% Pure Vyn Self-Hosting & Zero Legacy Brand Drift:**
-   - Every compiler module ([`compiler/`](../../compiler/) — **`97` files, `172,894` LOC**, every file `<= 4,788` LOC, organized in **10 layered subsystems**) and standard library module ([`std/`](../../std/) — **`308` files: `248` core `std/*.vyn` + `60` `std/py/*.vyn`**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
+   - Every compiler module ([`compiler/`](../../compiler/) — **`102` files**, every file `<= 4,797` LOC, organized in **Rust-style layered subsystems**) and standard library module ([`std/`](../../std/) — **`310` files: `250` core `std/*.vyn` + `60` `std/py/*.vyn`**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
    - **Zero Legacy Brand Lock:** Enforced permanently by `tools/check_repo_hygiene.py` (`check_no_legacy_brand`) — `0` legacy brand tokens across tracked filenames, source/docs, `bin/vync*`, and `docs/wasm-demo/dist/*`. Canonical repo URL: `https://github.com/Khangdz82/Vyn`, Live Studio: `https://khangdz82.github.io/Vyn/`.
-2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.6`, `master` `4e3cda9`):** Any edit to `compiler/**/*.vyn` MUST pass:
+2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.6`, `master` `bb6bc4d`):** Any edit to `compiler/**/*.vyn` MUST pass:
    ```powershell
-   .\bin\vync.exe build compiler/main.vyn -Os --verify-ir -o _s1.exe
-   .\_s1.exe build compiler/main.vyn -Os --verify-ir -o _s2.exe
-   .\_s2.exe build compiler/main.vyn -Os --verify-ir -o _s3.exe
+   .\bin\vync.exe build compiler/main.vyn -Os -o s1.exe
+   .\s1.exe build compiler/main.vyn -Os --verify-ir -o s2.exe
+   .\s2.exe build compiler/main.vyn -Os --verify-ir -o s3.exe
    ```
-   - Verified `-Os --verify-ir` (`3,632` fns, `105,353` BBs, `789,231` SSA insts, **`0` IR errors**): `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 903AA966D874E2119EE1D7C428162B8FE9453BD633EF17E422B4F77D9264DC28` (`3,210,240` B `win-x64`, `DllCharacteristics=0xC560` Win64 CFG + CETCOMPAT + W^X + High-Entropy ASLR; `0 S1` across `2,663` Win64 SEH `RUNTIME_FUNCTION`s, `162` unique UNWIND_INFOs).
-   - Cross-compiled & JIT artifacts (rebuilt from deterministic Stage 3 `bin/vync.exe`):
-     - `bin/vync_jit.dll`: `2,029,056` B (`SHA256=46DDA3616640E9904D205989DD823063CF45923CAAFB98071A7EBF1F975E1ED4`; `0 S1` across `1,781` SEH `RUNTIME_FUNCTION`s, `137` unique UNWIND_INFOs)
-     - `bin/vync-linux-x64`: `3,179,752` B (`SHA256=E662731E4BA65C33E62C523C0CA4D5E1C524694ECF88D4524AC22E6C1EBFE9C1`)
-     - `bin/vync-macos-arm64`: `3,764,960` B (`SHA256=839A875D7A9621F84EA94CFA5DB117DC9DEE4FDFEBF3B7D937E9E3CCD1145B8D`)
+   - Verified `-Os --verify-ir` (`4,029` fns, `113,560` BBs, `853,279` SSA insts, **`0` IR errors**, `722,400` MIR+E-Graph rewrites, `12,273` RegAlloc spills down `-80.8%` from `63,894`): `SHA256(s2.exe) == SHA256(s3.exe) == SHA256(bin/vync.exe) = 90825793DCC61D0DF507EA41BBE0C42B171716379078EEECD141D6D0721B6AE9` (`3,477,504` B `win-x64`, `~2.85s` self-host build; `0 S1` across `3,039` Win64 SEH `RUNTIME_FUNCTION`s, `159` unique UNWIND_INFOs).
+   - Cross-compiled & JIT artifacts (rebuilt from deterministic Stage 3 `s3.exe`):
+     - `bin/vync_jit.dll`: `2,204,160` B (`SHA256=0722B17F60DBA53CC7E7ADDACD5B3A952E3A9786A783D1D730EB9E6739082812`)
+     - `bin/vync-linux-x64`: `3,429,720` B (`SHA256=C021FE287593871C819CAC86C0480B52BB67687DB6AEE4F451C3039F2DA7389B`)
+     - `bin/vync-macos-arm64`: `4,045,664` B (`SHA256=A3AD39FBEA881FA97818B437E495B6C2B98575AAA13CE40B103FD167A6874131`)
 3. **Full Regression & Verification Gate:**
-   - [`tests/pass/*.vyn`](../../tests/pass/): **`269 / 269`** pass (verified via `verify_gate.vyn` + `strict_gate.vyn -- --exec --repro`, incl. all 51 wired security `@test`s, 5 GPUI AI-stream `@test`s, `sec_vibe_safe_audit_v5_regression.vyn`, `stdlib_gpui_shaders_xplat_standalone_import.vyn`, `ui_gpui_code_dock_term_suite.vyn`, and `ui_gpui_canvas_widgets_pro_suite.vyn`).
-   - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`395 / 395`** rejected with exact `E0xxx` enforcement & zero compiler crashes (`rc!=101`), incl. 16 Borrow/SMT/Drop/Typestate/Deadlock/Fortress/Cap `_v8_` locks and exact `code@line:col` golden lock (`tests/fail_compile.lock`).
+   - [`tests/pass/*.vyn`](../../tests/pass/): **`291 / 291`** pass (verified via `verify_gate.vyn` + `strict_gate.vyn -- --exec --repro`, `findings=0`, incl. all Rust-parity & architecture upgrade suites, 25 GPUI D3D11 suites serialized post-shard, and 51 wired security `@test`s).
+   - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`429 / 429`** rejected with exact `E0xxx` enforcement & zero compiler crashes (`rc!=101`), locked verbatim (`code@line:col`, emission order) in `tests/fail_compile.lock`.
    - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`230 / 230`** WebAssembly 3.0 suites (6/6 dedicated + 224/224 portable stdlib/test suites, incl. `ui_gpui_code_dock_term_suite.vyn` & `ui_gpui_canvas_widgets_pro_suite.vyn`).
    - **1.1M+ Vibe-Safe Stress, Security & Leak Suite (Pure Vyn):** `1,100,000` real cases × 2 configs (`-O2 --shield` `17.0s`, Final RSS `54.8 MB`, Cat 1 RSS delta `+16 KB`; `-O3` `12.5s`, Cat 1 RSS delta `+40 KB`) -> **`2,200,000` executions, `0` fails**.
    - **VynProbe `vyn_check` (`security_audit` + `review`):** **`674 / 674`** files across `compiler/` (97), `std/` (303), `tools/` (8), `tests/pass/` (266) -> **`APPROVED_100%` (`100/100`, `0` C/H/M/L bugs)**.
@@ -31,14 +31,14 @@
 
 ---
 
-## 2. Layered Compiler Architecture (`compiler/` — 97 Files, 10 Subsystems)
+## 2. Rust-Layered Compiler Architecture (`compiler/` — 102 Files, 10 Subsystems)
 
 | Subsystem | Files | Key Modules & Responsibilities |
 | :--- | ---: | :--- |
-| **Root Driver** | 1 | `main.vyn` — CLI (`check`, `run`, `build`, `test`, `fmt`, `doc`, `lsp`, `repl`, `mcp`, `hot-compile`, `targets`, `init/add/remove/audit`), exact import-graph pre-sizer, `--` runtime arg forwarding, auto-cleaned temp `.exe`, `.map` emitter |
-| **`frontend/`** | 11 | `ast.vyn` (lossless 32-bit `ty_wrap`/`ty_unwrap`), `lexer.vyn`, `parser.vyn` / `parser_expr.vyn` / `parser_stmt.vyn` (max depth `256` -> `E0020`, bounded `match` arms `1024`), `syntax_v2.vyn` (Flow syntax + `nk_or_return` slot-4 `cblk` cap/subst), `polyglot_lower.vyn`, `c_import.vyn`, `comptime.vyn` (`E0604`), `diagnostics.vyn` (`E0001..E0838`, `--json`) |
-| **`sema/`** | 16 | `types.vyn`, `expr_check.vyn`, `generics.vyn`, `borrow.vyn` + `borrow_oracle.vyn` + `borrow_summary.vyn` (NLL Borrow Checker V4–V8 `E0201`–`E0216`), `drop_borrow.vyn` (RAII `Drop` `E0806`–`E0810`), `deadlock.vyn` (Lock-order cycle & guard transfer `E0838`), `fortress.vyn` (`E0830`–`E0837`, `@zeroize`, interproc CT/secret summaries), `perceus.vyn` (`&T` escape `E0101`–`E0102`, `E0301`), `effects.vyn` (`E0501`–`E0602`), `effect_lower.vyn`, `smt.vyn` (`E0701`–`E0703`), `typestate.vyn` (`E0720`–`E0723`), `pass_registry.vyn`, `frame_arena.vyn` |
-| **`middle/`** | 13 | `vynir_opt.vyn` (`DCE-0`, freq-weighted bottom-up inliner, `SRoA`, shield-safe `ConstProp`/`GVN`/`CSE`, dead-branch folding, trap-free `LICM`), `mir.vyn` (Flat-Arena CFG + Block-Arg SSA `VynMIR` + `--verify-ir`), `mir_opt.vyn`, `mir_egraph.vyn` (`4096`-slot E-Graph), `mir_regalloc.vyn` (Linear-Scan RegAlloc v2), `autodiff_{fwd,rev,gpu}.vyn`, `async_sm.vyn`, `multiversion.vyn`, `pgo_bolt.vyn` |
+| **Root Driver** | 1 | `main.vyn` — CLI (`check`, `run`, `build`, `test`, `miri`, `fmt`, `doc`, `lsp`, `repl`, `mcp`, `hot-compile`, `targets`, `init/add/remove/audit`), O(1) decl-dedup module loader, geometric 2x probe buffer, `--` runtime arg forwarding, `.map` emitter |
+| **`frontend/`** | 12 | `ast.vyn` + `diagnostics.vyn` (`E0001..E0838`, `--json`); `parse/{lexer,parser,expr,stmt,c_import}.vyn` (max depth `256`, concrete specialized `impl Trait for Box[T]` mangling); `expand/derive_macro.vyn` (`@derive`, hygienic declarative `macro`, runs before HIR lowering); `hir/{lower_adt,lower_closure,lower_polyglot,lower_effects}.vyn` (`enum`/niche/`match`/`defer` + E0504 hash-indexed cap sandbox, closures, lists, effects) |
+| **`sema/`** | 17 | `driver.vyn` (master orchestrator, early `bt_diag_ring_ensure(sym)`), `const_eval.vyn` (`E0604`, O(1) `sym_find_fn_idx`), `effects.vyn` (`E0501`–`E0602`), `pass_registry.vyn`; `ty/{types,layout,traits,generics,expr_check}.vyn` (`LayoutTable`, blankets, assoc types, concrete generic trait impls, enum payload `Send`/`Sync`, `dyn Trait` object-safety & upcasting); `borrow/{check,drop_check,lifetimes,summary,oracle}.vyn` (NLL/Polonius `E0201`–`E0216`, explicit `'a` BFS outlives `E0101`–`E0102`, RAII `Drop`/dropck `E0806`–`E0810`, full-depth field-chain aliasing); `verify/{smt,typestate,fortress,deadlock}.vyn` |
+| **`middle/`** | 15 | `mir/{build,opt,egraph,fusion_opt,borrow_perceus,vectorize,regalloc,coroutine,miri}.vyn` (O(1) callee lookup, `op_wrap_add`+`len()` RCE, pre-loop LICM, Rules 3/4 E-Graph extraction, alias-sound `borrow_perceus`, O(I) SLP/loop vectorizer, `mir_regalloc_v3` with local liveness spill-slot reuse & last-use coalescing, zero-state await-free inline coroutine CF, Miri-v2 Tree Borrows per-`aid` index + MIR cache); `opt/{vynir_opt,pgo_bolt,multiversion}.vyn`; `autodiff/{fwd,rev,gpu}.vyn` |
 | **`codegen/`** | 21 | `x86_asm.vyn` (`data_off_ai_pool_lock=0x180`, `data_off_slab_lock=0x200`, `data_off_mt_active=0x204`), `runtime_core.vyn` (15-class O(1) slab up to 2 MB + `--shield` Zero-on-Free + Safe-Linking + PIE stack backtrace), `runtime_ai_simd.vyn` (Dekker physical-core AI pool + 2D-sharded `KC=48` 2x-unrolled FMA3 GEMM + fast `h_buf_fill_u32`), `intrinsics_{core,domain}.vyn`, `calls.vyn`, `x86_64/{driver,expr,stmt,reg_scan,loops_opt,loops_simd}.vyn`, `mc_{cfg,peephole,relax}.vyn`, `mir_{x86_64,arm64}.vyn`, `arm64*.vyn` (incl. native AArch64 `bswap32`/`rotl32`/`rotr32`), `rv64.vyn` |
 | **`backend/`** | 10 | `wasm.vyn` / `wasm_runtime.vyn` / `wasm_opt.vyn` / `wasm_selfhost.vyn` (WASM 3.0 `Relaxed SIMD`, `Tail Calls`, `0xFE` Atomics, `--emit-js`, `--emit-wit`, `vync.wasm`), `gpu_abi_gate.vyn` (`@repr(std430)`), `gpu_spirv*.vyn` (Vulkan 1.3), `gpu_ptx.vyn`, `gpu_metal_wgsl.vyn`, `gpu_tile.vyn` |
 | **`linker/`** | 4 | `pe.vyn` (Win64 `PE32+` `.exe`/`.dll`/`.pyd`, `.idata`, `.edata`, `.pdata` SEH, strict `W^X`, real Control Flow Guard `0xC560` + `IMAGE_LOAD_CONFIG_DIRECTORY64` + `GFIDS` + `.reloc`, `CETCOMPAT`), `unix_bare.vyn` (Linux Static-PIE `ELF64`, macOS `Mach-O 64` 16 KB aligned + native `LC_CODE_SIGNATURE` with `cd_id_len=5` `"vync\0"`, Multiboot2), `debug_info.vyn` (`DWARF5`/`PDB`) |
@@ -143,6 +143,12 @@ Because module merging uses a flat namespace, **every new module MUST prefix hel
    - **`nk_or_return()` Slot 4 (`cblk`) Rule:** Every AST walker (`syntax_v2.vyn`, `perceus.vyn`, `smt.vyn`, `typestate.vyn`, `deadlock.vyn`, `fortress.vyn`, `attest.vyn`) MUST scan slot 4 (`ast_get(nodes, nid, 4)`) where `defer` cleanup blocks attach.
    - **Borrow / Sema V8 Soundness Locks (`tests/fail_compile/*_v8_*.vyn`):** Keep `smt_node_preserves_buf_param` fail-closed on alias mutators (C1); `smt_set_lo`/`hi` must preserve `i64::MIN`/`MAX` singletons without false `UNSAT`; `borrow.vyn` must enforce `mpm != apm` + `sub_moves` branch snapshots (H1), hybrid `ok`/struct/tuple/`or return` `E0207` (C3–C4) while allowing direct owned `ByteBuf`/`IntBuf` returns (`frame_arena_basic`), and `drop_borrow.vyn` must reject composite Drop field moves & loop-`continue` outer-Drop moves (`E0806`).
    - **Omni-Debugger `@secret` & Sandbox Invariants (`compiler/debug/`):** Cross-frame RBP-walk redaction (`OevalCtx.regs[20..22]`) across `disassemble`, time-travel GPRs, `variables`, and watchpoints; MCP sandbox (`ctrl[26] >= 2`) blocks `tele`/`w`/`rw`/`b *addr` and detaches Win64 stdout (`ctrl[26] >= 1`); `odbg_is_safe_source_path` enforces `.vyn` + rejects Windows DOS devices (`CON.vyn`..`LPT9`).
+   - **Rust-Parity & Layered Architecture Invariants (`50ef4d2`..`bb6bc4d`):**
+     - `sema/driver.vyn` MUST call `bt_diag_ring_ensure(sym)` before building `s_meta_base`/`f_meta_base` so early `E0101`/`E0412` never clobber `sym` field tables into `@1:1`.
+     - `main.vyn` & `wasm_selfhost.vyn` MUST run `bt_derive_macro_prepare` BEFORE `polyglot_lower_program` and `bt_effects_lower_program`.
+     - `std/no_alloc_core.vyn` owns `ord_relaxed..ord_seq_cst` & `unsafe fn atomic_{load,store}_ord`; `std/safe_sync.vyn` MUST route `SafeAtomicI64`/`SafeAtomicBool` through them (`order >= ord_seq_cst()` -> `atomic_store_i64` SeqCst, `< 4` -> `atomic_store_rel_i64`) so Miri-v2 `E0824` validates ordering.
+     - `merkle_cache.vyn` MUST normalize `pmode_indir`/`pmode_mut_indir` via `mk_norm_pmode` so pre- and post-`mark_indirect_struct_params_ax` layout salts match.
+     - `std/gpui_stream.vyn` uses `D3D11_USAGE_DEFAULT` + `UpdateSubresource` (slot 48) for BGRA video rings (avoids NVIDIA 235-frame `Map(WRITE_DISCARD)` rename-ring stalls); `tools/strict_gate.vyn` runs `ui_gpui_*` serially post-shard to avoid DXBC cache / GPU contention races.
 2. **Stdlib Security & Zero-Leak Guards:**
    - **Zero Temp-`str` Leaks on Hot Crypto/Auth/WS Paths:** Avoid discarding `buf_to_owned_str` / `str_from_i64` / `+` temporaries inside verification helpers (`hmac_sha256_verify`, `totp_verify`, `jwt_verify_*`, `oauth2_pkce_*`, `argon2id_hash_new`, `ws_accept_key`); format into a local `ByteBuf`, slice with `buf_slice_str`, wipe (`_crypto_wipe_buf`), and `buf_free` (`0 B` leaked/call, eliminates CWE-316 residue).
    - **ARM64 Portable Crypto:** `std/auth.vyn`, `std/mysql.vyn`, `std/crypto.vyn` use portable bit-ops + native AArch64 `bswap32`/`rotl32`/`rotr32` (`REV`/`RORV`) so TOTP/SHA-1/SHA-256 never zero-collapse on ARM64.
@@ -197,9 +203,13 @@ python tools/migrate_to_vyn.py --verify
 
 ---
 
-## 10. Progress & Hardening Ledger (as of `master` `4e3cda9`)
+## 10. Progress & Hardening Ledger (as of `master` `bb6bc4d`)
 
 ### Completed Milestones
+- **Rust-Parity Integration & Rust-Layered Architecture Upgrade (`50ef4d2` -> `4101480` -> `bb6bc4d`):**
+  - Reviewed and hardened `feat/rust-parity` (7 commits `ebfa901..d24d64c`: `dyn Trait` fat pointers + supertrait upcasting, explicit `'a` lifetimes & Polonius CFG loans, `@derive` + hygienic declarative `macro`, true union & multi-level enum niche, MIR coroutines, SLP/loop auto-vectorizer, Miri-v2 Tree Borrows, `.vyni` v2, `std/no_alloc_core`, `std/alloc`, `std/safe_sync`), fixed all CRITICAL/HIGH/MEDIUM audit + 48 SG33/SG34/SG35 findings, and merged into `master` (`50ef4d2`; `0` unmerged branches remaining).
+  - Reorganized `compiler/` into Rust-style sub-layers (`41` `git mv` renames, `0` circular imports, deleted dead `compiler/middle/async_sm.vyn`, replaced `syntax_v2.vyn` with `frontend/hir/lower_adt.vyn`, moved `comptime` -> `sema/const_eval.vyn` and `ty_layout` -> `sema/ty/layout.vyn`).
+  - Eliminated P0 soundness & performance bottlenecks across Stdlib, Frontend, Sema, MIR, RegAlloc, Codegen, ICF, and Merkle Cache: self-host `bin/vync.exe` build `4,415 ms -> 2,853 ms` (`-35.4%`), `s2 --verify-ir` `8,704 ms -> 5,209 ms` (`-40.2%`), `SSA RegAlloc spills` `63,894 -> 12,273` (`-80.8%`), `bin/vync.exe` size `-53.2 KB`, `verify_gate` `160.8s -> 109.0s` (`-32.2%`), `strict_gate --exec --repro` `findings=0`, `verify_gate` `291/291` + `429/429`, `SEH` `0 S1`, `Alive2` `PASS`, `hygiene` `0 errors`.
 - **Branch Unification (`5363d9f` -> `1286d3b` -> `aeb09d0` -> `4e3cda9`):** Merged `feat/borrow-verify-diag-v4` (Borrow V4–V7.1, RAII Drop, Deadlock `E0838`, Fortress, SMT, Typestate) + `audit/full-code-review` (400/405 remediations) cleanly into `master` with `0` unmerged branches remaining (`git branch --no-merged master` empty).
 - **Architecture Standardization:** Extracted `compiler/sema/borrow_oracle.vyn` (`786` LOC) -> all `97/97` `compiler/**/*.vyn` files `<= 4,788` LOC (`< 4,800` hygiene cap), `0` hygiene errors, `0` legacy `.ax`/brand drift.
 - **Deep Red-Team Hardening & Leak Elimination (`aeb09d0`):**
@@ -211,7 +221,7 @@ python tools/migrate_to_vyn.py --verify
 - **Full Verification Proof on Deterministic Stage 3 `bin/*`:** `S2 == S3` (`0` IR errors), `verify_gate` `266/266` + `395/395` (`661/661`), WASM `227/227`, VynSmith `100/100 × 6`, Alive2 `PASS`, strict SEH (`vync.exe` + `vync_jit.dll`), GPU/ABI `PASS`, `1,100,000` cases × 2 (`-O2 --shield` & `-O3`, `0` fails), `vyn_check` `674/674` `APPROVED_100%`.
 
 ### Pending Next Steps (Prioritized Backlog)
-1. **Push & Workspace Cleanup:** `git push origin master` (`master` currently ahead `origin/master` by `95` commits) to run Linux/macOS host CI on cross-built `bin/vync-linux-x64` & `bin/vync-macos-arm64`; remove 5 merged worktrees (`Languague-{anti-crack,borrow-v4,code-review,dbg-v2,prodfix}`) and 6 merged local branches.
-2. **`--shield` Full Gate & LOC Headroom:** Run full `verify_gate.vyn` with `--shield` across all 266 pass suites; split `compiler/codegen/x86_64/expr.vyn` (`4,788/4,800` LOC) and `compiler/codegen/arm64.vyn` (`4,775/4,800` LOC) before adding new features.
-3. **ARM64 & WASI Parity:** Implement `emit_test_runner_entry` (`@test` / `vync test`) on ARM64; delegate `odbg_remove_file` (`compiler/debug/dbg_io.vyn`) to `sys_fs_remove` for WASI temp cleanup.
-4. **Non-Production Baseline Cleanup (Optional):** Clear residual `verify_project.ps1` flags in untouched `benchmarks/`, `tests/audit/*.py`, `examples/basics/flow_syntax_showcase.vyn`, and `tools/check_repo_hygiene.py:154`.
+1. **MIR Coverage & SSA Phi Mem2Reg:** Implement true SSA Phi (`mop_blk_arg`) in `compiler/middle/mir/opt.vyn::mir_pass_mem2reg`, lower `mop_stack_buf`/`T ! E`/`dyn Trait`/`str` expressions & ARM64 `pmode_indir` natively in MIR to raise MIR codegen coverage and cut remaining AST fallbacks.
+2. **Single Unified `LayoutTable`:** Consolidate remaining `sym[36]`/`raw_type_info`/`ct_layout_typespec` layout paths into `compiler/sema/ty/layout.vyn` and expand enum niche optimization to `ty_niche_null_ptr` / `ty_niche_str_len`.
+3. **Workspace Hygiene & LOC Headroom:** Prune stale merged local worktrees (`Languague-{anti-crack,borrow-v4,code-review,dbg-v2,egraph-rules,gpui-fix,prodfix,rust-parity}`) and merged local branches when ready; split `compiler/codegen/x86_64/expr.vyn` (`4,797/4,800` LOC) before adding new x86-64 AST features.
+4. **ARM64 & WASI Parity:** Implement `emit_test_runner_entry` (`@test` / `vync test`) on ARM64; delegate `odbg_remove_file` (`compiler/debug/dbg_io.vyn`) to `sys_fs_remove` for WASI temp cleanup.
