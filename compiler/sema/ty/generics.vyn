@@ -6,6 +6,7 @@
 use compiler::frontend::ast
 use compiler::frontend::expand::derive_macro
 use compiler::sema::pass_registry
+use compiler::sema::limits
 use compiler::sema::ty::traits
 
 // Helper: check if `nk_fn` has at least one type generic param (`gkind == 0`)
@@ -526,9 +527,257 @@ struct MonoCtx {
     out_fns: IntBuf
     inst_structs: IntBuf
     inst_fns: IntBuf
+    prov: IntBuf
+    fn_prov: IntBuf
     s_live_off: i64
     s_live_cap: i64
     f_out_cap: i64
+}
+
+// Canonical segment equality for mangled generic names (`int`==`i64`, `float`==`f64`, `string`==`str`, `f32x4`==`vec4`).
+fn mono_seg_eq(pool: ByteBuf, o1: i64, l1: i64, o2: i64, l2: i64) -> bool {
+    if l1 == l2 and pool_str_eq2(pool, o1, l1, o2) { return true }
+    if (pool_str_eq_lit(pool, o1, l1, "int") or pool_str_eq_lit(pool, o1, l1, "i64")) and (pool_str_eq_lit(pool, o2, l2, "int") or pool_str_eq_lit(pool, o2, l2, "i64")) { return true }
+    if (pool_str_eq_lit(pool, o1, l1, "float") or pool_str_eq_lit(pool, o1, l1, "f64")) and (pool_str_eq_lit(pool, o2, l2, "float") or pool_str_eq_lit(pool, o2, l2, "f64")) { return true }
+    if (pool_str_eq_lit(pool, o1, l1, "string") or pool_str_eq_lit(pool, o1, l1, "str")) and (pool_str_eq_lit(pool, o2, l2, "string") or pool_str_eq_lit(pool, o2, l2, "str")) { return true }
+    if (pool_str_eq_lit(pool, o1, l1, "f32x4") or pool_str_eq_lit(pool, o1, l1, "vec4")) and (pool_str_eq_lit(pool, o2, l2, "f32x4") or pool_str_eq_lit(pool, o2, l2, "vec4")) { return true }
+    return false
+}
+
+fn mono_mangled_seg_cnt(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if slen <= 0 { return 1 }
+    mut cnt := 1
+    mut i := 0
+    while i + 1 < slen {
+        if buf_get(pool, soff + i) == 95 and buf_get(pool, soff + i + 1) == 95 {
+            cnt += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return cnt
+}
+
+// Ordered `__`-delimited segment subsequence check for flat mangled generic type names (`i64` <=_he `Box__i64`).
+fn mono_mangled_embeds(pool: ByteBuf, sso: i64, ssl: i64, bso: i64, bsl: i64) -> bool {
+    if ssl <= 0 or bsl <= 0 { return false }
+    mut si := 0
+    mut bi := 0
+    while si < ssl {
+        mut se := si
+        while se < ssl {
+            if se + 1 < ssl and buf_get(pool, sso + se) == 95 and buf_get(pool, sso + se + 1) == 95 { break }
+            se += 1
+        }
+        seg_l := se - si
+        mut matched := false
+        while bi < bsl {
+            mut be := bi
+            while be < bsl {
+                if be + 1 < bsl and buf_get(pool, bso + be) == 95 and buf_get(pool, bso + be + 1) == 95 { break }
+                be += 1
+            }
+            bseg_l := be - bi
+            bi = if be + 1 < bsl { be + 2 } else { bsl }
+            if mono_seg_eq(pool, sso + si, seg_l, bso + (be - bseg_l), bseg_l) {
+                matched = true
+                break
+            }
+        }
+        if not matched { return false }
+        si = if se + 1 < ssl { se + 2 } else { ssl }
+    }
+    return true
+}
+
+fn mono_ty_size(nodes: IntBuf, extra: IntBuf, pool: ByteBuf, tnid: i64, depth: i64) -> i64 {
+    if tnid <= 0 or depth > lim_default_value(lim_type_depth()) { return 0 }
+    k := ast_kind(nodes, tnid)
+    if k == nk_ty_named() {
+        ta_off := ast_get(nodes, tnid, 3)
+        ta_cnt := ast_get(nodes, tnid, 4)
+        if ta_cnt > 0 {
+            mut sz := 1
+            mut i := 0
+            while i < ta_cnt {
+                sz += mono_ty_size(nodes, extra, pool, ibuf_get(extra, ta_off + i), depth + 1)
+                i += 1
+            }
+            return sz
+        }
+        return mono_mangled_seg_cnt(pool, ast_get(nodes, tnid, 1), ast_get(nodes, tnid, 2))
+    }
+    if k == nk_ty_ref() or k == nk_ty_tainted() or k == nk_ty_array() or k == nk_ty_refined() {
+        return 1 + mono_ty_size(nodes, extra, pool, ast_get(nodes, tnid, 1), depth + 1)
+    }
+    if k == nk_ty_result() {
+        return 1 + mono_ty_size(nodes, extra, pool, ast_get(nodes, tnid, 1), depth + 1) + mono_ty_size(nodes, extra, pool, ast_get(nodes, tnid, 2), depth + 1)
+    }
+    if k == nk_ty_tuple() {
+        off := ast_get(nodes, tnid, 1)
+        cnt := ast_get(nodes, tnid, 2)
+        mut sz := 1
+        mut i := 0
+        while i < cnt {
+            sz += mono_ty_size(nodes, extra, pool, ibuf_get(extra, off + i), depth + 1)
+            i += 1
+        }
+        return sz
+    }
+    return 1
+}
+
+// Normalize mixed structured (`ta_cnt > 0`) vs flat mangled (`ta_cnt == 0`) named types via scratch tail in `pool`.
+fn mono_mixed_named_embeds(nodes: IntBuf, extra: IntBuf, pool: ByteBuf, small_tnid: i64, big_tnid: i64) -> bool {
+    saved := buf_len(pool)
+    s_start := buf_len(pool)
+    mono_append_type_mangle(pool, nodes, extra, small_tnid)
+    s_len := buf_len(pool) - s_start
+    b_start := buf_len(pool)
+    mono_append_type_mangle(pool, nodes, extra, big_tnid)
+    b_len := buf_len(pool) - b_start
+    ok := mono_mangled_embeds(pool, s_start, s_len, b_start, b_len)
+    buf_truncate(pool, saved)
+    return ok
+}
+
+// Kruskal Homeomorphic Embedding (`small_tnid <=_he big_tnid`) on structured and mangled type ASTs.
+fn mono_ty_embeds(nodes: IntBuf, extra: IntBuf, pool: ByteBuf, small_tnid: i64, big_tnid: i64, depth: i64) -> bool {
+    if depth > 16 or depth > lim_default_value(lim_type_depth()) { return false }
+    if small_tnid <= 0 or big_tnid <= 0 { return small_tnid == big_tnid }
+    if small_tnid == big_tnid { return true }
+    sk := ast_kind(nodes, small_tnid)
+    bk := ast_kind(nodes, big_tnid)
+    // 1. Diving rule: small embeds into any proper child of big
+    if bk == nk_ty_named() {
+        bta_o := ast_get(nodes, big_tnid, 3)
+        bta_c := ast_get(nodes, big_tnid, 4)
+        mut i := 0
+        while i < bta_c {
+            if mono_ty_embeds(nodes, extra, pool, small_tnid, ibuf_get(extra, bta_o + i), depth + 1) { return true }
+            i += 1
+        }
+    } else if bk == nk_ty_ref() or bk == nk_ty_tainted() or bk == nk_ty_array() or bk == nk_ty_refined() {
+        if mono_ty_embeds(nodes, extra, pool, small_tnid, ast_get(nodes, big_tnid, 1), depth + 1) { return true }
+    } else if bk == nk_ty_result() {
+        if mono_ty_embeds(nodes, extra, pool, small_tnid, ast_get(nodes, big_tnid, 1), depth + 1) { return true }
+        if mono_ty_embeds(nodes, extra, pool, small_tnid, ast_get(nodes, big_tnid, 2), depth + 1) { return true }
+    } else if bk == nk_ty_tuple() {
+        bo := ast_get(nodes, big_tnid, 1)
+        bc := ast_get(nodes, big_tnid, 2)
+        mut i := 0
+        while i < bc {
+            if mono_ty_embeds(nodes, extra, pool, small_tnid, ibuf_get(extra, bo + i), depth + 1) { return true }
+            i += 1
+        }
+    }
+    // 2. Coupling rule: matching top-level constructors with component-wise embedding
+    if sk != bk { return false }
+    if sk == nk_ty_unit() { return true }
+    if sk == nk_ty_ref() or sk == nk_ty_tainted() or sk == nk_ty_array() or sk == nk_ty_refined() {
+        return mono_ty_embeds(nodes, extra, pool, ast_get(nodes, small_tnid, 1), ast_get(nodes, big_tnid, 1), depth + 1)
+    }
+    if sk == nk_ty_result() {
+        return mono_ty_embeds(nodes, extra, pool, ast_get(nodes, small_tnid, 1), ast_get(nodes, big_tnid, 1), depth + 1) and mono_ty_embeds(nodes, extra, pool, ast_get(nodes, small_tnid, 2), ast_get(nodes, big_tnid, 2), depth + 1)
+    }
+    if sk == nk_ty_tuple() {
+        sc := ast_get(nodes, small_tnid, 2)
+        bc := ast_get(nodes, big_tnid, 2)
+        if sc != bc { return false }
+        so := ast_get(nodes, small_tnid, 1)
+        bo := ast_get(nodes, big_tnid, 1)
+        mut i := 0
+        while i < sc {
+            if not mono_ty_embeds(nodes, extra, pool, ibuf_get(extra, so + i), ibuf_get(extra, bo + i), depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if sk == nk_ty_table() or sk == nk_ty_dyn() {
+        return ast_get(nodes, small_tnid, 2) == ast_get(nodes, big_tnid, 2) and pool_str_eq2(pool, ast_get(nodes, small_tnid, 1), ast_get(nodes, small_tnid, 2), ast_get(nodes, big_tnid, 1))
+    }
+    if sk == nk_ty_named() {
+        sso := ast_get(nodes, small_tnid, 1); ssl := ast_get(nodes, small_tnid, 2)
+        sta_o := ast_get(nodes, small_tnid, 3); sta_c := ast_get(nodes, small_tnid, 4)
+        bso := ast_get(nodes, big_tnid, 1); bsl := ast_get(nodes, big_tnid, 2)
+        bta_o := ast_get(nodes, big_tnid, 3); bta_c := ast_get(nodes, big_tnid, 4)
+        if sta_c > 0 and sta_c == bta_c {
+            if not mono_seg_eq(pool, sso, ssl, bso, bsl) { return false }
+            mut i := 0
+            while i < sta_c {
+                if not mono_ty_embeds(nodes, extra, pool, ibuf_get(extra, sta_o + i), ibuf_get(extra, bta_o + i), depth + 1) { return false }
+                i += 1
+            }
+            return true
+        }
+        if sta_c == 0 and bta_c == 0 {
+            return mono_mangled_embeds(pool, sso, ssl, bso, bsl)
+        }
+        return mono_mixed_named_embeds(nodes, extra, pool, small_tnid, big_tnid)
+    }
+    return false
+}
+
+// Returns true iff every type arg in `small_ta_off` homeomorphically embeds into `big_ta_off` with strictly larger AST size.
+fn mono_ty_arg_list_embeds(nodes: IntBuf, extra: IntBuf, pool: ByteBuf, small_ta_off: i64, big_ta_off: i64, ta_cnt: i64) -> bool {
+    if ta_cnt <= 0 { return false }
+    mut small_tot := 0
+    mut big_tot := 0
+    mut i := 0
+    while i < ta_cnt {
+        st := ibuf_get(extra, small_ta_off + i)
+        bt := ibuf_get(extra, big_ta_off + i)
+        if not mono_ty_embeds(nodes, extra, pool, st, bt, 0) { return false }
+        small_tot += mono_ty_size(nodes, extra, pool, st, 0)
+        big_tot += mono_ty_size(nodes, extra, pool, bt, 0)
+        i += 1
+    }
+    return big_tot > small_tot
+}
+
+fn mono_prov_push(mc: MonoCtx, tpl_nid: i64, parent_id: i64, ta_off: i64, ta_cnt: i64) -> i64 {
+    cnt := ibuf_get(mc.prov, 1)
+    if cnt >= 4096 { return -1 }
+    ibuf_push(mc.prov, tpl_nid)
+    ibuf_push(mc.prov, parent_id)
+    ibuf_push(mc.prov, ta_off)
+    ibuf_push(mc.prov, ta_cnt)
+    ibuf_set(mc.prov, 1, cnt + 1)
+    return cnt
+}
+
+// Detect growing polymorphic recursion chains along the active instantiation ancestor stack (`E0408`).
+// Requires >= 2 strictly growing embedding steps (`anc2 <=_he anc1 <=_he cur` with `size(anc2) < size(anc1) < size(cur)`)
+// so finite 1-step concrete-target generic jumps (e.g. `jump_once[i64] -> jump_once[Box[i64]]`) do not false-positive.
+fn mono_check_poly_recursion(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, sp: i64) -> bool {
+    if ta_cnt <= 0 { return false }
+    mut pid := ibuf_get(mc.prov, 0)
+    cnt := ibuf_get(mc.prov, 1)
+    max_hops := lim_default_value(lim_type_depth())
+    mut cur_ta_off := ta_off
+    mut chain_hits := 0
+    mut hops := 0
+    while pid >= 0 and pid < cnt and hops < max_hops {
+        base := 2 + pid * 4
+        anc_tpl := ibuf_get(mc.prov, base)
+        anc_parent := ibuf_get(mc.prov, base + 1)
+        anc_ta_off := ibuf_get(mc.prov, base + 2)
+        anc_ta_cnt := ibuf_get(mc.prov, base + 3)
+        if anc_tpl == tpl_nid and anc_ta_cnt == ta_cnt {
+            if mono_ty_arg_list_embeds(mc.nodes, mc.extra, mc.pool, anc_ta_off, cur_ta_off, ta_cnt) {
+                chain_hits += 1
+                cur_ta_off = anc_ta_off
+                if chain_hits >= 2 {
+                    bt_record_err_ex(mc.sym, sp, 408, ast_span(mc.nodes, tpl_nid))
+                    return true
+                }
+            }
+        }
+        pid = anc_parent
+        hops += 1
+    }
+    return false
 }
 
 fn mono_find_tpl(pool: ByteBuf, nodes: IntBuf, list: IntBuf, soff: i64, slen: i64) -> i64 {
@@ -603,6 +852,19 @@ fn mono_inst_struct(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64) -> i64 
         bt_record_err_ex(mc.sym, ast_span(mc.nodes, tpl_nid), 411, 0)
         return packed
     }
+    if mono_check_poly_recursion(mc, tpl_nid, ta_off, ta_cnt, ast_span(mc.nodes, tpl_nid)) {
+        ibuf_push(mc.inst_structs, msoff)
+        ibuf_push(mc.inst_structs, mslen)
+        stub_sn := ast_alloc(mc.nodes, nk_struct(), ast_span(mc.nodes, tpl_nid))
+        ast_set(mc.nodes, stub_sn, 1, msoff); ast_set(mc.nodes, stub_sn, 2, mslen)
+        ibuf_push(mc.out_structs, stub_sn)
+        lidx_s := ibuf_len(mc.out_structs) - 1
+        if lidx_s < mc.s_live_cap {
+            ibuf_set(mc.extra, mc.s_live_off + lidx_s, stub_sn)
+            ast_set(mc.nodes, ibuf_get(mc.nodes, 7), 4, lidx_s + 1)
+        }
+        return packed
+    }
     ibuf_push(mc.inst_structs, msoff)
     ibuf_push(mc.inst_structs, mslen)
 
@@ -667,6 +929,9 @@ fn mono_inst_struct(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64) -> i64 
         ast_set(mc.nodes, ibuf_get(mc.nodes, 7), 4, live_idx + 1)
     }
     // Eagerly rewrite nested generic field types on `sn` so transitive auto-trait queries see concrete fields right away
+    prev_spid := ibuf_get(mc.prov, 0)
+    cur_spid := mono_prov_push(mc, tpl_nid, prev_spid, ta_off, ta_cnt)
+    ibuf_set(mc.prov, 0, cur_spid)
     fl_tmp := ibuf_new(8)
     mut fwi := 0
     while fwi < fcnt {
@@ -674,6 +939,7 @@ fn mono_inst_struct(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64) -> i64 
         fwi += 1
     }
     buf_free(move fl_tmp)
+    ibuf_set(mc.prov, 0, prev_spid)
 
     // Auto-instantiate all generic `impl[T] Base[T]` methods (`Base__method` -> `Base__Concrete__method`)!
     gfcnt := ibuf_len(mc.gen_fns)
@@ -701,11 +967,11 @@ fn mono_inst_struct(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64) -> i64 
     return packed
 }
 
-fn mono_inst_fn(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64) -> i64 {
-    return mono_inst_fn_named(mc, tpl_nid, ta_off, ta_cnt, -1, 0)
+fn mono_inst_fn(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, call_sp: i64 = 0) -> i64 {
+    return mono_inst_fn_named(mc, tpl_nid, ta_off, ta_cnt, -1, 0, call_sp)
 }
 
-fn mono_inst_fn_named(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, forced_soff: i64, forced_slen: i64) -> i64 {
+fn mono_inst_fn_named(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, forced_soff: i64, forced_slen: i64, call_sp: i64 = 0) -> i64 {
     bsoff := ast_get(mc.nodes, tpl_nid, 1)
     bslen := ast_get(mc.nodes, tpl_nid, 2)
     mut packed := 0
@@ -723,6 +989,8 @@ fn mono_inst_fn_named(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, force
         bt_record_err_ex(mc.sym, ast_span(mc.nodes, tpl_nid), 411, 0)
         return packed
     }
+    err_sp := if call_sp > 0 { call_sp } else { ast_span(mc.nodes, tpl_nid) }
+    is_poly_rec := mono_check_poly_recursion(mc, tpl_nid, ta_off, ta_cnt, err_sp)
     ibuf_push(mc.inst_fns, msoff)
     ibuf_push(mc.inst_fns, mslen)
 
@@ -775,7 +1043,7 @@ fn mono_inst_fn_named(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, force
     old_s6 := ast_get(mc.nodes, tpl_nid, 6)
     flags := ushr64(old_s6, 32)
     old_body := old_s6 & 0xFFFFFFFF
-    new_body := mono_clone_node(mc.pool, mc.nodes, mc.extra, sub, old_body)
+    new_body := if is_poly_rec { 0 } else { mono_clone_node(mc.pool, mc.nodes, mc.extra, sub, old_body) }
     buf_free(move sub)
 
     // Clone 20-word fn metadata block preserving @forbid_unsafe/@constant_time/@verified/@strict/@must_use/etc.,
@@ -798,6 +1066,8 @@ fn mono_inst_fn_named(mc: MonoCtx, tpl_nid: i64, ta_off: i64, ta_cnt: i64, force
     ast_set(mc.nodes, fn_n, 5, new_ret)
     ast_set(mc.nodes, fn_n, 6, (flags << 32) | (new_body & 0xFFFFFFFF))
     ibuf_push(mc.out_fns, fn_n)
+    fn_pid := if is_poly_rec { -1 } else { mono_prov_push(mc, tpl_nid, ibuf_get(mc.prov, 0), ta_off, ta_cnt) }
+    ibuf_push(mc.fn_prov, fn_pid)
     return packed
 }
 
@@ -992,7 +1262,7 @@ fn mono_rewrite_call(mc: MonoCtx, ltypes: IntBuf, nid: i64) {
         }
         ftpl := mono_find_tpl(mc.pool, mc.nodes, mc.gen_fns, soff, slen)
         if ftpl > 0 and mono_fn_type_param_cnt(mc.nodes, mc.extra, ftpl) == ta_cnt {
-            pk := mono_inst_fn(mc, ftpl, ta_off, ta_cnt)
+            pk := mono_inst_fn(mc, ftpl, ta_off, ta_cnt, ast_span(mc.nodes, nid))
             ast_set(mc.nodes, nid, 1, pk & 0xFFFFFFFF)
             ast_set(mc.nodes, nid, 2, ushr64(pk, 32))
             ast_set(mc.nodes, nid, 5, 0)
@@ -1038,7 +1308,7 @@ fn mono_rewrite_call(mc: MonoCtx, ltypes: IntBuf, nid: i64) {
             }
             if all_ok {
                 inf_off := mono_commit_list(mc.extra, resolved)
-                pk := mono_inst_fn(mc, ftpl, inf_off, tcnt)
+                pk := mono_inst_fn(mc, ftpl, inf_off, tcnt, ast_span(mc.nodes, nid))
                 ast_set(mc.nodes, nid, 1, pk & 0xFFFFFFFF)
                 ast_set(mc.nodes, nid, 2, ushr64(pk, 32))
             }
@@ -1218,6 +1488,62 @@ fn mono_rewrite_node(mc: MonoCtx, ltypes: IntBuf, nid: i64) {
     }
 }
 
+// Fixed-point monomorphization driver tracking active instantiation provenance for polymorphic recursion checks.
+fn mono_run_fixpoint_loop(mc: MonoCtx) {
+    mut s_done := 0
+    mut f_done := 0
+    mut round := 0
+    while round < 16 {
+        s_cur := ibuf_len(mc.out_structs)
+        f_cur := ibuf_len(mc.out_fns)
+        if s_done >= s_cur and f_done >= f_cur {
+            break
+        }
+        ltypes := ibuf_new(4096)
+        while s_done < s_cur {
+            ibuf_set(mc.prov, 0, -1)
+            snid := ibuf_get(mc.out_structs, s_done)
+            fl_off := ast_get(mc.nodes, snid, 3)
+            fl_cnt := ast_get(mc.nodes, snid, 4)
+            mut j := 0
+            while j < fl_cnt {
+                mono_rewrite_node(mc, ltypes, ibuf_get(mc.extra, fl_off + j))
+                j += 1
+            }
+            s_done += 1
+        }
+        while f_done < f_cur {
+            cur_pid := if f_done < ibuf_len(mc.fn_prov) { ibuf_get(mc.fn_prov, f_done) } else { -1 }
+            ibuf_set(mc.prov, 0, cur_pid)
+            fnid := ibuf_get(mc.out_fns, f_done)
+            ibuf_truncate(ltypes, 0)
+            poff := ast_get(mc.nodes, fnid, 3)
+            pcnt := ast_get(mc.nodes, fnid, 4) & 0xFFFF
+            mut pi := 0
+            while pi < pcnt {
+                pn := ibuf_get(mc.extra, poff + pi)
+                pty := ast_get(mc.nodes, pn, 4)
+                mono_rewrite_node(mc, ltypes, pty)
+                mono_rewrite_node(mc, ltypes, ast_get(mc.nodes, pn, 5))
+                if pty > 0 and ibuf_len(ltypes) <= 4092 {
+                    ibuf_push(ltypes, ast_get(mc.nodes, pn, 1))
+                    ibuf_push(ltypes, ast_get(mc.nodes, pn, 2))
+                    ibuf_push(ltypes, pty)
+                }
+                pi += 1
+            }
+            mono_rewrite_node(mc, ltypes, ast_get(mc.nodes, fnid, 5))
+            body := ast_get(mc.nodes, fnid, 6) & 0xFFFFFFFF
+            if body > 0 {
+                mono_rewrite_node(mc, ltypes, body)
+            }
+            f_done += 1
+        }
+        buf_free(move ltypes)
+        round += 1
+    }
+}
+
 // Entry Point: called at the top of `analyze_semantics_and_perceus` before symbol registration
 fn monomorphize_program_generics(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) {
     prog := ibuf_get(nodes, 7)
@@ -1298,58 +1624,16 @@ fn monomorphize_program_generics(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
 
     inst_structs := ibuf_new(2048)
     inst_fns := ibuf_new(2048)
-    mc := MonoCtx(pool, nodes, extra, sym, gen_structs, gen_fns, out_structs, out_fns, inst_structs, inst_fns, s_live_off, out_s_cap, out_f_cap)
+    prov := ibuf_new(2 + 4096 * 4)
+    ibuf_push(prov, -1)
+    ibuf_push(prov, 0)
+    fn_prov := ibuf_new(out_f_cap)
+    mut fpi := 0
+    init_f_cnt := ibuf_len(out_fns)
+    while fpi < init_f_cnt { ibuf_push(fn_prov, -1); fpi += 1 }
+    mc := MonoCtx(pool, nodes, extra, sym, gen_structs, gen_fns, out_structs, out_fns, inst_structs, inst_fns, prov, fn_prov, s_live_off, out_s_cap, out_f_cap)
 
-    // Fixed-point monomorphization loop (handles chained generic structs & generic fns calling generic fns)
-    mut s_done := 0
-    mut f_done := 0
-    mut round := 0
-    while round < 16 {
-        s_cur := ibuf_len(mc.out_structs)
-        f_cur := ibuf_len(mc.out_fns)
-        if s_done >= s_cur and f_done >= f_cur {
-            break
-        }
-        ltypes := ibuf_new(4096)
-        while s_done < s_cur {
-            snid := ibuf_get(mc.out_structs, s_done)
-            fl_off := ast_get(nodes, snid, 3)
-            fl_cnt := ast_get(nodes, snid, 4)
-            mut j := 0
-            while j < fl_cnt {
-                mono_rewrite_node(mc, ltypes, ibuf_get(extra, fl_off + j))
-                j += 1
-            }
-            s_done += 1
-        }
-        while f_done < f_cur {
-            fnid := ibuf_get(mc.out_fns, f_done)
-            ibuf_truncate(ltypes, 0)
-            poff := ast_get(nodes, fnid, 3)
-            pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
-            mut pi := 0
-            while pi < pcnt {
-                pn := ibuf_get(extra, poff + pi)
-                pty := ast_get(nodes, pn, 4)
-                mono_rewrite_node(mc, ltypes, pty)
-                mono_rewrite_node(mc, ltypes, ast_get(nodes, pn, 5))
-                if pty > 0 and ibuf_len(ltypes) <= 4092 {
-                    ibuf_push(ltypes, ast_get(nodes, pn, 1))
-                    ibuf_push(ltypes, ast_get(nodes, pn, 2))
-                    ibuf_push(ltypes, pty)
-                }
-                pi += 1
-            }
-            mono_rewrite_node(mc, ltypes, ast_get(nodes, fnid, 5))
-            body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
-            if body > 0 {
-                mono_rewrite_node(mc, ltypes, body)
-            }
-            f_done += 1
-        }
-        buf_free(move ltypes)
-        round += 1
-    }
+    mono_run_fixpoint_loop(mc)
 
     // Phase 6A: Synthesize `@derive(Eq, Clone, Default, Hash, Debug)` on all newly monomorphized generic structs!
     bt_derive_synthesize_structs(pool, nodes, extra, mc.out_structs, mc.out_fns)
@@ -1362,6 +1646,8 @@ fn monomorphize_program_generics(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
 
     tr_synthesize_blankets_post_mono(pool, nodes, extra, sym)
 
+    buf_free(move fn_prov)
+    buf_free(move prov)
     buf_free(move gen_structs)
     buf_free(move gen_fns)
     buf_free(move out_structs)

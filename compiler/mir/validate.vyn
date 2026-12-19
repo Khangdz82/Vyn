@@ -1,0 +1,913 @@
+// Vyn MIR Translation Validation & Cold-Path Outlining (`compiler/mir/validate.vyn`)
+// 100% Pure Vyn, Zero GC, Zero `unsafe`.
+// Rattle `check_alloc` / `check_reshape` / `quick` step 7 components for `AxMIR`:
+//   1. `mir_validate_regalloc`   — verifies `mir_regalloc_v3` range bounds, callee/caller masks,
+//      call-crossing liveness soundness, promoted-local ownership, 2-addr non-comm safety,
+//      O(N) register interval disjointness, and O(N) spill-slot interval disjointness.
+//   2. `mir_validate_opt_ir`     — verifies post-optimization SSA def-before-use, strict CFG
+//      dominance (`idom`), CFG targets, opcode/operand bounds, and volatile security flags.
+//   3. `mir_outline_cold_blocks` — stably partitions `blk_rpo` into `[entry, hot..., cold...]`
+//      for both x86-64 and ARM64 backends.
+
+use compiler::frontend::ast
+use compiler::mir::build
+use compiler::sema::pass_registry
+
+fn mir_ra_remat() -> i64    { return -1000000 }
+fn mir_ra_dead_loc() -> i64 { return -999999 }
+
+fn mv_mark_use(end_pos: IntBuf, vid: i64, use_p: i64) {
+    if vid > 0 and vid < ibuf_len(end_pos) {
+        if use_p > ibuf_get(end_pos, vid) {
+            ibuf_set(end_pos, vid, use_p)
+        }
+    }
+}
+
+fn mv_inst_is_clobber_call(insts: IntBuf, st: IntBuf, vo: i64, k: i64, cnt: i64, b_top: i64, b_ta: i64, b_tb: i64, v: i64, is_opt_size: bool, is_arm64: bool) -> bool {
+    vop := ibuf_get(insts, vo)
+    if vop == mop_call() {
+        can_tco := (ibuf_get(st, 10) != 0) and ((ibuf_get(st, 4) & 24) == 0) and ((ibuf_get(insts, vo + 5) & mflag_callee_fast()) != 0)
+        is_tco := can_tco and (k == cnt - 1) and (b_top == mterm_ret()) and (b_tb == 0) and (b_ta == v or (b_ta == 0 and ibuf_get(insts, vo + 1) == ty_unit()))
+        return not is_tco
+    }
+    if vop == mop_drop() or vop == mop_method_call() {
+        return true
+    }
+    if vop == mop_intrinsic() {
+        return mir_intr_clobbers_caller(ibuf_get(insts, vo + 2), ibuf_get(insts, vo + 3), is_opt_size, is_arm64)
+    }
+    return false
+}
+
+// Assign RPO linear positions, call prefix sums, and local bank/usage/liveness metadata matching `mir_regalloc_v3`.
+// Returns packed `(total_calls << 32) | (n_pos & 0xFFFFFFFF)`.
+fn mv_assign_rpo_positions(
+    blks: IntBuf, insts: IntBuf, st: IntBuf,
+    blk_rpo: IntBuf, blk_off: IntBuf, blk_cnt: IntBuf, blk_order: IntBuf,
+    rpo_rank: IntBuf, blk_start: IntBuf, blk_end: IntBuf, def_pos: IntBuf, end_pos: IntBuf,
+    pos_to_vid: IntBuf, calls_before: IntBuf, local_is_fp: IntBuf, local_used: IntBuf,
+    loc_start: IntBuf, loc_end: IntBuf, loc_pin: IntBuf,
+    n_fp_tot: i64, max_lid: i64, is_opt_size: bool, is_arm64: bool
+) -> i64 {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    rpo_cnt := ibuf_len(blk_rpo)
+    mut bi := 0
+    while bi < bcnt {
+        ibuf_push(rpo_rank, -1); ibuf_push(blk_start, 0); ibuf_push(blk_end, 0)
+        bi += 1
+    }
+    mut ri := 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        if b >= 0 and b < bcnt { ibuf_set(rpo_rank, b, ri) }
+        ri += 1
+    }
+    ibuf_push(pos_to_vid, 0)
+    ibuf_push(calls_before, 0)
+    mut z := 0
+    while z < icnt { ibuf_push(def_pos, 0); ibuf_push(end_pos, 0); z += 1 }
+    loc_first_ld := ibuf_new(max_lid + 4)
+    z = 0
+    while z <= max_lid {
+        ibuf_push(local_is_fp, 0); ibuf_push(local_used, 0)
+        ibuf_push(loc_start, 999999999); ibuf_push(loc_end, -1)
+        ibuf_push(loc_pin, 0); ibuf_push(loc_first_ld, 0)
+        z += 1
+    }
+
+    mut cur_p := 0
+    mut total_calls := 0
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        bo := b * 8
+        b_top := ibuf_get(blks, bo + 2)
+        b_ta := ibuf_get(blks, bo + 3)
+        b_tb := ibuf_get(blks, bo + 4)
+        ibuf_set(blk_start, b, cur_p + 1)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            cur_p += 1
+            ibuf_set(def_pos, v, cur_p)
+            ibuf_set(end_pos, v, cur_p)
+            ibuf_push(pos_to_vid, v)
+            ibuf_push(calls_before, total_calls)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            if op == mop_load_local() or op == mop_store_local() or op == mop_drop() or op == mop_volatile_zero() {
+                lid := ibuf_get(insts, vo + 2)
+                if lid > 0 and lid < max_lid {
+                    ibuf_set(local_used, lid, 1)
+                    if op != mop_drop() and op != mop_volatile_zero() and ibuf_get(insts, vo + 1) == ty_float() and n_fp_tot > 0 {
+                        ibuf_set(local_is_fp, lid, 1)
+                    }
+                    if cur_p < ibuf_get(loc_start, lid) {
+                        ibuf_set(loc_start, lid, cur_p)
+                        if op != mop_store_local() { ibuf_set(loc_first_ld, lid, 1) }
+                    }
+                    if cur_p > ibuf_get(loc_end, lid) { ibuf_set(loc_end, lid, cur_p) }
+                    if op == mop_volatile_zero() {
+                        ibuf_set(loc_pin, lid, 1)
+                    } else if op == mop_store_local() {
+                        if (ibuf_get(insts, vo + 5) & (mflag_volatile() | mflag_stack_buf())) != 0 {
+                            ibuf_set(loc_pin, lid, 1)
+                        }
+                        sv := ibuf_get(insts, vo + 3)
+                        if sv > 0 and sv < icnt {
+                            sop := ibuf_get(insts, sv * 8)
+                            if sop == mop_stack_buf() { ibuf_set(loc_pin, lid, 1) }
+                            else if sop == mop_param() {
+                                pm := ibuf_get(insts, sv * 8 + 3)
+                                if pm == pmode_mut() or pm == pmode_indir() or pm == pmode_mut_indir() { ibuf_set(loc_pin, lid, 1) }
+                                if b == 0 { ibuf_set(loc_start, lid, 0) }
+                            }
+                        }
+                    }
+                }
+            }
+            if mv_inst_is_clobber_call(insts, st, vo, k, cnt, b_top, b_ta, b_tb, v, is_opt_size, is_arm64) {
+                total_calls += 1
+            }
+            k += 1
+        }
+        cur_p += 1
+        ibuf_push(pos_to_vid, 0)
+        ibuf_push(calls_before, total_calls)
+        ibuf_set(blk_end, b, cur_p)
+        ri += 1
+    }
+    mut li := 1
+    while li < max_lid {
+        if ibuf_get(loc_first_ld, li) != 0 { ibuf_set(loc_start, li, 0) }
+        else if ibuf_get(loc_start, li) > cur_p { ibuf_set(loc_start, li, cur_p + 1) }
+        li += 1
+    }
+    buf_free(move loc_first_ld)
+    return (total_calls << 32) | (cur_p & 0xFFFFFFFF)
+}
+
+// Record operand uses in RPO coordinates and extend both SSA & local live ranges across loop back-edges.
+fn mv_extend_liveness_uses(
+    blks: IntBuf, insts: IntBuf, margs: IntBuf,
+    blk_rpo: IntBuf, blk_off: IntBuf, blk_cnt: IntBuf, blk_order: IntBuf,
+    rpo_rank: IntBuf, blk_start: IntBuf, blk_end: IntBuf, def_pos: IntBuf, end_pos: IntBuf,
+    loc_start: IntBuf, loc_end: IntBuf, max_lid: i64
+) {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    rpo_cnt := ibuf_len(blk_rpo)
+    mut ri := 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            p := ibuf_get(def_pos, v)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            a := ibuf_get(insts, vo + 2)
+            bv := ibuf_get(insts, vo + 3)
+            cv := ibuf_get(insts, vo + 4)
+            if op == mop_store_local() {
+                mv_mark_use(end_pos, bv, p)
+            } else if op == mop_binop() or op == mop_index() {
+                mv_mark_use(end_pos, a, p); mv_mark_use(end_pos, bv, p)
+            } else if op == mop_unop() or op == mop_field() or op == mop_cast() or op == mop_await() or op == mop_alloc_buf() or op == mop_copy() or op == mop_pair_hi() {
+                mv_mark_use(end_pos, a, p)
+            } else if op == mop_field_store() {
+                mv_mark_use(end_pos, a, p); mv_mark_use(end_pos, cv, p)
+            } else if op == mop_in_range() or op == mop_select() {
+                mv_mark_use(end_pos, a, p); mv_mark_use(end_pos, bv, p); mv_mark_use(end_pos, cv, p)
+            } else if op == mop_call() or op == mop_intrinsic() or op == mop_method_call() {
+                if op == mop_method_call() { mv_mark_use(end_pos, a, p) }
+                moff := cv >> 16; mcnt := cv & 0xFFFF
+                mut ai := 0
+                while ai < mcnt and moff + ai < ibuf_len(margs) {
+                    mv_mark_use(end_pos, ibuf_get(margs, moff + ai), p); ai += 1
+                }
+            } else if op == mop_tuple() or op == mop_fstr() {
+                mut ai := 0
+                while ai < bv and a + ai < ibuf_len(margs) {
+                    mv_mark_use(end_pos, ibuf_get(margs, a + ai), p); ai += 1
+                }
+            }
+            k += 1
+        }
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        ta := ibuf_get(blks, bo + 3)
+        tb := ibuf_get(blks, bo + 4)
+        if (top == mterm_br() or top == mterm_ret()) and ta > 0 {
+            mv_mark_use(end_pos, ta, ibuf_get(blk_end, b))
+        }
+        if top == mterm_ret() and tb > 0 {
+            mv_mark_use(end_pos, tb, ibuf_get(blk_end, b))
+        }
+        ri += 1
+    }
+
+    be_cap := bcnt * 4 + 64
+    be_pairs := ibuf_new(be_cap)
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        mut t1 := -1; mut t2 := -1
+        if top == mterm_jmp() { t1 = ibuf_get(blks, bo + 3) }
+        else if top == mterm_br() { t1 = ibuf_get(blks, bo + 4); t2 = ibuf_get(blks, bo + 5) }
+        mut ti := 0
+        while ti < 2 {
+            dst := if ti == 0 { t1 } else { t2 }
+            if dst >= 0 and dst < bcnt and ibuf_get(rpo_rank, dst) >= 0 and ibuf_get(rpo_rank, dst) <= ri and ibuf_len(be_pairs) + 2 <= be_cap {
+                ibuf_push(be_pairs, ibuf_get(blk_start, dst))
+                ibuf_push(be_pairs, ibuf_get(blk_end, b))
+            }
+            ti += 1
+        }
+        ri += 1
+    }
+    be_cnt := ibuf_len(be_pairs) / 2
+    if be_cnt > 0 {
+        mut lpass := 0
+        mut lchanged := true
+        while lchanged and lpass < 16 {
+            lchanged = false
+            mut bi_e := 0
+            while bi_e < be_cnt {
+                lstart := ibuf_get(be_pairs, bi_e * 2)
+                lend := ibuf_get(be_pairs, bi_e * 2 + 1)
+                mut v := 1
+                while v < icnt {
+                    dp := ibuf_get(def_pos, v); ep := ibuf_get(end_pos, v)
+                    if dp > 0 and dp < lstart and ep >= lstart and ep < lend {
+                        ibuf_set(end_pos, v, lend); lchanged = true
+                    }
+                    v += 1
+                }
+                mut li := 1
+                while li < max_lid {
+                    le := ibuf_get(loc_end, li)
+                    if le >= lstart and le < lend and ibuf_get(loc_start, li) < lstart {
+                        ibuf_set(loc_end, li, lend); lchanged = true
+                    }
+                    li += 1
+                }
+                bi_e += 1
+            }
+            lpass += 1
+        }
+    }
+    buf_free(move be_pairs)
+}
+
+// Validate promoted/spilled locals, register ownership uniqueness, call-crossing safety, and masks.
+fn mv_validate_locals(
+    local_loc: IntBuf, local_is_fp: IntBuf, local_used: IntBuf,
+    gpr_owner: IntBuf, fp_owner: IntBuf,
+    max_lid: i64, n_caller: i64, n_tot: i64, n_fp_caller: i64, n_fp_tot: i64,
+    total_spills: i64, used_gpr_mask: i64, used_fp_mask: i64, total_calls: i64
+) -> i64 {
+    mut li := 1
+    while li < max_lid {
+        ll := ibuf_get(local_loc, li)
+        is_fp := ibuf_get(local_is_fp, li) != 0
+        if ll == mir_ra_dead_loc() {
+            if ibuf_get(local_used, li) != 0 { return 2 }
+        } else if ll >= 0 {
+            if is_fp {
+                if ll >= n_fp_tot { return 2 }
+                if (used_fp_mask & (1 << ll)) == 0 { return 3 }
+                if total_calls > 0 and ll < n_fp_caller { return 4 }
+                if ibuf_get(fp_owner, ll) != 0 { return 5 }
+                ibuf_set(fp_owner, ll, li)
+            } else {
+                if ll >= n_tot { return 2 }
+                if (used_gpr_mask & (1 << ll)) == 0 { return 3 }
+                if total_calls > 0 and ll < n_caller { return 4 }
+                if ibuf_get(gpr_owner, ll) != 0 { return 5 }
+                ibuf_set(gpr_owner, ll, li)
+            }
+        } else {
+            sl := -1 - ll
+            if sl < 0 or sl >= total_spills { return 2 }
+        }
+        li += 1
+    }
+    return 0
+}
+
+// Verify an SSA assigned to a promoted local's reserved physical register is a legal zero-copy
+// `mop_load_local` alias or 2-address-safe immediately-stored in-place `mop_binop`.
+fn mv_check_reserved_alias(
+    insts: IntBuf, pos_to_vid: IntBuf, blk_end: IntBuf, alloc_out: IntBuf, alias_end: IntBuf,
+    v: i64, op: i64, pos: i64, vend: i64, ob: i64, bcnt: i64, n_pos: i64, reg: i64, owner_lid: i64, is_fp: bool
+) -> bool {
+    vo := v * 8
+    if op == mop_load_local() and ibuf_get(insts, vo + 2) == owner_lid and ob >= 0 and ob < bcnt and vend <= ibuf_get(blk_end, ob) {
+        mut sp := pos + 1
+        while sp <= vend and sp <= n_pos {
+            sv := ibuf_get(pos_to_vid, sp)
+            if sv > 0 and ibuf_get(insts, sv * 8) == mop_store_local() and ibuf_get(insts, sv * 8 + 2) == owner_lid {
+                return false
+            }
+            sp += 1
+        }
+        if vend > ibuf_get(alias_end, reg) { ibuf_set(alias_end, reg, vend) }
+        return true
+    }
+    if op == mop_binop() and vend == pos + 1 and pos + 1 <= n_pos and ob >= 0 and ob < bcnt and pos + 1 < ibuf_get(blk_end, ob) {
+        nv := ibuf_get(pos_to_vid, pos + 1)
+        if nv > 0 and ibuf_get(insts, nv * 8) == mop_store_local() and ibuf_get(insts, nv * 8 + 2) == owner_lid and ibuf_get(insts, nv * 8 + 3) == v {
+            if ibuf_get(alias_end, reg) > pos { return false }
+            bop := ibuf_get(insts, vo + 4)
+            lhs := ibuf_get(insts, vo + 2)
+            rhs := ibuf_get(insts, vo + 3)
+            // Enforce 2-address non-commutative safety: non-comm ops MUST have `lhs` in `reg` (never RHS-only!)
+            if is_fp {
+                is_falu := bop == op_add() or bop == op_wrap_add() or bop == op_sub() or bop == op_wrap_sub() or bop == op_mul() or bop == op_wrap_mul() or bop == op_div()
+                is_fc := bop == op_add() or bop == op_wrap_add() or bop == op_mul() or bop == op_wrap_mul()
+                if not is_falu { return false }
+                if lhs > 0 and ibuf_get(insts, lhs * 8 + 1) == ty_float() and ibuf_get(alloc_out, lhs) == reg { return true }
+                if is_fc and rhs > 0 and ibuf_get(insts, rhs * 8 + 1) == ty_float() and ibuf_get(alloc_out, rhs) == reg { return true }
+                return false
+            }
+            is_ialu := bop == op_add() or bop == op_wrap_add() or bop == op_sub() or bop == op_wrap_sub() or bop == op_mul() or bop == op_wrap_mul() or bop == op_bit_and() or bop == op_bit_or() or bop == op_bit_xor() or bop == op_shl() or bop == op_shr()
+            is_ic := bop == op_add() or bop == op_wrap_add() or bop == op_mul() or bop == op_wrap_mul() or bop == op_bit_and() or bop == op_bit_or() or bop == op_bit_xor()
+            if not is_ialu { return false }
+            if lhs > 0 and ibuf_get(insts, lhs * 8 + 1) != ty_float() and ibuf_get(alloc_out, lhs) == reg { return true }
+            if is_ic and rhs > 0 and ibuf_get(insts, rhs * 8 + 1) != ty_float() and ibuf_get(alloc_out, rhs) == reg { return true }
+            return false
+        }
+    }
+    return false
+}
+
+// Verify O(N) pairwise disjointness across ALL spilled locals and spilled SSAs sharing any spill slot `0..total_spills-1`.
+fn mv_validate_spill_disjoint(
+    insts: IntBuf, pos_to_vid: IntBuf, end_pos: IntBuf,
+    local_loc: IntBuf, loc_start: IntBuf, loc_end: IntBuf, loc_pin: IntBuf,
+    alloc_out: IntBuf, max_lid: i64, n_pos: i64, total_spills: i64
+) -> i64 {
+    if total_spills <= 0 { return 0 }
+    loc_cnt := ibuf_new(n_pos + 2)
+    loc_off := ibuf_new(n_pos + 2)
+    mut p := 0
+    while p <= n_pos { ibuf_push(loc_cnt, 0); ibuf_push(loc_off, 0); p += 1 }
+    mut n_sloc := 0
+    mut li := 1
+    while li < max_lid {
+        ll := ibuf_get(local_loc, li)
+        if ll < 0 and ll != mir_ra_dead_loc() {
+            mut ls := if ibuf_get(loc_pin, li) != 0 or ibuf_get(loc_end, li) < 0 { 0 } else { ibuf_get(loc_start, li) }
+            if ls < 0 { ls = 0 }
+            if ls > n_pos { ls = n_pos }
+            ibuf_set(loc_cnt, ls, ibuf_get(loc_cnt, ls) + 1)
+            n_sloc += 1
+        }
+        li += 1
+    }
+    mut acc := 0
+    p = 0
+    while p <= n_pos { ibuf_set(loc_off, p, acc); acc += ibuf_get(loc_cnt, p); p += 1 }
+    loc_cur := ibuf_new(n_pos + 2)
+    p = 0
+    while p <= n_pos { ibuf_push(loc_cur, ibuf_get(loc_off, p)); p += 1 }
+    loc_list := ibuf_new(n_sloc + 4)
+    mut zi := 0
+    while zi < n_sloc { ibuf_push(loc_list, 0); zi += 1 }
+    li = 1
+    while li < max_lid {
+        ll := ibuf_get(local_loc, li)
+        if ll < 0 and ll != mir_ra_dead_loc() {
+            mut ls := if ibuf_get(loc_pin, li) != 0 or ibuf_get(loc_end, li) < 0 { 0 } else { ibuf_get(loc_start, li) }
+            if ls < 0 { ls = 0 }
+            if ls > n_pos { ls = n_pos }
+            idx := ibuf_get(loc_cur, ls)
+            ibuf_set(loc_list, idx, li)
+            ibuf_set(loc_cur, ls, idx + 1)
+        }
+        li += 1
+    }
+
+    spill_active := ibuf_new(total_spills + 4)
+    zi = 0
+    while zi < total_spills { ibuf_push(spill_active, -1); zi += 1 }
+
+    mut err := 0
+    p = 0
+    while p <= n_pos and err == 0 {
+        lo := ibuf_get(loc_off, p); lc := ibuf_get(loc_cnt, p)
+        mut k := 0
+        while k < lc {
+            l_id := ibuf_get(loc_list, lo + k)
+            sl := -1 - ibuf_get(local_loc, l_id)
+            le := if ibuf_get(loc_pin, l_id) != 0 or ibuf_get(loc_end, l_id) < 0 { n_pos + 1 } else { ibuf_get(loc_end, l_id) }
+            if ibuf_get(spill_active, sl) >= p { err = 6; break }
+            if le > ibuf_get(spill_active, sl) { ibuf_set(spill_active, sl, le) }
+            k += 1
+        }
+        if err == 0 and p >= 1 {
+            v := ibuf_get(pos_to_vid, p)
+            if v > 0 {
+                vo := v * 8
+                op := ibuf_get(insts, vo)
+                vty := ibuf_get(insts, vo + 1)
+                is_skip := op == mop_nop() or op == mop_store_local() or op == mop_field_store() or op == mop_drop() or op == mop_volatile_zero() or op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64() or ((op == mop_call() or op == mop_intrinsic()) and vty == ty_unit())
+                if not is_skip {
+                    vend := ibuf_get(end_pos, v)
+                    al := ibuf_get(alloc_out, v)
+                    if vend > p and al < 0 and al != mir_ra_remat() {
+                        sl_v := -1 - al
+                        if ibuf_get(spill_active, sl_v) >= p { err = 6 }
+                        else if vend > ibuf_get(spill_active, sl_v) { ibuf_set(spill_active, sl_v, vend) }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+
+    buf_free(move spill_active)
+    buf_free(move loc_list)
+    buf_free(move loc_cur)
+    buf_free(move loc_off)
+    buf_free(move loc_cnt)
+    return err
+}
+
+// Walk all live SSA values in RPO position order verifying range, remat, masks, call-crossing,
+// promoted-local aliasing, and O(N) half-open register interval disjointness across GPR & FP64 banks.
+fn mv_validate_ssas(
+    insts: IntBuf, pos_to_vid: IntBuf, blk_end: IntBuf, end_pos: IntBuf, calls_before: IntBuf,
+    alloc_out: IntBuf, gpr_owner: IntBuf, fp_owner: IntBuf,
+    bcnt: i64, n_pos: i64, n_caller: i64, n_tot: i64, n_fp_caller: i64, n_fp_tot: i64,
+    total_spills: i64, used_gpr_mask: i64, used_fp_mask: i64, is_opt_size: bool, is_arm64: bool
+) -> i64 {
+    gpr_active := ibuf_new(n_tot + 4)
+    gpr_alias_end := ibuf_new(n_tot + 4)
+    mut r := 0
+    while r < n_tot { ibuf_push(gpr_active, -1); ibuf_push(gpr_alias_end, -1); r += 1 }
+    fp_active := ibuf_new(n_fp_tot + 4)
+    fp_alias_end := ibuf_new(n_fp_tot + 4)
+    r = 0
+    while r < n_fp_tot { ibuf_push(fp_active, -1); ibuf_push(fp_alias_end, -1); r += 1 }
+
+    mut err := 0
+    mut pos := 1
+    while pos <= n_pos and err == 0 {
+        v := ibuf_get(pos_to_vid, pos)
+        if v <= 0 { pos += 1; continue }
+        vo := v * 8
+        op := ibuf_get(insts, vo)
+        vty := ibuf_get(insts, vo + 1)
+        if op == mop_nop() or op == mop_store_local() or op == mop_field_store() or op == mop_drop() or op == mop_volatile_zero() {
+            pos += 1; continue
+        }
+        vend := ibuf_get(end_pos, v)
+        al := ibuf_get(alloc_out, v)
+        is_const := op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64()
+        is_unit_call := (op == mop_call() or op == mop_intrinsic()) and vty == ty_unit()
+        if al == mir_ra_remat() {
+            if not is_const and not is_unit_call and vend > pos { err = 2 }
+            pos += 1; continue
+        }
+        if is_const or is_unit_call or vend <= pos { pos += 1; continue }
+        is_fp := (vty == ty_float()) and (n_fp_tot > 0)
+        if al < 0 {
+            sl := -1 - al
+            if sl < 0 or sl >= total_spills { err = 2 }
+            pos += 1; continue
+        }
+        if is_fp {
+            if al >= n_fp_tot { err = 2 }
+            else if (used_fp_mask & (1 << al)) == 0 { err = 3 }
+        } else {
+            if al >= n_tot { err = 2 }
+            else if (used_gpr_mask & (1 << al)) == 0 { err = 3 }
+        }
+        if err != 0 { break }
+
+        is_call_inst := (op == mop_call()) or (op == mop_method_call()) or (op == mop_intrinsic() and mir_intr_clobbers_caller(ibuf_get(insts, vo + 2), ibuf_get(insts, vo + 3), is_opt_size, is_arm64))
+        cb_base := ibuf_get(calls_before, pos) + (if is_call_inst { 1 } else { 0 })
+        if ibuf_get(calls_before, vend) > cb_base {
+            if is_fp and al < n_fp_caller { err = 4; break }
+            if not is_fp and al < n_caller { err = 4; break }
+        }
+
+        ob := ibuf_get(insts, vo + 7)
+        if is_fp {
+            own_f := ibuf_get(fp_owner, al)
+            if own_f != 0 {
+                if not mv_check_reserved_alias(insts, pos_to_vid, blk_end, alloc_out, fp_alias_end, v, op, pos, vend, ob, bcnt, n_pos, al, own_f, true) {
+                    err = 5; break
+                }
+            } else {
+                if ibuf_get(fp_active, al) > pos { err = 6; break }
+                if vend > ibuf_get(fp_active, al) { ibuf_set(fp_active, al, vend) }
+            }
+        } else {
+            own_g := ibuf_get(gpr_owner, al)
+            if own_g != 0 {
+                if not mv_check_reserved_alias(insts, pos_to_vid, blk_end, alloc_out, gpr_alias_end, v, op, pos, vend, ob, bcnt, n_pos, al, own_g, false) {
+                    err = 5; break
+                }
+            } else {
+                if ibuf_get(gpr_active, al) > pos { err = 6; break }
+                if vend > ibuf_get(gpr_active, al) { ibuf_set(gpr_active, al, vend) }
+            }
+        }
+        pos += 1
+    }
+
+    buf_free(move fp_alias_end); buf_free(move fp_active)
+    buf_free(move gpr_alias_end); buf_free(move gpr_active)
+    return err
+}
+
+// Rattle `check_alloc`-style Translation Validator for `mir_regalloc_v3`.
+// Returns `0` iff 100% sound; error codes:
+//   1 = invalid arena/stats bounds
+//   2 = register index / spill slot / remat range violation
+//   3 = assigned register bit missing from `used_gpr_mask` / `used_fp_mask`
+//   4 = call-crossing value or promoted local assigned to caller-saved register
+//   5 = promoted-local ownership conflict or illegal aliasing / 2-addr RHS clobber on reserved reg
+//   6 = interference violation (simultaneously live values sharing physical register or spill slot)
+//   7 = `has_calls` flag inconsistent with call-clobbering instructions
+fn mir_validate_regalloc(
+    blks: IntBuf, insts: IntBuf, margs: IntBuf, st: IntBuf,
+    n_caller: i64, n_callee: i64, n_fp_caller: i64, n_fp_callee: i64,
+    blk_rpo: IntBuf, blk_off: IntBuf, blk_cnt: IntBuf, blk_order: IntBuf,
+    local_loc: IntBuf, alloc_out: IntBuf, ra_stats: IntBuf,
+    is_opt_size: bool = false
+) -> i64 {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    if bcnt <= 0 or icnt <= 1 { return 0 }
+    if ibuf_len(ra_stats) < 8 or ibuf_len(alloc_out) < icnt { return 1 }
+    if n_caller < 0 or n_callee < 0 or n_fp_caller < 0 or n_fp_callee < 0 { return 1 }
+    max_lid := ibuf_get(st, 5)
+    if max_lid > 1 and ibuf_len(local_loc) < max_lid { return 1 }
+
+    n_tot := n_caller + n_callee
+    n_fp_tot := n_fp_caller + n_fp_callee
+    used_gpr_mask := ibuf_get(ra_stats, 0)
+    total_spills := ibuf_get(ra_stats, 1)
+    has_calls := ibuf_get(ra_stats, 2)
+    used_fp_mask := ibuf_get(ra_stats, 6)
+    if total_spills < 0 { return 1 }
+
+    is_arm64 := ibuf_get(st, 9) != 0
+    rpo_rank := ibuf_new(bcnt + 4)
+    blk_start := ibuf_new(bcnt + 4)
+    blk_end := ibuf_new(bcnt + 4)
+    def_pos := ibuf_new(icnt + 4)
+    end_pos := ibuf_new(icnt + 4)
+    pos_to_vid := ibuf_new(icnt + bcnt + 16)
+    calls_before := ibuf_new(icnt + bcnt + 16)
+    local_is_fp := ibuf_new(max_lid + 4)
+    local_used := ibuf_new(max_lid + 4)
+    loc_start := ibuf_new(max_lid + 4)
+    loc_end := ibuf_new(max_lid + 4)
+    loc_pin := ibuf_new(max_lid + 4)
+
+    lv_pk := mv_assign_rpo_positions(
+        blks, insts, st, blk_rpo, blk_off, blk_cnt, blk_order,
+        rpo_rank, blk_start, blk_end, def_pos, end_pos, pos_to_vid, calls_before,
+        local_is_fp, local_used, loc_start, loc_end, loc_pin,
+        n_fp_tot, max_lid, is_opt_size, is_arm64
+    )
+    mv_extend_liveness_uses(
+        blks, insts, margs, blk_rpo, blk_off, blk_cnt, blk_order,
+        rpo_rank, blk_start, blk_end, def_pos, end_pos, loc_start, loc_end, max_lid
+    )
+    buf_free(move rpo_rank)
+    total_calls := ushr64(lv_pk, 32)
+    n_pos := lv_pk & 0xFFFFFFFF
+
+    gpr_owner := ibuf_new(n_tot + 4)
+    mut r := 0
+    while r < n_tot { ibuf_push(gpr_owner, 0); r += 1 }
+    fp_owner := ibuf_new(n_fp_tot + 4)
+    r = 0
+    while r < n_fp_tot { ibuf_push(fp_owner, 0); r += 1 }
+
+    mut err := if total_calls > 0 and has_calls == 0 { 7 } else { 0 }
+    if err == 0 {
+        err = mv_validate_locals(
+            local_loc, local_is_fp, local_used, gpr_owner, fp_owner,
+            max_lid, n_caller, n_tot, n_fp_caller, n_fp_tot,
+            total_spills, used_gpr_mask, used_fp_mask, total_calls
+        )
+    }
+    if err == 0 {
+        err = mv_validate_ssas(
+            insts, pos_to_vid, blk_end, end_pos, calls_before,
+            alloc_out, gpr_owner, fp_owner,
+            bcnt, n_pos, n_caller, n_tot, n_fp_caller, n_fp_tot,
+            total_spills, used_gpr_mask, used_fp_mask, is_opt_size, is_arm64
+        )
+    }
+    if err == 0 {
+        err = mv_validate_spill_disjoint(
+            insts, pos_to_vid, end_pos, local_loc, loc_start, loc_end, loc_pin,
+            alloc_out, max_lid, n_pos, total_spills
+        )
+    }
+
+    buf_free(move fp_owner); buf_free(move gpr_owner)
+    buf_free(move loc_pin); buf_free(move loc_end); buf_free(move loc_start)
+    buf_free(move local_used); buf_free(move local_is_fp)
+    buf_free(move calls_before); buf_free(move pos_to_vid)
+    buf_free(move end_pos); buf_free(move def_pos)
+    buf_free(move blk_end); buf_free(move blk_start)
+    return err
+}
+
+// ============================================================================
+// Post-Optimization SSA / CFG / Dominance Validator (`mir_validate_opt_ir`)
+// ============================================================================
+
+fn mv_opt_dom_meet(idom: IntBuf, rank: IntBuf, a: i64, b: i64) -> i64 {
+    mut x := a
+    mut y := b
+    max_lim := ibuf_len(idom)
+    mut lim := 0
+    while x != y and lim < max_lim {
+        lim += 1
+        while x != 0 and ibuf_get(rank, x) > ibuf_get(rank, y) {
+            nx := ibuf_get(idom, x)
+            if nx < 0 or nx == x { return 0 }
+            x = nx
+        }
+        while y != 0 and ibuf_get(rank, y) > ibuf_get(rank, x) {
+            ny := ibuf_get(idom, y)
+            if ny < 0 or ny == y { return 0 }
+            y = ny
+        }
+        if x == 0 or y == 0 { return 0 }
+    }
+    return if x == y { x } else { 0 }
+}
+
+// Compute BFS reachability + immediate dominators `idom` via edge-driven CHK iteration.
+// Returns `true` iff `idom` converged cleanly (if `bcnt > 4096`, marks reachability only).
+fn mv_opt_reach_and_idom(blks: IntBuf, bcnt: i64, reach: IntBuf, idom: IntBuf) -> bool {
+    rank := ibuf_new(bcnt + 4)
+    order := ibuf_new(bcnt + 4)
+    mut bi := 0
+    while bi < bcnt {
+        ibuf_push(reach, 0); ibuf_push(idom, -1); ibuf_push(rank, -1)
+        bi += 1
+    }
+    ibuf_set(reach, 0, 1); ibuf_set(idom, 0, 0); ibuf_set(rank, 0, 0)
+    ibuf_push(order, 0)
+    mut qh := 0
+    while qh < ibuf_len(order) {
+        b := ibuf_get(order, qh); qh += 1
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        if top == mterm_jmp() {
+            t := ibuf_get(blks, bo + 3)
+            if t >= 0 and t < bcnt and ibuf_get(reach, t) == 0 {
+                ibuf_set(reach, t, 1); ibuf_set(rank, t, ibuf_len(order)); ibuf_push(order, t)
+            }
+        } else if top == mterm_br() {
+            tb := ibuf_get(blks, bo + 4); fb := ibuf_get(blks, bo + 5)
+            if tb >= 0 and tb < bcnt and ibuf_get(reach, tb) == 0 {
+                ibuf_set(reach, tb, 1); ibuf_set(rank, tb, ibuf_len(order)); ibuf_push(order, tb)
+            }
+            if fb >= 0 and fb < bcnt and ibuf_get(reach, fb) == 0 {
+                ibuf_set(reach, fb, 1); ibuf_set(rank, fb, ibuf_len(order)); ibuf_push(order, fb)
+            }
+        }
+    }
+    if bcnt > 4096 {
+        buf_free(move order); buf_free(move rank)
+        return false
+    }
+    ocnt := ibuf_len(order)
+    mut iter := 0
+    mut chg := true
+    while chg and iter < 64 {
+        chg = false
+        iter += 1
+        mut oi := 0
+        while oi < ocnt {
+            p := ibuf_get(order, oi)
+            if ibuf_get(idom, p) >= 0 {
+                po := p * 8
+                top := ibuf_get(blks, po + 2)
+                mut s1 := -1; mut s2 := -1
+                if top == mterm_jmp() { s1 = ibuf_get(blks, po + 3) }
+                else if top == mterm_br() { s1 = ibuf_get(blks, po + 4); s2 = ibuf_get(blks, po + 5) }
+                mut si := 0
+                while si < 2 {
+                    s := if si == 0 { s1 } else { s2 }
+                    if s > 0 and s < bcnt {
+                        cur := ibuf_get(idom, s)
+                        nv := if cur < 0 { p } else { mv_opt_dom_meet(idom, rank, p, cur) }
+                        if nv != cur { ibuf_set(idom, s, nv); chg = true }
+                    }
+                    si += 1
+                }
+            }
+            oi += 1
+        }
+    }
+    buf_free(move order)
+    buf_free(move rank)
+    return not chg
+}
+
+fn mv_opt_dom(idom: IntBuf, def_b: i64, use_b: i64) -> bool {
+    if def_b == use_b or def_b == 0 { return true }
+    mut cur := use_b
+    max_s := ibuf_len(idom)
+    mut steps := 0
+    while cur > 0 and cur != def_b and steps < max_s {
+        cur = ibuf_get(idom, cur)
+        if cur < 0 { return false }
+        steps += 1
+    }
+    return cur == def_b
+}
+
+fn mv_opt_operand_ok(insts: IntBuf, reach: IntBuf, idom: IntBuf, chk_dom: bool, op_vid: i64, user_vid: i64, use_blk: i64, bcnt: i64, is_reach: bool) -> bool {
+    if op_vid <= 0 or op_vid >= user_vid { return false }
+    if is_reach {
+        vo := op_vid * 8
+        if ibuf_get(insts, vo) == mop_nop() { return false }
+        ob := ibuf_get(insts, vo + 7)
+        if ob < 0 or ob >= bcnt or ibuf_get(reach, ob) == 0 { return false }
+        if chk_dom and not mv_opt_dom(idom, ob, use_blk) { return false }
+    }
+    return true
+}
+
+// Validate post-optimization MIR soundness (SSA def-before-use, strict dominance, CFG targets,
+// opcode/operand bounds, non-NOP live references, and volatile zeroize flags). Returns `0` iff valid.
+fn mir_validate_opt_ir(blks: IntBuf, insts: IntBuf, margs: IntBuf) -> i64 {
+    if (ibuf_len(blks) & 7) != 0 or (ibuf_len(insts) & 7) != 0 { return 1 }
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    acnt := ibuf_len(margs)
+    if bcnt <= 0 or icnt <= 0 { return 1 }
+
+    reach := ibuf_new(bcnt + 4)
+    idom := ibuf_new(bcnt + 4)
+    chk_dom := mv_opt_reach_and_idom(blks, bcnt, reach, idom)
+
+    mut err := 0
+    mut bi := 0
+    while bi < bcnt and err == 0 {
+        bo := bi * 8
+        top := ibuf_get(blks, bo + 2)
+        ta := ibuf_get(blks, bo + 3)
+        tb := ibuf_get(blks, bo + 4)
+        tc := ibuf_get(blks, bo + 5)
+        is_r := ibuf_get(reach, bi) != 0
+        if top < mterm_jmp() or top > mterm_trap() {
+            err = 1
+        } else if top == mterm_jmp() {
+            if ta < 0 or ta >= bcnt { err = 2 }
+        } else if top == mterm_br() {
+            if tb < 0 or tb >= bcnt or tc < 0 or tc >= bcnt { err = 2 }
+            else if ta <= 0 or ta >= icnt { err = 3 }
+            else if is_r {
+                def_b := ibuf_get(insts, ta * 8 + 7)
+                if ibuf_get(insts, ta * 8) == mop_nop() or def_b < 0 or def_b >= bcnt or ibuf_get(reach, def_b) == 0 or (chk_dom and not mv_opt_dom(idom, def_b, bi)) { err = 7 }
+            }
+        } else if top == mterm_ret() {
+            if ta < 0 or ta >= icnt or tb < 0 or tb >= icnt { err = 3 }
+            else if is_r {
+                if ta > 0 {
+                    def_b := ibuf_get(insts, ta * 8 + 7)
+                    if ibuf_get(insts, ta * 8) == mop_nop() or def_b < 0 or def_b >= bcnt or ibuf_get(reach, def_b) == 0 or (chk_dom and not mv_opt_dom(idom, def_b, bi)) { err = 7 }
+                }
+                if err == 0 and tb > 0 {
+                    def_b2 := ibuf_get(insts, tb * 8 + 7)
+                    if ibuf_get(insts, tb * 8) == mop_nop() or def_b2 < 0 or def_b2 >= bcnt or ibuf_get(reach, def_b2) == 0 or (chk_dom and not mv_opt_dom(idom, def_b2, bi)) { err = 7 }
+                }
+            }
+        }
+        bi += 1
+    }
+
+    mut vid := 1
+    while vid < icnt and err == 0 {
+        io := vid * 8
+        op := ibuf_get(insts, io)
+        a := ibuf_get(insts, io + 2)
+        b := ibuf_get(insts, io + 3)
+        c := ibuf_get(insts, io + 4)
+        fl := ibuf_get(insts, io + 5)
+        ob := ibuf_get(insts, io + 7)
+        if op < mop_nop() or op > mop_pair_hi() or ob < 0 or ob >= bcnt {
+            err = 4; break
+        }
+        if op == mop_nop() { vid += 1; continue }
+        is_r := ibuf_get(reach, ob) != 0
+        if op == mop_load_local() or op == mop_drop() {
+            if a < 0 { err = 5 }
+        } else if op == mop_volatile_zero() {
+            if a < 0 { err = 5 }
+            else if (fl & mflag_volatile()) == 0 { err = 6 }
+        } else if op == mop_store_local() {
+            if a < 0 or not mv_opt_operand_ok(insts, reach, idom, chk_dom, b, vid, ob, bcnt, is_r) { err = 5 }
+        } else if op == mop_binop() or op == mop_index() {
+            if not mv_opt_operand_ok(insts, reach, idom, chk_dom, a, vid, ob, bcnt, is_r) or not mv_opt_operand_ok(insts, reach, idom, chk_dom, b, vid, ob, bcnt, is_r) { err = 5 }
+        } else if op == mop_unop() or op == mop_field() or op == mop_cast() or op == mop_await() or op == mop_alloc_buf() or op == mop_copy() or op == mop_pair_hi() {
+            if not mv_opt_operand_ok(insts, reach, idom, chk_dom, a, vid, ob, bcnt, is_r) { err = 5 }
+        } else if op == mop_field_store() {
+            if not mv_opt_operand_ok(insts, reach, idom, chk_dom, a, vid, ob, bcnt, is_r) or not mv_opt_operand_ok(insts, reach, idom, chk_dom, c, vid, ob, bcnt, is_r) { err = 5 }
+        } else if op == mop_in_range() or op == mop_select() {
+            if not mv_opt_operand_ok(insts, reach, idom, chk_dom, a, vid, ob, bcnt, is_r) or not mv_opt_operand_ok(insts, reach, idom, chk_dom, b, vid, ob, bcnt, is_r) or not mv_opt_operand_ok(insts, reach, idom, chk_dom, c, vid, ob, bcnt, is_r) { err = 5 }
+        } else if op == mop_call() or op == mop_intrinsic() or op == mop_method_call() {
+            if op == mop_intrinsic() and (a <= 0 or a > mintr_sys_target_os()) { err = 5 }
+            if op == mop_method_call() and not mv_opt_operand_ok(insts, reach, idom, chk_dom, a, vid, ob, bcnt, is_r) { err = 5 }
+            moff := c >> 16; mcnt := c & 0xFFFF
+            if err == 0 and (moff < 0 or moff + mcnt > acnt) { err = 5 }
+            mut ai := 0
+            while err == 0 and ai < mcnt {
+                if not mv_opt_operand_ok(insts, reach, idom, chk_dom, ibuf_get(margs, moff + ai), vid, ob, bcnt, is_r) { err = 5 }
+                ai += 1
+            }
+        } else if op == mop_tuple() or op == mop_fstr() {
+            if a < 0 or b < 0 or a + b > acnt { err = 5 }
+            mut ai := 0
+            while err == 0 and ai < b {
+                if not mv_opt_operand_ok(insts, reach, idom, chk_dom, ibuf_get(margs, a + ai), vid, ob, bcnt, is_r) { err = 5 }
+                ai += 1
+            }
+        }
+        vid += 1
+    }
+
+    buf_free(move idom)
+    buf_free(move reach)
+    return err
+}
+
+// ============================================================================
+// Rattle `quick` Step 7: Shared Cold-Path Outlining (x86-64 & ARM64)
+// ============================================================================
+
+fn mv_blk_is_cold(blks: IntBuf, insts: IntBuf, b: i64, icnt: i64) -> bool {
+    bo := b * 8
+    top := ibuf_get(blks, bo + 2)
+    if top == mterm_trap() { return true }
+    if top == mterm_ret() and ibuf_get(blks, bo + 4) == 0 {
+        ta := ibuf_get(blks, bo + 3)
+        if ta > 0 and ta < icnt and ibuf_get(insts, ta * 8) == mop_const_i64() and ibuf_get(insts, ta * 8 + 2) < 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Stably partitions `blk_rpo` (keeping entry block `0` strictly first) into
+// `[entry, hot blocks..., cold trap / early negative-error return blocks...]`.
+fn mir_outline_cold_blocks(blks: IntBuf, insts: IntBuf, blk_rpo: IntBuf) {
+    rpo_cnt := ibuf_len(blk_rpo)
+    icnt := ibuf_len(insts) / 8
+    if rpo_cnt <= 2 { return }
+    mut seen_cold := false
+    mut need_reorder := false
+    mut ri := 1
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        if mv_blk_is_cold(blks, insts, b, icnt) {
+            seen_cold = true
+        } else if seen_cold {
+            need_reorder = true
+            break
+        }
+        ri += 1
+    }
+    if not need_reorder { return }
+    hot := ibuf_new(rpo_cnt)
+    cold := ibuf_new(rpo_cnt)
+    ibuf_push(hot, ibuf_get(blk_rpo, 0))
+    ri = 1
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        if mv_blk_is_cold(blks, insts, b, icnt) { ibuf_push(cold, b) }
+        else { ibuf_push(hot, b) }
+        ri += 1
+    }
+    mut out_i := 0
+    mut hi := 0
+    while hi < ibuf_len(hot) { ibuf_set(blk_rpo, out_i, ibuf_get(hot, hi)); out_i += 1; hi += 1 }
+    mut ci := 0
+    while ci < ibuf_len(cold) { ibuf_set(blk_rpo, out_i, ibuf_get(cold, ci)); out_i += 1; ci += 1 }
+    buf_free(move cold)
+    buf_free(move hot)
+}
