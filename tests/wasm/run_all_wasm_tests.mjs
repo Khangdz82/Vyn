@@ -60,6 +60,11 @@ const NATIVE_ONLY = new Set([
   "rust_miri_v2_tree_borrows_and_atomics_gate.vyn",
   "sec_apex_secret_sandbox_cap.vyn",
   "stdlib_fullstack_net_tls_db_grpc.vyn",
+  "opt_rattle_trmc_accum.vyn",
+  "sec_postgres_protocol_audit_regression.vyn",
+  "ui_gpui_clipboard_input_wrap_suite.vyn",
+  "ui_gpui_kit_standardized_suite.vyn",
+  "ui_gpui_wave2_polish_correctness_suite.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {

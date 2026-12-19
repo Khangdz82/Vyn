@@ -157,7 +157,7 @@ def check_architecture_invariants() -> None:
     comp_dir = ROOT / "compiler"
     if comp_dir.is_dir():
         raw_wrap_re = re.compile(r"\bty_make\s*\(\s*(13|15|16|22)\s*,\s*([^)]+\)?)")
-        raw_tag_re = re.compile(r"(?:ty_tag\([^)]+\)|\b(?:tg|et|at)\b)\s*==\s*(13|15|16|22)\b")
+        raw_tag_re = re.compile(r"(?:ty_tag\(([^)]+)\)|\b(?:tg|et|at)\b)\s*==\s*(13|15|16|22)\b")
         prim_wraps = {"ty_str()", "ty_int()", "ty_bytebuf()", "ty_any()"}
         for p in sorted(comp_dir.rglob("*.vyn")):
             rel = p.relative_to(ROOT).as_posix()
@@ -168,9 +168,11 @@ def check_architecture_invariants() -> None:
                 for m in raw_wrap_re.finditer(line):
                     if m.group(2).strip() not in prim_wraps:
                         err(f"Raw non-primitive wrapper ty_make({m.group(1)}, ...) in {rel}:{lineno} (use ty_wrap)")
-                if raw_tag_re.search(line):
+                tm = raw_tag_re.search(line)
+                if tm:
                     window = "\n".join(lines[lineno - 1 : min(len(lines), lineno + 3)])
-                    if "ty_pay(" in window:
+                    tvar = tm.group(1).strip() if tm.group(1) else ""
+                    if (tvar and f"ty_pay({tvar})" in window) or (not tvar and "ty_pay(" in window):
                         err(f"Direct ty_pay() on wrapper tag in {rel}:{lineno} (use ty_unwrap)")
     gitignore_txt = (ROOT / ".gitignore").read_text(encoding="utf-8", errors="ignore")
     if not re.search(r"^\.env$", gitignore_txt, flags=re.M):
