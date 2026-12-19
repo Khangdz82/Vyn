@@ -1,0 +1,2925 @@
+// Vyn v1.3 Direct SSA MIR -> x86-64 Primary Machine Code Backend (`compiler/codegen/mir_x86_64.vyn`)
+// Direct lowering from optimized flat-arena `AxMIR` + Dual-Bank `mir_regalloc_v3`:
+//   - Zero-frame leaf functions (0 `PUSH RBP`, 0 `SUB RSP`, 0 stack probes when spill==0 & calls==0 & kf_save==0)
+//   - Dual-bank ABI-aware regalloc: GPR (11 alloc + {RAX,RCX,RDX} scratch) + native FP64 XMM (12 Win64 / 14 SysV + {XMM0,XMM1} scratch)
+//   - Win64 SEH-compliant XMM6..XMM13 callee saves (`MOVUPS [RBP + disp], XMMk` at 16B-aligned RSP offsets -> 0 S1)
+//   - Unified 32-register cycle-safe parallel-move resolver across GPR + XMM for 0..12 fast-ABI args & calls
+//   - Full indirect-ABI (`fast_abi == 0`) callee & caller support (up to 24 args + `pmode_mut` writeback + reusable `[RSP+shadow]` arg_buf)
+//   - Self-TCO loop jump (zero frame teardown/re-entry) & mutual fast-ABI TCO
+//   - 3-address `LEA` fusion, `TEST+Jcc` bit-test fusion, NaN-safe `UCOMISD+Jcc` fusion, Granlund-Montgomery const div/mod
+//   - Full 40 first-class intrinsics (ByteBuf/IntBuf inline + RCE + `-Os` outline, raw ptr_*, math, bitops, Perceus `mop_drop`, indirect struct fields)
+
+use compiler::frontend::ast
+use compiler::mir::build
+use compiler::mir::opt
+use compiler::mir::regalloc
+use compiler::backend::x86_64::asm
+use compiler::backend::x86_64::mc_relax
+use compiler::backend::x86_64::mir_intr
+
+// ============================================================================
+// 1. x86-64 Physical Register Mapping & Low-Level Machine Code Emitters
+// ============================================================================
+// GPR hardware IDs (`0..15`):
+//   0=RAX, 1=RCX, 2=RDX, 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8..15=R8..R15
+// Dedicated GPR scratch (NEVER in allocator pool): RAX(0), RCX(1), RDX(2).
+// Allocatable GPR pool (`r = 0..10`):
+//   Win64 (`n_caller=4, n_callee=7`): [R8, R9, R10, R11 | RBX, R12, R13, R14, R15, RSI, RDI]
+//   SysV  (`n_caller=6, n_callee=5`): [R8, R9, R10, R11, RSI, RDI | RBX, R12, R13, R14, R15]
+// Dedicated FP64 scratch (NEVER in allocator pool): XMM0(0), XMM1(1).
+// Allocatable FP64 pool (`fr = 0..n_fp_tot-1`, hw = `fr + 2`):
+//   Win64 (`n_fp_caller=4, n_fp_callee=8`): [XMM2..XMM5 | XMM6..XMM13]
+//   SysV  (`n_fp_caller=14, n_fp_callee=0`): [XMM2..XMM15]
+
+fn mx64_reg_to_hw(r: i64, is_win64: bool) -> i64 {
+    if r == 0 { return 8 }   // R8
+    if r == 1 { return 9 }   // R9
+    if r == 2 { return 10 }  // R10
+    if r == 3 { return 11 }  // R11
+    if is_win64 {
+        if r == 4 { return 3 }   // RBX
+        if r == 5 { return 12 }  // R12
+        if r == 6 { return 13 }  // R13
+        if r == 7 { return 14 }  // R14
+        if r == 8 { return 15 }  // R15
+        if r == 9 { return 6 }   // RSI
+        return 7                 // RDI
+    }
+    if r == 4 { return 6 }   // RSI (SysV caller-saved)
+    if r == 5 { return 7 }   // RDI (SysV caller-saved)
+    if r == 6 { return 3 }   // RBX (SysV callee-saved)
+    if r == 7 { return 12 }  // R12
+    if r == 8 { return 13 }  // R13
+    if r == 9 { return 14 }  // R14
+    return 15                // R15
+}
+
+fn mx64_freg_to_hw(fr: i64) -> i64 {
+    return fr + 2
+}
+
+fn mx64_fast_arg_hw(arg_i: i64) -> i64 {
+    if arg_i == 0 { return 1 }   // RCX
+    if arg_i == 1 { return 2 }   // RDX
+    if arg_i == 2 { return 8 }   // R8
+    if arg_i == 3 { return 9 }   // R9
+    if arg_i == 4 { return 10 }  // R10
+    return 11                    // R11
+}
+
+// Unified 32-register ID for parallel moves: `0..15` = GPR, `16..31` = `XMM0..XMM15`.
+fn mx64_fast_arg_uni(arg_i: i64) -> i64 {
+    if arg_i < 6 { return mx64_fast_arg_hw(arg_i) }
+    return 16 + (arg_i - 6)
+}
+
+fn mx64_fits_i32(v: i64) -> bool {
+    return v >= -2147483648 and v <= 2147483647
+}
+
+fn mx64_push_hw(c: ByteBuf, hw: i64) {
+    if (hw & 8) != 0 { mc_b1(c, 0x41) }
+    mc_b1(c, 0x50 | (hw & 7))
+}
+
+fn mx64_pop_hw(c: ByteBuf, hw: i64) {
+    if (hw & 8) != 0 { mc_b1(c, 0x41) }
+    mc_b1(c, 0x58 | (hw & 7))
+}
+
+fn mx64_mov_rr(c: ByteBuf, dst: i64, src: i64) {
+    if dst == src { return }
+    rex := 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1)
+    mc_b3(c, rex, 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+fn mx64_mov32_rr(c: ByteBuf, dst: i64, src: i64) {
+    rex := 0x40 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+fn mx64_mov_ri(c: ByteBuf, dst: i64, imm: i64) {
+    d3 := dst & 7
+    dh := (dst >> 3) & 1
+    if imm == 0 {
+        if dh != 0 { mc_b3(c, 0x45, 0x31, 0xC0 | (d3 << 3) | d3) }
+        else { mc_b2(c, 0x31, 0xC0 | (d3 << 3) | d3) }
+        return
+    }
+    if imm > 0 and imm <= 0xFFFFFFFF {
+        if dh != 0 { mc_b1(c, 0x41) }
+        mc_b1(c, 0xB8 | d3)
+        mc_u32(c, imm)
+        return
+    }
+    if mx64_fits_i32(imm) {
+        mc_b3(c, 0x48 | dh, 0xC7, 0xC0 | d3)
+        mc_u32(c, imm)
+        return
+    }
+    mc_b2(c, 0x48 | dh, 0xB8 | d3)
+    mc_u64(c, imm)
+}
+
+fn mx64_spill_disp(slot: i64) -> i64 {
+    return 0 - (slot + 1) * 8
+}
+
+fn mx64_load_spill(c: ByteBuf, dst: i64, slot: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2)
+    mc_b2(c, rex, 0x8B)
+    mc_rbp_disp_modrm(c, dst & 7, mx64_spill_disp(slot))
+}
+
+fn mx64_store_spill(c: ByteBuf, slot: i64, src: i64) {
+    rex := 0x48 | (((src >> 3) & 1) << 2)
+    mc_b2(c, rex, 0x89)
+    mc_rbp_disp_modrm(c, src & 7, mx64_spill_disp(slot))
+}
+
+fn mx64_mem_modrm_base_disp(c: ByteBuf, reg3: i64, base: i64, disp: i64) {
+    r3 := (reg3 & 7) << 3
+    b3 := base & 7
+    if b3 == 4 {
+        if disp == 0 {
+            mc_b2(c, 0x04 | r3, 0x24)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b3(c, 0x44 | r3, 0x24, disp & 255)
+        } else {
+            mc_b2(c, 0x84 | r3, 0x24)
+            mc_u32(c, disp)
+        }
+    } else if b3 == 5 {
+        if disp >= -128 and disp <= 127 {
+            mc_b2(c, 0x45 | r3, disp & 255)
+        } else {
+            mc_b1(c, 0x85 | r3)
+            mc_u32(c, disp)
+        }
+    } else {
+        if disp == 0 {
+            mc_b1(c, b3 | r3)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b2(c, 0x40 | r3 | b3, disp & 255)
+        } else {
+            mc_b1(c, 0x80 | r3 | b3)
+            mc_u32(c, disp)
+        }
+    }
+}
+
+fn mx64_mem_modrm_sib(c: ByteBuf, reg3: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    r3 := (reg3 & 7) << 3
+    b3 := base & 7
+    x3 := idx & 7
+    sib := ((ss & 3) << 6) | (x3 << 3) | b3
+    if disp == 0 and b3 != 5 {
+        mc_b2(c, 0x04 | r3, sib)
+    } else if disp >= -128 and disp <= 127 {
+        mc_b3(c, 0x44 | r3, sib, disp & 255)
+    } else {
+        mc_b2(c, 0x84 | r3, sib)
+        mc_u32(c, disp)
+    }
+}
+
+fn mx64_movzx_u8_base_disp(c: ByteBuf, dst: i64, base: i64, disp: i64) {
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0xB6)
+    mx64_mem_modrm_base_disp(c, dst & 7, base, disp)
+}
+
+fn mx64_movzx_u8_sib(c: ByteBuf, dst: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0xB6)
+    mx64_mem_modrm_sib(c, dst & 7, base, idx, ss, disp)
+}
+
+fn mx64_mov_load32_base_disp(c: ByteBuf, dst: i64, base: i64, disp: i64) {
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b1(c, 0x8B)
+    mx64_mem_modrm_base_disp(c, dst & 7, base, disp)
+}
+
+fn mx64_mov_load32_sib(c: ByteBuf, dst: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b1(c, 0x8B)
+    mx64_mem_modrm_sib(c, dst & 7, base, idx, ss, disp)
+}
+
+fn mx64_mov_load64_sib(c: ByteBuf, dst: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b2(c, rex, 0x8B)
+    mx64_mem_modrm_sib(c, dst & 7, base, idx, ss, disp)
+}
+
+fn mx64_store_u8_base_disp(c: ByteBuf, base: i64, disp: i64, src: i64) {
+    rex := 0x40 | (((src >> 3) & 1) << 2) | ((base >> 3) & 1)
+    if rex != 0x40 or src >= 4 { mc_b1(c, rex) }
+    mc_b1(c, 0x88)
+    mx64_mem_modrm_base_disp(c, src & 7, base, disp)
+}
+
+fn mx64_store_u8_sib(c: ByteBuf, base: i64, idx: i64, ss: i64, disp: i64, src: i64) {
+    rex := 0x40 | (((src >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    if rex != 0x40 or src >= 4 { mc_b1(c, rex) }
+    mc_b1(c, 0x88)
+    mx64_mem_modrm_sib(c, src & 7, base, idx, ss, disp)
+}
+
+fn mx64_store_u32_base_disp(c: ByteBuf, base: i64, disp: i64, src: i64) {
+    rex := 0x40 | (((src >> 3) & 1) << 2) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b1(c, 0x89)
+    mx64_mem_modrm_base_disp(c, src & 7, base, disp)
+}
+
+fn mx64_store_u32_sib(c: ByteBuf, base: i64, idx: i64, ss: i64, disp: i64, src: i64) {
+    rex := 0x40 | (((src >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b1(c, 0x89)
+    mx64_mem_modrm_sib(c, src & 7, base, idx, ss, disp)
+}
+
+fn mx64_store_u64_sib(c: ByteBuf, base: i64, idx: i64, ss: i64, disp: i64, src: i64) {
+    rex := 0x48 | (((src >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b2(c, rex, 0x89)
+    mx64_mem_modrm_sib(c, src & 7, base, idx, ss, disp)
+}
+
+fn mx64_cmp_reg_mem_base(c: ByteBuf, reg: i64, base: i64, disp: i64) {
+    rex := 0x48 | (((reg >> 3) & 1) << 2) | ((base >> 3) & 1)
+    mc_b2(c, rex, 0x3B)
+    mx64_mem_modrm_base_disp(c, reg & 7, base, disp)
+}
+
+fn mx64_cmp_mem_base_imm(c: ByteBuf, base: i64, disp: i64, imm: i64) {
+    rex := 0x48 | ((base >> 3) & 1)
+    if imm >= -128 and imm <= 127 {
+        mc_b2(c, rex, 0x83)
+        mx64_mem_modrm_base_disp(c, 7, base, disp)
+        mc_b1(c, imm & 255)
+    } else {
+        mc_b2(c, rex, 0x81)
+        mx64_mem_modrm_base_disp(c, 7, base, disp)
+        mc_u32(c, imm)
+    }
+}
+
+// --- Native FP64 SSE2 (`XMM0..XMM15`) Emitters ---
+
+fn mx64_movapd_rr(c: ByteBuf, dst: i64, src: i64) {
+    if dst == src { return }
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    mc_b1(c, 0x66)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+fn mx64_xorpd_rr(c: ByteBuf, dst: i64, src: i64) {
+    rex := 0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    mc_b1(c, 0x66)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, 0x57, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+fn mx64_load_spill_fp(c: ByteBuf, dst_x: i64, slot: i64) {
+    mc_b1(c, 0xF2)
+    if (dst_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b2(c, 0x0F, 0x10)
+    mc_rbp_disp_modrm(c, dst_x & 7, mx64_spill_disp(slot))
+}
+
+fn mx64_store_spill_fp(c: ByteBuf, slot: i64, src_x: i64) {
+    mc_b1(c, 0xF2)
+    if (src_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b2(c, 0x0F, 0x11)
+    mc_rbp_disp_modrm(c, src_x & 7, mx64_spill_disp(slot))
+}
+
+// Win64 SEH-recognized `MOVUPS [RBP + disp], XMMk` (`pe_build_unwind_for_fn` UWOP_SAVE_XMM128!)
+fn mx64_save_xmm_seh(c: ByteBuf, xhw: i64, disp: i64) {
+    if (xhw & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b2(c, 0x0F, 0x11)
+    mc_rbp_disp_modrm(c, xhw & 7, disp)
+}
+
+fn mx64_restore_xmm_seh(c: ByteBuf, xhw: i64, disp: i64) {
+    if (xhw & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b2(c, 0x0F, 0x10)
+    mc_rbp_disp_modrm(c, xhw & 7, disp)
+}
+
+fn mx64_movsd_rdata(cg: CodegenCtx, dst_x: i64, bits: i64) {
+    c := cg.code
+    if bits == 0 {
+        mx64_xorpd_rr(c, dst_x, dst_x)
+        return
+    }
+    roff := cg_intern_u64_rdata(cg, bits, false)
+    mc_b1(c, 0xF2)
+    if (dst_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b3(c, 0x0F, 0x10, 0x05 | ((dst_x & 7) << 3))
+    dp := buf_len(c)
+    mc_u32(c, 0)
+    cg_add_fixup(cg.fixups, dp, dp + 4, fx_rdata() | (roff << 8))
+}
+
+fn mx64_pd_op_rdata(cg: CodegenCtx, op_b: i64, dst_x: i64, bits16: i64) {
+    c := cg.code
+    roff := cg_intern_u64_rdata(cg, bits16, true)
+    mc_b1(c, 0x66)
+    if (dst_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b3(c, 0x0F, op_b, 0x05 | ((dst_x & 7) << 3))
+    dp := buf_len(c)
+    mc_u32(c, 0)
+    cg_add_fixup(cg.fixups, dp, dp + 4, fx_rdata() | (roff << 8))
+}
+
+fn mx64_fp_sd_rr(c: ByteBuf, op_b: i64, dst_x: i64, src_x: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | ((src_x >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, op_b, 0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+}
+
+fn mx64_fp_sd_rdata(cg: CodegenCtx, op_b: i64, dst_x: i64, bits: i64) {
+    c := cg.code
+    roff := cg_intern_u64_rdata(cg, bits, false)
+    mc_b1(c, 0xF2)
+    if (dst_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b3(c, 0x0F, op_b, 0x05 | ((dst_x & 7) << 3))
+    dp := buf_len(c)
+    mc_u32(c, 0)
+    cg_add_fixup(cg.fixups, dp, dp + 4, fx_rdata() | (roff << 8))
+}
+
+fn mx64_ucomisd_rr(c: ByteBuf, a_x: i64, b_x: i64) {
+    rex := 0x40 | (((a_x >> 3) & 1) << 2) | ((b_x >> 3) & 1)
+    mc_b1(c, 0x66)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, 0x2E, 0xC0 | ((a_x & 7) << 3) | (b_x & 7))
+}
+
+fn mx64_ucomisd_rdata(cg: CodegenCtx, a_x: i64, bits: i64) {
+    c := cg.code
+    roff := cg_intern_u64_rdata(cg, bits, false)
+    mc_b1(c, 0x66)
+    if (a_x & 8) != 0 { mc_b1(c, 0x44) }
+    mc_b3(c, 0x0F, 0x2E, 0x05 | ((a_x & 7) << 3))
+    dp := buf_len(c)
+    mc_u32(c, 0)
+    cg_add_fixup(cg.fixups, dp, dp + 4, fx_rdata() | (roff << 8))
+}
+
+fn mx64_movq_xmm_gpr(c: ByteBuf, xmm_i: i64, gpr: i64) {
+    rex := 0x48 | (((xmm_i >> 3) & 1) << 2) | ((gpr >> 3) & 1)
+    mc_b4(c, 0x66, rex, 0x0F, 0x6E)
+    mc_b1(c, 0xC0 | ((xmm_i & 7) << 3) | (gpr & 7))
+}
+
+fn mx64_movq_gpr_xmm(c: ByteBuf, gpr: i64, xmm_i: i64) {
+    rex := 0x48 | (((xmm_i >> 3) & 1) << 2) | ((gpr >> 3) & 1)
+    mc_b4(c, 0x66, rex, 0x0F, 0x7E)
+    mc_b1(c, 0xC0 | ((xmm_i & 7) << 3) | (gpr & 7))
+}
+
+fn mx64_cvtsi2sd(c: ByteBuf, dst_x: i64, src_gpr: i64) {
+    rex := 0x48 | (((dst_x >> 3) & 1) << 2) | ((src_gpr >> 3) & 1)
+    mc_b4(c, 0xF2, rex, 0x0F, 0x2A)
+    mc_b1(c, 0xC0 | ((dst_x & 7) << 3) | (src_gpr & 7))
+}
+
+fn mx64_cvttsd2si(c: ByteBuf, dst_gpr: i64, src_x: i64) {
+    rex := 0x48 | (((dst_gpr >> 3) & 1) << 2) | ((src_x >> 3) & 1)
+    mc_b4(c, 0xF2, rex, 0x0F, 0x2C)
+    mc_b1(c, 0xC0 | ((dst_gpr & 7) << 3) | (src_x & 7))
+}
+
+fn mx64_cvtss2sd(c: ByteBuf, dst_x: i64, src_x: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | ((src_x >> 3) & 1)
+    mc_b1(c, 0xF3)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, 0x5A, 0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+}
+
+fn mx64_cvtsd2ss(c: ByteBuf, dst_x: i64, src_x: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | ((src_x >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b3(c, 0x0F, 0x5A, 0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+}
+
+fn mx64_movsd_reg_base_disp(c: ByteBuf, dst_x: i64, base: i64, disp: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | ((base >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x10)
+    mx64_mem_modrm_base_disp(c, dst_x & 7, base, disp)
+}
+
+fn mx64_movsd_base_disp_reg(c: ByteBuf, base: i64, disp: i64, src_x: i64) {
+    rex := 0x40 | (((src_x >> 3) & 1) << 2) | ((base >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x11)
+    mx64_mem_modrm_base_disp(c, src_x & 7, base, disp)
+}
+
+fn mx64_movsd_load_sib(c: ByteBuf, dst_x: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x10)
+    mx64_mem_modrm_sib(c, dst_x & 7, base, idx, ss, disp)
+}
+
+fn mx64_movsd_store_sib(c: ByteBuf, base: i64, idx: i64, ss: i64, disp: i64, src_x: i64) {
+    rex := 0x40 | (((src_x >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b1(c, 0xF2)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x11)
+    mx64_mem_modrm_sib(c, src_x & 7, base, idx, ss, disp)
+}
+
+fn mx64_movss_reg_base_disp(c: ByteBuf, dst_x: i64, base: i64, disp: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | ((base >> 3) & 1)
+    mc_b1(c, 0xF3)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x10)
+    mx64_mem_modrm_base_disp(c, dst_x & 7, base, disp)
+}
+
+fn mx64_movss_base_disp_reg(c: ByteBuf, base: i64, disp: i64, src_x: i64) {
+    rex := 0x40 | (((src_x >> 3) & 1) << 2) | ((base >> 3) & 1)
+    mc_b1(c, 0xF3)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x11)
+    mx64_mem_modrm_base_disp(c, src_x & 7, base, disp)
+}
+
+fn mx64_movss_load_sib(c: ByteBuf, dst_x: i64, base: i64, idx: i64, ss: i64, disp: i64) {
+    rex := 0x40 | (((dst_x >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b1(c, 0xF3)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x10)
+    mx64_mem_modrm_sib(c, dst_x & 7, base, idx, ss, disp)
+}
+
+fn mx64_movss_store_sib(c: ByteBuf, base: i64, idx: i64, ss: i64, disp: i64, src_x: i64) {
+    rex := 0x40 | (((src_x >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1) | ((base >> 3) & 1)
+    mc_b1(c, 0xF3)
+    if rex != 0x40 { mc_b1(c, rex) }
+    mc_b2(c, 0x0F, 0x11)
+    mx64_mem_modrm_sib(c, src_x & 7, base, idx, ss, disp)
+}
+
+fn mx64_alu_rr(c: ByteBuf, op_byte: i64, dst: i64, src: i64) {
+    rex := 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1)
+    mc_b3(c, rex, op_byte, 0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+fn mx64_alu_ri(c: ByteBuf, ext: i64, dst: i64, imm: i64) {
+    rex := 0x48 | ((dst >> 3) & 1)
+    if imm >= -128 and imm <= 127 {
+        mc_b4(c, rex, 0x83, 0xC0 | ((ext & 7) << 3) | (dst & 7), imm & 255)
+    } else {
+        mc_b3(c, rex, 0x81, 0xC0 | ((ext & 7) << 3) | (dst & 7))
+        mc_u32(c, imm)
+    }
+}
+
+fn mx64_imul_rr(c: ByteBuf, dst: i64, src: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    mc_b4(c, rex, 0x0F, 0xAF, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+fn mx64_imul_rri(c: ByteBuf, dst: i64, src: i64, imm: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    if imm >= -128 and imm <= 127 {
+        mc_b4(c, rex, 0x6B, 0xC0 | ((dst & 7) << 3) | (src & 7), imm & 255)
+    } else {
+        mc_b3(c, rex, 0x69, 0xC0 | ((dst & 7) << 3) | (src & 7))
+        mc_u32(c, imm)
+    }
+}
+
+fn mx64_lea_reg_disp(c: ByteBuf, dst: i64, base: i64, disp: i64) {
+    d3 := dst & 7; dh := (dst >> 3) & 1
+    b3 := base & 7; bh := (base >> 3) & 1
+    rex := 0x48 | (dh << 2) | bh
+    mc_b2(c, rex, 0x8D)
+    if disp == 0 and b3 != 5 {
+        if b3 == 4 { mc_b2(c, (d3 << 3) | 4, 0x24) }
+        else { mc_b1(c, (d3 << 3) | b3) }
+    } else if disp >= -128 and disp <= 127 {
+        if b3 == 4 { mc_b3(c, 0x40 | (d3 << 3) | 4, 0x24, disp & 255) }
+        else { mc_b2(c, 0x40 | (d3 << 3) | b3, disp & 255) }
+    } else {
+        if b3 == 4 { mc_b2(c, 0x80 | (d3 << 3) | 4, 0x24) }
+        else { mc_b1(c, 0x80 | (d3 << 3) | b3) }
+        mc_u32(c, disp)
+    }
+}
+
+// 3-address `LEA dst, [base + idx * (1 << ss)]` (caller guarantees `(idx & 7) != 4`)
+fn mx64_lea_sib(c: ByteBuf, dst: i64, base: i64, idx: i64, ss: i64) {
+    d3 := dst & 7; dh := (dst >> 3) & 1
+    b3 := base & 7; bh := (base >> 3) & 1
+    x3 := idx & 7; xh := (idx >> 3) & 1
+    rex := 0x48 | (dh << 2) | (xh << 1) | bh
+    sib := ((ss & 3) << 6) | (x3 << 3) | b3
+    if b3 == 5 {
+        mc_b4(c, rex, 0x8D, 0x44 | (d3 << 3), sib)
+        mc_b1(c, 0)
+    } else {
+        mc_b4(c, rex, 0x8D, 0x04 | (d3 << 3), sib)
+    }
+}
+
+fn mx64_shift_imm(c: ByteBuf, ext: i64, dst: i64, imm: i64) {
+    rex := 0x48 | ((dst >> 3) & 1)
+    sh := imm & 63
+    if sh == 1 {
+        mc_b3(c, rex, 0xD1, 0xC0 | ((ext & 7) << 3) | (dst & 7))
+    } else {
+        mc_b4(c, rex, 0xC1, 0xC0 | ((ext & 7) << 3) | (dst & 7), sh)
+    }
+}
+
+fn mx64_shift_cl(c: ByteBuf, ext: i64, dst: i64) {
+    rex := 0x48 | ((dst >> 3) & 1)
+    mc_b3(c, rex, 0xD3, 0xC0 | ((ext & 7) << 3) | (dst & 7))
+}
+
+fn mx64_rot32_imm(c: ByteBuf, ext: i64, dst: i64, sh: i64) {
+    if (dst & 8) != 0 { mc_b1(c, 0x41) }
+    if sh == 1 {
+        mc_b2(c, 0xD1, 0xC0 | ((ext & 7) << 3) | (dst & 7))
+    } else {
+        mc_b3(c, 0xC1, 0xC0 | ((ext & 7) << 3) | (dst & 7), sh & 31)
+    }
+}
+
+fn mx64_rot32_cl(c: ByteBuf, ext: i64, dst: i64) {
+    if (dst & 8) != 0 { mc_b1(c, 0x41) }
+    mc_b2(c, 0xD3, 0xC0 | ((ext & 7) << 3) | (dst & 7))
+}
+
+fn mx64_neg(c: ByteBuf, dst: i64) {
+    mc_b3(c, 0x48 | ((dst >> 3) & 1), 0xF7, 0xD8 | (dst & 7))
+}
+
+fn mx64_test_rr(c: ByteBuf, r: i64) {
+    r3 := r & 7; rh := (r >> 3) & 1
+    mc_b3(c, 0x48 | (rh << 2) | rh, 0x85, 0xC0 | (r3 << 3) | r3)
+}
+
+fn mx64_test_r2(c: ByteBuf, a: i64, b: i64) {
+    rex := 0x48 | (((b >> 3) & 1) << 2) | ((a >> 3) & 1)
+    mc_b3(c, rex, 0x85, 0xC0 | ((b & 7) << 3) | (a & 7))
+}
+
+fn mx64_test_ri(c: ByteBuf, r: i64, imm: i64) {
+    rex := 0x48 | ((r >> 3) & 1)
+    mc_b3(c, rex, 0xF7, 0xC0 | (r & 7))
+    mc_u32(c, imm)
+}
+
+fn mx64_popcnt_rr(c: ByteBuf, dst: i64, src: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    mc_b4(c, 0xF3, rex, 0x0F, 0xB8)
+    mc_b1(c, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+fn mx64_cmovne_rr(c: ByteBuf, dst: i64, src: i64) {
+    rex := 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+    mc_b4(c, rex, 0x0F, 0x45, 0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+fn mx64_cmp_jcc_op2(bop: i64, invert: bool) -> i64 {
+    if not invert {
+        if bop == op_eq() { return 0x84 }
+        if bop == op_neq() { return 0x85 }
+        if bop == op_lt() { return 0x8C }
+        if bop == op_lte() { return 0x8E }
+        if bop == op_gt() { return 0x8F }
+        return 0x8D // op_gte
+    }
+    if bop == op_eq() { return 0x85 }
+    if bop == op_neq() { return 0x84 }
+    if bop == op_lt() { return 0x8D }
+    if bop == op_lte() { return 0x8F }
+    if bop == op_gt() { return 0x8E }
+    return 0x8C // !op_gte -> lt
+}
+
+fn mx64_cmp_setcc_op2(bop: i64) -> i64 {
+    if bop == op_eq() { return 0x94 }
+    if bop == op_neq() { return 0x95 }
+    if bop == op_lt() { return 0x9C }
+    if bop == op_lte() { return 0x9E }
+    if bop == op_gt() { return 0x9F }
+    return 0x9D // op_gte
+}
+
+// IEEE-754 NaN-exact FP64 branch op2 after `UCOMISD(rf, lf)` for `<, <=` or `UCOMISD(lf, rf)` for `>, >=`!
+fn mx64_fp_cmp_jcc_op2(bop: i64, invert: bool) -> i64 {
+    is_strict := bop == op_lt() or bop == op_gt()
+    if not invert {
+        return if is_strict { 0x87 } else { 0x83 } // JA / JAE (false on NaN!)
+    }
+    return if is_strict { 0x86 } else { 0x82 }     // JBE / JB (true on NaN!)
+}
+
+// ============================================================================
+// 2. Operand Materialization & Unified 32-Reg Cycle-Safe Parallel Move Engine
+// ============================================================================
+
+fn mx64_is_const_vid(insts: IntBuf, vid: i64) -> bool {
+    if vid <= 0 { return false }
+    op := ibuf_get(insts, vid * 8)
+    return op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64()
+}
+
+fn mx64_pow2_k(v: i64) -> i64 {
+    if v < 2 or (v & (v - 1)) != 0 { return -1 }
+    mut sh := 0
+    mut x := v
+    while x > 1 { x = ushr64(x, 1); sh += 1 }
+    return sh
+}
+
+fn mx64_ugt64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) > (b ^ (1 << 63))
+}
+
+fn mx64_uge64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) >= (b ^ (1 << 63))
+}
+
+// Hacker's Delight Fig 10-1: exact signed 64-bit magic multiplier `(M, s)` for any constant `d >= 3` (`d <= 2^62`).
+fn mx64_magic64_signed_div(d: i64, out_ms: IntBuf) {
+    t_m1 := 0x7FFFFFFFFFFFFFFF
+    rem_t := ((t_m1 % d) + 1) % d
+    anc := t_m1 - rem_t
+    mut p := 63
+    mut q1 := (t_m1 / anc) + (if (t_m1 % anc) + 1 == anc { 1 } else { 0 })
+    mut r1 := ((t_m1 % anc) + 1) % anc
+    mut q2 := (t_m1 / d) + (if (t_m1 % d) + 1 == d { 1 } else { 0 })
+    mut r2 := rem_t
+    while true {
+        p += 1
+        q1 = q1 +% q1
+        r1 = r1 +% r1
+        if mx64_uge64(r1, anc) {
+            q1 = q1 +% 1
+            r1 = r1 -% anc
+        }
+        q2 = q2 +% q2
+        r2 = r2 +% r2
+        if mx64_uge64(r2, d) {
+            q2 = q2 +% 1
+            r2 = r2 -% d
+        }
+        delta := d -% r2
+        if mx64_ugt64(q1, delta) or (q1 == delta and r1 != 0) {
+            break
+        }
+    }
+    ibuf_truncate(out_ms, 0)
+    ibuf_push(out_ms, q2 +% 1)
+    ibuf_push(out_ms, p - 64)
+}
+
+// Materialize GPR SSA value `vid` (loads spill/const into `scratch_hw` if needed)
+fn mx64_materialize(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, vid: i64, scratch_hw: i64) -> i64 {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 {
+        return mx64_reg_to_hw(loc, is_win64)
+    }
+    if loc == mir_ra_remat() or mx64_is_const_vid(insts, vid) {
+        mx64_mov_ri(c, scratch_hw, ibuf_get(insts, vid * 8 + 2))
+        return scratch_hw
+    }
+    mx64_load_spill(c, scratch_hw, -1 - loc)
+    return scratch_hw
+}
+
+fn mx64_store_result(c: ByteBuf, alloc_out: IntBuf, is_win64: bool, vid: i64, src_hw: i64) {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 {
+        mx64_mov_rr(c, mx64_reg_to_hw(loc, is_win64), src_hw)
+    } else if loc != mir_ra_remat() {
+        mx64_store_spill(c, -1 - loc, src_hw)
+    }
+}
+
+// Materialize FP64 SSA value `vid` into an XMM register (uses `scratch_x` = 0 or 1 if spilled/const!)
+fn mx64_materialize_fp(cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, vid: i64, scratch_x: i64) -> i64 {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 {
+        return mx64_freg_to_hw(loc)
+    }
+    if loc == mir_ra_remat() or mx64_is_const_vid(insts, vid) {
+        mx64_movsd_rdata(cg, scratch_x, ibuf_get(insts, vid * 8 + 2))
+        return scratch_x
+    }
+    mx64_load_spill_fp(cg.code, scratch_x, -1 - loc)
+    return scratch_x
+}
+
+fn mx64_store_result_fp(c: ByteBuf, alloc_out: IntBuf, vid: i64, src_x: i64) {
+    loc := ibuf_get(alloc_out, vid)
+    if loc >= 0 {
+        mx64_movapd_rr(c, mx64_freg_to_hw(loc), src_x)
+    } else if loc != mir_ra_remat() {
+        mx64_store_spill_fp(c, -1 - loc, src_x)
+    }
+}
+
+// Unified 32-register move (`0..15` = GPR, `16..31` = XMM0..XMM15)
+fn mx64_mov_uni(c: ByteBuf, dst_u: i64, src_u: i64) {
+    if dst_u == src_u { return }
+    if dst_u < 16 and src_u < 16 {
+        mx64_mov_rr(c, dst_u, src_u)
+    } else if dst_u >= 16 and src_u >= 16 {
+        mx64_movapd_rr(c, dst_u - 16, src_u - 16)
+    } else if dst_u >= 16 and src_u < 16 {
+        mx64_movq_xmm_gpr(c, dst_u - 16, src_u)
+    } else {
+        mx64_movq_gpr_xmm(c, dst_u, src_u - 16)
+    }
+}
+
+// Cycle-safe unified GPR+XMM parallel move (`moves`: 4 words/entry = `[src_kind, src_val, dst_kind, dst_val]`)
+// `kind`: `0 = uni_reg (0..15 GPR, 16..31 XMM)`, `1 = spill_slot`, `2 = imm64 (or f64 bits)`.
+// Uses `RAX (0)` exclusively to break ALL cycles across both GPR & XMM banks!
+fn mx64_emit_parallel_moves(cg: CodegenCtx, moves: IntBuf) {
+    c := cg.code
+    cnt := ibuf_len(moves) / 4
+    if cnt <= 0 { return }
+
+    // Phase A: Write all memory (spill) destinations first (never overwrites any source register!)
+    mut i := 0
+    while i < cnt {
+        b := i * 4
+        if ibuf_get(moves, b + 2) == 1 {
+            sk := ibuf_get(moves, b)
+            sv := ibuf_get(moves, b + 1)
+            dslot := ibuf_get(moves, b + 3)
+            if sk == 0 {
+                if sv < 16 { mx64_store_spill(c, dslot, sv) }
+                else { mx64_store_spill_fp(c, dslot, sv - 16) }
+            } else if sk == 1 {
+                mx64_load_spill(c, 0, sv)
+                mx64_store_spill(c, dslot, 0)
+            } else {
+                mx64_mov_ri(c, 0, sv)
+                mx64_store_spill(c, dslot, 0)
+            }
+        }
+        i += 1
+    }
+
+    // Phase B: Resolve all `uni_reg -> uni_reg` moves with cycle breaking via guaranteed-free `RAX (0)`
+    done := ibuf_new(cnt + 4)
+    src_cur := ibuf_new(cnt + 4)
+    mut rem := 0
+    i = 0
+    while i < cnt {
+        b := i * 4
+        sk := ibuf_get(moves, b)
+        sv := ibuf_get(moves, b + 1)
+        dk := ibuf_get(moves, b + 2)
+        dv := ibuf_get(moves, b + 3)
+        ibuf_push(src_cur, sv)
+        if sk == 0 and dk == 0 and sv != dv {
+            ibuf_push(done, 0)
+            rem += 1
+        } else {
+            ibuf_push(done, 1)
+        }
+        i += 1
+    }
+
+    mut guard := 0
+    while rem > 0 and guard < cnt * 3 + 4 {
+        guard += 1
+        mut picked := -1
+        i = 0
+        while i < cnt {
+            if ibuf_get(done, i) == 0 {
+                dst_u := ibuf_get(moves, i * 4 + 3)
+                mut blocked := false
+                mut j := 0
+                while j < cnt {
+                    if j != i and ibuf_get(done, j) == 0 and ibuf_get(src_cur, j) == dst_u {
+                        blocked = true
+                        break
+                    }
+                    j += 1
+                }
+                if not blocked {
+                    picked = i
+                    break
+                }
+            }
+            i += 1
+        }
+        if picked >= 0 {
+            mx64_mov_uni(c, ibuf_get(moves, picked * 4 + 3), ibuf_get(src_cur, picked))
+            ibuf_set(done, picked, 1)
+            rem -= 1
+        } else {
+            mut cyc := -1
+            i = 0
+            while i < cnt {
+                if ibuf_get(done, i) == 0 { cyc = i; break }
+                i += 1
+            }
+            if cyc < 0 { break }
+            old_s := ibuf_get(src_cur, cyc)
+            mx64_mov_uni(c, 0, old_s)
+            i = 0
+            while i < cnt {
+                if ibuf_get(done, i) == 0 and ibuf_get(src_cur, i) == old_s {
+                    ibuf_set(src_cur, i, 0)
+                }
+                i += 1
+            }
+        }
+    }
+    buf_free(move src_cur)
+    buf_free(move done)
+
+    // Phase C: Materialize all `spill -> reg` and `imm -> reg` destinations
+    i = 0
+    while i < cnt {
+        b := i * 4
+        sk := ibuf_get(moves, b)
+        dk := ibuf_get(moves, b + 2)
+        if dk == 0 and sk != 0 {
+            sv := ibuf_get(moves, b + 1)
+            du := ibuf_get(moves, b + 3)
+            if sk == 1 {
+                if du < 16 { mx64_load_spill(c, du, sv) }
+                else { mx64_load_spill_fp(c, du - 16, sv) }
+            } else {
+                if du < 16 { mx64_mov_ri(c, du, sv) }
+                else { mx64_movsd_rdata(cg, du - 16, sv) }
+            }
+        }
+        i += 1
+    }
+}
+
+fn mx64_emit_epilogue_no_ret(
+    c: ByteBuf, is_win64: bool, n_caller: i64, n_tot: i64, used_mask: i64,
+    n_fp_caller: i64, n_fp_tot: i64, used_fp_mask: i64, xmm_base_disp: i64, need_frame: bool
+) {
+    if is_win64 and n_fp_tot > n_fp_caller {
+        mut xi := 0
+        mut fr := n_fp_caller
+        while fr < n_fp_tot {
+            if (used_fp_mask & (1 << fr)) != 0 {
+                mx64_restore_xmm_seh(c, mx64_freg_to_hw(fr), xmm_base_disp + xi * 16)
+                xi += 1
+            }
+            fr += 1
+        }
+    }
+    if need_frame {
+        mc_b1(c, 0xC9) // LEAVE (MOV RSP, RBP; POP RBP)
+    }
+    mut r := n_tot - 1
+    while r >= n_caller {
+        if (used_mask & (1 << r)) != 0 {
+            mx64_pop_hw(c, mx64_reg_to_hw(r, is_win64))
+        }
+        r += -1
+    }
+}
+
+fn mx64_emit_epilogue(
+    c: ByteBuf, is_win64: bool, n_caller: i64, n_tot: i64, used_mask: i64,
+    n_fp_caller: i64, n_fp_tot: i64, used_fp_mask: i64, xmm_base_disp: i64, need_frame: bool
+) {
+    mx64_emit_epilogue_no_ret(c, is_win64, n_caller, n_tot, used_mask, n_fp_caller, n_fp_tot, used_fp_mask, xmm_base_disp, need_frame)
+    mc_b1(c, 0xC3) // RET
+}
+
+fn mx64_tail_jmp_fn(cg: CodegenCtx, callee: i64) {
+    mc_b1(cg.code, 0xE9)
+    dp := buf_len(cg.code)
+    buf_push_u32(cg.code, 0)
+    nr := buf_len(cg.code)
+    cg_add_fixup(cg.fixups, dp, nr, fx_fn() | (callee << 8))
+}
+
+fn mx64_emit_cmp_operands(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, lhs: i64, rhs: i64) {
+    lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+    if mx64_is_const_vid(insts, rhs) {
+        rimm := ibuf_get(insts, rhs * 8 + 2)
+        if rimm == 0 {
+            mx64_test_rr(c, lhw) // 3B TEST lhw, lhw (macro-fuses with all signed Jcc!)
+            return
+        }
+        if mx64_fits_i32(rimm) {
+            mx64_alu_ri(c, 7, lhw, rimm) // CMP lhw, imm32
+            return
+        }
+    }
+    rhw := mx64_materialize(c, insts, alloc_out, is_win64, rhs, 2)
+    mx64_alu_rr(c, 0x39, lhw, rhw) // CMP lhw, rhw
+}
+
+fn mx64_emit_buf_set_inline(c: ByteBuf, cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, a0: i64, a1: i64, a2: i64, fl: i64, is_ib: bool) {
+    no_trap := (fl & mflag_no_trap()) != 0
+    is_nn := (fl & mflag_nonnull()) != 0
+    bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+    if not is_nn {
+        mx64_test_rr(c, bhw)
+        cg_jmp_fn(cg, 0x84, h_sec_trap())
+    }
+    mut done_c := false
+    if mx64_is_const_vid(insts, a1) {
+        ci := ibuf_get(insts, a1 * 8 + 2)
+        max_ci := if is_ib { 0x0FFFFFE0 } else { 0x7FFFFFE0 }
+        if ci >= 0 and ci <= max_ci {
+            if not no_trap {
+                mx64_cmp_mem_base_imm(c, bhw, 0, ci)
+                cg_jmp_fn(cg, 0x86, h_sec_trap())
+            }
+            vhw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+            if is_ib {
+                mc_store_reg_to_base_disp(c, vhw & 7, (vhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, 16 + ci * 8)
+            } else {
+                mx64_store_u8_base_disp(c, bhw, 16 + ci, vhw)
+            }
+            done_c = true
+        }
+    }
+    if not done_c {
+        mut ihw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+        if not no_trap {
+            mx64_cmp_reg_mem_base(c, ihw, bhw, 0)
+            cg_jmp_fn(cg, 0x83, h_sec_trap())
+        }
+        vhw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+        if (ihw & 7) == 4 { mx64_mov_rr(c, 2, ihw); ihw = 2 }
+        if is_ib {
+            mx64_store_u64_sib(c, bhw, ihw, 3, 16, vhw)
+        } else {
+            mx64_store_u8_sib(c, bhw, ihw, 0, 16, vhw)
+        }
+    }
+}
+
+fn mx64_emit_buf_get_inline(c: ByteBuf, cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, v: i64, a0: i64, a1: i64, fl: i64, is_ib: bool) {
+    no_trap := (fl & mflag_no_trap()) != 0
+    is_nn := (fl & mflag_nonnull()) != 0
+    dloc := ibuf_get(alloc_out, v)
+    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+    bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+    if not is_nn {
+        mx64_test_rr(c, bhw)
+        cg_jmp_fn(cg, 0x84, h_sec_trap())
+    }
+    mut done_c := false
+    if mx64_is_const_vid(insts, a1) {
+        ci := ibuf_get(insts, a1 * 8 + 2)
+        max_ci := if is_ib { 0x0FFFFFE0 } else { 0x7FFFFFE0 }
+        if ci >= 0 and ci <= max_ci {
+            if not no_trap {
+                mx64_cmp_mem_base_imm(c, bhw, 0, ci)
+                cg_jmp_fn(cg, 0x86, h_sec_trap())
+            }
+            if is_ib {
+                mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, 16 + ci * 8)
+            } else {
+                mx64_movzx_u8_base_disp(c, dhw, bhw, 16 + ci)
+            }
+            done_c = true
+        }
+    }
+    if not done_c {
+        mut ihw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+        if not no_trap {
+            mx64_cmp_reg_mem_base(c, ihw, bhw, 0)
+            cg_jmp_fn(cg, 0x83, h_sec_trap())
+        }
+        if (ihw & 7) == 4 { mx64_mov_rr(c, 2, ihw); ihw = 2 }
+        if is_ib {
+            mx64_mov_load64_sib(c, dhw, bhw, ihw, 3, 16)
+        } else {
+            mx64_movzx_u8_sib(c, dhw, bhw, ihw, 0, 16)
+        }
+    }
+    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+}
+
+fn mx64_push_arg_move(moves: IntBuf, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, av: i64, dst_u: i64) {
+    aloc := ibuf_get(alloc_out, av)
+    aty := ibuf_get(insts, av * 8 + 1)
+    if aloc >= 0 {
+        ibuf_push(moves, 0)
+        ibuf_push(moves, if aty == ty_float() { 16 + mx64_freg_to_hw(aloc) } else { mx64_reg_to_hw(aloc, is_win64) })
+        ibuf_push(moves, 0)
+        ibuf_push(moves, dst_u)
+    } else if aloc == mir_ra_remat() or mx64_is_const_vid(insts, av) {
+        ibuf_push(moves, 2)
+        ibuf_push(moves, ibuf_get(insts, av * 8 + 2))
+        ibuf_push(moves, 0)
+        ibuf_push(moves, dst_u)
+    } else {
+        ibuf_push(moves, 1)
+        ibuf_push(moves, -1 - aloc)
+        ibuf_push(moves, 0)
+        ibuf_push(moves, dst_u)
+    }
+}
+
+fn mx64_emit_bitop_intr(c: ByteBuf, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, intr: i64, a0: i64, a1: i64, dloc: i64, dhw: i64) {
+    if intr >= mintr_rol64() and intr <= mintr_ror32() {
+        is_64 := intr == mintr_rol64() or intr == mintr_ror64()
+        ext := if intr == mintr_ror64() or intr == mintr_ror32() { 1 } else { 0 }
+        lhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        if mx64_is_const_vid(insts, a1) {
+            sh := ibuf_get(insts, a1 * 8 + 2) & (if is_64 { 63 } else { 31 })
+            if is_64 {
+                mx64_mov_rr(c, dhw, lhw)
+                if sh > 0 { mx64_shift_imm(c, ext, dhw, sh) }
+            } else {
+                mx64_mov32_rr(c, dhw, lhw)
+                if sh > 0 { mx64_rot32_imm(c, ext, dhw, sh) }
+            }
+        } else {
+            rhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 1)
+            mx64_mov_rr(c, 1, rhw)
+            if is_64 {
+                mx64_mov_rr(c, dhw, lhw)
+                mx64_shift_cl(c, ext, dhw)
+            } else {
+                mx64_mov32_rr(c, dhw, lhw)
+                mx64_rot32_cl(c, ext, dhw)
+            }
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_clz64() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_mov_rr(c, 0, ahw)
+        mc_b4(c, 0x48, 0x0F, 0xBD, 0xD0)               // BSR RDX, RAX
+        mc_b3(c, 0x48, 0xC7, 0xC0); mc_u32(c, -1)      // MOV RAX, -1 (preserves ZF)
+        mc_b4(c, 0x48, 0x0F, 0x44, 0xD0)               // CMOVZ RDX, RAX
+        mc_b1(c, 0xB8); mc_u32(c, 63)                  // MOV EAX, 63
+        mc_b3(c, 0x48, 0x29, 0xD0)                     // SUB RAX, RDX
+        mx64_mov_rr(c, dhw, 0)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_ctz64() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_mov_rr(c, 0, ahw)
+        mc_b1(c, 0xB9); mc_u32(c, 64)                  // MOV ECX, 64
+        mc_b4(c, 0x48, 0x0F, 0xBC, 0xC0)               // BSF RAX, RAX
+        mc_b4(c, 0x48, 0x0F, 0x44, 0xC1)               // CMOVZ RAX, RCX
+        mx64_mov_rr(c, dhw, 0)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_bswap32() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_mov32_rr(c, dhw, ahw)
+        if (dhw & 8) != 0 { mc_b1(c, 0x41) }
+        mc_b2(c, 0x0F, 0xC8 | (dhw & 7))
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_bswap64() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_mov_rr(c, dhw, ahw)
+        mc_b3(c, 0x48 | ((dhw >> 3) & 1), 0x0F, 0xC8 | (dhw & 7))
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_mulhi_u64() {
+        lhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_mov_rr(c, 0, lhw)
+        rhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 1)
+        mc_b3(c, 0x48 | ((rhw >> 3) & 1), 0xF7, 0xE0 | (rhw & 7)) // MUL rhw -> RDX:RAX
+        mx64_mov_rr(c, dhw, 2)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+}
+
+fn mx64_emit_vec_slp4_intr(cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, extra: i64, a0: i64, a1: i64) {
+    c := cg.code
+    // Phase 4B 4-lane struct SLP: `dst[0..3] = dst[0..3] <op> src[0..3]` (AVX2 256-bit / SSE2 2x128-bit fallback!)
+    // extra: 0=I64_ADD, 1=I64_SUB, 2=I64_XOR, 3=I64_OR, 4=I64_AND, 5=F64_ADD, 6=F64_SUB, 7=F64_MUL
+    opc := if extra == 0 { 0xD4 } else if extra == 1 { 0xFB } else if extra == 2 { 0xEF } else if extra == 3 { 0xEB } else if extra == 4 { 0xDB } else if extra == 5 { 0x58 } else if extra == 6 { 0x5C } else { 0x59 }
+    dst_hw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+    src_hw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+    cg_mov_rax_data(cg, data_off_simd_tier())
+    mc_b3(c, 0x48, 0x85, 0xC0) // TEST RAX, RAX
+    jz_sse := mc_jcc32(c, 0x84)
+    // AVX2 256-bit (Vyn struct slots grow downward: slots 3..0 occupy `[base - 24 .. base + 7]`!):
+    // VMOVDQU YMM0, [dst - 24]; V<op> YMM0, YMM0, [src - 24]; VMOVDQU [dst - 24], YMM0; VZEROUPPER
+    b_dst := 1 - ((dst_hw >> 3) & 1)
+    b_src := 1 - ((src_hw >> 3) & 1)
+    mc_b4(c, 0xC4, 0xC1 | (b_dst << 5), 0x7E, 0x6F)
+    mx64_mem_modrm_base_disp(c, 0, dst_hw, -24)
+    mc_b4(c, 0xC4, 0xC1 | (b_src << 5), 0x7D, opc)
+    mx64_mem_modrm_base_disp(c, 0, src_hw, -24)
+    mc_b4(c, 0xC4, 0xC1 | (b_dst << 5), 0x7E, 0x7F)
+    mx64_mem_modrm_base_disp(c, 0, dst_hw, -24)
+    mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
+    j_end := mc_jmp32(c)
+    // SSE2 2x128-bit fallback (`-24` for slots 3..2, `-8` for slots 1..0)
+    cg_patch_rel32(cg.code, cg.fixups, jz_sse, buf_len(c))
+    mut lane_off := -24
+    while lane_off <= -8 {
+        mc_b1(c, 0xF3)
+        if (dst_hw & 8) != 0 { mc_b1(c, 0x41) }
+        mc_b2(c, 0x0F, 0x6F)
+        mx64_mem_modrm_base_disp(c, 0, dst_hw, lane_off)
+        mc_b1(c, 0xF3)
+        if (src_hw & 8) != 0 { mc_b1(c, 0x41) }
+        mc_b2(c, 0x0F, 0x6F)
+        mx64_mem_modrm_base_disp(c, 1, src_hw, lane_off)
+        mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+        mc_b1(c, 0xF3)
+        if (dst_hw & 8) != 0 { mc_b1(c, 0x41) }
+        mc_b2(c, 0x0F, 0x7F)
+        mx64_mem_modrm_base_disp(c, 0, dst_hw, lane_off)
+        lane_off += 16
+    }
+    cg_patch_rel32(cg.code, cg.fixups, j_end, buf_len(c))
+}
+
+fn mx64_emit_vec_reduce_intr(cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, extra: i64, a0: i64, a1: i64, a2: i64, a3: i64, dloc: i64, dhw: i64) {
+    c := cg.code
+    // Phase 4B Vectorized `IntBuf` reduction: (buf=a0, start=a1, end=a2, init_acc=a3) -> i64
+    // extra: 0=ADD, 1=XOR, 2=OR, 3=AND
+    opc := if extra == 0 { 0xD4 } else if extra == 1 { 0xEF } else if extra == 2 { 0xEB } else { 0xDB }
+    scal_opc := if extra == 0 { 0x03 } else if extra == 1 { 0x33 } else if extra == 2 { 0x0B } else { 0x23 }
+    shw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 1)
+    mx64_mov_rr(c, 1, shw) // RCX = start
+    ehw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 2)
+    mx64_mov_rr(c, 2, ehw) // RDX = end
+    mc_b3(c, 0x48, 0x39, 0xD1) // CMP RCX, RDX
+    j_empty := mc_jcc32(c, 0x8D) // JGE empty
+    mc_b3(c, 0x48, 0x85, 0xC9) // TEST RCX, RCX
+    cg_jmp_fn(cg, 0x88, h_sec_trap()) // JS trap (start < 0)
+    bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+    mx64_mov_rr(c, 0, bhw) // RAX = buf
+    mc_b3(c, 0x48, 0x85, 0xC0) // TEST RAX, RAX
+    cg_jmp_fn(cg, 0x84, h_sec_trap()) // JZ trap (null buf)
+    mc_b3(c, 0x48, 0x3B, 0x10) // CMP RDX, [RAX] (end <= buf.len)
+    cg_jmp_fn(cg, 0x87, h_sec_trap()) // JA trap
+    // Pointer-bumping setup: RCX = buf + 16 + start*8, RDX = buf + 16 + end*8
+    mc_b4(c, 0x48, 0x8D, 0x4C, 0xC8); mc_b1(c, 0x10)
+    mc_b4(c, 0x48, 0x8D, 0x54, 0xD0); mc_b1(c, 0x10)
+    // Park init_acc in XMM1 while probing `simd_tier`
+    ihw := mx64_materialize(c, insts, alloc_out, is_win64, a3, 0)
+    mx64_mov_rr(c, 0, ihw)
+    mx64_movq_xmm_gpr(c, 1, 0)
+    cg_mov_rax_data(cg, data_off_simd_tier())
+    mc_b3(c, 0x48, 0x85, 0xC0)
+    jz_sse := mc_jcc32(c, 0x84)
+
+    // AVX2 256-bit reduction loop (4 x i64 = 32B/iter)
+    mx64_movq_gpr_xmm(c, 0, 1) // RAX = init_acc
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x20) // SUB RDX, 32
+    mc_b3(c, 0x48, 0x39, 0xD1) // CMP RCX, RDX
+    j_avx_sk := mc_jcc32(c, 0x87) // JA skip
+    if extra == 3 {
+        mc_b4(c, 0xC4, 0xE2, 0x7D, 0x29); mc_b1(c, 0xC0) // VPCMPEQQ YMM0, YMM0, YMM0 (-1)
+    } else {
+        mc_b4(c, 0xC5, 0xFD, 0xEF, 0xC0) // VPXOR YMM0, YMM0, YMM0 (0)
+    }
+    avx_lp := buf_len(c)
+    mc_b4(c, 0xC4, 0xE1, 0x7D, opc); mc_b1(c, 0x01) // V<op> YMM0, YMM0, [RCX]
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x20) // ADD RCX, 32
+    mc_b3(c, 0x48, 0x39, 0xD1) // CMP RCX, RDX
+    j_avx_bk := mc_jcc32(c, 0x86); cg_patch_rel32(cg.code, cg.fixups, j_avx_bk, avx_lp) // JBE avx_lp
+    mc_b4(c, 0xC4, 0xE3, 0x7D, 0x39); mc_b2(c, 0xC1, 0x01) // VEXTRACTI128 XMM1, YMM0, 1
+    mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1) // <op> XMM0, XMM1
+    mc_b4(c, 0x66, 0x0F, 0x6F, 0xC8) // MOVDQA XMM1, XMM0
+    mc_b4(c, 0x66, 0x0F, 0x73, 0xD9); mc_b1(c, 0x08) // PSRLDQ XMM1, 8
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mx64_movq_xmm_gpr(c, 1, 0) // XMM1 = init_acc
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mx64_movq_gpr_xmm(c, 0, 0) // RAX = reduced
+    cg_patch_rel32(cg.code, cg.fixups, j_avx_sk, buf_len(c))
+    mc_b4(c, 0x48, 0x83, 0xC2, 0x20) // ADD RDX, 32
+    j_to_tail := mc_jmp32(c)
+
+    // SSE2 128-bit fallback reduction loop (2 x i64 = 16B/iter)
+    cg_patch_rel32(cg.code, cg.fixups, jz_sse, buf_len(c))
+    mx64_movq_gpr_xmm(c, 0, 1) // RAX = init_acc
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x10) // SUB RDX, 16
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_sse_sk := mc_jcc32(c, 0x87)
+    if extra == 3 {
+        mc_b4(c, 0x66, 0x0F, 0x76, 0xC0) // PCMPEQD XMM0, XMM0 (-1)
+    } else {
+        mc_b4(c, 0x66, 0x0F, 0xEF, 0xC0) // PXOR XMM0, XMM0 (0)
+    }
+    sse_lp := buf_len(c)
+    mc_b4(c, 0xF3, 0x0F, 0x6F, 0x09) // MOVDQU XMM1, [RCX]
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x10) // ADD RCX, 16
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_sse_bk := mc_jcc32(c, 0x86); cg_patch_rel32(cg.code, cg.fixups, j_sse_bk, sse_lp)
+    mc_b4(c, 0x66, 0x0F, 0x6F, 0xC8)
+    mc_b4(c, 0x66, 0x0F, 0x73, 0xD9); mc_b1(c, 0x08)
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mx64_movq_xmm_gpr(c, 1, 0)
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mx64_movq_gpr_xmm(c, 0, 0)
+    cg_patch_rel32(cg.code, cg.fixups, j_sse_sk, buf_len(c))
+    mc_b4(c, 0x48, 0x83, 0xC2, 0x10) // ADD RDX, 16
+
+    // Scalar tail (`while RCX < RDX`)
+    cg_patch_rel32(cg.code, cg.fixups, j_to_tail, buf_len(c))
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_tdone := mc_jcc32(c, 0x83) // JAE done
+    tail_lp := buf_len(c)
+    mc_b3(c, 0x48, scal_opc, 0x01) // ADD/XOR/OR/AND RAX, [RCX]
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x08) // ADD RCX, 8
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_tbk := mc_jcc32(c, 0x82); cg_patch_rel32(cg.code, cg.fixups, j_tbk, tail_lp) // JB tail_lp
+    j_end_r := mc_jmp32(c)
+
+    cg_patch_rel32(cg.code, cg.fixups, j_empty, buf_len(c))
+    ihw2 := mx64_materialize(c, insts, alloc_out, is_win64, a3, 0)
+    mx64_mov_rr(c, 0, ihw2)
+    cg_patch_rel32(cg.code, cg.fixups, j_tdone, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, j_end_r, buf_len(c))
+    mx64_mov_rr(c, dhw, 0)
+    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+}
+
+fn mx64_emit_vec_map2_intr(cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, extra: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) {
+    c := cg.code
+    // Phase 4B Vectorized `IntBuf` binary map: `dst[i] = a[i] <op> b[i]` (`dst=a0, a=a1, b=a2, start=a3, end=a4`)
+    // extra: 0=ADD, 1=SUB, 2=XOR, 3=OR, 4=AND
+    opc := if extra == 0 { 0xD4 } else if extra == 1 { 0xFB } else if extra == 2 { 0xEF } else if extra == 3 { 0xEB } else { 0xDB }
+    shw := mx64_materialize(c, insts, alloc_out, is_win64, a3, 1)
+    mx64_mov_rr(c, 1, shw) // RCX = i = start
+    ehw := mx64_materialize(c, insts, alloc_out, is_win64, a4, 2)
+    mx64_mov_rr(c, 2, ehw) // RDX = end
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_empty := mc_jcc32(c, 0x8D) // JGE done
+    mc_b3(c, 0x48, 0x85, 0xC9)
+    cg_jmp_fn(cg, 0x88, h_sec_trap()) // start < 0
+    // Bounds-check dst, a, b once before the SIMD loop!
+    mut bck := 0
+    while bck < 3 {
+        bv_k := if bck == 0 { a0 } else if bck == 1 { a1 } else { a2 }
+        bhw_k := mx64_materialize(c, insts, alloc_out, is_win64, bv_k, 0)
+        mx64_test_rr(c, bhw_k)
+        cg_jmp_fn(cg, 0x84, h_sec_trap())
+        mx64_cmp_reg_mem_base(c, 2, bhw_k, 0) // CMP RDX, [bhw_k]
+        cg_jmp_fn(cg, 0x87, h_sec_trap()) // JA trap
+        bck += 1
+    }
+    a0_reg := ibuf_get(alloc_out, a0) >= 0
+    a1_reg := ibuf_get(alloc_out, a1) >= 0
+    a2_reg := ibuf_get(alloc_out, a2) >= 0
+    mut sp_vid := -1
+    mut multi_spill := false
+    if not a0_reg { sp_vid = a0 }
+    if not a1_reg {
+        if sp_vid < 0 or sp_vid == a1 { sp_vid = a1 } else { multi_spill = true }
+    }
+    if not a2_reg {
+        if sp_vid < 0 or sp_vid == a2 { sp_vid = a2 } else { multi_spill = true }
+    }
+    ahw_h := if a1_reg { mx64_reg_to_hw(ibuf_get(alloc_out, a1), is_win64) } else { 0 }
+    bhw_h := if a2_reg { mx64_reg_to_hw(ibuf_get(alloc_out, a2), is_win64) } else { 0 }
+    dhw_h := if a0_reg { mx64_reg_to_hw(ibuf_get(alloc_out, a0), is_win64) } else { 0 }
+
+    cg_mov_rax_data(cg, data_off_simd_tier())
+    mc_b3(c, 0x48, 0x85, 0xC0)
+    jz_sse := mc_jcc32(c, 0x84)
+
+    // AVX2 4 x i64 loop (`while RCX <= RDX - 4`; RAX kept unclobbered for hoisted spill!)
+    if not multi_spill and sp_vid >= 0 { _ := mx64_materialize(c, insts, alloc_out, is_win64, sp_vid, 0) }
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x04) // SUB RDX, 4
+    mc_b3(c, 0x48, 0x39, 0xD1)       // CMP RCX, RDX
+    j_avx_sk := mc_jcc32(c, 0x8F)    // JG skip
+    avx_lp := buf_len(c)
+    ahw1 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a1, 0) } else { ahw_h }
+    mc_b4(c, 0xC4, 0xC1 | ((1 - ((ahw1 >> 3) & 1)) << 5), 0x7E, 0x6F)
+    mx64_mem_modrm_sib(c, 0, ahw1, 1, 3, 16) // VMOVDQU YMM0, [a + RCX*8 + 16]
+    bhw1 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a2, 0) } else { bhw_h }
+    mc_b4(c, 0xC4, 0xC1 | ((1 - ((bhw1 >> 3) & 1)) << 5), 0x7D, opc)
+    mx64_mem_modrm_sib(c, 0, bhw1, 1, 3, 16) // V<op> YMM0, YMM0, [b + RCX*8 + 16]
+    dhw1 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a0, 0) } else { dhw_h }
+    mc_b4(c, 0xC4, 0xC1 | ((1 - ((dhw1 >> 3) & 1)) << 5), 0x7E, 0x7F)
+    mx64_mem_modrm_sib(c, 0, dhw1, 1, 3, 16) // VMOVDQU [dst + RCX*8 + 16], YMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x04) // ADD RCX, 4
+    mc_b3(c, 0x48, 0x39, 0xD1)       // CMP RCX, RDX
+    j_avx_bk := mc_jcc32(c, 0x8E); cg_patch_rel32(cg.code, cg.fixups, j_avx_bk, avx_lp) // JLE avx_lp
+    mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
+    cg_patch_rel32(cg.code, cg.fixups, j_avx_sk, buf_len(c))
+    mc_b4(c, 0x48, 0x83, 0xC2, 0x04) // ADD RDX, 4
+    j_to_tail := mc_jmp32(c)
+
+    // SSE2 2 x i64 fallback (`while RCX <= RDX - 2`)
+    cg_patch_rel32(cg.code, cg.fixups, jz_sse, buf_len(c))
+    if not multi_spill and sp_vid >= 0 { _ := mx64_materialize(c, insts, alloc_out, is_win64, sp_vid, 0) }
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x02) // SUB RDX, 2
+    mc_b3(c, 0x48, 0x39, 0xD1)       // CMP RCX, RDX
+    j_sse_sk := mc_jcc32(c, 0x8F)
+    sse_lp := buf_len(c)
+    ahw2 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a1, 0) } else { ahw_h }
+    mc_b1(c, 0xF3); if (ahw2 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0x6F)
+    mx64_mem_modrm_sib(c, 0, ahw2, 1, 3, 16) // MOVDQU XMM0, [a + RCX*8 + 16]
+    bhw2 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a2, 0) } else { bhw_h }
+    mc_b1(c, 0xF3); if (bhw2 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0x6F)
+    mx64_mem_modrm_sib(c, 1, bhw2, 1, 3, 16) // MOVDQU XMM1, [b + RCX*8 + 16]
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    dhw2 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a0, 0) } else { dhw_h }
+    mc_b1(c, 0xF3); if (dhw2 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0x7F)
+    mx64_mem_modrm_sib(c, 0, dhw2, 1, 3, 16) // MOVDQU [dst + RCX*8 + 16], XMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x02) // ADD RCX, 2
+    mc_b3(c, 0x48, 0x39, 0xD1)       // CMP RCX, RDX
+    j_sse_bk := mc_jcc32(c, 0x8E); cg_patch_rel32(cg.code, cg.fixups, j_sse_bk, sse_lp)
+    cg_patch_rel32(cg.code, cg.fixups, j_sse_sk, buf_len(c))
+    mc_b4(c, 0x48, 0x83, 0xC2, 0x02) // ADD RDX, 2
+
+    // Scalar tail (`while RCX < RDX`) using XMM0/XMM1 64-bit lane!
+    cg_patch_rel32(cg.code, cg.fixups, j_to_tail, buf_len(c))
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_tdone := mc_jcc32(c, 0x8D) // JGE done
+    tail_lp := buf_len(c)
+    ahw3 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a1, 0) } else { ahw_h }
+    mc_b1(c, 0xF3); if (ahw3 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0x7E)
+    mx64_mem_modrm_sib(c, 0, ahw3, 1, 3, 16) // MOVQ XMM0, [a + RCX*8 + 16]
+    bhw3 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a2, 0) } else { bhw_h }
+    mc_b1(c, 0xF3); if (bhw3 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0x7E)
+    mx64_mem_modrm_sib(c, 1, bhw3, 1, 3, 16) // MOVQ XMM1, [b + RCX*8 + 16]
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    dhw3 := if multi_spill { mx64_materialize(c, insts, alloc_out, is_win64, a0, 0) } else { dhw_h }
+    mc_b1(c, 0x66); if (dhw3 & 8) != 0 { mc_b1(c, 0x41) }; mc_b2(c, 0x0F, 0xD6)
+    mx64_mem_modrm_sib(c, 0, dhw3, 1, 3, 16) // MOVQ [dst + RCX*8 + 16], XMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x01) // ADD RCX, 1
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_tbk := mc_jcc32(c, 0x8C); cg_patch_rel32(cg.code, cg.fixups, j_tbk, tail_lp) // JL tail_lp
+    cg_patch_rel32(cg.code, cg.fixups, j_tdone, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, j_empty, buf_len(c))
+}
+
+fn mx64_emit_vec_scale_add_intr(cg: CodegenCtx, insts: IntBuf, alloc_out: IntBuf, is_win64: bool, extra: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) {
+    c := cg.code
+    // Phase 4B Vectorized `IntBuf` scalar broadcast map: `dst[i] = a[i] <op> k` (`dst=a0, a=a1, k=a2, start=a3, end=a4`)
+    // extra: 0=ADD, 1=XOR, 2=OR, 3=AND, 4=SUB
+    opc := if extra == 0 { 0xD4 } else if extra == 1 { 0xEF } else if extra == 2 { 0xEB } else if extra == 3 { 0xDB } else { 0xFB }
+    shw := mx64_materialize(c, insts, alloc_out, is_win64, a3, 1)
+    mx64_mov_rr(c, 1, shw) // RCX = start
+    ehw := mx64_materialize(c, insts, alloc_out, is_win64, a4, 2)
+    mx64_mov_rr(c, 2, ehw) // RDX = end
+    mc_b3(c, 0x48, 0x39, 0xD1)
+    j_empty := mc_jcc32(c, 0x8D) // JGE done
+    mc_b3(c, 0x48, 0x85, 0xC9)
+    cg_jmp_fn(cg, 0x88, h_sec_trap())
+    mut bck := 0
+    while bck < 2 {
+        bv_k := if bck == 0 { a0 } else { a1 }
+        bhw_k := mx64_materialize(c, insts, alloc_out, is_win64, bv_k, 0)
+        mx64_test_rr(c, bhw_k)
+        cg_jmp_fn(cg, 0x84, h_sec_trap())
+        mx64_cmp_reg_mem_base(c, 2, bhw_k, 0)
+        cg_jmp_fn(cg, 0x87, h_sec_trap())
+        bck += 1
+    }
+    // Load broadcast scalar `k` into `XMM1[63:0]`!
+    khw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+    mx64_movq_xmm_gpr(c, 1, khw)
+    // Compute `rem = end - start` in RDX, `dst_cur` parked in XMM0, `a_cur` in RCX!
+    mc_b3(c, 0x48, 0x29, 0xCA) // SUB RDX, RCX (RDX = rem > 0)
+    dhw0 := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+    mc_b2(c, 0x48 | ((dhw0 >> 3) & 1), 0x8D)
+    mx64_mem_modrm_sib(c, 0, dhw0, 1, 3, 16) // LEA RAX, [dst + RCX*8 + 16]
+    mx64_movq_xmm_gpr(c, 0, 0) // park dst_cur in XMM0
+    ahw0 := mx64_materialize(c, insts, alloc_out, is_win64, a1, 0)
+    mc_b2(c, 0x48 | ((ahw0 >> 3) & 1), 0x8D)
+    mx64_mem_modrm_sib(c, 1, ahw0, 1, 3, 16) // LEA RCX, [a + RCX*8 + 16]
+    cg_mov_rax_data(cg, data_off_simd_tier())
+    mc_b3(c, 0x48, 0x85, 0xC0) // sets ZF
+    mx64_movq_gpr_xmm(c, 0, 0) // RAX = dst_cur (does NOT touch RFLAGS!)
+    jz_sse := mc_jcc32(c, 0x84)
+
+    // AVX2 4 x i64 loop (`RAX=dst_cur, RCX=a_cur, RDX=rem`)
+    mc_b4(c, 0x48, 0x83, 0xFA, 0x04) // CMP RDX, 4
+    j_avx_sk := mc_jcc32(c, 0x8C) // JL skip
+    mc_b4(c, 0xC4, 0xE2, 0x7D, 0x59); mc_b1(c, 0xC9) // VPBROADCASTQ YMM1, XMM1
+    avx_lp := buf_len(c)
+    mc_b4(c, 0xC4, 0xE1, 0x7E, 0x6F); mc_b1(c, 0x01) // VMOVDQU YMM0, [RCX]
+    mc_b4(c, 0xC5, 0xFD, opc, 0xC1) // V<op> YMM0, YMM0, YMM1
+    mc_b4(c, 0xC4, 0xE1, 0x7E, 0x7F); mc_b1(c, 0x00) // VMOVDQU [RAX], YMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x20) // ADD RCX, 32
+    mc_b4(c, 0x48, 0x83, 0xC0, 0x20) // ADD RAX, 32
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x04) // SUB RDX, 4
+    mc_b4(c, 0x48, 0x83, 0xFA, 0x04) // CMP RDX, 4
+    j_avx_bk := mc_jcc32(c, 0x8D); cg_patch_rel32(cg.code, cg.fixups, j_avx_bk, avx_lp) // JGE avx_lp
+    mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
+    cg_patch_rel32(cg.code, cg.fixups, j_avx_sk, buf_len(c))
+    j_to_tail := mc_jmp32(c)
+
+    // SSE2 2 x i64 fallback
+    cg_patch_rel32(cg.code, cg.fixups, jz_sse, buf_len(c))
+    mc_b4(c, 0x48, 0x83, 0xFA, 0x02) // CMP RDX, 2
+    j_sse_sk := mc_jcc32(c, 0x8C)
+    mc_b4(c, 0x66, 0x0F, 0x6C, 0xC9) // PUNPCKLQDQ XMM1, XMM1
+    sse_lp := buf_len(c)
+    mc_b4(c, 0xF3, 0x0F, 0x6F, 0x01) // MOVDQU XMM0, [RCX]
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mc_b4(c, 0xF3, 0x0F, 0x7F, 0x00) // MOVDQU [RAX], XMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x10)
+    mc_b4(c, 0x48, 0x83, 0xC0, 0x10)
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x02)
+    mc_b4(c, 0x48, 0x83, 0xFA, 0x02)
+    j_sse_bk := mc_jcc32(c, 0x8D); cg_patch_rel32(cg.code, cg.fixups, j_sse_bk, sse_lp)
+    cg_patch_rel32(cg.code, cg.fixups, j_sse_sk, buf_len(c))
+
+    // Scalar tail (`while RDX > 0`, XMM1[63:0] still holds `k`!)
+    cg_patch_rel32(cg.code, cg.fixups, j_to_tail, buf_len(c))
+    mc_b3(c, 0x48, 0x85, 0xD2) // TEST RDX, RDX
+    j_tdone := mc_jcc32(c, 0x8E) // JLE done
+    tail_lp := buf_len(c)
+    mc_b4(c, 0xF3, 0x0F, 0x7E, 0x01) // MOVQ XMM0, [RCX]
+    mc_b4(c, 0x66, 0x0F, opc, 0xC1)
+    mc_b4(c, 0x66, 0x0F, 0xD6, 0x00) // MOVQ [RAX], XMM0
+    mc_b4(c, 0x48, 0x83, 0xC1, 0x08)
+    mc_b4(c, 0x48, 0x83, 0xC0, 0x08)
+    mc_b4(c, 0x48, 0x83, 0xEA, 0x01) // SUB RDX, 1
+    j_tbk := mc_jcc32(c, 0x85); cg_patch_rel32(cg.code, cg.fixups, j_tbk, tail_lp) // JNZ tail_lp
+    cg_patch_rel32(cg.code, cg.fixups, j_tdone, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, j_empty, buf_len(c))
+}
+
+fn mx64_emit_intrinsic(
+    cg: CodegenCtx, insts: IntBuf, margs: IntBuf, local_loc: IntBuf, alloc_out: IntBuf, cmp_fused: IntBuf, cmoves: IntBuf,
+    is_win64: bool, is_shd: bool, is_opt_size: bool, v: i64
+) {
+    c := cg.code
+    vo := v * 8
+    intr := ibuf_get(insts, vo + 2)
+    extra := ibuf_get(insts, vo + 3)
+    cmeta := ibuf_get(insts, vo + 4)
+    fl := ibuf_get(insts, vo + 5)
+    moff := cmeta >> 16
+    mcnt := cmeta & 0xFFFF
+    a0 := if mcnt >= 1 { ibuf_get(margs, moff) } else { 0 }
+    a1 := if mcnt >= 2 { ibuf_get(margs, moff + 1) } else { 0 }
+    a2 := if mcnt >= 3 { ibuf_get(margs, moff + 2) } else { 0 }
+    a3 := if mcnt >= 4 { ibuf_get(margs, moff + 3) } else { 0 }
+    a4 := if mcnt >= 5 { ibuf_get(margs, moff + 4) } else { 0 }
+    dloc := ibuf_get(alloc_out, v)
+    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+
+    if intr == mintr_ushr64() {
+        lhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        if mx64_is_const_vid(insts, a1) {
+            sh_c := ibuf_get(insts, a1 * 8 + 2)
+            if is_shd and (sh_c < 0 or sh_c >= 64) {
+                cg_call_fn(cg, h_sec_trap())
+            } else {
+                mx64_mov_rr(c, dhw, lhw)
+                mx64_shift_imm(c, 5, dhw, sh_c)
+            }
+        } else {
+            rhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 1)
+            mx64_mov_rr(c, 1, rhw)
+            if is_shd {
+                mc_b4(c, 0x48, 0x83, 0xF9, 0x40); cg_jmp_fn(cg, 0x83, h_sec_trap())
+            }
+            mx64_mov_rr(c, dhw, lhw)
+            mx64_shift_cl(c, 5, dhw)
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_popcnt64() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        mx64_popcnt_rr(c, dhw, ahw)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_abs_f64() {
+        af := mx64_materialize_fp(cg, insts, alloc_out, a0, 0)
+        df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+        mx64_movapd_rr(c, df, af)
+        mx64_pd_op_rdata(cg, 0x54, df, 0x7FFFFFFFFFFFFFFF) // ANDPD df, [RIP+mask]
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+        return
+    }
+    if intr == mintr_sqrt_f64() {
+        af := mx64_materialize_fp(cg, insts, alloc_out, a0, 0)
+        df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+        mx64_fp_sd_rr(c, 0x51, df, af) // SQRTSD df, af
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+        return
+    }
+    if intr == mintr_f64_to_bits() {
+        af := mx64_materialize_fp(cg, insts, alloc_out, a0, 0)
+        mx64_movq_gpr_xmm(c, dhw, af)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_f64_from_bits() {
+        ahw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 0)
+        df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+        mx64_movq_xmm_gpr(c, df, ahw)
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+        return
+    }
+    if intr == mintr_pow_i64() {
+        ibuf_truncate(cmoves, 0)
+        mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1) // RCX
+        mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2) // RDX
+        mx64_emit_parallel_moves(cg, cmoves)
+        cg_call_fn(cg, h_pow_i64())
+        mx64_store_result(c, alloc_out, is_win64, v, 0)
+        return
+    }
+    if intr == mintr_clock_ns() {
+        cg_call_fn(cg, h_clock_ns())
+        mx64_store_result(c, alloc_out, is_win64, v, 0)
+        return
+    }
+    if intr == mintr_buf_len() {
+        bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        is_nn := (fl & mflag_nonnull()) != 0
+        if extra == 0 {
+            if not is_nn { mx64_test_rr(c, bhw); cg_jmp_fn(cg, 0x84, h_sec_trap()) }
+            mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, 0)
+        } else if is_nn {
+            mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, 0)
+        } else {
+            mx64_mov_rr(c, 0, bhw)
+            mx64_test_rr(c, 0)
+            jz_ln := mc_jcc8(c, 0x74)
+            mc_b3(c, 0x48, 0x8B, 0x00)
+            cg_patch_jcc8(cg.code, cg.fixups, jz_ln, buf_len(c))
+            mx64_mov_rr(c, dhw, 0)
+        }
+        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+        return
+    }
+    if intr == mintr_buf_get() or intr == mintr_ibuf_get() {
+        is_ib := intr == mintr_ibuf_get()
+        if is_opt_size and (fl & mflag_no_trap()) == 0 {
+            ibuf_truncate(cmoves, 0)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2)
+            mx64_emit_parallel_moves(cg, cmoves)
+            cg_call_fn(cg, if is_ib { h_ibuf_get() } else { h_buf_get() })
+            mx64_store_result(c, alloc_out, is_win64, v, 0)
+        } else {
+            mx64_emit_buf_get_inline(c, cg, insts, alloc_out, is_win64, v, a0, a1, fl, is_ib)
+        }
+        return
+    }
+    if intr == mintr_buf_set() or intr == mintr_ibuf_set() {
+        is_ib := intr == mintr_ibuf_set()
+        if is_opt_size and (fl & mflag_no_trap()) == 0 {
+            ibuf_truncate(cmoves, 0)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a2, 8)
+            mx64_emit_parallel_moves(cg, cmoves)
+            cg_call_fn(cg, if is_ib { h_ibuf_set() } else { h_buf_set() })
+        } else {
+            mx64_emit_buf_set_inline(c, cg, insts, alloc_out, is_win64, a0, a1, a2, fl, is_ib)
+        }
+        return
+    }
+    if intr == mintr_buf_push() {
+        if extra != 1 or is_opt_size {
+            ibuf_truncate(cmoves, 0)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2)
+            mx64_emit_parallel_moves(cg, cmoves)
+            if extra == 1 {
+                cg_call_fn(cg, h_buf_push1())
+            } else {
+                mx64_mov_ri(c, 8, extra)
+                cg_call_fn(cg, h_buf_push_w())
+            }
+        } else {
+            bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+            vhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+            if (fl & mflag_nonnull()) == 0 { mx64_test_rr(c, bhw); cg_jmp_fn(cg, 0x84, h_sec_trap()) }
+            mc_load_reg_from_base_disp(c, 0, 0, bhw & 7, (bhw >> 3) & 1, 0)
+            mx64_cmp_reg_mem_base(c, 0, bhw, 8); cg_jmp_fn(cg, 0x83, h_sec_trap())
+            mx64_store_u8_sib(c, bhw, 0, 0, 16, vhw)
+            mx64_alu_ri(c, 0, 0, 1)
+            mc_store_reg_to_base_disp(c, 0, 0, bhw & 7, (bhw >> 3) & 1, 0)
+        }
+        return
+    }
+    if intr == mintr_ibuf_push() {
+        if is_opt_size {
+            ibuf_truncate(cmoves, 0)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2)
+            mx64_emit_parallel_moves(cg, cmoves)
+            cg_call_fn(cg, h_ibuf_push())
+        } else {
+            bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+            vhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+            if (fl & mflag_nonnull()) == 0 { mx64_test_rr(c, bhw); cg_jmp_fn(cg, 0x84, h_sec_trap()) }
+            mc_load_reg_from_base_disp(c, 0, 0, bhw & 7, (bhw >> 3) & 1, 0)
+            mx64_cmp_reg_mem_base(c, 0, bhw, 8); cg_jmp_fn(cg, 0x83, h_sec_trap())
+            mx64_store_u64_sib(c, bhw, 0, 3, 16, vhw)
+            mx64_alu_ri(c, 0, 0, 1)
+            mc_store_reg_to_base_disp(c, 0, 0, bhw & 7, (bhw >> 3) & 1, 0)
+        }
+        return
+    }
+    if intr == mintr_buf_put_u() {
+        if is_opt_size {
+            ibuf_truncate(cmoves, 0)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a0, 1)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a1, 2)
+            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, a2, 8)
+            mx64_emit_parallel_moves(cg, cmoves)
+            mx64_mov_ri(c, 9, extra)
+            cg_call_fn(cg, h_buf_put_u())
+        } else {
+            bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+            mut ohw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+            if (fl & mflag_nonnull()) == 0 { mx64_test_rr(c, bhw); cg_jmp_fn(cg, 0x84, h_sec_trap()) }
+            mx64_test_rr(c, ohw); cg_jmp_fn(cg, 0x88, h_sec_trap())
+            mx64_lea_reg_disp(c, 0, ohw, extra)
+            mx64_cmp_reg_mem_base(c, 0, bhw, 0); cg_jmp_fn(cg, 0x87, h_sec_trap())
+            vhw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+            if (ohw & 7) == 4 { mx64_mov_rr(c, 2, ohw); ohw = 2 }
+            if extra == 8 { mx64_store_u64_sib(c, bhw, ohw, 0, 16, vhw) }
+            else { mx64_store_u32_sib(c, bhw, ohw, 0, 16, vhw) }
+        }
+        return
+    }
+    if intr == mintr_buf_trunc() {
+        bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        nhw := mx64_materialize(c, insts, alloc_out, is_win64, a1, 0)
+        if (fl & mflag_nonnull()) == 0 { mx64_test_rr(c, bhw); cg_jmp_fn(cg, 0x84, h_sec_trap()) }
+        mx64_test_rr(c, nhw); cg_jmp_fn(cg, 0x88, h_sec_trap())
+        mx64_cmp_reg_mem_base(c, nhw, bhw, 0); cg_jmp_fn(cg, 0x87, h_sec_trap())
+        mc_store_reg_to_base_disp(c, nhw & 7, (nhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, 0)
+        return
+    }
+    if intr == mintr_buf_new() {
+        chw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        mx64_mov_rr(c, 1, chw)
+        cg_call_fn(cg, if extra == 0 { h_buf_new() } else { h_ibuf_new() })
+        mx64_store_result(c, alloc_out, is_win64, v, 0)
+        return
+    }
+    if intr == mintr_buf_free() {
+        bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        mx64_mov_rr(c, 1, bhw)
+        cg_call_fn(cg, h_free_mem())
+        return
+    }
+    if intr == mintr_mem_alloc() {
+        shw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        mx64_mov_rr(c, 1, shw)
+        mx64_test_rr(c, 1); cg_jmp_fn(cg, 0x88, h_sec_trap())
+        mx64_alu_ri(c, 0, 1, 64); cg_jmp_fn(cg, 0x80, h_sec_trap())
+        cg_call_fn(cg, if extra == 0 { h_alloc_mem() } else { h_alloc_mem_raw() })
+        mx64_store_result(c, alloc_out, is_win64, v, 0)
+        return
+    }
+    if intr == mintr_mem_free() {
+        phw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        mx64_mov_rr(c, 1, phw)
+        mx64_test_rr(c, 1)
+        jz_mf := mc_jcc8(c, 0x74)
+        cg_call_fn(cg, h_free_mem())
+        cg_patch_jcc8(cg.code, cg.fixups, jz_mf, buf_len(c))
+        return
+    }
+    if intr >= mintr_ptr_read_i64() and intr <= mintr_ptr_read_f32() {
+        bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        stride := if intr == mintr_ptr_read_u8() { 1 } else if intr == mintr_ptr_read_u32() or intr == mintr_ptr_read_f32() { 4 } else { 8 }
+        ss := if stride == 1 { 0 } else if stride == 4 { 2 } else { 3 }
+        is_fp_r := intr == mintr_ptr_read_f64() or intr == mintr_ptr_read_f32()
+        df := if is_fp_r and dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+        mut done_pr := false
+        if mx64_is_const_vid(insts, a1) {
+            ci := ibuf_get(insts, a1 * 8 + 2)
+            if ci >= -134217728 and ci <= 134217727 {
+                disp := ci * stride
+                if intr == mintr_ptr_read_i64() { mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, disp) }
+                else if intr == mintr_ptr_read_u8() { mx64_movzx_u8_base_disp(c, dhw, bhw, disp) }
+                else if intr == mintr_ptr_read_u32() { mx64_mov_load32_base_disp(c, dhw, bhw, disp) }
+                else if intr == mintr_ptr_read_f64() { mx64_movsd_reg_base_disp(c, df, bhw, disp) }
+                else { mx64_movss_reg_base_disp(c, df, bhw, disp); mx64_cvtss2sd(c, df, df) }
+                done_pr = true
+            }
+        }
+        if not done_pr {
+            mut sib_ihw := -1
+            mut sib_disp := 0
+            if ibuf_get(cmp_fused, a1) == 5 {
+                iv_s := ibuf_get(insts, a1 * 8 + 2)
+                cv_s := ibuf_get(insts, a1 * 8 + 3)
+                sib_ihw = mx64_reg_to_hw(ibuf_get(local_loc, ibuf_get(insts, iv_s * 8 + 2)), is_win64)
+                sib_disp = ibuf_get(insts, cv_s * 8 + 2) * stride
+            } else {
+                sib_ihw = mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+            }
+            if (sib_ihw & 7) == 4 { mx64_mov_rr(c, 2, sib_ihw); sib_ihw = 2 }
+            if intr == mintr_ptr_read_i64() { mx64_mov_load64_sib(c, dhw, bhw, sib_ihw, ss, sib_disp) }
+            else if intr == mintr_ptr_read_u8() { mx64_movzx_u8_sib(c, dhw, bhw, sib_ihw, ss, sib_disp) }
+            else if intr == mintr_ptr_read_u32() { mx64_mov_load32_sib(c, dhw, bhw, sib_ihw, ss, sib_disp) }
+            else if intr == mintr_ptr_read_f64() { mx64_movsd_load_sib(c, df, bhw, sib_ihw, ss, sib_disp) }
+            else { mx64_movss_load_sib(c, df, bhw, sib_ihw, ss, sib_disp); mx64_cvtss2sd(c, df, df) }
+        }
+        if dloc < 0 and dloc != mir_ra_remat() {
+            if is_fp_r { mx64_store_spill_fp(c, -1 - dloc, df) }
+            else { mx64_store_spill(c, -1 - dloc, dhw) }
+        }
+        return
+    }
+    if intr >= mintr_ptr_write_i64() and intr <= mintr_ptr_write_f32() {
+        bhw := mx64_materialize(c, insts, alloc_out, is_win64, a0, 1)
+        stride := if intr == mintr_ptr_write_u8() { 1 } else if intr == mintr_ptr_write_u32() or intr == mintr_ptr_write_f32() { 4 } else { 8 }
+        ss := if stride == 1 { 0 } else if stride == 4 { 2 } else { 3 }
+        mut done_pw := false
+        if mx64_is_const_vid(insts, a1) {
+            ci := ibuf_get(insts, a1 * 8 + 2)
+            if ci >= -134217728 and ci <= 134217727 {
+                disp := ci * stride
+                if intr == mintr_ptr_write_f64() {
+                    vf := mx64_materialize_fp(cg, insts, alloc_out, a2, 0)
+                    mx64_movsd_base_disp_reg(c, bhw, disp, vf)
+                } else if intr == mintr_ptr_write_f32() {
+                    vf := mx64_materialize_fp(cg, insts, alloc_out, a2, 0)
+                    mx64_cvtsd2ss(c, 0, vf)
+                    mx64_movss_base_disp_reg(c, bhw, disp, 0)
+                } else {
+                    vhw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+                    if intr == mintr_ptr_write_i64() { mc_store_reg_to_base_disp(c, vhw & 7, (vhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, disp) }
+                    else if intr == mintr_ptr_write_u8() { mx64_store_u8_base_disp(c, bhw, disp, vhw) }
+                    else { mx64_store_u32_base_disp(c, bhw, disp, vhw) }
+                }
+                done_pw = true
+            }
+        }
+        if not done_pw {
+            mut sib_ihw := -1
+            mut sib_disp := 0
+            if ibuf_get(cmp_fused, a1) == 5 {
+                iv_s := ibuf_get(insts, a1 * 8 + 2)
+                cv_s := ibuf_get(insts, a1 * 8 + 3)
+                sib_ihw = mx64_reg_to_hw(ibuf_get(local_loc, ibuf_get(insts, iv_s * 8 + 2)), is_win64)
+                sib_disp = ibuf_get(insts, cv_s * 8 + 2) * stride
+            } else {
+                sib_ihw = mx64_materialize(c, insts, alloc_out, is_win64, a1, 2)
+            }
+            if (sib_ihw & 7) == 4 { mx64_mov_rr(c, 2, sib_ihw); sib_ihw = 2 }
+            if intr == mintr_ptr_write_f64() {
+                vf := mx64_materialize_fp(cg, insts, alloc_out, a2, 0)
+                mx64_movsd_store_sib(c, bhw, sib_ihw, ss, sib_disp, vf)
+            } else if intr == mintr_ptr_write_f32() {
+                vf := mx64_materialize_fp(cg, insts, alloc_out, a2, 0)
+                mx64_cvtsd2ss(c, 0, vf)
+                mx64_movss_store_sib(c, bhw, sib_ihw, ss, sib_disp, 0)
+            } else {
+                vhw := mx64_materialize(c, insts, alloc_out, is_win64, a2, 0)
+                if intr == mintr_ptr_write_i64() { mx64_store_u64_sib(c, bhw, sib_ihw, ss, sib_disp, vhw) }
+                else if intr == mintr_ptr_write_u8() { mx64_store_u8_sib(c, bhw, sib_ihw, ss, sib_disp, vhw) }
+                else { mx64_store_u32_sib(c, bhw, sib_ihw, ss, sib_disp, vhw) }
+            }
+        }
+        return
+    }
+    if (intr >= mintr_rol64() and intr <= mintr_ror32()) or intr == mintr_clz64() or intr == mintr_ctz64() or intr == mintr_bswap32() or intr == mintr_bswap64() or intr == mintr_mulhi_u64() { mx64_emit_bitop_intr(c, insts, alloc_out, is_win64, intr, a0, a1, dloc, dhw); return }
+    if intr == mintr_vec_slp4() { mx64_emit_vec_slp4_intr(cg, insts, alloc_out, is_win64, extra, a0, a1); return }
+    if intr == mintr_vec_ibuf_reduce() { mx64_emit_vec_reduce_intr(cg, insts, alloc_out, is_win64, extra, a0, a1, a2, a3, dloc, dhw); return }
+    if intr == mintr_vec_ibuf_map2() { mx64_emit_vec_map2_intr(cg, insts, alloc_out, is_win64, extra, a0, a1, a2, a3, a4); return }
+    if intr == mintr_vec_ibuf_scale_add() { mx64_emit_vec_scale_add_intr(cg, insts, alloc_out, is_win64, extra, a0, a1, a2, a3, a4); return }
+    if intr >= mintr_str_byte() { mx64_emit_str_io_intrinsic(cg, insts, alloc_out, cmoves, is_win64, v, intr, extra, a0, a1, a2, a3, dloc, dhw); return }
+}
+
+fn mx64_emit_entry_params(cg: CodegenCtx, insts: IntBuf, blk_order: IntBuf, blk_off: IntBuf, blk_cnt: IntBuf, alloc_out: IntBuf, fn_fast_abi: i64, is_win64: bool, ab_slot: i64, rb_slot: i64) {
+    c := cg.code
+    e_off := ibuf_get(blk_off, 0)
+    e_cnt := ibuf_get(blk_cnt, 0)
+    if fn_fast_abi != 0 {
+        pmoves := ibuf_new(64)
+        mut ek := 0
+        while ek < e_cnt {
+            v := ibuf_get(blk_order, e_off + ek)
+            vo := v * 8
+            if ibuf_get(insts, vo) == mop_param() {
+                a_off := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                loc := ibuf_get(alloc_out, v)
+                src_u := mx64_fast_arg_uni(a_off)
+                if loc >= 0 {
+                    ibuf_push(pmoves, 0)
+                    ibuf_push(pmoves, src_u)
+                    ibuf_push(pmoves, 0)
+                    ibuf_push(pmoves, if vty == ty_float() { 16 + mx64_freg_to_hw(loc) } else { mx64_reg_to_hw(loc, is_win64) })
+                } else if loc != mir_ra_remat() {
+                    ibuf_push(pmoves, 0)
+                    ibuf_push(pmoves, src_u)
+                    ibuf_push(pmoves, 1)
+                    ibuf_push(pmoves, -1 - loc)
+                }
+            }
+            ek += 1
+        }
+        mx64_emit_parallel_moves(cg, pmoves)
+        buf_free(move pmoves)
+    } else {
+        mx64_store_spill(c, ab_slot, 1) // save &arg_buf (RCX)
+        mx64_store_spill(c, rb_slot, 2) // save &ret_buf (RDX)
+        mut ek := 0
+        while ek < e_cnt {
+            v := ibuf_get(blk_order, e_off + ek)
+            vo := v * 8
+            if ibuf_get(insts, vo) == mop_param() {
+                a_off := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                loc := ibuf_get(alloc_out, v)
+                if loc >= 0 {
+                    if vty == ty_float() {
+                        mx64_movsd_reg_base_disp(c, mx64_freg_to_hw(loc), 1, a_off * 8)
+                    } else {
+                        dhw := mx64_reg_to_hw(loc, is_win64)
+                        mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, 1, 0, a_off * 8)
+                    }
+                } else if loc != mir_ra_remat() {
+                    mc_load_reg_from_base_disp(c, 0, 0, 1, 0, a_off * 8)
+                    mx64_store_spill(c, -1 - loc, 0)
+                }
+            }
+            ek += 1
+        }
+    }
+}
+
+// ============================================================================
+// 3. Direct SSA MIR -> x86-64 Function Compiler Entry Point
+// ============================================================================
+
+fn mx64_emit_loop_align16(cg: CodegenCtx) {
+    opt := ibuf_get(cg.sym, 35)
+    if opt == 4 { return }
+    p0 := buf_len(cg.code)
+    mut rem := (16 - (p0 & 15)) & 15
+    if rem == 0 and opt >= 1 { rem = 1 }
+    if rem > 0 {
+        mc_emit_nops(cg.code, rem)
+        if opt >= 1 { cg_log_br(cg.fixups, br_align16(), p0, rem, 16) }
+    }
+}
+
+fn try_emit_mir_fn_x86_64(cg: CodegenCtx, fidx: i64, emit_endbr: bool, ma: MirArena) -> bool {
+    if not mir_fn_meta_eligible_target(cg.nodes, cg.extra, cg.sym, fidx, true, false) {
+        return false
+    }
+    is_shd := ibuf_get(cg.state, 0) != 0
+    opt_lvl := ibuf_get(cg.sym, 35)
+    is_opt_size := opt_lvl == 4
+    blks := ma.blks
+    insts := ma.insts
+    margs := ma.margs
+    locals := ma.locals
+    st := ma.st
+
+    mir_lower_fn_target(cg.pool, cg.nodes, cg.extra, cg.sym, fidx, is_shd, true, false, blks, insts, margs, locals, st)
+    if not mir_fn_can_codegen(st, blks, insts, true) {
+        return false
+    }
+
+    rew := if opt_lvl > 0 { mir_optimize_fn(blks, insts, margs, st, is_shd) } else { 0 }
+    if mir_verify_fn(blks, insts, margs) != 0 {
+        return false
+    }
+
+    is_win64 := cg_is_win64(cg)
+    n_caller := if is_win64 { 4 } else { 6 }
+    n_callee := if is_win64 { 7 } else { 5 }
+    n_tot := n_caller + n_callee
+    n_fp_caller := if is_win64 { 4 } else { 14 }
+    n_fp_callee := if is_win64 { 8 } else { 0 }
+    n_fp_tot := n_fp_caller + n_fp_callee
+
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    blk_rpo := ibuf_new(bcnt + 4)
+    blk_off := ibuf_new(bcnt + 4)
+    blk_cnt := ibuf_new(bcnt + 4)
+    blk_order := ibuf_new(icnt + 4)
+    local_loc := ibuf_new(ibuf_get(st, 5) + 4)
+    alloc_out := ibuf_new(icnt + 4)
+    ra_stats := ibuf_new(12)
+
+    mir_regalloc_v3(
+        blks, insts, margs, st,
+        n_caller, n_callee, n_fp_caller, n_fp_callee,
+        1, is_opt_size, false,
+        blk_rpo, blk_off, blk_cnt, blk_order, local_loc, alloc_out, ra_stats
+    )
+
+    used_mask := ibuf_get(ra_stats, 0)
+    total_spills := ibuf_get(ra_stats, 1)
+    has_calls := ibuf_get(ra_stats, 2)
+    used_fp_mask := ibuf_get(ra_stats, 6)
+    fn_fast_abi := ibuf_get(st, 10)
+    max_call_ab := ibuf_get(st, 13)
+
+    // Compute exact Win64 SEH-compliant frame layout (0 S1 guaranteed!)
+    mut k_save := 0
+    mut sr := n_caller
+    while sr < n_tot {
+        if (used_mask & (1 << sr)) != 0 { k_save += 1 }
+        sr += 1
+    }
+    mut kf_save := 0
+    if is_win64 and n_fp_tot > n_fp_caller {
+        mut fr := n_fp_caller
+        while fr < n_fp_tot {
+            if (used_fp_mask & (1 << fr)) != 0 { kf_save += 1 }
+            fr += 1
+        }
+    }
+    ab_slot := total_spills
+    rb_slot := total_spills + 1
+    eff_spills := if fn_fast_abi == 0 { total_spills + 2 } else { total_spills }
+    shadow_bytes := if has_calls != 0 and is_win64 { 32 } else { 0 }
+    call_ab_bytes := if max_call_ab > 0 { align_up((max_call_ab + 2) * 8, 16) } else { 0 }
+    xmm_rsp_off := shadow_bytes + call_ab_bytes
+    need_frame := (has_calls != 0) or (eff_spills > 0) or (kf_save > 0) or (max_call_ab > 0)
+    mut raw_bytes := eff_spills * 8 + kf_save * 16 + xmm_rsp_off
+    if need_frame and raw_bytes == 0 { raw_bytes = 16 }
+    mut aligned_frame := 0
+    if need_frame {
+        aligned_frame = align_up(raw_bytes, 16)
+        if (k_save & 1) == 1 {
+            aligned_frame = align_up(raw_bytes + 8, 16) - 8
+        }
+    }
+    xmm_base_disp := xmm_rsp_off - aligned_frame
+
+    // Identify single-use comparisons consumed exclusively by their block's `mterm_br` -> fuse into `CMP/TEST/UCOMISD + Jcc`!
+    // `cmp_fused[cv]`: 1 = int `CMP+Jcc`, 2 = IEEE-754 NaN-safe FP `UCOMISD+Jcc`, 3 = fused `(x & y)` skipped for `TEST+Jcc`!
+    uses := ibuf_new(icnt + 4)
+    mopt_count_uses(blks, insts, margs, uses)
+    cmp_fused := ibuf_new(icnt + 4)
+    mut zi := 0
+    while zi <= icnt { ibuf_push(cmp_fused, 0); zi += 1 }
+    rpo_cnt := ibuf_len(blk_rpo)
+    mut ri := 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        bo := b * 8
+        if ibuf_get(blks, bo + 2) == mterm_br() {
+            cv := ibuf_get(blks, bo + 3)
+            if cv > 0 and cv < icnt and ibuf_get(uses, cv) == 1 {
+                co := cv * 8
+                if ibuf_get(insts, co) == mop_binop() and ibuf_get(insts, co + 7) == b {
+                    cbop := ibuf_get(insts, co + 4)
+                    cl := ibuf_get(insts, co + 2)
+                    cr := ibuf_get(insts, co + 3)
+                    cl_ty := ibuf_get(insts, cl * 8 + 1)
+                    cr_ty := ibuf_get(insts, cr * 8 + 1)
+                    bc := ibuf_get(blk_cnt, b)
+                    if bc > 0 and ibuf_get(blk_order, ibuf_get(blk_off, b) + bc - 1) == cv {
+                        if cbop >= op_eq() and cbop <= op_gte() and cl_ty != ty_float() and cr_ty != ty_float() {
+                            ibuf_set(cmp_fused, cv, 1)
+                            // Fuse `(x & y) == 0` / `(x & y) != 0` directly into `TEST + JZ/JNZ`!
+                            if (cbop == op_eq() or cbop == op_neq()) and mx64_is_const_vid(insts, cr) and ibuf_get(insts, cr * 8 + 2) == 0 {
+                                if bc >= 2 and ibuf_get(blk_order, ibuf_get(blk_off, b) + bc - 2) == cl and ibuf_get(uses, cl) == 1 {
+                                    if ibuf_get(insts, cl * 8) == mop_binop() and ibuf_get(insts, cl * 8 + 4) == op_bit_and() {
+                                        ibuf_set(cmp_fused, cl, 3)
+                                    }
+                                }
+                            }
+                        } else if (cbop == op_lt() or cbop == op_lte() or cbop == op_gt() or cbop == op_gte()) and cl_ty == ty_float() and cr_ty == ty_float() {
+                            ibuf_set(cmp_fused, cv, 2)
+                        }
+                    }
+                }
+            }
+        }
+        ri += 1
+    }
+
+    // Fuse `ptr_read_*/ptr_write_*(base, promoted_local + const_c)` into single SIB `[base + reg*stride + disp32]`!
+    ptr_fuses := ibuf_new(icnt + 4)
+    zi = 0
+    while zi <= icnt { ibuf_push(ptr_fuses, 0); zi += 1 }
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        boff_p := ibuf_get(blk_off, b)
+        bc_p := ibuf_get(blk_cnt, b)
+        mut kp := 0
+        while kp < bc_p {
+            vp := ibuf_get(blk_order, boff_p + kp)
+            vpo := vp * 8
+            if ibuf_get(insts, vpo) == mop_intrinsic() {
+                pintr := ibuf_get(insts, vpo + 2)
+                if pintr >= mintr_ptr_read_i64() and pintr <= mintr_ptr_write_f32() {
+                    pmoff := ibuf_get(insts, vpo + 4) >> 16
+                    pa1 := ibuf_get(margs, pmoff + 1)
+                    if pa1 > 0 and pa1 < icnt and ibuf_get(cmp_fused, pa1) == 0 {
+                        a1o := pa1 * 8
+                        if ibuf_get(insts, a1o) == mop_binop() and ibuf_get(insts, a1o + 7) == b {
+                            abop := ibuf_get(insts, a1o + 4)
+                            if abop == op_wrap_add() or (not is_shd and abop == op_add()) {
+                                a_iv := ibuf_get(insts, a1o + 2)
+                                a_cv := ibuf_get(insts, a1o + 3)
+                                if a_iv > 0 and mx64_is_const_vid(insts, a_cv) {
+                                    ci_p := ibuf_get(insts, a_cv * 8 + 2)
+                                    if ci_p >= -134217728 and ci_p <= 134217727 and ibuf_get(insts, a_iv * 8) == mop_load_local() and ibuf_get(insts, a_iv * 8 + 7) == b and ibuf_get(insts, a_iv * 8 + 1) != ty_float() {
+                                        ilid_p := ibuf_get(insts, a_iv * 8 + 2)
+                                        lloc_p := ibuf_get(local_loc, ilid_p)
+                                        if lloc_p >= 0 and ibuf_get(alloc_out, a_iv) == lloc_p {
+                                            // Verify no `store_local(ilid_p, ...)` between `a_iv` and `vp` in block `b`
+                                            mut st_hit := false
+                                            mut kk := kp - 1
+                                            while kk >= 0 {
+                                                kv := ibuf_get(blk_order, boff_p + kk)
+                                                if kv == a_iv { break }
+                                                if ibuf_get(insts, kv * 8) == mop_store_local() and ibuf_get(insts, kv * 8 + 2) == ilid_p {
+                                                    st_hit = true
+                                                    break
+                                                }
+                                                kk -= 1
+                                            }
+                                            if not st_hit {
+                                                ibuf_set(ptr_fuses, pa1, ibuf_get(ptr_fuses, pa1) + 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            kp += 1
+        }
+        ri += 1
+    }
+    zi = 1
+    while zi < icnt {
+        if ibuf_get(ptr_fuses, zi) > 0 and ibuf_get(ptr_fuses, zi) == ibuf_get(uses, zi) {
+            ibuf_set(cmp_fused, zi, 5)
+        }
+        zi += 1
+    }
+    buf_free(move ptr_fuses)
+
+    c := cg.code
+    // 1. Prologue: selective `ENDBR64` + callee-saved GPR `PUSH` + optional frame + Win64 SEH `MOVUPS` XMM saves
+    if emit_endbr {
+        mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA)
+    }
+    sr = n_caller
+    while sr < n_tot {
+        if (used_mask & (1 << sr)) != 0 {
+            mx64_push_hw(c, mx64_reg_to_hw(sr, is_win64))
+        }
+        sr += 1
+    }
+    if need_frame {
+        mc_b4(c, 0x55, 0x48, 0x89, 0xE5) // PUSH RBP; MOV RBP, RSP
+        mx64_emit_large_frame_sub(cg, aligned_frame, is_win64)
+        if kf_save > 0 {
+            mut xi := 0
+            mut fr := n_fp_caller
+            while fr < n_fp_tot {
+                if (used_fp_mask & (1 << fr)) != 0 {
+                    mx64_save_xmm_seh(c, mx64_freg_to_hw(fr), xmm_base_disp + xi * 16)
+                    xi += 1
+                }
+                fr += 1
+            }
+        }
+    }
+
+    // Self-TCO re-entry point (after frame & callee-saves, right before param materialization!)
+    self_tco_off := buf_len(c)
+
+    // 2. Materialize all live incoming `mop_param`s (`fast_abi == 1` via unified parallel moves; `fast_abi == 0` from `[RCX + arg_off*8]`)
+    mx64_emit_entry_params(cg, insts, blk_order, blk_off, blk_cnt, alloc_out, fn_fast_abi, is_win64, ab_slot, rb_slot)
+
+    // 3. Emit RPO basic blocks and collect branch patch sites `[disp_pos, target_bid]`
+    blk_code_off := ibuf_new(bcnt + 4)
+    zi = 0
+    while zi < bcnt { ibuf_push(blk_code_off, -1); zi += 1 }
+    br_patches := ibuf_new(bcnt * 4 + 16)
+    cmoves := ibuf_new(64)
+    ret_ty := ibuf_get(st, 7)
+    fo_cur := ibuf_get(cg.sym, 7) + fidx * 10
+    p_base_cur := ibuf_get(cg.sym, fo_cur + 3)
+    p_cnt_cur := ibuf_get(cg.sym, fo_cur + 4)
+    has_mut_p := (ibuf_get(st, 4) & 8) != 0
+
+    // Precompute loop headers (`is_loop_hdr[b] == 1`) for 16B loop alignment (skipped under `-Os`!)
+    is_loop_hdr := ibuf_new(bcnt + 4)
+    zi = 0
+    while zi < bcnt { ibuf_push(is_loop_hdr, 0); zi += 1 }
+    if not is_opt_size {
+        rpo_rank_b := ibuf_new(bcnt + 4)
+        zi = 0
+        while zi < bcnt { ibuf_push(rpo_rank_b, -1); zi += 1 }
+        ri = 0
+        while ri < rpo_cnt { ibuf_set(rpo_rank_b, ibuf_get(blk_rpo, ri), ri); ri += 1 }
+        ri = 0
+        while ri < rpo_cnt {
+            b := ibuf_get(blk_rpo, ri)
+            bo := b * 8
+            top := ibuf_get(blks, bo + 2)
+            if top == mterm_jmp() {
+                dst := ibuf_get(blks, bo + 3)
+                if dst >= 0 and dst < bcnt and ibuf_get(rpo_rank_b, dst) >= 0 and ibuf_get(rpo_rank_b, dst) <= ri {
+                    ibuf_set(is_loop_hdr, dst, 1)
+                }
+            } else if top == mterm_br() {
+                d1 := ibuf_get(blks, bo + 4)
+                d2 := ibuf_get(blks, bo + 5)
+                if d1 >= 0 and d1 < bcnt and ibuf_get(rpo_rank_b, d1) >= 0 and ibuf_get(rpo_rank_b, d1) <= ri {
+                    ibuf_set(is_loop_hdr, d1, 1)
+                }
+                if d2 >= 0 and d2 < bcnt and ibuf_get(rpo_rank_b, d2) >= 0 and ibuf_get(rpo_rank_b, d2) <= ri {
+                    ibuf_set(is_loop_hdr, d2, 1)
+                }
+            }
+            ri += 1
+        }
+        buf_free(move rpo_rank_b)
+    }
+
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        if not is_opt_size and ibuf_get(is_loop_hdr, b) != 0 {
+            mx64_emit_loop_align16(cg)
+        }
+        ibuf_set(blk_code_off, b, buf_len(c))
+        next_b := if ri + 1 < rpo_cnt { ibuf_get(blk_rpo, ri + 1) } else { -1 }
+
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        b_ta := ibuf_get(blks, bo + 3)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut tco_done := false
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            if op == mop_nop() or op == mop_param() or op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64() or ibuf_get(cmp_fused, v) != 0 {
+                k += 1; continue
+            }
+
+            if op == mop_copy() {
+                src_v := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                if vty == ty_float() {
+                    sf := mx64_materialize_fp(cg, insts, alloc_out, src_v, 0)
+                    mx64_store_result_fp(c, alloc_out, v, sf)
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    shw := mx64_materialize(c, insts, alloc_out, is_win64, src_v, 0)
+                    mx64_mov_rr(c, dhw, shw)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_const_str() {
+                soff_s := ibuf_get(insts, vo + 2)
+                slen_s := ibuf_get(insts, vo + 3)
+                roff_s := cg_intern_pool_slice(cg, soff_s, slen_s)
+                cg_lea_rax_rdata(cg, roff_s)
+                mx64_store_result(c, alloc_out, is_win64, v, 0)
+            } else if op == mop_pair_hi() {
+                mx64_store_result(c, alloc_out, is_win64, v, 2)
+            } else if op == mop_load_local() {
+                lid := ibuf_get(insts, vo + 2)
+                vty := ibuf_get(insts, vo + 1)
+                lloc := ibuf_get(local_loc, lid)
+                dloc := ibuf_get(alloc_out, v)
+                if vty == ty_float() {
+                    if dloc >= 0 {
+                        df := mx64_freg_to_hw(dloc)
+                        if lloc >= 0 { mx64_movapd_rr(c, df, mx64_freg_to_hw(lloc)) }
+                        else if lloc != mir_ra_dead_loc() { mx64_load_spill_fp(c, df, -1 - lloc) }
+                    } else if dloc != mir_ra_remat() {
+                        if lloc >= 0 { mx64_store_spill_fp(c, -1 - dloc, mx64_freg_to_hw(lloc)) }
+                        else if lloc != mir_ra_dead_loc() {
+                            mx64_load_spill_fp(c, 0, -1 - lloc)
+                            mx64_store_spill_fp(c, -1 - dloc, 0)
+                        }
+                    }
+                } else {
+                    if dloc >= 0 {
+                        dhw := mx64_reg_to_hw(dloc, is_win64)
+                        if lloc >= 0 { mx64_mov_rr(c, dhw, mx64_reg_to_hw(lloc, is_win64)) }
+                        else if lloc != mir_ra_dead_loc() { mx64_load_spill(c, dhw, -1 - lloc) }
+                    } else if dloc != mir_ra_remat() {
+                        if lloc >= 0 { mx64_store_spill(c, -1 - dloc, mx64_reg_to_hw(lloc, is_win64)) }
+                        else if lloc != mir_ra_dead_loc() {
+                            mx64_load_spill(c, 0, -1 - lloc)
+                            mx64_store_spill(c, -1 - dloc, 0)
+                        }
+                    }
+                }
+            } else if op == mop_store_local() {
+                lid := ibuf_get(insts, vo + 2)
+                val_v := ibuf_get(insts, vo + 3)
+                vty := ibuf_get(insts, vo + 1)
+                lloc := ibuf_get(local_loc, lid)
+                if vty == ty_float() {
+                    if lloc >= 0 {
+                        lf := mx64_freg_to_hw(lloc)
+                        vloc := ibuf_get(alloc_out, val_v)
+                        if vloc >= 0 { mx64_movapd_rr(c, lf, mx64_freg_to_hw(vloc)) }
+                        else if vloc == mir_ra_remat() or mx64_is_const_vid(insts, val_v) {
+                            mx64_movsd_rdata(cg, lf, ibuf_get(insts, val_v * 8 + 2))
+                        } else {
+                            mx64_load_spill_fp(c, lf, -1 - vloc)
+                        }
+                    } else if lloc != mir_ra_dead_loc() {
+                        vf := mx64_materialize_fp(cg, insts, alloc_out, val_v, 0)
+                        mx64_store_spill_fp(c, -1 - lloc, vf)
+                    }
+                } else {
+                    if lloc >= 0 {
+                        lhw := mx64_reg_to_hw(lloc, is_win64)
+                        vloc := ibuf_get(alloc_out, val_v)
+                        if vloc >= 0 { mx64_mov_rr(c, lhw, mx64_reg_to_hw(vloc, is_win64)) }
+                        else if vloc == mir_ra_remat() or mx64_is_const_vid(insts, val_v) {
+                            mx64_mov_ri(c, lhw, ibuf_get(insts, val_v * 8 + 2))
+                        } else {
+                            mx64_load_spill(c, lhw, -1 - vloc)
+                        }
+                    } else if lloc != mir_ra_dead_loc() {
+                        vhw := mx64_materialize(c, insts, alloc_out, is_win64, val_v, 0)
+                        mx64_store_spill(c, -1 - lloc, vhw)
+                    }
+                }
+            } else if op == mop_field() {
+                base_v := ibuf_get(insts, vo + 2)
+                f_off := ibuf_get(insts, vo + 3)
+                vty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                bhw := mx64_materialize(c, insts, alloc_out, is_win64, base_v, 1)
+                disp := 0 - f_off * 8
+                if vty == ty_float() {
+                    df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+                    mx64_movsd_reg_base_disp(c, df, bhw, disp)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    mc_load_reg_from_base_disp(c, dhw & 7, (dhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, disp)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_field_store() {
+                base_v := ibuf_get(insts, vo + 2)
+                f_off := ibuf_get(insts, vo + 3)
+                val_v := ibuf_get(insts, vo + 4)
+                bhw := mx64_materialize(c, insts, alloc_out, is_win64, base_v, 1)
+                disp := 0 - f_off * 8
+                if ibuf_get(insts, val_v * 8 + 1) == ty_float() {
+                    vf := mx64_materialize_fp(cg, insts, alloc_out, val_v, 0)
+                    mx64_movsd_base_disp_reg(c, bhw, disp, vf)
+                } else {
+                    vhw := mx64_materialize(c, insts, alloc_out, is_win64, val_v, 0)
+                    mc_store_reg_to_base_disp(c, vhw & 7, (vhw >> 3) & 1, bhw & 7, (bhw >> 3) & 1, disp)
+                }
+            } else if op == mop_cast() {
+                a := ibuf_get(insts, vo + 2)
+                dst_ty := ibuf_get(insts, vo + 3)
+                src_ty := ibuf_get(insts, vo + 4)
+                dloc := ibuf_get(alloc_out, v)
+                if dst_ty == ty_float() and src_ty != ty_float() {
+                    ahw := mx64_materialize(c, insts, alloc_out, is_win64, a, 0)
+                    df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+                    mx64_cvtsi2sd(c, df, ahw)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+                } else if src_ty == ty_float() and dst_ty != ty_float() {
+                    af := mx64_materialize_fp(cg, insts, alloc_out, a, 0)
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    mx64_cvttsd2si(c, dhw, af)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                } else if dst_ty == ty_bool() and src_ty != ty_bool() {
+                    ahw := mx64_materialize(c, insts, alloc_out, is_win64, a, 0)
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    mx64_test_rr(c, ahw)
+                    mc_b3(c, 0x0F, 0x95, 0xC0) // SETNE AL
+                    if (dhw & 8) != 0 { mc_b4(c, 0x44, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                    else { mc_b3(c, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    ahw := mx64_materialize(c, insts, alloc_out, is_win64, a, 0)
+                    mx64_mov_rr(c, dhw, ahw)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_drop() {
+                lid := ibuf_get(insts, vo + 2)
+                lloc := ibuf_get(local_loc, lid)
+                if lloc != mir_ra_dead_loc() {
+                    if lloc >= 0 { mx64_mov_rr(c, 1, mx64_reg_to_hw(lloc, is_win64)) }
+                    else { mx64_load_spill(c, 1, -1 - lloc) }
+                    mx64_test_rr(c, 1)
+                    jz_dr := mc_jcc8(c, 0x74)
+                    cg_call_fn(cg, h_free_mem())
+                    cg_patch_jcc8(cg.code, cg.fixups, jz_dr, buf_len(c))
+                }
+            } else if op == mop_intrinsic() {
+                mx64_emit_intrinsic(cg, insts, margs, local_loc, alloc_out, cmp_fused, cmoves, is_win64, is_shd, is_opt_size, v)
+            } else if op == mop_select() {
+                cond_v := ibuf_get(insts, vo + 2)
+                tv := ibuf_get(insts, vo + 3)
+                fv := ibuf_get(insts, vo + 4)
+                vty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                if vty == ty_float() {
+                    chw := mx64_materialize(c, insts, alloc_out, is_win64, cond_v, 1)
+                    mx64_test_rr(c, chw)
+                    jz_sf := mc_jcc8(c, 0x74)
+                    tf := mx64_materialize_fp(cg, insts, alloc_out, tv, 0)
+                    mx64_store_result_fp(c, alloc_out, v, tf)
+                    jmp_sd := mc_jcc8(c, 0xEB)
+                    cg_patch_jcc8(cg.code, cg.fixups, jz_sf, buf_len(c))
+                    ff := mx64_materialize_fp(cg, insts, alloc_out, fv, 0)
+                    mx64_store_result_fp(c, alloc_out, v, ff)
+                    cg_patch_jcc8(cg.code, cg.fixups, jmp_sd, buf_len(c))
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    mut chw := mx64_materialize(c, insts, alloc_out, is_win64, cond_v, 1)
+                    mut thw := mx64_materialize(c, insts, alloc_out, is_win64, tv, 2)
+                    fhw := mx64_materialize(c, insts, alloc_out, is_win64, fv, 0)
+                    if dhw == thw { mx64_mov_rr(c, 2, thw); thw = 2 }
+                    if dhw == chw { mx64_mov_rr(c, 1, chw); chw = 1 }
+                    mx64_mov_rr(c, dhw, fhw)
+                    mx64_test_rr(c, chw)
+                    mx64_cmovne_rr(c, dhw, thw)
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_unop() {
+                a := ibuf_get(insts, vo + 2)
+                uop := ibuf_get(insts, vo + 3)
+                uty := ibuf_get(insts, vo + 1)
+                dloc := ibuf_get(alloc_out, v)
+                if uop == uop_neg() and uty == ty_float() {
+                    // Exact IEEE-754 f64 sign-bit flip directly in XMM (preserves -0.0 and NaN payload!)
+                    af := mx64_materialize_fp(cg, insts, alloc_out, a, 0)
+                    df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+                    mx64_movapd_rr(c, df, af)
+                    mx64_pd_op_rdata(cg, 0x57, df, 1 << 63) // XORPD df, [RIP+sign_bit]
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    ahw := mx64_materialize(c, insts, alloc_out, is_win64, a, 0)
+                    if uop == uop_neg() {
+                        mx64_mov_rr(c, dhw, ahw)
+                        mx64_neg(c, dhw)
+                        if is_shd { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                    } else {
+                        mx64_test_rr(c, ahw)
+                        mc_b3(c, 0x0F, 0x94, 0xC0) // SETE AL
+                        if (dhw & 8) != 0 { mc_b4(c, 0x44, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                        else { mc_b3(c, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                    }
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_binop() {
+                lhs := ibuf_get(insts, vo + 2)
+                rhs := ibuf_get(insts, vo + 3)
+                bop := ibuf_get(insts, vo + 4)
+                bty := ibuf_get(insts, vo + 1)
+                is_fp := (bty == ty_float()) or (ibuf_get(insts, lhs * 8 + 1) == ty_float()) or (ibuf_get(insts, rhs * 8 + 1) == ty_float())
+                dloc := ibuf_get(alloc_out, v)
+
+                if is_fp {
+                    if bop >= op_eq() and bop <= op_gte() {
+                        dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                        if bop == op_lt() or bop == op_lte() {
+                            rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 1)
+                            if ibuf_get(insts, lhs * 8) == mop_const_f64() and ibuf_get(insts, lhs * 8 + 2) != 0 {
+                                mx64_ucomisd_rdata(cg, rf, ibuf_get(insts, lhs * 8 + 2))
+                            } else {
+                                lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                                mx64_ucomisd_rr(c, rf, lf)
+                            }
+                            mc_b3(c, 0x0F, if bop == op_lt() { 0x97 } else { 0x93 }, 0xC0) // SETA / SETAE AL (false on NaN!)
+                        } else if bop == op_gt() or bop == op_gte() {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                            if ibuf_get(insts, rhs * 8) == mop_const_f64() and ibuf_get(insts, rhs * 8 + 2) != 0 {
+                                mx64_ucomisd_rdata(cg, lf, ibuf_get(insts, rhs * 8 + 2))
+                            } else {
+                                rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 1)
+                                mx64_ucomisd_rr(c, lf, rf)
+                            }
+                            mc_b3(c, 0x0F, if bop == op_gt() { 0x97 } else { 0x93 }, 0xC0)
+                        } else if bop == op_eq() {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                            if ibuf_get(insts, rhs * 8) == mop_const_f64() and ibuf_get(insts, rhs * 8 + 2) != 0 {
+                                mx64_ucomisd_rdata(cg, lf, ibuf_get(insts, rhs * 8 + 2))
+                            } else {
+                                rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 1)
+                                mx64_ucomisd_rr(c, lf, rf)
+                            }
+                            mc_b3(c, 0x0F, 0x94, 0xC0) // SETE AL
+                            mc_b3(c, 0x0F, 0x9B, 0xC1) // SETNP CL
+                            mc_b2(c, 0x20, 0xC8)       // AND AL, CL
+                        } else {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                            if ibuf_get(insts, rhs * 8) == mop_const_f64() and ibuf_get(insts, rhs * 8 + 2) != 0 {
+                                mx64_ucomisd_rdata(cg, lf, ibuf_get(insts, rhs * 8 + 2))
+                            } else {
+                                rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 1)
+                                mx64_ucomisd_rr(c, lf, rf)
+                            }
+                            mc_b3(c, 0x0F, 0x95, 0xC0) // SETNE AL
+                            mc_b3(c, 0x0F, 0x9A, 0xC1) // SETP CL
+                            mc_b2(c, 0x08, 0xC8)       // OR AL, CL
+                        }
+                        if (dhw & 8) != 0 { mc_b4(c, 0x44, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                        else { mc_b3(c, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                    } else {
+                        df := if dloc >= 0 { mx64_freg_to_hw(dloc) } else { 0 }
+                        fp_op := if bop == op_add() or bop == op_wrap_add() { 0x58 } else if bop == op_sub() or bop == op_wrap_sub() { 0x5C } else if bop == op_mul() or bop == op_wrap_mul() { 0x59 } else { 0x5E }
+                        is_comm_fp := bop == op_add() or bop == op_wrap_add() or bop == op_mul() or bop == op_wrap_mul()
+                        if ibuf_get(insts, rhs * 8) == mop_const_f64() and ibuf_get(insts, rhs * 8 + 2) != 0 {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                            mx64_movapd_rr(c, df, lf)
+                            mx64_fp_sd_rdata(cg, fp_op, df, ibuf_get(insts, rhs * 8 + 2))
+                        } else if is_comm_fp and ibuf_get(insts, lhs * 8) == mop_const_f64() and ibuf_get(insts, lhs * 8 + 2) != 0 {
+                            rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 0)
+                            mx64_movapd_rr(c, df, rf)
+                            mx64_fp_sd_rdata(cg, fp_op, df, ibuf_get(insts, lhs * 8 + 2))
+                        } else {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, lhs, 0)
+                            mut rf := mx64_materialize_fp(cg, insts, alloc_out, rhs, 1)
+                            if is_comm_fp and df == rf {
+                                mx64_fp_sd_rr(c, fp_op, df, lf)
+                            } else {
+                                if df == rf { mx64_movapd_rr(c, 1, rf); rf = 1 }
+                                mx64_movapd_rr(c, df, lf)
+                                mx64_fp_sd_rr(c, fp_op, df, rf)
+                            }
+                        }
+                        if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill_fp(c, -1 - dloc, df) }
+                    }
+                } else {
+                    dhw := if dloc >= 0 { mx64_reg_to_hw(dloc, is_win64) } else { 0 }
+                    if bop >= op_eq() and bop <= op_gte() {
+                        mx64_emit_cmp_operands(c, insts, alloc_out, is_win64, lhs, rhs)
+                        mc_b3(c, 0x0F, mx64_cmp_setcc_op2(bop), 0xC0) // SETcc AL
+                        if (dhw & 8) != 0 { mc_b4(c, 0x44, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                        else { mc_b3(c, 0x0F, 0xB6, 0xC0 | ((dhw & 7) << 3)) }
+                    } else if bop == op_div() or bop == op_mod() {
+                        if mx64_is_const_vid(insts, rhs) and ibuf_get(insts, rhs * 8 + 2) >= 1 and ibuf_get(insts, rhs * 8 + 2) <= 0x3FFFFFFFFFFFFFFF {
+                            // Exact fast constant signed `div`/`mod` (pow2 shift or Granlund-Montgomery IMUL!)
+                            imm_d := ibuf_get(insts, rhs * 8 + 2)
+                            ksh := mx64_pow2_k(imm_d)
+                            lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+                            mx64_mov_rr(c, 0, lhw) // RAX = lhs
+                            if bop == op_div() {
+                                if imm_d == 1 {
+                                    // x / 1 == x
+                                } else if ksh >= 1 {
+                                    mx64_mov_rr(c, 2, 0)
+                                    mx64_shift_imm(c, 7, 2, 63)
+                                    mx64_shift_imm(c, 5, 2, 64 - ksh)
+                                    mx64_alu_rr(c, 0x01, 0, 2)
+                                    mx64_shift_imm(c, 7, 0, ksh)
+                                } else {
+                                    ms := ibuf_new(2)
+                                    mx64_magic64_signed_div(imm_d, ms)
+                                    mag := ibuf_get(ms, 0)
+                                    s_sh := ibuf_get(ms, 1)
+                                    buf_free(move ms)
+                                    mc_b3(c, 0x48, 0x89, 0xC1)
+                                    mc_b2(c, 0x48, 0xBA); mc_u64(c, mag)
+                                    mc_b3(c, 0x48, 0xF7, 0xEA)
+                                    if mag < 0 { mc_b3(c, 0x48, 0x01, 0xCA) }
+                                    if s_sh > 0 { mc_b4(c, 0x48, 0xC1, 0xFA, s_sh) }
+                                    mc_b4(c, 0x48, 0xC1, 0xE9, 63)
+                                    mc_b4(c, 0x48, 0x8D, 0x04, 0x0A)
+                                }
+                            } else {
+                                if imm_d == 1 {
+                                    mc_b2(c, 0x31, 0xC0)
+                                } else if ksh >= 1 and ksh <= 31 {
+                                    mask := imm_d - 1
+                                    mc_b2(c, 0x48, 0x99)
+                                    mc_b4(c, 0x48, 0xC1, 0xEA, 64 - ksh)
+                                    mc_b3(c, 0x48, 0x01, 0xD0)
+                                    if mask <= 127 { mc_b3(c, 0x83, 0xE0, mask) }
+                                    else { mc_b1(c, 0x25); mc_u32(c, mask) }
+                                    mc_b3(c, 0x48, 0x29, 0xD0)
+                                } else if ksh >= 32 {
+                                    mc_b3(c, 0x48, 0x89, 0xC1)
+                                    mc_b2(c, 0x48, 0x99)
+                                    mc_b4(c, 0x48, 0xC1, 0xEA, 64 - ksh)
+                                    mc_b3(c, 0x48, 0x01, 0xD0)
+                                    mc_b4(c, 0x48, 0xC1, 0xF8, ksh)
+                                    mc_b4(c, 0x48, 0xC1, 0xE0, ksh)
+                                    mc_b3(c, 0x48, 0x29, 0xC1)
+                                    mc_b3(c, 0x48, 0x89, 0xC8)
+                                } else {
+                                    ms := ibuf_new(2)
+                                    mx64_magic64_signed_div(imm_d, ms)
+                                    mag := ibuf_get(ms, 0)
+                                    s_sh := ibuf_get(ms, 1)
+                                    buf_free(move ms)
+                                    mc_b3(c, 0x48, 0x89, 0xC1)
+                                    mc_b2(c, 0x48, 0xBA); mc_u64(c, mag)
+                                    mc_b3(c, 0x48, 0xF7, 0xEA)
+                                    if mag < 0 { mc_b3(c, 0x48, 0x01, 0xCA) }
+                                    if s_sh > 0 { mc_b4(c, 0x48, 0xC1, 0xFA, s_sh) }
+                                    mc_b3(c, 0x48, 0x89, 0xD0)
+                                    mc_b4(c, 0x48, 0xC1, 0xE8, 63)
+                                    mc_b3(c, 0x48, 0x01, 0xD0)
+                                    if imm_d <= 127 {
+                                        mc_b4(c, 0x48, 0x6B, 0xC0, imm_d)
+                                    } else if imm_d <= 2147483647 {
+                                        mc_b3(c, 0x48, 0x69, 0xC0); mc_u32(c, imm_d)
+                                    } else {
+                                        mc_b2(c, 0x48, 0xBA); mc_u64(c, imm_d)
+                                        mc_b4(c, 0x48, 0x0F, 0xAF, 0xC2)
+                                    }
+                                    mc_b3(c, 0x48, 0x29, 0xC1)
+                                    mc_b3(c, 0x48, 0x89, 0xC8)
+                                }
+                            }
+                            mx64_mov_rr(c, dhw, 0)
+                        } else {
+                            lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+                            mx64_mov_rr(c, 0, lhw) // RAX = lhs
+                            rhw := mx64_materialize(c, insts, alloc_out, is_win64, rhs, 1)
+                            mx64_mov_rr(c, 1, rhw) // RCX = rhs
+                            mc_b3(c, 0x48, 0x85, 0xC9) // TEST RCX, RCX
+                            cg_jmp_fn(cg, 0x84, h_sec_trap())
+                            if bop == op_div() {
+                                mc_b4(c, 0x48, 0x83, 0xF9, 0xFF) // CMP RCX, -1
+                                jne_ok := mc_jcc8(c, 0x75)
+                                mc_b2(c, 0x48, 0xBA); mc_u64(c, 1 << 63)
+                                mc_b3(c, 0x48, 0x39, 0xD0)
+                                cg_jmp_fn(cg, 0x84, h_sec_trap())
+                                cg_patch_jcc8(cg.code, cg.fixups, jne_ok, buf_len(c))
+                                mc_b2(c, 0x48, 0x99)       // CQO
+                                mc_b3(c, 0x48, 0xF7, 0xF9) // IDIV RCX -> RAX
+                                mx64_mov_rr(c, dhw, 0)
+                            } else {
+                                mc_b2(c, 0x31, 0xD2)             // XOR EDX, EDX
+                                mc_b4(c, 0x48, 0x83, 0xF9, 0xFF) // CMP RCX, -1
+                                je_neg1 := mc_jcc8(c, 0x74)
+                                mc_b2(c, 0x48, 0x99)       // CQO
+                                mc_b3(c, 0x48, 0xF7, 0xF9) // IDIV RCX -> RDX
+                                cg_patch_jcc8(cg.code, cg.fixups, je_neg1, buf_len(c))
+                                mx64_mov_rr(c, dhw, 2)
+                            }
+                        }
+                    } else if bop == op_shl() or bop == op_shr() {
+                        sh_ext := if bop == op_shl() { 4 } else { 7 }
+                        lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+                        if mx64_is_const_vid(insts, rhs) {
+                            sh_c := ibuf_get(insts, rhs * 8 + 2)
+                            if is_shd and (sh_c < 0 or sh_c >= 64) {
+                                cg_call_fn(cg, h_sec_trap())
+                            } else {
+                                mx64_mov_rr(c, dhw, lhw)
+                                mx64_shift_imm(c, sh_ext, dhw, sh_c)
+                            }
+                        } else {
+                            rhw := mx64_materialize(c, insts, alloc_out, is_win64, rhs, 1)
+                            mx64_mov_rr(c, 1, rhw)
+                            if is_shd {
+                                mc_b4(c, 0x48, 0x83, 0xF9, 0x40); cg_jmp_fn(cg, 0x83, h_sec_trap())
+                            }
+                            mx64_mov_rr(c, dhw, lhw)
+                            mx64_shift_cl(c, sh_ext, dhw)
+                        }
+                    } else if bop == op_mul() or bop == op_wrap_mul() {
+                        chk_ov := is_shd and bop == op_mul()
+                        lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+                        if mx64_is_const_vid(insts, rhs) and mx64_fits_i32(ibuf_get(insts, rhs * 8 + 2)) {
+                            imm := ibuf_get(insts, rhs * 8 + 2)
+                            if not chk_ov and (lhw & 7) != 4 and (imm == 3 or imm == 5 or imm == 9) {
+                                ss := if imm == 3 { 1 } else if imm == 5 { 2 } else { 3 }
+                                mx64_lea_sib(c, dhw, lhw, lhw, ss)
+                            } else {
+                                mx64_imul_rri(c, dhw, lhw, imm)
+                                if chk_ov { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                            }
+                        } else {
+                            rhw := mx64_materialize(c, insts, alloc_out, is_win64, rhs, 2)
+                            if dhw == rhw {
+                                mx64_imul_rr(c, dhw, lhw)
+                            } else {
+                                mx64_mov_rr(c, dhw, lhw)
+                                mx64_imul_rr(c, dhw, rhw)
+                            }
+                            if chk_ov { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                        }
+                    } else {
+                        chk_ov := is_shd and (bop == op_add() or bop == op_sub())
+                        is_add := bop == op_add() or bop == op_wrap_add()
+                        is_sub := bop == op_sub() or bop == op_wrap_sub()
+                        lhw := mx64_materialize(c, insts, alloc_out, is_win64, lhs, 0)
+                        if mx64_is_const_vid(insts, rhs) and mx64_fits_i32(ibuf_get(insts, rhs * 8 + 2)) {
+                            imm := ibuf_get(insts, rhs * 8 + 2)
+                            if not chk_ov and is_add and dhw != lhw {
+                                mx64_lea_reg_disp(c, dhw, lhw, imm)
+                            } else if not chk_ov and is_sub and dhw != lhw and mx64_fits_i32(0 -% imm) {
+                                mx64_lea_reg_disp(c, dhw, lhw, 0 -% imm)
+                            } else {
+                                mx64_mov_rr(c, dhw, lhw)
+                                ext := if is_add { 0 } else if is_sub { 5 } else if bop == op_bit_and() { 4 } else if bop == op_bit_or() { 1 } else { 6 }
+                                mx64_alu_ri(c, ext, dhw, imm)
+                                if chk_ov { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                            }
+                        } else {
+                            mut rhw := mx64_materialize(c, insts, alloc_out, is_win64, rhs, 2)
+                            if not chk_ov and is_add and dhw != lhw and dhw != rhw and (rhw & 7) != 4 {
+                                mx64_lea_sib(c, dhw, lhw, rhw, 0)
+                            } else if not chk_ov and is_add and dhw != lhw and dhw != rhw and (lhw & 7) != 4 {
+                                mx64_lea_sib(c, dhw, rhw, lhw, 0)
+                            } else {
+                                op_b := if is_add { 0x01 } else if is_sub { 0x29 } else if bop == op_bit_and() { 0x21 } else if bop == op_bit_or() { 0x09 } else { 0x31 }
+                                if is_sub {
+                                    if rhw == dhw { mx64_mov_rr(c, 2, rhw); rhw = 2 }
+                                    mx64_mov_rr(c, dhw, lhw)
+                                    mx64_alu_rr(c, op_b, dhw, rhw)
+                                } else if dhw == rhw {
+                                    mx64_alu_rr(c, op_b, dhw, lhw)
+                                } else {
+                                    mx64_mov_rr(c, dhw, lhw)
+                                    mx64_alu_rr(c, op_b, dhw, rhw)
+                                }
+                                if chk_ov { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                            }
+                        }
+                    }
+                    if dloc < 0 and dloc != mir_ra_remat() { mx64_store_spill(c, -1 - dloc, dhw) }
+                }
+            } else if op == mop_call() {
+                csoff := ibuf_get(insts, vo + 2)
+                cslen := ibuf_get(insts, vo + 3)
+                cmeta := ibuf_get(insts, vo + 4)
+                moff := cmeta >> 16
+                mcnt := cmeta & 0xFFFF
+                callee := find_fn_idx(cg.pool, cg.sym, csoff, cslen)
+                cfo := ibuf_get(cg.sym, 7) + callee * 10
+                c_is_fast := ibuf_get(cg.sym, cfo + 8) == 1
+                cp_base := ibuf_get(cg.sym, cfo + 3)
+                cp_cnt_c := ibuf_get(cg.sym, cfo + 4)
+                cret_ty := ibuf_get(insts, vo + 1)
+
+                if c_is_fast {
+                    ibuf_truncate(cmoves, 0)
+                    mut ai := 0
+                    mut pi_c := 0
+                    while pi_c < cp_cnt_c and ai < mcnt {
+                        po_c := cp_base + pi_c * 6
+                        pm_c := ibuf_get(cg.sym, po_c + 2)
+                        pty_c := mir_unwrap_ty(cg.sym, ibuf_get(cg.sym, po_c + 3))
+                        a_off := ibuf_get(cg.sym, po_c + 4)
+                        if (pm_c == pmode_val() or pm_c == pmode_move()) and pty_c == ty_str() and ai + 1 < mcnt {
+                            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, ibuf_get(margs, moff + ai), mx64_fast_arg_uni(a_off))
+                            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, ibuf_get(margs, moff + ai + 1), mx64_fast_arg_uni(a_off + 1))
+                            ai += 2
+                        } else {
+                            mx64_push_arg_move(cmoves, insts, alloc_out, is_win64, ibuf_get(margs, moff + ai), mx64_fast_arg_uni(a_off))
+                            ai += 1
+                        }
+                        pi_c += 1
+                    }
+                    mx64_emit_parallel_moves(cg, cmoves)
+                    is_tco := (fn_fast_abi != 0) and (k == cnt - 1) and (top == mterm_ret()) and (ibuf_get(blks, bo + 4) == 0) and (b_ta == v or (b_ta == 0 and cret_ty == ty_unit()))
+                    if is_tco and callee == fidx {
+                        // Self-TCO Loop: args already in RCX..R11/XMM0..5, jump directly past prologue (ZERO frame teardown!)
+                        jp_self := mc_jmp32(c)
+                        cg_patch_rel32(cg.code, cg.fixups, jp_self, self_tco_off)
+                        tco_done = true
+                    } else if is_tco {
+                        mx64_emit_epilogue_no_ret(c, is_win64, n_caller, n_tot, used_mask, n_fp_caller, n_fp_tot, used_fp_mask, xmm_base_disp, need_frame)
+                        mx64_tail_jmp_fn(cg, callee)
+                        tco_done = true
+                    } else {
+                        cg_call_fn(cg, callee)
+                        if cret_ty == ty_float() {
+                            dloc_c := ibuf_get(alloc_out, v)
+                            if dloc_c >= 0 { mx64_movq_xmm_gpr(c, mx64_freg_to_hw(dloc_c), 0) }
+                            else if dloc_c != mir_ra_remat() { mx64_store_spill(c, -1 - dloc_c, 0) }
+                        } else if cret_ty != ty_unit() {
+                            mx64_store_result(c, alloc_out, is_win64, v, 0)
+                        }
+                    }
+                } else {
+                    // Indirect-ABI callee (`RCX = &call_ab`, `RDX = &call_rb` in reusable `[RSP + shadow]` area!)
+                    mut ai := 0
+                    mut pi_c := 0
+                    while pi_c < cp_cnt_c and ai < mcnt {
+                        po_c := cp_base + pi_c * 6
+                        pm_c := ibuf_get(cg.sym, po_c + 2)
+                        pty_c := mir_unwrap_ty(cg.sym, ibuf_get(cg.sym, po_c + 3))
+                        a_off := ibuf_get(cg.sym, po_c + 4)
+                        if (pm_c == pmode_val() or pm_c == pmode_move()) and pty_c == ty_str() and ai + 1 < mcnt {
+                            ahw0 := mx64_materialize(c, insts, alloc_out, is_win64, ibuf_get(margs, moff + ai), 0)
+                            mc_store_reg_to_base_disp(c, ahw0 & 7, (ahw0 >> 3) & 1, 4, 0, shadow_bytes + a_off * 8)
+                            ahw1 := mx64_materialize(c, insts, alloc_out, is_win64, ibuf_get(margs, moff + ai + 1), 0)
+                            mc_store_reg_to_base_disp(c, ahw1 & 7, (ahw1 >> 3) & 1, 4, 0, shadow_bytes + (a_off + 1) * 8)
+                            ai += 2
+                        } else {
+                            av := ibuf_get(margs, moff + ai)
+                            dsp := shadow_bytes + a_off * 8
+                            if ibuf_get(insts, av * 8 + 1) == ty_float() {
+                                af := mx64_materialize_fp(cg, insts, alloc_out, av, 0)
+                                mx64_movsd_base_disp_reg(c, 4, dsp, af)
+                            } else {
+                                ahw := mx64_materialize(c, insts, alloc_out, is_win64, av, 0)
+                                mc_store_reg_to_base_disp(c, ahw & 7, (ahw >> 3) & 1, 4, 0, dsp)
+                            }
+                            ai += 1
+                        }
+                        pi_c += 1
+                    }
+                    mx64_lea_reg_disp(c, 1, 4, shadow_bytes)                    // LEA RCX, [RSP + shadow_bytes]
+                    mx64_lea_reg_disp(c, 2, 4, shadow_bytes + max_call_ab * 8)  // LEA RDX, [RSP + call_rb_off]
+                    cg_call_fn(cg, callee)
+                    if cret_ty == ty_float() {
+                        dloc_c := ibuf_get(alloc_out, v)
+                        if dloc_c >= 0 { mx64_movq_xmm_gpr(c, mx64_freg_to_hw(dloc_c), 0) }
+                        else if dloc_c != mir_ra_remat() { mx64_store_spill(c, -1 - dloc_c, 0) }
+                    } else if cret_ty == ty_str() {
+                        mc_load_reg_from_base_disp(c, 0, 0, 4, 0, shadow_bytes + max_call_ab * 8)
+                        mx64_store_result(c, alloc_out, is_win64, v, 0)
+                        mc_load_reg_from_base_disp(c, 2, 0, 4, 0, shadow_bytes + (max_call_ab + 1) * 8)
+                    } else if cret_ty != ty_unit() {
+                        mx64_store_result(c, alloc_out, is_win64, v, 0)
+                    }
+                }
+            }
+            k += 1
+        }
+
+        // Emit block terminator with fallthrough elimination & fused `CMP/TEST/UCOMISD + Jcc`
+        if not tco_done {
+            if top == mterm_ret() {
+                mx64_emit_ret_term(cg, insts, local_loc, alloc_out, is_win64, fn_fast_abi, ret_ty, ibuf_get(blks, bo + 3), ibuf_get(blks, bo + 4), has_mut_p, p_base_cur, p_cnt_cur, ab_slot, rb_slot, n_caller, n_tot, used_mask, n_fp_caller, n_fp_tot, used_fp_mask, xmm_base_disp, need_frame)
+            } else if top == mterm_jmp() {
+                tgt := ibuf_get(blks, bo + 3)
+                if tgt != next_b {
+                    jp := mc_jmp32(c)
+                    ibuf_push(br_patches, jp)
+                    ibuf_push(br_patches, tgt)
+                }
+            } else if top == mterm_br() {
+                cv := ibuf_get(blks, bo + 3)
+                tb := ibuf_get(blks, bo + 4)
+                fb := ibuf_get(blks, bo + 5)
+                cf_mode := ibuf_get(cmp_fused, cv)
+                if cf_mode == 1 {
+                    co := cv * 8
+                    cbop := ibuf_get(insts, co + 4)
+                    cl := ibuf_get(insts, co + 2)
+                    cr := ibuf_get(insts, co + 3)
+                    if ibuf_get(cmp_fused, cl) == 3 {
+                        // Fused `(xa & xb) == 0 / != 0` -> `TEST xa, xb/imm32; JZ/JNZ`!
+                        xa := ibuf_get(insts, cl * 8 + 2)
+                        xb := ibuf_get(insts, cl * 8 + 3)
+                        xahw := mx64_materialize(c, insts, alloc_out, is_win64, xa, 0)
+                        if mx64_is_const_vid(insts, xb) and mx64_fits_i32(ibuf_get(insts, xb * 8 + 2)) {
+                            mx64_test_ri(c, xahw, ibuf_get(insts, xb * 8 + 2))
+                        } else {
+                            xbhw := mx64_materialize(c, insts, alloc_out, is_win64, xb, 2)
+                            mx64_test_r2(c, xahw, xbhw)
+                        }
+                    } else {
+                        mx64_emit_cmp_operands(c, insts, alloc_out, is_win64, cl, cr)
+                    }
+                    if tb == next_b {
+                        jp := mc_jcc32(c, mx64_cmp_jcc_op2(cbop, true))
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, fb)
+                    } else if fb == next_b {
+                        jp := mc_jcc32(c, mx64_cmp_jcc_op2(cbop, false))
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, tb)
+                    } else {
+                        jp1 := mc_jcc32(c, mx64_cmp_jcc_op2(cbop, false))
+                        ibuf_push(br_patches, jp1); ibuf_push(br_patches, tb)
+                        jp2 := mc_jmp32(c)
+                        ibuf_push(br_patches, jp2); ibuf_push(br_patches, fb)
+                    }
+                } else if cf_mode == 2 {
+                    // Fused IEEE-754 NaN-safe FP64 `UCOMISD + JA/JAE/JB/JBE` (with direct `.rdata` memory operand!)
+                    co := cv * 8
+                    cbop := ibuf_get(insts, co + 4)
+                    cl_f := ibuf_get(insts, co + 2)
+                    cr_f := ibuf_get(insts, co + 3)
+                    if cbop == op_lt() or cbop == op_lte() {
+                        rf := mx64_materialize_fp(cg, insts, alloc_out, cr_f, 1)
+                        if ibuf_get(insts, cl_f * 8) == mop_const_f64() and ibuf_get(insts, cl_f * 8 + 2) != 0 {
+                            mx64_ucomisd_rdata(cg, rf, ibuf_get(insts, cl_f * 8 + 2))
+                        } else {
+                            lf := mx64_materialize_fp(cg, insts, alloc_out, cl_f, 0)
+                            mx64_ucomisd_rr(c, rf, lf)
+                        }
+                    } else {
+                        lf := mx64_materialize_fp(cg, insts, alloc_out, cl_f, 0)
+                        if ibuf_get(insts, cr_f * 8) == mop_const_f64() and ibuf_get(insts, cr_f * 8 + 2) != 0 {
+                            mx64_ucomisd_rdata(cg, lf, ibuf_get(insts, cr_f * 8 + 2))
+                        } else {
+                            rf := mx64_materialize_fp(cg, insts, alloc_out, cr_f, 1)
+                            mx64_ucomisd_rr(c, lf, rf)
+                        }
+                    }
+                    if tb == next_b {
+                        jp := mc_jcc32(c, mx64_fp_cmp_jcc_op2(cbop, true))
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, fb)
+                    } else if fb == next_b {
+                        jp := mc_jcc32(c, mx64_fp_cmp_jcc_op2(cbop, false))
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, tb)
+                    } else {
+                        jp1 := mc_jcc32(c, mx64_fp_cmp_jcc_op2(cbop, false))
+                        ibuf_push(br_patches, jp1); ibuf_push(br_patches, tb)
+                        jp2 := mc_jmp32(c)
+                        ibuf_push(br_patches, jp2); ibuf_push(br_patches, fb)
+                    }
+                } else {
+                    chw := mx64_materialize(c, insts, alloc_out, is_win64, cv, 0)
+                    mx64_test_rr(c, chw)
+                    if tb == next_b {
+                        jp := mc_jcc32(c, 0x84)
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, fb)
+                    } else if fb == next_b {
+                        jp := mc_jcc32(c, 0x85)
+                        ibuf_push(br_patches, jp); ibuf_push(br_patches, tb)
+                    } else {
+                        jp1 := mc_jcc32(c, 0x85)
+                        ibuf_push(br_patches, jp1); ibuf_push(br_patches, tb)
+                        jp2 := mc_jmp32(c)
+                        ibuf_push(br_patches, jp2); ibuf_push(br_patches, fb)
+                    }
+                }
+            } else if top == mterm_trap() {
+                mc_b2(c, 0x0F, 0x0B) // UD2
+            }
+        }
+        ri += 1
+    }
+
+    // 4. Patch all intra-function branches (registering with `cg.fixups` so `mc_relax_fn` shrinks to 2B `rel8`!)
+    pcnt := ibuf_len(br_patches) / 2
+    mut pi := 0
+    while pi < pcnt {
+        dpos := ibuf_get(br_patches, pi * 2)
+        tgt_b := ibuf_get(br_patches, pi * 2 + 1)
+        tgt_off := ibuf_get(blk_code_off, tgt_b)
+        cg_patch_rel32(cg.code, cg.fixups, dpos, tgt_off)
+        pi += 1
+    }
+
+    ibuf_set(ma.stats, 0, ibuf_get(ma.stats, 0) + 1)
+    ibuf_set(ma.stats, 1, ibuf_get(ma.stats, 1) + rew)
+    ibuf_set(ma.stats, 2, ibuf_get(ma.stats, 2) + total_spills)
+    pk_r := mir_popcount64(used_mask)
+    if pk_r > ibuf_get(ma.stats, 3) { ibuf_set(ma.stats, 3, pk_r) }
+    pk_fp := mir_popcount64(used_fp_mask)
+    if pk_fp > ibuf_get(ma.stats, 4) { ibuf_set(ma.stats, 4, pk_fp) }
+
+    buf_free(move is_loop_hdr)
+    buf_free(move cmoves)
+    buf_free(move br_patches)
+    buf_free(move blk_code_off)
+    buf_free(move cmp_fused)
+    buf_free(move uses)
+    buf_free(move ra_stats)
+    buf_free(move alloc_out)
+    buf_free(move local_loc)
+    buf_free(move blk_order)
+    buf_free(move blk_cnt)
+    buf_free(move blk_off)
+    buf_free(move blk_rpo)
+    return true
+}

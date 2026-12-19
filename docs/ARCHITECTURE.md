@@ -24,12 +24,10 @@ Compilation flows strictly left-to-right across 9 isolated subsystems driven by 
 ```text
 Source (.vyn/.h)
   │
-  ▼  1. compiler/frontend/     ast, diagnostics, lexer, parser_{expr,stmt}, parser, syntax_v2, polyglot_lower, c_import, comptime
-  ▼  2. compiler/sema/         generics, effects, effect_lower, types, expr_check, perceus, smt, typestate, pass_registry
-  ▼  3. compiler/middle/       vynir_opt, mir, mir_opt, mir_egraph, mir_regalloc, autodiff_{fwd,rev,gpu}, async_sm, multiversion, pgo_bolt
-  ▼  4. compiler/codegen/      x86_asm, runtime_{core,ai_simd}, intrinsics_{domain,core}, calls,
-  │                            x86_64/{reg_scan,expr,stmt,loops_simd,loops_opt,driver}, mir_x86_64, mir_arm64, arm64, arm64_peephole, rv64, mc_*
-  │     compiler/backend/      gpu_abi_gate, gpu_tile, gpu_metal_wgsl, gpu_spirv, gpu_spirv_simd, gpu_ptx, wasm_runtime, wasm, wasm_selfhost
+  ▼  1. compiler/frontend/     ast, diagnostics, parse/{lexer,parser,expr,stmt,c_import}, expand/, hir/
+  ▼  2. compiler/sema/         driver, const_eval, effects, pass_registry, ty/, borrow/, verify/
+  ▼  3. compiler/mir/          build, lower_str, opt, egraph, fusion_opt, vectorize, regalloc, borrow_perceus, coroutine, miri, opt/, autodiff/
+  ▼  4. compiler/backend/      x86_64/{mir_emit,mir_intr,asm,mc_*,runtime_*,legacy/}, arm64/{mir_emit,mir_intr,peephole,runtime,legacy_ast}, rv64/, wasm/, gpu/
   ▼  5. compiler/linker/       pe (Win64 PE32+/COFF), unix_bare (ELF64 Static-PIE/Mach-O/Multiboot2), debug_info (DWARF5/PDB)
   │
   ├── compiler/jit/            core (W^X RAM JIT), dll_api (vync_jit.dll), hot_swap, merkle_cache
