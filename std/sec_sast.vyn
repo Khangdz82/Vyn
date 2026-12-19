@@ -12,6 +12,7 @@ use std::fs
 use std::sys
 use std::path
 use std::ffi
+use std::sec_sast_flow
 
 // Confidence levels
 fn SAST_CONF_MEDIUM() -> i64 { return 1 }
@@ -28,6 +29,9 @@ fn _VT_RAW_FREED() -> i64   { return 64 }
 fn _VT_PARAM() -> i64       { return 128 }
 fn _VT_FLOAT() -> i64       { return 256 }
 fn _VT_NONZERO() -> i64     { return 512 }
+fn _VT_DYN_STR() -> i64     { return 1024 }
+fn _VT_ALLOC_STORED() -> i64 { return 2048 }
+fn _VT_FFI_SYM() -> i64     { return 4096 }
 
 struct SastResults {
     count: i64
@@ -99,32 +103,218 @@ fn _sast_push(
 
 // --- 0b. Inline Suppression (`ax-sec:ignore` / `safe-anything:ignore`) & Secret Redaction ---
 
+// Exact port of `compiler/frontend/parse/lexer.vyn::lex_try_lifetime` for `'ident` vs `'...'` disambiguation.
+fn _sast_is_lifetime_follow(c: i64) -> bool {
+    return c == 93 or c == 44 or c == 58 or c == 43 or c == 41 or c == 123 or c == 125 or c == 59 or c == 47 or c == 10 or c == 13 or c == 0
+}
+
+fn _sast_is_lifetime_quote(s: str, i: i64) -> bool {
+    n := str_len(s)
+    if i + 1 >= n or not _sast_is_id_start(str_byte(s, i + 1)) { return false }
+    mut k := i - 1
+    while k >= 0 and (str_byte(s, k) == 32 or str_byte(s, k) == 9) { k -= 1 }
+    if k < 0 { return false }
+    pb := str_byte(s, k)
+    is_amp := pb == 38
+    mut prev_ok := is_amp or pb == 91 or pb == 44 or pb == 58 or pb == 43
+    if not prev_ok and k >= 4 and str_eq(str_slice(s, k - 4, k + 1), "where") {
+        if k == 4 or not _sast_is_id_char(str_byte(s, k - 5)) { prev_ok = true }
+    }
+    if not prev_ok { return false }
+    mut lk := i + 1
+    while lk < n and _sast_is_id_char(str_byte(s, lk)) { lk += 1 }
+    nxt_b := if lk < n { str_byte(s, lk) } else { 0 }
+    if nxt_b == 39 { return false }
+    if not is_amp {
+        mut sk := lk
+        while sk < n and (str_byte(s, sk) == 32 or str_byte(s, sk) == 9) { sk += 1 }
+        nb := if sk < n { str_byte(s, sk) } else { 0 }
+        if not _sast_is_lifetime_follow(nb) { return false }
+    }
+    mut p := lk
+    while p < n {
+        ch := str_byte(s, p)
+        if ch == 10 or ch == 13 { break }
+        if ch == 47 and p + 1 < n and str_byte(s, p + 1) == 47 { break }
+        if ch == 34 {
+            p += 1
+            while p < n {
+                dc := str_byte(s, p)
+                if dc == 10 or dc == 13 { break }
+                if dc == 92 and p + 1 < n { p += 2; continue }
+                p += 1
+                if dc == 34 { break }
+            }
+            continue
+        }
+        if ch == 92 and p + 1 < n { p += 2; continue }
+        if ch == 39 {
+            mut bp := p - 1
+            while bp >= lk and (str_byte(s, bp) == 32 or str_byte(s, bp) == 9) { bp -= 1 }
+            bch := if bp >= lk { str_byte(s, bp) } else { 0 }
+            mut is_lt_delim := bch == 38 or bch == 91 or bch == 44 or bch == 58 or bch == 43
+            if not is_lt_delim and bp >= lk + 4 and str_eq(str_slice(s, bp - 4, bp + 1), "where") { is_lt_delim = true }
+            if p + 1 < n and _sast_is_id_start(str_byte(s, p + 1)) {
+                mut q := p + 1
+                while q < n and _sast_is_id_char(str_byte(s, q)) { q += 1 }
+                if q < n and str_byte(s, q) == 39 { p = q + 1; continue }
+                if is_lt_delim { p = q; continue }
+                if not (bp >= lk and _sast_is_id_char(bch)) {
+                    p += 1
+                    while p < n {
+                        sc := str_byte(s, p)
+                        if sc == 10 or sc == 13 { break }
+                        if sc == 92 and p + 1 < n { p += 2; continue }
+                        p += 1
+                        if sc == 39 { break }
+                    }
+                    continue
+                }
+            }
+            return false
+        }
+        p += 1
+    }
+    return true
+}
+
+fn _sast_is_raw_quote(s: str, i: i64) -> bool {
+    return i > 0 and str_byte(s, i - 1) == 114 and (i == 1 or not _sast_is_id_char(str_byte(s, i - 2)))
+}
+
+fn _sast_has_closing_sq_on_line(s: str, i: i64) -> bool {
+    is_raw := _sast_is_raw_quote(s, i)
+    if (not is_raw) and i > 0 and _sast_is_id_char(str_byte(s, i - 1)) { return false }
+    if (not is_raw) and _sast_is_lifetime_quote(s, i) { return false }
+    n := str_len(s)
+    mut j := i + 1
+    while j < n {
+        b := str_byte(s, j)
+        if b == 10 or b == 13 { return false }
+        if (not is_raw) and b == 92 and j + 1 < n { j += 2; continue }
+        if b == 39 { return true }
+        j += 1
+    }
+    return false
+}
+
+// Extracts ONLY the text inside real comment spans (`//`, `/* ... */`, `<!-- ... -->`, `#` at line/stmt start) outside quotes.
+fn _sast_extract_comment_text(raw_line: str) -> str {
+    n := str_len(raw_line)
+    mut out := buf_new(n + 8)
+    mut in_s := 0
+    mut is_raw := false
+    mut i := 0
+    while i < n {
+        b := str_byte(raw_line, i)
+        if in_s != 0 {
+            if (not is_raw) and b == 92 and i + 1 < n { i += 2; continue }
+            if b == in_s { in_s = 0; is_raw = false }
+        } else {
+            if b == 34 or b == 96 {
+                in_s = b
+                is_raw = b == 34 and _sast_is_raw_quote(raw_line, i)
+            } else if b == 39 and _sast_has_closing_sq_on_line(raw_line, i) {
+                in_s = 39
+                is_raw = _sast_is_raw_quote(raw_line, i)
+            } else if b == 47 and i + 1 < n and str_byte(raw_line, i + 1) == 47 {
+                buf_push_str(out, str_slice(raw_line, i, n))
+                break
+            } else if b == 47 and i + 1 < n and str_byte(raw_line, i + 1) == 42 {
+                ec := str_find(raw_line, "*/", i + 2)
+                end_p := if ec >= 0 { ec + 2 } else { n }
+                buf_push_str(out, str_slice(raw_line, i, end_p))
+                buf_push(out, 10)
+                i = end_p
+                continue
+            } else if b == 60 and i + 3 < n and str_eq(str_slice(raw_line, i, i + 4), "<!--") {
+                ec := str_find(raw_line, "-->", i + 4)
+                end_p := if ec >= 0 { ec + 3 } else { n }
+                buf_push_str(out, str_slice(raw_line, i, end_p))
+                buf_push(out, 10)
+                i = end_p
+                continue
+            } else if b == 35 and (i == 0 or str_byte(raw_line, i - 1) == 32 or str_byte(raw_line, i - 1) == 9 or str_byte(raw_line, i - 1) == 59) {
+                buf_push_str(out, str_slice(raw_line, i, n))
+                break
+            }
+        }
+        i += 1
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn _sast_marker_at_comment_head(ctext: str, mpos: i64) -> bool {
+    mut j := mpos - 1
+    while j >= 0 {
+        b := str_byte(ctext, j)
+        if b == 10 { return true }
+        if b != 32 and b != 9 and b != 47 and b != 42 and b != 35 and b != 60 and b != 33 and b != 45 {
+            return false
+        }
+        j -= 1
+    }
+    return true
+}
+
+fn _sast_has_real_ignore_directive(raw_line: str) -> bool {
+    ctext := _sast_extract_comment_text(raw_line)
+    clen := str_len(ctext)
+    if clen == 0 { return false }
+    mut scan := 0
+    while scan < clen {
+        p1 := str_find(ctext, "ax-sec:ignore", scan)
+        p2 := str_find(ctext, "safe-anything:ignore", scan)
+        mut mpos := -1
+        mut mlen := 0
+        if p1 >= 0 and (p2 < 0 or p1 <= p2) { mpos = p1; mlen = 13 }
+        else if p2 >= 0 { mpos = p2; mlen = 20 }
+        if mpos < 0 { break }
+        nl := str_find_byte(ctext, 10, mpos)
+        span_end := if nl >= 0 { nl } else { clen }
+        rest := str_trim(str_slice(ctext, mpos + mlen, span_end))
+        is_backtick := mpos > 0 and str_byte(ctext, mpos - 1) == 96
+        if (not is_backtick) and (_sast_marker_at_comment_head(ctext, mpos) or str_starts_with(rest, "AX-SAST-")) { return true }
+        scan = mpos + mlen
+    }
+    return false
+}
+
 fn _sast_line_has_ignore_for(raw_line: str, rule_id: str) -> bool {
-    mut marker_pos := str_find(raw_line, "ax-sec:ignore", 0)
-    mut marker_len := 13
-    if marker_pos < 0 {
-        marker_pos = str_find(raw_line, "safe-anything:ignore", 0)
-        marker_len = 20
-    }
-    if marker_pos < 0 { return false }
-    prefix := str_slice(raw_line, 0, marker_pos)
-    if (not str_contains(prefix, "//")) and (not str_contains(prefix, "#")) and (not str_contains(prefix, "/*")) and (not str_contains(prefix, "<!--")) {
-        return false
-    }
-    rest := str_trim(str_slice(raw_line, marker_pos + marker_len, str_len(raw_line)))
-    if str_len(rest) == 0 or str_starts_with(rest, "*/") or str_starts_with(rest, "-->") or str_starts_with(rest, "--") {
-        return true
-    }
     rlen := str_len(rule_id)
-    mut p := 0
-    while p >= 0 {
-        p = str_find(rest, rule_id, p)
-        if p < 0 { break }
-        left_ok := (p == 0) or (not _sast_is_id_char(str_byte(rest, p - 1)) and str_byte(rest, p - 1) != 45 and str_byte(rest, p - 1) != 46)
-        end_p := p + rlen
-        right_ok := (end_p >= str_len(rest)) or (not _sast_is_id_char(str_byte(rest, end_p)) and str_byte(rest, end_p) != 45 and str_byte(rest, end_p) != 46)
-        if left_ok and right_ok { return true }
-        p = p + rlen
+    if rlen == 0 { return false }
+    ctext := _sast_extract_comment_text(raw_line)
+    clen := str_len(ctext)
+    if clen == 0 { return false }
+    mut scan := 0
+    while scan < clen {
+        p1 := str_find(ctext, "ax-sec:ignore", scan)
+        p2 := str_find(ctext, "safe-anything:ignore", scan)
+        mut mpos := -1
+        mut mlen := 0
+        if p1 >= 0 and (p2 < 0 or p1 <= p2) { mpos = p1; mlen = 13 }
+        else if p2 >= 0 { mpos = p2; mlen = 20 }
+        if mpos < 0 { break }
+        nl := str_find_byte(ctext, 10, mpos)
+        span_end := if nl >= 0 { nl } else { clen }
+        rest := str_trim(str_slice(ctext, mpos + mlen, span_end))
+        is_backtick := mpos > 0 and str_byte(ctext, mpos - 1) == 96
+        if is_backtick { scan = mpos + mlen; continue }
+        if (not _sast_marker_at_comment_head(ctext, mpos)) and (not str_starts_with(rest, "AX-SAST-")) { scan = mpos + mlen; continue }
+        if _sast_marker_at_comment_head(ctext, mpos) and (str_len(rest) == 0 or str_starts_with(rest, "*/") or str_starts_with(rest, "-->") or str_starts_with(rest, "--")) {
+            return true
+        }
+        mut p := 0
+        while p >= 0 and p < str_len(rest) {
+            p = str_find(rest, rule_id, p)
+            if p < 0 { break }
+            left_ok := (p == 0) or (not _sast_is_id_char(str_byte(rest, p - 1)) and str_byte(rest, p - 1) != 45 and str_byte(rest, p - 1) != 46)
+            end_p := p + rlen
+            right_ok := (end_p >= str_len(rest)) or (not _sast_is_id_char(str_byte(rest, end_p)) and str_byte(rest, end_p) != 45 and str_byte(rest, end_p) != 46)
+            if left_ok and right_ok { return true }
+            p = p + rlen
+        }
+        scan = mpos + mlen
     }
     return false
 }
@@ -200,20 +390,126 @@ fn _sast_is_id_char(b: i64) -> bool {
     return _sast_is_id_start(b) or (b >= 48 and b <= 57)
 }
 
+// Strips `/* ... */` block comments outside strings (`"`, `r"..."`, `r'...'`, `"""..."""`, `f"{...}"`, `'...'`, `` `...` ``) and `//`/`#` comments, preserving `\n`.
+fn _sast_strip_block_comments(src: str) -> str {
+    if not str_contains(src, "/*") { return src }
+    n := str_len(src)
+    mut b := buf_new(n + 8)
+    mut in_s := 0
+    mut is_raw := false
+    mut is_interp := false
+    mut in_tri := false
+    mut f_depth := 0
+    mut inner_s := 0
+    mut in_line := false
+    mut in_blk := false
+    mut i := 0
+    while i < n {
+        c := str_byte(src, i)
+        if in_blk {
+            if c == 42 and i + 1 < n and str_byte(src, i + 1) == 47 {
+                buf_push(b, 32); buf_push(b, 32); in_blk = false; i += 2; continue
+            }
+            buf_push(b, if c == 10 { 10 } else { 32 })
+        } else if in_line {
+            buf_push(b, c)
+            if c == 10 { in_line = false }
+        } else if in_tri {
+            if f_depth > 0 {
+                if inner_s != 0 {
+                    buf_push(b, c)
+                    if c == 92 and i + 1 < n { buf_push(b, str_byte(src, i + 1)); i += 2; continue }
+                    if c == inner_s { inner_s = 0 }
+                } else if c == 34 or (c == 39 and not _sast_is_lifetime_quote(src, i)) { inner_s = c; buf_push(b, c) }
+                else if c == 123 { f_depth += 1; buf_push(b, c) }
+                else if c == 125 { f_depth -= 1; buf_push(b, c) }
+                else { buf_push(b, c) }
+            } else {
+                if (not is_raw) and c == 92 and i + 1 < n { buf_push(b, c); buf_push(b, str_byte(src, i + 1)); i += 2; continue }
+                if c == 34 and i + 2 < n and str_byte(src, i + 1) == 34 and str_byte(src, i + 2) == 34 {
+                    buf_push(b, 34); buf_push(b, 34); buf_push(b, 34); in_tri = false; is_raw = false; is_interp = false; i += 3; continue
+                }
+                if is_interp and c == 123 {
+                    if i + 1 < n and str_byte(src, i + 1) == 123 { buf_push(b, 123); buf_push(b, 123); i += 2; continue }
+                    f_depth = 1
+                }
+                buf_push(b, c)
+            }
+        } else if in_s != 0 {
+            if f_depth > 0 {
+                if inner_s != 0 {
+                    buf_push(b, c)
+                    if c == 92 and i + 1 < n { buf_push(b, str_byte(src, i + 1)); i += 2; continue }
+                    if c == inner_s { inner_s = 0 }
+                } else if c == 34 or (c == 39 and not _sast_is_lifetime_quote(src, i)) { inner_s = c; buf_push(b, c) }
+                else if c == 123 { f_depth += 1; buf_push(b, c) }
+                else if c == 125 { f_depth -= 1; buf_push(b, c) }
+                else { buf_push(b, c) }
+            } else {
+                buf_push(b, c)
+                if (not is_raw) and c == 92 and i + 1 < n { buf_push(b, str_byte(src, i + 1)); i += 2; continue }
+                if c == in_s { in_s = 0; is_raw = false; is_interp = false }
+                else if is_interp and c == 123 {
+                    if i + 1 < n and str_byte(src, i + 1) == 123 { buf_push(b, 123); i += 2; continue }
+                    f_depth = 1
+                }
+            }
+        } else if (c == 47 and i + 1 < n and str_byte(src, i + 1) == 47) or c == 35 {
+            buf_push(b, c)
+            if c == 47 { buf_push(b, 47); in_line = true; i += 2; continue }
+            in_line = true
+        } else if c == 47 and i + 1 < n and str_byte(src, i + 1) == 42 {
+            buf_push(b, 32); buf_push(b, 32); in_blk = true; i += 2; continue
+        } else if c == 34 and i + 2 < n and str_byte(src, i + 1) == 34 and str_byte(src, i + 2) == 34 {
+            in_tri = true
+            is_raw = _sast_is_raw_quote(src, i)
+            is_interp = i > 0 and str_byte(src, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(src, i - 2)))
+            buf_push(b, 34); buf_push(b, 34); buf_push(b, 34); i += 3; continue
+        } else if c == 34 or c == 96 or (c == 39 and (_sast_is_raw_quote(src, i) or not _sast_is_lifetime_quote(src, i))) {
+            in_s = c
+            is_raw = (c == 34 or c == 39) and _sast_is_raw_quote(src, i)
+            is_interp = c == 96 or (c == 34 and i > 0 and str_byte(src, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(src, i - 2))))
+            buf_push(b, c)
+        } else {
+            buf_push(b, c)
+        }
+        i += 1
+    }
+    return buf_to_owned_str(move b)
+}
+
 fn _sast_strip_comment(line: str) -> str {
     n := str_len(line)
-    mut in_str := false
-    mut esc := false
+    mut in_s := 0
+    mut is_raw := false
+    mut is_interp := false
+    mut f_depth := 0
+    mut inner_s := 0
     mut i := 0
     while i < n {
         b := str_byte(line, i)
-        if in_str {
-            if esc { esc = false }
-            else if b == 92 { esc = true }
-            else if b == 34 { in_str = false }
+        if in_s != 0 {
+            if f_depth > 0 {
+                if inner_s != 0 {
+                    if b == 92 and i + 1 < n { i += 2; continue }
+                    if b == inner_s { inner_s = 0 }
+                } else if b == 34 or (b == 39 and not _sast_is_lifetime_quote(line, i)) { inner_s = b }
+                else if b == 123 { f_depth += 1 }
+                else if b == 125 { f_depth -= 1 }
+            } else {
+                if (not is_raw) and b == 92 and i + 1 < n { i += 2; continue }
+                if b == in_s { in_s = 0; is_raw = false; is_interp = false }
+                else if is_interp and b == 123 {
+                    if i + 1 < n and str_byte(line, i + 1) == 123 { i += 2; continue }
+                    f_depth = 1
+                }
+            }
         } else {
-            if b == 34 { in_str = true }
-            else if b == 47 and i + 1 < n and str_byte(line, i + 1) == 47 {
+            if b == 34 or b == 96 or (b == 39 and (_sast_is_raw_quote(line, i) or not _sast_is_lifetime_quote(line, i))) {
+                in_s = b
+                is_raw = (b == 34 or b == 39) and _sast_is_raw_quote(line, i)
+                is_interp = b == 96 or (b == 34 and i > 0 and str_byte(line, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(line, i - 2))))
+            } else if (b == 47 and i + 1 < n and str_byte(line, i + 1) == 47) or b == 35 {
                 return str_slice(line, 0, i)
             }
         }
@@ -222,41 +518,66 @@ fn _sast_strip_comment(line: str) -> str {
     return line
 }
 
-// Replaces quoted string literal interiors with spaces while preserving `f"..."` `{expr}` code interiors!
+// Replaces quoted string literal interiors with spaces while preserving `f"..."`, `f"""..."""`, and `` `...` `` `{expr}` code interiors (incl. inner quotes!).
 fn _sast_mask_strings(code: str) -> str {
     n := str_len(code)
     b := buf_new(n + 8)
-    mut in_str := false
-    mut is_fstr := false
+    mut in_s := 0
+    mut is_raw := false
+    mut is_interp := false
+    mut in_tri := false
     mut f_depth := 0
-    mut esc := false
+    mut inner_s := 0
     mut i := 0
     while i < n {
         ch := str_byte(code, i)
-        if in_str {
+        if in_tri {
             if f_depth > 0 {
-                if ch == 123 { f_depth += 1; buf_push(b, ch) }
+                if inner_s != 0 {
+                    if ch == 92 and i + 1 < n { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                    if ch == inner_s { inner_s = 0; buf_push(b, ch) } else { buf_push(b, 32) }
+                } else if ch == 34 or (ch == 39 and not _sast_is_lifetime_quote(code, i)) { inner_s = ch; buf_push(b, ch) }
+                else if ch == 123 { f_depth += 1; buf_push(b, ch) }
                 else if ch == 125 { f_depth -= 1; buf_push(b, ch) }
                 else { buf_push(b, ch) }
             } else {
-                if esc { esc = false; buf_push(b, 32) }
-                else if ch == 92 { esc = true; buf_push(b, 32) }
-                else if ch == 34 { in_str = false; is_fstr = false; buf_push(b, 34) }
-                else if is_fstr and ch == 123 {
-                    if i + 1 < n and str_byte(code, i + 1) == 123 {
-                        buf_push(b, 32); buf_push(b, 32); i += 2; continue
-                    }
-                    f_depth = 1
-                    buf_push(b, 123)
+                if (not is_raw) and ch == 92 and i + 1 < n { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                if ch == 34 and i + 2 < n and str_byte(code, i + 1) == 34 and str_byte(code, i + 2) == 34 {
+                    in_tri = false; is_raw = false; is_interp = false; buf_push(b, 34); buf_push(b, 34); buf_push(b, 34); i += 3; continue
+                }
+                if is_interp and ch == 123 {
+                    if i + 1 < n and str_byte(code, i + 1) == 123 { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                    f_depth = 1; buf_push(b, 123)
                 } else { buf_push(b, 32) }
             }
-        } else {
-            if ch == 34 {
-                in_str = true
-                is_fstr = (i > 0 and str_byte(code, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(code, i - 2))))
-                buf_push(b, 34)
-            } else { buf_push(b, ch) }
-        }
+        } else if in_s != 0 {
+            if f_depth > 0 {
+                if inner_s != 0 {
+                    if ch == 92 and i + 1 < n { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                    if ch == inner_s { inner_s = 0; buf_push(b, ch) } else { buf_push(b, 32) }
+                } else if ch == 34 or (ch == 39 and not _sast_is_lifetime_quote(code, i)) { inner_s = ch; buf_push(b, ch) }
+                else if ch == 123 { f_depth += 1; buf_push(b, ch) }
+                else if ch == 125 { f_depth -= 1; buf_push(b, ch) }
+                else { buf_push(b, ch) }
+            } else {
+                if (not is_raw) and ch == 92 and i + 1 < n { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                if ch == in_s { in_s = 0; is_raw = false; is_interp = false; buf_push(b, ch) }
+                else if is_interp and ch == 123 {
+                    if i + 1 < n and str_byte(code, i + 1) == 123 { buf_push(b, 32); buf_push(b, 32); i += 2; continue }
+                    f_depth = 1; buf_push(b, 123)
+                } else { buf_push(b, 32) }
+            }
+        } else if ch == 34 and i + 2 < n and str_byte(code, i + 1) == 34 and str_byte(code, i + 2) == 34 {
+            in_tri = true
+            is_raw = _sast_is_raw_quote(code, i)
+            is_interp = i > 0 and str_byte(code, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(code, i - 2)))
+            buf_push(b, 34); buf_push(b, 34); buf_push(b, 34); i += 3; continue
+        } else if ch == 34 or ch == 96 or (ch == 39 and (_sast_is_raw_quote(code, i) or not _sast_is_lifetime_quote(code, i))) {
+            in_s = ch
+            is_raw = (ch == 34 or ch == 39) and _sast_is_raw_quote(code, i)
+            is_interp = ch == 96 or (ch == 34 and i > 0 and str_byte(code, i - 1) == 102 and (i == 1 or not _sast_is_id_char(str_byte(code, i - 2))))
+            buf_push(b, ch)
+        } else { buf_push(b, ch) }
         i += 1
     }
     return buf_to_owned_str(move b)
@@ -302,23 +623,41 @@ fn _sast_extract_assign_var(code: str) -> str {
     return lhs
 }
 
-fn _sast_extract_call_args(code: str, call_prefix: str) -> str {
-    p := str_find(code, call_prefix, 0)
-    if p < 0 { return "" }
-    start := p + str_len(call_prefix)
+fn _sast_extract_call_args_from(code: str, start_idx: i64) -> str {
     n := str_len(code)
     mut depth := 1
-    mut i := start
+    mut in_s := 0
+    mut i := start_idx
     while i < n {
         b := str_byte(code, i)
-        if b == 40 { depth += 1 }
+        if in_s != 0 {
+            if b == 92 and i + 1 < n { i += 2; continue }
+            if b == in_s { in_s = 0 }
+        } else if b == 34 or (b == 39 and not _sast_is_lifetime_quote(code, i)) {
+            in_s = b
+        } else if b == 40 { depth += 1 }
         else if b == 41 {
             depth -= 1
-            if depth == 0 { return str_slice(code, start, i) }
+            if depth == 0 { return str_slice(code, start_idx, i) }
         }
         i += 1
     }
-    return str_slice(code, start, n)
+    return str_slice(code, start_idx, n)
+}
+
+fn _sast_find_word_call(code: str, call_prefix: str, from: i64) -> i64 {
+    mut p := str_find(code, call_prefix, from)
+    while p >= 0 {
+        if p == 0 or not _sast_is_id_char(str_byte(code, p - 1)) { return p }
+        p = str_find(code, call_prefix, p + str_len(call_prefix))
+    }
+    return -1
+}
+
+fn _sast_extract_call_args(code: str, call_prefix: str) -> str {
+    p := _sast_find_word_call(code, call_prefix, 0)
+    if p < 0 { return "" }
+    return _sast_extract_call_args_from(code, p + str_len(call_prefix))
 }
 
 fn _sast_small_buf_const(masked: str) -> i64 {
@@ -331,11 +670,162 @@ fn _sast_small_buf_const(masked: str) -> i64 {
     return -1
 }
 
+fn _sast_is_fn_header(masked: str) -> bool {
+    mut s := str_trim(masked)
+    mut changed := true
+    while changed {
+        changed = false
+        if str_len(s) > 0 and str_byte(s, 0) == 64 {
+            mut j := 1
+            while j < str_len(s) and _sast_is_id_char(str_byte(s, j)) { j += 1 }
+            if j < str_len(s) and str_byte(s, j) == 40 {
+                mut d := 1
+                j += 1
+                while j < str_len(s) and d > 0 {
+                    if str_byte(s, j) == 40 { d += 1 } else if str_byte(s, j) == 41 { d -= 1 }
+                    j += 1
+                }
+            }
+            if j > 1 { s = str_trim(str_slice(s, j, str_len(s))); changed = true }
+        } else if str_starts_with(s, "pub ") { s = str_trim(str_slice(s, 4, str_len(s))); changed = true }
+        else if str_starts_with(s, "unsafe ") { s = str_trim(str_slice(s, 7, str_len(s))); changed = true }
+        else if str_starts_with(s, "async ") { s = str_trim(str_slice(s, 6, str_len(s))); changed = true }
+        else if str_starts_with(s, "comptime ") { s = str_trim(str_slice(s, 9, str_len(s))); changed = true }
+    }
+    return str_starts_with(s, "fn ") or str_starts_with(s, "def ")
+}
+
+fn _sast_is_secret_tok(tok: str) -> bool {
+    lo := _sast_to_lower_ascii(tok)
+    if str_eq(lo, "secret") or str_eq(lo, "hmac") or str_eq(lo, "sig") or str_eq(lo, "signature")
+        or str_eq(lo, "token") or str_eq(lo, "password") or str_eq(lo, "passwd")
+        or str_eq(lo, "digest") or str_eq(lo, "api_key") or str_eq(lo, "exp_mac")
+        or str_eq(lo, "mac_hex") or str_eq(lo, "auth_key") or str_eq(lo, "bearer") {
+        return true
+    }
+    return str_contains(lo, "secret") or str_contains(lo, "hmac") or str_contains(lo, "token")
+        or str_contains(lo, "password") or str_contains(lo, "passwd") or str_contains(lo, "digest")
+        or str_contains(lo, "api_key") or str_contains(lo, "exp_mac") or str_contains(lo, "signature")
+        or str_starts_with(lo, "sig_") or str_ends_with(lo, "_sig") or str_contains(lo, "_sig_")
+}
+
 fn _sast_has_secret_ident(masked: str) -> bool {
-    lo := str_to_lower(masked)
-    return str_contains(lo, "secret") or str_contains(lo, "hmac") or str_contains(lo, "sig")
-        or str_contains(lo, "token") or str_contains(lo, "password") or str_contains(lo, "passwd")
-        or str_contains(lo, "digest") or str_contains(lo, "api_key") or str_contains(lo, "exp_mac")
+    ids := _sast_extract_idents(masked)
+    mut hit := false
+    mut i := 0
+    while i < svec_len(ids) {
+        if _sast_is_secret_tok(svec_get(ids, i)) { hit = true; break }
+        i += 1
+    }
+    svec_free(move ids)
+    return hit
+}
+
+fn _sast_has_word(s: str, w: str) -> bool {
+    wl := str_len(w)
+    if wl == 0 { return false }
+    mut p := str_find(s, w, 0)
+    while p >= 0 {
+        pre := p == 0 or not _sast_is_id_char(str_byte(s, p - 1))
+        ep := p + wl
+        post := ep >= str_len(s) or not _sast_is_id_char(str_byte(s, ep))
+        if pre and post { return true }
+        p = str_find(s, w, p + wl)
+    }
+    return false
+}
+
+fn _sast_has_word_pat(s: str, pat: str) -> bool {
+    if str_len(pat) == 0 { return false }
+    mut p := str_find(s, pat, 0)
+    while p >= 0 {
+        if p == 0 or not _sast_is_id_char(str_byte(s, p - 1)) { return true }
+        p = str_find(s, pat, p + 1)
+    }
+    return false
+}
+
+fn _sast_has_nan_self_check(masked: str) -> bool {
+    if str_contains(masked, "is_nan") or str_contains(masked, "is_finite") or str_contains(masked, "1.797") {
+        return true
+    }
+    mut p := str_find(masked, "!=", 0)
+    while p > 0 {
+        mut ls := p - 1
+        while ls >= 0 and str_byte(masked, ls) == 32 { ls -= 1 }
+        mut lb := ls
+        while lb >= 0 {
+            ch := str_byte(masked, lb)
+            if _sast_is_id_char(ch) or ch == 46 or ch == 91 or ch == 93 { lb -= 1 } else { break }
+        }
+        lhs := str_slice(masked, lb + 1, ls + 1)
+        mut rs := p + 2
+        while rs < str_len(masked) and str_byte(masked, rs) == 32 { rs += 1 }
+        mut re := rs
+        while re < str_len(masked) {
+            ch := str_byte(masked, re)
+            if _sast_is_id_char(ch) or ch == 46 or ch == 91 or ch == 93 { re += 1 } else { break }
+        }
+        rhs := str_slice(masked, rs, re)
+        if str_len(lhs) > 0 and str_eq(lhs, rhs) { return true }
+        p = str_find(masked, "!=", p + 2)
+    }
+    return false
+}
+
+// True ONLY when the top-level expression `rhs` is masked by `& <small_const>` (not `n + (n & 1)`).
+fn _sast_has_small_bitmask(rhs: str) -> bool {
+    mut s := str_trim(rhs)
+    while str_len(s) >= 2 and str_byte(s, 0) == 40 and str_byte(s, str_len(s) - 1) == 41 {
+        s = str_trim(str_slice(s, 1, str_len(s) - 1))
+    }
+    mut depth := 0
+    mut amp_pos := -1
+    mut i := 0
+    while i < str_len(s) {
+        b := str_byte(s, i)
+        if b == 40 or b == 91 { depth += 1 }
+        else if b == 41 or b == 93 { depth -= 1 }
+        else if depth == 0 {
+            if b == 43 or b == 45 or b == 42 or b == 124 { return false }
+            if b == 38 and (i + 1 >= str_len(s) or str_byte(s, i + 1) != 38) and (i == 0 or str_byte(s, i - 1) != 38) {
+                amp_pos = i
+            }
+        }
+        i += 1
+    }
+    if amp_pos < 0 { return false }
+    rest := str_trim(str_slice(s, amp_pos + 1, str_len(s)))
+    mut e := 0
+    while e < str_len(rest) and _sast_is_id_char(str_byte(rest, e)) { e += 1 }
+    tok := str_slice(rest, 0, e)
+    if str_len(str_trim(str_slice(rest, e, str_len(rest)))) > 0 { return false }
+    if str_starts_with(tok, "0x") or str_starts_with(tok, "0X") { return str_len(tok) <= 6 }
+    if str_len(tok) > 0 and str_byte(tok, 0) >= 48 and str_byte(tok, 0) <= 57 {
+        v := parse_i64(tok) or 70000
+        return v <= 65535
+    }
+    return false
+}
+
+fn _sast_cmp_is_nontrivial_bound(masked: str, id: str, op: str) -> bool {
+    pat := id + op
+    mut p := str_find(masked, pat, 0)
+    while p >= 0 {
+        pre_ok := p == 0 or not _sast_is_id_char(str_byte(masked, p - 1))
+        if pre_ok {
+            rest := str_trim(str_slice(masked, p + str_len(pat), str_len(masked)))
+            mut e := 0
+            if e < str_len(rest) and str_byte(rest, e) == 45 { e += 1 }
+            while e < str_len(rest) and _sast_is_id_char(str_byte(rest, e)) { e += 1 }
+            rhs := str_slice(rest, 0, e)
+            if str_len(rhs) > 0 and not str_eq(rhs, "0") and not str_eq(rhs, "1") and not str_eq(rhs, "-1") {
+                return true
+            }
+        }
+        p = str_find(masked, pat, p + 1)
+    }
+    return false
 }
 
 fn _sast_window_contains(lines: StrVec, start_idx: i64, end_idx: i64, needle: str) -> bool {
@@ -352,6 +842,20 @@ fn _sast_window_contains(lines: StrVec, start_idx: i64, end_idx: i64, needle: st
     return false
 }
 
+fn _sast_code_window_contains(code_lines: StrVec, start_idx: i64, end_idx: i64, needle: str) -> bool {
+    mut lo := start_idx
+    if lo < 0 { lo = 0 }
+    mut hi := end_idx
+    if hi >= svec_len(code_lines) { hi = svec_len(code_lines) - 1 }
+    mut i := lo
+    while i <= hi {
+        c := _sast_mask_strings(_sast_strip_comment(svec_get(code_lines, i)))
+        if str_contains(c, needle) { return true }
+        i += 1
+    }
+    return false
+}
+
 fn _vt_get(vt: StrMap, name: str) -> i64 {
     return smap_get_i64(vt, name, 0)
 }
@@ -362,94 +866,233 @@ fn _vt_add(mut vt: StrMap, name: str, flag: i64) {
     smap_set_i64(mut vt, name, cur | flag)
 }
 
-// Parses `fn name(a: i64, b: f64, c: str)` parameter list into `vt` (`_VT_PARAM`, `_VT_FLOAT`).
-fn _sast_parse_fn_params(fn_line: str, mut vt: StrMap, mut fn_params: StrVec) {
-    lp := str_find_byte(fn_line, 40, 0)
-    rp := str_find_byte(fn_line, 41, lp + 1)
-    if lp < 0 or rp <= lp + 1 { return }
-    plist := str_slice(fn_line, lp + 1, rp)
-    ranges := str_split_ranges(plist, 44) // ','
-    cnt := str_split_count(ranges)
+// Parses `fn`/`def` parameter list (skipping parameterized `@attr(...)`, multiline sigs, default args, grouped params, `float`) into `vt`.
+fn _sast_parse_fn_params_lines(code_lines: StrVec, start_idx: i64, mut vt: StrMap, mut fn_params: StrVec) {
+    mut hdr := _sast_mask_strings(str_trim(_sast_strip_comment(svec_get(code_lines, start_idx))))
+    mut fn_pos := _sast_find_word_call(hdr, "fn ", 0)
+    if fn_pos < 0 { fn_pos = _sast_find_word_call(hdr, "def ", 0) }
+    if fn_pos < 0 { fn_pos = 0 }
+    lp := str_find_byte(hdr, 40, fn_pos)
+    if lp < 0 { return }
+    mut j := start_idx + 1
+    while j < svec_len(code_lines) and j <= start_idx + 12 {
+        mut d := 0
+        mut k := lp
+        while k < str_len(hdr) {
+            b := str_byte(hdr, k)
+            if b == 40 { d += 1 } else if b == 41 { d -= 1; if d == 0 { break } }
+            k += 1
+        }
+        if d == 0 and k < str_len(hdr) { break }
+        hdr = hdr + " " + _sast_mask_strings(str_trim(_sast_strip_comment(svec_get(code_lines, j))))
+        j += 1
+    }
+    plist := _sast_extract_call_args_from(hdr, lp + 1)
+    if str_len(str_trim(plist)) == 0 { return }
+    mut start := 0
+    mut pdepth := 0
     mut i := 0
-    while i < cnt {
-        part := str_trim(str_split_at(plist, ranges, i))
-        col := str_find_byte(part, 58, 0)
-        if col > 0 {
-            mut pname := str_trim(str_slice(part, 0, col))
+    plen := str_len(plist)
+    mut untyped_from := svec_len(fn_params)
+    while i <= plen {
+        b := if i < plen { str_byte(plist, i) } else { 44 }
+        if b == 40 or b == 91 { pdepth += 1 }
+        else if b == 41 or b == 93 { if pdepth > 0 { pdepth -= 1 } }
+        else if b == 44 and pdepth == 0 {
+            part := str_trim(str_slice(plist, start, i))
+            col := str_find_byte(part, 58, 0)
+            mut pname := if col > 0 { str_trim(str_slice(part, 0, col)) } else { part }
             if str_starts_with(pname, "mut ") { pname = str_trim(str_slice(pname, 4, str_len(pname))) }
             if str_starts_with(pname, "move ") { pname = str_trim(str_slice(pname, 5, str_len(pname))) }
-            ptype := str_trim(str_slice(part, col + 1, str_len(part)))
-            if str_len(pname) > 0 and _sast_is_id_start(str_byte(pname, 0)) {
+            if str_starts_with(pname, "let ") { pname = str_trim(str_slice(pname, 4, str_len(pname))) }
+            if str_starts_with(pname, "&") { pname = str_trim(str_slice(pname, 1, str_len(pname))) }
+            if str_len(pname) > 0 and _sast_is_id_start(str_byte(pname, 0)) and not _sast_is_keyword(pname) {
                 mut fl := _VT_PARAM()
-                if str_starts_with(ptype, "f64") or str_starts_with(ptype, "f32") {
-                    fl = fl | _VT_FLOAT()
+                if col > 0 {
+                    ptype := str_trim(str_slice(part, col + 1, str_len(part)))
+                    if str_starts_with(ptype, "f64") or str_starts_with(ptype, "f32") or str_starts_with(ptype, "float") {
+                        fl = fl | _VT_FLOAT()
+                        mut g := untyped_from
+                        while g < svec_len(fn_params) { _vt_add(mut vt, svec_get(fn_params, g), _VT_FLOAT()); g += 1 }
+                    }
+                    untyped_from = svec_len(fn_params) + 1
                 }
                 _vt_add(mut vt, pname, fl)
                 svec_push(mut fn_params, pname)
             }
+            start = i + 1
         }
         i += 1
     }
-    buf_free(move ranges)
+}
+
+fn _sast_is_plain_str_lit(val: str) -> bool {
+    n := str_len(val)
+    if n < 2 or str_byte(val, 0) != 34 or str_byte(val, n - 1) != 34 { return false }
+    return str_find_byte(val, 34, 1) == n - 1
+}
+
+fn _sast_fstr_all_safe(masked_arg: str, vt: StrMap) -> bool {
+    ids := _sast_extract_idents(masked_arg)
+    mut all_ok := true
+    mut k := 0
+    while k < svec_len(ids) {
+        id := svec_get(ids, k)
+        if not _sast_is_keyword(id) and not str_eq(id, "f") {
+            fl := _vt_get(vt, id)
+            if (fl & (_VT_SAFE_PATH() | _VT_BOUNDED() | _VT_CONST())) == 0 {
+                all_ok = false
+                break
+            }
+        }
+        k += 1
+    }
+    svec_free(move ids)
+    return all_ok
+}
+
+fn _sast_rhs_is_str_concat(rhs: str, raw_code: str, vt: StrMap) -> bool {
+    if str_contains(raw_code, "f\"") or str_contains(raw_code, "`")
+        or str_contains(rhs, "buf_to_owned_str(") or str_contains(rhs, "buf_to_str(")
+        or str_contains(rhs, "buf_slice_str(") or str_contains(rhs, "str_concat(") {
+        return true
+    }
+    if not str_contains(rhs, " + ") { return false }
+    if str_contains(rhs, "\"") or str_contains(rhs, "str_") { return true }
+    ids := _sast_extract_idents(rhs)
+    mut dyn_str := false
+    mut k := 0
+    while k < svec_len(ids) {
+        if (_vt_get(vt, svec_get(ids, k)) & _VT_DYN_STR()) != 0 { dyn_str = true; break }
+        k += 1
+    }
+    svec_free(move ids)
+    return dyn_str
 }
 
 // Updates `vt` based on guards and sanitizers visible on the current statement line.
 fn _sast_update_guards(masked: str, raw_code: str, mut vt: StrMap, fn_brace_depth: i64) {
-    // 1. Track constant assignments (`x := 128`, `x := 2048 * 8`)
-    avar := _sast_extract_assign_var(masked)
+    // 1. Track constant, clamped, raw-alloc, FFI-sym, and dynamic-string assignments (`:=` and `=`)
+    mut avar := _sast_extract_assign_var(masked)
+    mut rhs := ""
     if str_len(avar) > 0 {
         eqp := str_find(masked, ":=", 0)
-        rhs := str_trim(str_slice(masked, eqp + 2, str_len(masked)))
+        rhs = str_trim(str_slice(masked, eqp + 2, str_len(masked)))
+    } else if str_contains(masked, " = ") and not str_contains(masked, " == ") and not str_starts_with(masked, "if ") and not str_starts_with(masked, "while ") {
+        eqp := str_find(masked, " = ", 0)
+        cand := str_trim(str_slice(masked, 0, eqp))
+        if str_len(cand) > 0 and _sast_is_id_start(str_byte(cand, 0)) and not str_contains(cand, ".") and not str_contains(cand, " ") {
+            avar = cand
+            rhs = str_trim(str_slice(masked, eqp + 3, str_len(masked)))
+        }
+    }
+    if str_len(avar) > 0 {
         ids := _sast_extract_idents(rhs)
         if svec_len(ids) == 0 and str_len(rhs) > 0 {
             _vt_add(mut vt, avar, _VT_CONST() | _VT_BOUNDED())
             if str_contains(rhs, ".") { _vt_add(mut vt, avar, _VT_FLOAT()) }
         }
         svec_free(move ids)
-        if str_contains(rhs, "clamp") or str_contains(rhs, "min_i64") or str_contains(rhs, " & ") {
+        if str_contains(rhs, "clamp") or str_contains(rhs, "min_i64") or _sast_has_small_bitmask(rhs)
+            or (str_starts_with(rhs, "if ") and str_contains(rhs, " else ") and (str_contains(rhs, " <= ") or str_contains(rhs, " < "))) {
             _vt_add(mut vt, avar, _VT_BOUNDED())
         }
-        if str_contains(rhs, "mem_alloc_aligned(") or str_contains(rhs, "ffi_alloc(") {
+        if str_contains(rhs, "mem_alloc_aligned(") or str_contains(rhs, "mem_alloc_raw(") or str_contains(rhs, "ffi_alloc(") {
             _vt_add(mut vt, avar, _VT_RAW_ALLOC())
         }
-    }
-
-    // 2. Track top-level free calls ONLY (fn_brace_depth <= 1) so early-return error branch frees don't hide leaks!
-    if fn_brace_depth <= 1 and not str_starts_with(masked, "if ") {
-        mut fp_pos := 0
-        while true {
-            p_mf := str_find(masked, "mem_free_aligned(", fp_pos)
-            if p_mf < 0 { break }
-            fp := str_trim(_sast_extract_call_args(str_slice(masked, p_mf, str_len(masked)), "mem_free_aligned("))
-            _vt_add(mut vt, fp, _VT_RAW_FREED())
-            fp_pos = p_mf + 17
+        if str_contains(rhs, "ffi_sym(") or str_contains(rhs, "ffi_sym2(") or str_contains(rhs, "dll_sym(") {
+            _vt_add(mut vt, avar, _VT_FFI_SYM())
         }
-        fp_pos = 0
-        while true {
-            p_ff := str_find(masked, "ffi_free(", fp_pos)
-            if p_ff < 0 { break }
-            fp := str_trim(_sast_extract_call_args(str_slice(masked, p_ff, str_len(masked)), "ffi_free("))
-            _vt_add(mut vt, fp, _VT_RAW_FREED())
-            fp_pos = p_ff + 9
+        if str_starts_with(rhs, "_webview_posix_sq(") or str_starts_with(rhs, "sanitize_shell_arg(") {
+            _vt_add(mut vt, avar, _VT_SAFE_PATH())
+        } else if _sast_rhs_is_str_concat(rhs, raw_code, vt) and not str_contains(rhs, "buf_new(") and not str_contains(rhs, "sanitize_shell_arg(") {
+            _vt_add(mut vt, avar, _VT_DYN_STR())
         }
     }
 
-    // 3. Track `if` guards: separate non-zero (`v > 0`/`v != 0`/`v <= 0`) from upper-bound guards (`v < C`/`v <= C`/`v > C`)!
-    if str_starts_with(masked, "if ") or str_contains(masked, " else if ") {
+    // 1a. Track EVERY dynamic `buf_push_str(bvar, dyn)` write on the line (exact full-literal check + safe f-string check)
+    mut p_bp := _sast_find_word_call(masked, "buf_push_str(", 0)
+    while p_bp >= 0 {
+        b_args := _sast_extract_call_args_from(masked, p_bp + 13)
+        cm := str_find_byte(b_args, 44, 0)
+        if cm > 0 {
+            mut bvar := str_trim(str_slice(b_args, 0, cm))
+            if str_starts_with(bvar, "mut ") { bvar = str_trim(str_slice(bvar, 4, str_len(bvar))) }
+            val_part := str_trim(str_slice(b_args, cm + 1, str_len(b_args)))
+            is_lit := _sast_is_plain_str_lit(val_part)
+            is_safe_f := str_starts_with(val_part, "f\"") and _sast_fstr_all_safe(val_part, vt)
+            if str_len(bvar) > 0 and (not is_lit) and (not is_safe_f) {
+                _vt_add(mut vt, bvar, _VT_DYN_STR())
+            }
+        }
+        p_bp = _sast_find_word_call(masked, "buf_push_str(", p_bp + 13)
+    }
+
+    // 1b. Track raw-allocation ownership transfer
+    if str_contains(masked, "ptr_write_") or str_contains(masked, "ffi_write_") {
+        w_ids := _sast_extract_idents(masked)
+        mut wi := 0
+        while wi < svec_len(w_ids) {
+            wid := svec_get(w_ids, wi)
+            if (_vt_get(vt, wid) & _VT_RAW_ALLOC()) != 0 {
+                if str_contains(masked, ", " + wid + ")") or str_contains(masked, "," + wid + ")") {
+                    _vt_add(mut vt, wid, _VT_ALLOC_STORED())
+                }
+            }
+            wi += 1
+        }
+        svec_free(move w_ids)
+    }
+    if str_contains(masked, ".") and str_contains(masked, " = ") {
+        eq_f := str_find(masked, " = ", 0)
+        lhs_f := str_trim(str_slice(masked, 0, eq_f))
+        rhs_f := str_trim(str_slice(masked, eq_f + 3, str_len(masked)))
+        if str_contains(lhs_f, ".") and str_len(rhs_f) > 0 and _sast_is_id_start(str_byte(rhs_f, 0)) {
+            if (_vt_get(vt, rhs_f) & _VT_RAW_ALLOC()) != 0 { _vt_add(mut vt, rhs_f, _VT_ALLOC_STORED()) }
+        }
+    }
+
+    // 2. Track `if`/`else if`/`elif`/`guard`/`while` guards with word boundaries & upper-vs-lower bound direction!
+    _sast_update_branch_guards(masked, mut vt, fn_brace_depth)
+}
+
+fn _sast_update_branch_guards(masked: str, mut vt: StrMap, fn_brace_depth: i64) {
+    if fn_brace_depth <= 1 and (not str_starts_with(masked, "if ")) and (not str_contains(masked, "else")) and (not str_starts_with(masked, "}")) {
+        mut pass_f := 0
+        while pass_f < 2 {
+            ftok := if pass_f == 0 { "mem_free_aligned(" } else { "ffi_free(" }
+            mut fp_pos := _sast_find_word_call(masked, ftok, 0)
+            while fp_pos >= 0 {
+                fp := str_trim(_sast_extract_call_args_from(masked, fp_pos + str_len(ftok)))
+                _vt_add(mut vt, fp, _VT_RAW_FREED())
+                fp_pos = _sast_find_word_call(masked, ftok, fp_pos + str_len(ftok))
+            }
+            pass_f += 1
+        }
+    }
+    is_cond := str_starts_with(masked, "if ") or str_starts_with(masked, "else if ") or str_contains(masked, " else if ")
+        or str_starts_with(masked, "elif ") or str_starts_with(masked, "guard ")
+    if is_cond {
+        is_exiting := str_contains(masked, "return") or str_contains(masked, "break") or str_contains(masked, "continue") or str_ends_with(masked, "{")
         ids := _sast_extract_idents(masked)
-        in_len := svec_len(ids)
         mut k := 0
-        while k < in_len {
+        while k < svec_len(ids) {
             id := svec_get(ids, k)
             if not _sast_is_keyword(id) {
-                if str_contains(masked, id + " == 0") or str_contains(masked, id + " != 0")
-                    or str_contains(masked, id + " <= 0") or str_contains(masked, id + " > 0") or str_contains(masked, id + " >= 1") {
+                if _sast_has_word_pat(masked, id + " == 0") or _sast_has_word_pat(masked, id + "==0")
+                    or _sast_has_word_pat(masked, id + " != 0") or _sast_has_word_pat(masked, id + "!=0")
+                    or _sast_has_word_pat(masked, id + " <= 0") or _sast_has_word_pat(masked, id + " < 1")
+                    or _sast_has_word_pat(masked, id + " > 0") or _sast_has_word_pat(masked, id + " >= 1") {
                     _vt_add(mut vt, id, _VT_NULL_OK() | _VT_NONZERO())
                 }
-                only_lower := str_contains(masked, id + " > 0") or str_contains(masked, id + " >= 0") or str_contains(masked, id + " >= 1")
-                if str_contains(masked, id + " < ") or str_contains(masked, id + " <= ")
-                    or ((not only_lower) and (str_contains(masked, id + " > ") or str_contains(masked, id + " >= "))) {
+                // Upper-bound exit (`if id > MAX { return }`) OR upper-bound entry (`if id < MAX { ... }`) grants _VT_BOUNDED.
+                // Lower-bound exit (`if id < 2 { return }`) ONLY grants _VT_NONZERO, NEVER _VT_BOUNDED!
+                has_hi_exit := is_exiting and (_sast_cmp_is_nontrivial_bound(masked, id, " > ") or _sast_cmp_is_nontrivial_bound(masked, id, " >= "))
+                has_hi_enter := (not str_contains(masked, "return")) and (_sast_cmp_is_nontrivial_bound(masked, id, " < ") or _sast_cmp_is_nontrivial_bound(masked, id, " <= "))
+                if has_hi_exit or has_hi_enter {
                     _vt_add(mut vt, id, _VT_BOUNDED())
+                } else if _sast_cmp_is_nontrivial_bound(masked, id, " < ") or _sast_cmp_is_nontrivial_bound(masked, id, " <= ") {
+                    _vt_add(mut vt, id, _VT_NONZERO())
                 }
                 if str_contains(masked, "http_is_safe_header_val(" + id) or (str_contains(masked, "str_find_byte(" + id + ", 13") and str_contains(masked, "str_find_byte(" + id + ", 10")) {
                     _vt_add(mut vt, id, _VT_CRLF_OK())
@@ -464,37 +1107,346 @@ fn _sast_update_guards(masked: str, raw_code: str, mut vt: StrMap, fn_brace_dept
         }
         svec_free(move ids)
     }
-
-    // 4. Also detect `while x < MAX` clamping patterns (e.g. `while cap < target * 2 and cap < 262144`)
     if str_starts_with(masked, "while ") and str_contains(masked, " < ") {
         ids := _sast_extract_idents(masked)
         mut k := 0
         while k < svec_len(ids) {
             id := svec_get(ids, k)
-            if not _sast_is_keyword(id) and str_contains(masked, id + " < ") {
+            if not _sast_is_keyword(id) and _sast_cmp_is_nontrivial_bound(masked, id, " < ") {
                 _vt_add(mut vt, id, _VT_BOUNDED())
             }
             k += 1
         }
         svec_free(move ids)
     }
-    _ := raw_code
+}
+
+// Helper: AX-SAST-012 (`<< var`, `<<=`) and AX-SAST-013 (`/ param`, `% param`, `/=`, `%=`), handling spaced and compact forms.
+fn _sast_rhs_ident(masked: str, pos: i64) -> str {
+    n := str_len(masked)
+    mut j := pos
+    while j < n and (str_byte(masked, j) == 32 or str_byte(masked, j) == 9 or str_byte(masked, j) == 40 or str_byte(masked, j) == 45) { j += 1 }
+    if j >= n or not _sast_is_id_start(str_byte(masked, j)) { return "" }
+    mut e := j + 1
+    while e < n and _sast_is_id_char(str_byte(masked, e)) { e += 1 }
+    if e < n and str_byte(masked, e) == 46 { return "" }
+    return str_slice(masked, j, e)
+}
+
+fn _sast_shift_rhs_masked(masked: str, pos: i64) -> bool {
+    n := str_len(masked)
+    mut j := pos
+    while j < n and (str_byte(masked, j) == 32 or str_byte(masked, j) == 9) { j += 1 }
+    if j < n and str_byte(masked, j) == 40 {
+        sub := _sast_extract_call_args_from(masked, j + 1)
+        if _sast_has_small_bitmask(sub) { return true }
+    }
+    return false
+}
+
+fn _sast_check_shift_and_div(file_path: str, code: str, masked: str, lines: StrVec, i: i64, lno: i64, vt: StrMap, mut sr: SastResults) {
+    n := str_len(masked)
+    mut idx := 0
+    while idx < n {
+        b := str_byte(masked, idx)
+        if b == 60 and idx + 1 < n and str_byte(masked, idx + 1) == 60 {
+            mut step := 2
+            if idx + 2 < n and str_byte(masked, idx + 2) == 61 { step = 3 }
+            if not _sast_shift_rhs_masked(masked, idx + step) {
+                sv := _sast_rhs_ident(masked, idx + step)
+                fl := _vt_get(vt, sv)
+                if str_len(sv) > 0 and (not _sast_is_keyword(sv)) and ((fl & _VT_PARAM()) != 0) and ((fl & _VT_BOUNDED()) == 0) {
+                    pfx := str_slice(masked, 0, idx)
+                    inline_ok := _sast_cmp_is_nontrivial_bound(pfx, sv, " < ") or _sast_cmp_is_nontrivial_bound(pfx, sv, " <= ")
+                    if not inline_ok {
+                        _sast_push_checked(
+                            mut sr, lines, i, 2, SAST_CONF_HIGH(), "AX-SAST-012", "CWE-190", file_path, lno,
+                            f"Unbounded parameter `{sv}` used as shift count in `<<` without `< 63` clamp",
+                            code,
+                            f"Clamp shift amount (`if {sv} < 0 or {sv} >= 63 {{ return ... }}`) before shifting."
+                        )
+                    }
+                }
+            }
+            idx += step
+            continue
+        }
+        is_wrap_op := b == 37 and idx > 0 and (str_byte(masked, idx - 1) == 43 or str_byte(masked, idx - 1) == 45 or str_byte(masked, idx - 1) == 42)
+        if (b == 47 or b == 37) and not is_wrap_op and (idx + 1 >= n or (str_byte(masked, idx + 1) != 47 and str_byte(masked, idx + 1) != 42)) {
+            mut step := 1
+            if idx + 1 < n and str_byte(masked, idx + 1) == 61 { step = 2 }
+            dv := _sast_rhs_ident(masked, idx + step)
+            fl := _vt_get(vt, dv)
+            if str_len(dv) > 0 and (not _sast_is_keyword(dv)) and ((fl & _VT_PARAM()) != 0) and ((fl & (_VT_NONZERO() | _VT_FLOAT())) == 0) {
+                if not (_sast_has_word_pat(masked, dv + " != 0") or _sast_has_word_pat(masked, dv + "!=0")
+                    or _sast_has_word_pat(masked, dv + " > 0") or _sast_has_word_pat(masked, dv + " >= 1")) {
+                    _sast_push_checked(
+                        mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-013", "CWE-369", file_path, lno,
+                        f"Division/modulo by unguarded parameter `{dv}` without zero check (divide-by-zero trap)",
+                        code,
+                        f"Add `if {dv} == 0 {{ return ... }}` (and guard `INT64_MIN / -1` if signed) before division/modulo."
+                    )
+                }
+            }
+            idx += step
+            continue
+        }
+        idx += 1
+    }
+}
+
+// Helper: mark raw-alloc frees strictly at or outside the allocation's brace depth, and retire out-of-scope allocations.
+fn _sast_track_scoped_allocs(masked: str, fn_brace_depth: i64, mut vt: StrMap, mut fn_raw_allocs: StrVec, mut fn_raw_depths: DynIntVec) {
+    mut k := 0
+    while k < svec_len(fn_raw_allocs) {
+        ad := dvec_get(fn_raw_depths, k)
+        if ad > 0 and fn_brace_depth < ad {
+            _vt_add(mut vt, svec_get(fn_raw_allocs, k), _VT_RAW_FREED())
+        }
+        k += 1
+    }
+    if (not str_starts_with(masked, "if ")) and (not str_contains(masked, "else")) and (not str_starts_with(masked, "}")) {
+        mut pass_f := 0
+        while pass_f < 2 {
+            ftok := if pass_f == 0 { "mem_free_aligned(" } else { "ffi_free(" }
+            mut fp_pos := _sast_find_word_call(masked, ftok, 0)
+            while fp_pos >= 0 {
+                fp := str_trim(_sast_extract_call_args_from(masked, fp_pos + str_len(ftok)))
+                mut j := 0
+                while j < svec_len(fn_raw_allocs) {
+                    if str_eq(svec_get(fn_raw_allocs, j), fp) and fn_brace_depth <= dvec_get(fn_raw_depths, j) {
+                        _vt_add(mut vt, fp, _VT_RAW_FREED())
+                    }
+                    j += 1
+                }
+                fp_pos = _sast_find_word_call(masked, ftok, fp_pos + str_len(ftok))
+            }
+            pass_f += 1
+        }
+    }
+}
+
+fn _sast_has_word_call(masked: str, call_tok: str) -> bool {
+    return _sast_find_word_call(masked, call_tok, 0) >= 0
+}
+
+// Helper: AX-SAST-015 (early-return raw heap leak), with brace-aware lookback & word boundaries.
+fn _sast_check_early_leak(file_path: str, code: str, masked: str, lines: StrVec, code_lines: StrVec, i: i64, lno: i64, fn_brace_depth: i64, vt: StrMap, fn_raw_allocs: StrVec, mut sr: SastResults) {
+    has_ret := _sast_has_word(masked, "return")
+    if (not has_ret) or str_ends_with(masked, "(") or svec_len(fn_raw_allocs) == 0 { return }
+    if fn_brace_depth < 2 and (not str_starts_with(masked, "if ")) and (not str_starts_with(masked, "else if ")) { return }
+    mut ri := 0
+    while ri < svec_len(fn_raw_allocs) {
+        av := svec_get(fn_raw_allocs, ri)
+        fl := _vt_get(vt, av)
+        if ((fl & _VT_RAW_ALLOC()) != 0) and ((fl & (_VT_RAW_FREED() | _VT_ALLOC_STORED())) == 0) and (not _sast_has_word(masked, av)) {
+            mut handled := _sast_has_word_pat(masked, av + " == 0") or str_contains(masked, "mem_free_aligned(" + av + ")") or str_contains(masked, "ffi_free(" + av + ")")
+            // Brace-aware lookback: stop matching local frees once we cross outside the current block (`crossed_out`).
+            mut rel_depth := 0
+            mut crossed_out := false
+            mut b := i - 1
+            mut lim := if i >= 24 { i - 24 } else { 0 }
+            while (not handled) and b >= lim {
+                pm := _sast_mask_strings(str_trim(_sast_strip_comment(svec_get(code_lines, b))))
+                if _sast_is_fn_header(pm) { break }
+                mut ci := str_len(pm) - 1
+                while ci >= 0 {
+                    cb := str_byte(pm, ci)
+                    if cb == 125 { rel_depth += 1 }
+                    else if cb == 123 {
+                        rel_depth -= 1
+                        if rel_depth < 0 { crossed_out = true }
+                    }
+                    ci -= 1
+                }
+                if (not crossed_out) and rel_depth == 0 and (not str_contains(pm, "}")) and (str_contains(pm, "mem_free_aligned(" + av + ")") or str_contains(pm, "ffi_free(" + av + ")")) {
+                    handled = true
+                    break
+                }
+                if rel_depth < 0 and (_sast_has_word_pat(pm, av + " == 0") or _sast_has_word_pat(pm, av + " <= 0")) {
+                    if not str_contains(pm, " or ") {
+                        handled = true
+                        break
+                    }
+                }
+                b -= 1
+            }
+            if not handled {
+                _sast_push_checked(
+                    mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-015", "CWE-401", file_path, lno,
+                    f"Early return path may leak raw heap allocation `{av}` without `mem_free_aligned`/`ffi_free`",
+                    code,
+                    f"Free `{av}` on early-return error branches before returning."
+                )
+            }
+        }
+        ri += 1
+    }
+}
+
+// Helper: AX-SAST-027 (CWE-476): Unchecked `ffi_sym`/`ffi_sym2`/`dll_sym` result invoked via `ffi_call*`/`c_call_v` without null check.
+fn _sast_check_ffi_sym_deref(file_path: str, code: str, masked: str, lines: StrVec, i: i64, lno: i64, vt: StrMap, mut sr: SastResults) {
+    mut pass_c := 0
+    while pass_c < 2 {
+        ctok := if pass_c == 0 { "ffi_call" } else { "c_call_v(" }
+        mut p := _sast_find_word_call(masked, ctok, 0)
+        while p >= 0 {
+            mut k := p + str_len(ctok)
+            if pass_c == 0 {
+                while k < str_len(masked) and _sast_is_id_char(str_byte(masked, k)) { k += 1 }
+                while k < str_len(masked) and str_byte(masked, k) == 32 { k += 1 }
+            } else {
+                k -= 1
+            }
+            lp := if k < str_len(masked) and str_byte(masked, k) == 40 { k } else { -1 }
+            if lp > p {
+                mut rest := str_trim(str_slice(masked, lp + 1, str_len(masked)))
+                while str_starts_with(rest, "(") { rest = str_trim(str_slice(rest, 1, str_len(rest))) }
+                if str_starts_with(rest, "dll_sym(") or str_starts_with(rest, "ffi_sym(") or str_starts_with(rest, "ffi_sym2(") {
+                    _sast_push_checked(
+                        mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-027", "CWE-476", file_path, lno,
+                        "Inline `dll_sym`/`ffi_sym` result passed directly to FFI call without null check",
+                        code,
+                        "Store symbol pointer in a local and guard `if f == 0 { return ... }` before invoking."
+                    )
+                } else if str_len(rest) > 0 and _sast_is_id_start(str_byte(rest, 0)) {
+                    mut e := 0
+                    while e < str_len(rest) and _sast_is_id_char(str_byte(rest, e)) { e += 1 }
+                    sv := str_slice(rest, 0, e)
+                    fl := _vt_get(vt, sv)
+                    if ((fl & _VT_FFI_SYM()) != 0) and ((fl & _VT_NULL_OK()) == 0)
+                        and (not _sast_has_word_pat(masked, sv + " != 0")) and (not _sast_has_word_pat(masked, sv + " == 0")) {
+                        _sast_push_checked(
+                            mut sr, lines, i, 3, SAST_CONF_MEDIUM(), "AX-SAST-027", "CWE-476", file_path, lno,
+                            f"FFI symbol pointer `{sv}` from `ffi_sym`/`dll_sym` called without null check (fn-ptr 0 crash)",
+                            code,
+                            f"Guard `if {sv} == 0 {{ return ... }}` before calling `ffi_call*({sv}, ...)`."
+                        )
+                    }
+                }
+            }
+            p = _sast_find_word_call(masked, ctok, p + str_len(ctok))
+        }
+        pass_c += 1
+    }
+}
+
+// Helper: AX-SAST-006 dynamic sink check inspecting ONLY the arguments of EVERY matching `call_tok(...)` on the line.
+fn _sast_arg_is_dyn(code: str, masked: str, call_tok: str, vt: StrMap) -> bool {
+    mut p := _sast_find_word_call(masked, call_tok, 0)
+    while p >= 0 {
+        m_args := _sast_extract_call_args_from(masked, p + str_len(call_tok))
+        r_args := _sast_extract_call_args_from(code, p + str_len(call_tok))
+        if str_contains(r_args, "f\"") or str_contains(r_args, "`") or str_contains(m_args, "+") or str_contains(m_args, "str_concat(") {
+            return true
+        }
+        a_ids := _sast_extract_idents(m_args)
+        mut hit := false
+        mut k := 0
+        while k < svec_len(a_ids) {
+            an := svec_get(a_ids, k)
+            fl := _vt_get(vt, an)
+            if ((fl & _VT_DYN_STR()) != 0) and ((fl & _VT_SAFE_PATH()) == 0) {
+                hit = true
+                break
+            }
+            k += 1
+        }
+        svec_free(move a_ids)
+        if hit { return true }
+        p = _sast_find_word_call(masked, call_tok, p + str_len(call_tok))
+    }
+    return false
+}
+
+// Helper: AX-SAST-006 checks EVERY OS & SQL sink on the line (never drops 2nd sink of different kind).
+fn _sast_check_dyn_sinks(file_path: str, code: str, masked: str, lines: StrVec, i: i64, lno: i64, vt: StrMap, mut sr: SastResults) {
+    mut k := 0
+    while k < 3 {
+        ck := if k == 0 { "os_exec(" } else if k == 1 { "shell_exec(" } else { "sys_exec_capture(" }
+        if _sast_has_word_call(masked, ck) and _sast_arg_is_dyn(code, masked, ck, vt) {
+            _sast_push_checked(
+                mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-006", "CWE-78", file_path, lno,
+                "Dynamic string interpolation/concatenation passed into OS command execution sink",
+                code,
+                "Validate/allowlist every argument via `std::taint::sanitize_shell_arg` or use direct process spawning without shell interpolation."
+            )
+            break
+        }
+        k += 1
+    }
+    k = 0
+    while k < 3 {
+        ck := if k == 0 { "sqlite_exec(" } else if k == 1 { "pg_query(" } else { "mysql_query(" }
+        if _sast_has_word_call(masked, ck) and _sast_arg_is_dyn(code, masked, ck, vt) {
+            _sast_push_checked(
+                mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-006", "CWE-89", file_path, lno,
+                "Dynamic string interpolation/concatenation passed into SQL execution sink",
+                code,
+                "Use parameterized prepared statements (`sqlite_prepare` + `sqlite_bind_*` / `pg_encode_extended_query`) instead of SQL string concatenation."
+            )
+            break
+        }
+        k += 1
+    }
+}
+
+// Helper: AX-SAST-003 checking ONLY `str_eq(...)` arguments (avoiding line-wide token_kind FPs & assert_ok FNs).
+fn _sast_check_secret_eq(file_path: str, code: str, masked: str, lines: StrVec, i: i64, lno: i64, mut sr: SastResults) {
+    if _sast_has_word_call(masked, "ct_eq_str(") or _sast_has_word_call(masked, "assert(")
+        or _sast_has_word_call(masked, "assert_") or _sast_has_word_call(masked, "println(") { return }
+    mut p := _sast_find_word_call(masked, "str_eq(", 0)
+    while p >= 0 {
+        args := _sast_extract_call_args_from(masked, p + 7)
+        if _sast_has_secret_ident(args) {
+            _sast_push_checked(
+                mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-003", "CWE-208", file_path, lno,
+                "Secret/authentication value compared using non-constant-time `str_eq` (timing side-channel)",
+                code,
+                "Replace `str_eq(a, b)` with `std::crypto::ct_eq_str(a, b)` to eliminate early-exit timing leaks."
+            )
+            return
+        }
+        p = _sast_find_word_call(masked, "str_eq(", p + 7)
+    }
+}
+
+// Helper: AX-SAST-011 scanning EVERY ` as i64` on the line (avoiding tuple `.0` FP & multi-cast FN).
+fn _sast_check_float_cast(file_path: str, code: str, masked: str, lines: StrVec, i: i64, lno: i64, fn_has_nan_guard: bool, vt: StrMap, mut sr: SastResults) {
+    if fn_has_nan_guard { return }
+    mut p_as := str_find(masked, " as i64", 0)
+    mut prev_p := 0
+    while p_as >= 0 {
+        seg := str_slice(masked, prev_p, p_as)
+        mut is_flt := str_contains(seg, " as f64") or str_contains(seg, "0.5") or str_contains(seg, "0.0") or str_contains(seg, "1.0")
+        if not is_flt {
+            c_ids := _sast_extract_idents(seg)
+            mut ci2 := 0
+            while ci2 < svec_len(c_ids) {
+                if (_vt_get(vt, svec_get(c_ids, ci2)) & _VT_FLOAT()) != 0 { is_flt = true; break }
+                ci2 += 1
+            }
+            svec_free(move c_ids)
+        }
+        if is_flt {
+            _sast_push_checked(
+                mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-011", "CWE-681", file_path, lno,
+                "Float-to-i64 cast (`as i64`) without NaN/Inf/overflow guard produces INT64_MIN corruption",
+                code,
+                "Guard `if val != val` (NaN), `±Inf`, and upper bound `< 9.22e18` before casting `f64 as i64`."
+            )
+            return
+        }
+        prev_p = p_as + 7
+        p_as = str_find(masked, " as i64", prev_p)
+    }
 }
 
 // Scans a single Vyn source string using real tokenization + per-function `VarTrack` data-flow lattice.
 fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
-    mut lines := svec_new(128, str_len(src) + 64)
-    n := str_len(src)
-    mut pos := 0
-    while pos <= n {
-        mut nl := str_find_byte(src, 10, pos)
-        if nl < 0 { nl = n }
-        mut end_l := nl
-        if end_l > pos and str_byte(src, end_l - 1) == 13 { end_l -= 1 }
-        svec_push(mut lines, str_slice(src, pos, end_l))
-        if nl >= n { break }
-        pos = nl + 1
-    }
+    mut lines := _sast_split_lines(src)
+    clean_src := _sast_strip_block_comments(src)
+    mut code_lines := _sast_split_lines(clean_src)
 
     ln_cnt := svec_len(lines)
     sr.files_scanned = sr.files_scanned + 1
@@ -503,13 +1455,14 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
     mut vt := smap_new(32)
     mut fn_params := svec_new(16, 128)
     mut fn_raw_allocs := svec_new(8, 64)
+    mut fn_raw_depths := dvec_new(8)
     mut fn_start := 0
     mut fn_has_nan_guard := false
     mut fn_brace_depth := 0
     mut i := 0
 
     while i < ln_cnt {
-        raw_line := svec_get(lines, i)
+        raw_line := svec_get(code_lines, i)
         code := str_trim(_sast_strip_comment(raw_line))
         lno := i + 1
         if str_len(code) == 0 {
@@ -518,40 +1471,48 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
         }
         masked := _sast_mask_strings(code)
 
-        // Reset per-function data-flow lattice on new function declaration
-        if str_starts_with(masked, "fn ") or str_starts_with(masked, "unsafe fn ") {
+        // Reset per-function data-flow lattice on new function declaration (incl. `pub`/`async`/`unsafe`/`comptime`)
+        if _sast_is_fn_header(masked) {
             smap_free(move vt)
             svec_free(move fn_params)
             svec_free(move fn_raw_allocs)
+            dvec_free(move fn_raw_depths)
             vt = smap_new(32)
             fn_params = svec_new(16, 128)
             fn_raw_allocs = svec_new(8, 64)
+            fn_raw_depths = dvec_new(8)
             fn_start = i
             fn_has_nan_guard = false
             fn_brace_depth = 0
-            _sast_parse_fn_params(masked, mut vt, mut fn_params)
+            _sast_parse_fn_params_lines(code_lines, i, mut vt, mut fn_params)
         }
 
-        // Update brace depth and NaN guard flag
+        // Update brace depth (also track minimum depth across `} else {` transitions so closed-branch allocs retire)
+        mut min_depth := fn_brace_depth
         mut ci := 0
         while ci < str_len(masked) {
             cb := str_byte(masked, ci)
             if cb == 123 { fn_brace_depth += 1 }
-            else if cb == 125 and fn_brace_depth > 0 { fn_brace_depth -= 1 }
+            else if cb == 125 and fn_brace_depth > 0 {
+                fn_brace_depth -= 1
+                if fn_brace_depth < min_depth { min_depth = fn_brace_depth }
+            }
             ci += 1
         }
-        if str_contains(masked, " != val") or str_contains(masked, " != v") or str_contains(masked, "is_nan") or str_contains(masked, "1.797") {
+        if _sast_has_nan_self_check(masked) {
             fn_has_nan_guard = true
         }
 
         // Update intra-procedural variable guards BEFORE checking sinks on this line
         _sast_update_guards(masked, code, mut vt, fn_brace_depth)
+        _sast_track_scoped_allocs(masked, min_depth, mut vt, mut fn_raw_allocs, mut fn_raw_depths)
 
-        // Record newly allocated raw pointer for leak tracking (AX-SAST-015)
-        if str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "ffi_alloc(") {
+        // Record newly allocated raw pointer + its scope depth for leak tracking (AX-SAST-015)
+        if str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "mem_alloc_raw(") or str_contains(masked, "ffi_alloc(") {
             av := _sast_extract_assign_var(masked)
             if str_len(av) > 0 and not svec_contains(fn_raw_allocs, av) {
                 svec_push(mut fn_raw_allocs, av)
+                dvec_push(mut fn_raw_depths, fn_brace_depth)
             }
         }
 
@@ -562,21 +1523,24 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
             if str_len(bvar) > 0 {
                 mut j := i + 1
                 mut has_dyn_push := false
-                mut has_cap_guard := _sast_window_contains(lines, if i >= 8 { i - 8 } else { 0 }, i, " + 64 <= ") or _sast_window_contains(lines, if i >= 4 { i - 4 } else { 0 }, i, "str_from_i64(")
+                mut has_cap_guard := _sast_code_window_contains(code_lines, if i >= 8 { i - 8 } else { 0 }, i, " + 64 <= ") or _sast_code_window_contains(code_lines, if i >= 4 { i - 4 } else { 0 }, i, "str_from_i64(")
                 while j < ln_cnt and j <= i + 30 {
-                    c2 := str_trim(_sast_strip_comment(svec_get(lines, j)))
+                    c2 := str_trim(_sast_strip_comment(svec_get(code_lines, j)))
                     m2 := _sast_mask_strings(c2)
-                    if str_starts_with(m2, "fn ") or str_starts_with(m2, "unsafe fn ") or str_starts_with(m2, bvar + " :=") or str_starts_with(m2, "mut " + bvar + " :=") { break }
+                    if _sast_is_fn_header(m2) or str_starts_with(m2, bvar + " :=") or str_starts_with(m2, "mut " + bvar + " :=") { break }
                     if str_contains(m2, "buf_len(" + bvar + ")") { has_cap_guard = true }
                     ps := "buf_push_str(" + bvar + ","
-                    p_idx := str_find(m2, ps, 0)
+                    ps_m := "buf_push_str(mut " + bvar + ","
+                    mut p_idx := str_find(m2, ps, 0)
+                    mut ps_len := str_len(ps)
+                    if p_idx < 0 { p_idx = str_find(m2, ps_m, 0); ps_len = str_len(ps_m) }
                     if p_idx >= 0 {
-                        arg_part := str_trim(str_slice(m2, p_idx + str_len(ps), str_len(m2)))
-                        // Ignore literals (`"..."`), bounded short helpers (`str_from_i64`, `fmt_`), and fixed-width slices (`0, 64)`)
-                        if str_len(arg_part) > 0 and str_byte(arg_part, 0) != 34
-                            and (not str_starts_with(arg_part, "str_from_i64("))
-                            and (not str_starts_with(arg_part, "fmt_"))
-                            and (not str_contains(arg_part, ", 0, 64)")) {
+                        // Extract ONLY the argument inside `buf_push_str(b, <arg>)` (stopping at matching `)` even before `;` or `}`)
+                        arg_inner := str_trim(_sast_extract_call_args_from(m2, p_idx + ps_len))
+                        if str_len(arg_inner) > 0 and (not _sast_is_plain_str_lit(arg_inner))
+                            and (not str_starts_with(arg_inner, "str_from_i64("))
+                            and (not str_starts_with(arg_inner, "fmt_"))
+                            and (not str_contains(arg_inner, ", 0, 64")) {
                             has_dyn_push = true
                         }
                     }
@@ -596,9 +1560,8 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
         // --- AX-SAST-002 (CWE-613/704): `-1` sentinel collision on `json_get_i64` / `parse_i64` ---
         if (str_contains(masked, "json_get_i64(") or str_contains(masked, "parse_i64(")) and str_contains(masked, " or -1") {
             vname := _sast_extract_assign_var(masked)
-            // Exclude IPv4 octet check (`o0 <= 255`) where negative values fail closed cleanly; flag temporal/auth/len/idx checks
             is_ipv4_octet := str_eq(vname, "o0") or str_eq(vname, "o1") or str_eq(vname, "o2") or str_eq(vname, "o3")
-            if str_len(vname) > 0 and (not is_ipv4_octet) and (_sast_window_contains(lines, i + 1, i + 4, vname + " >= 0") or _sast_window_contains(lines, i + 1, i + 4, vname + " < 0") or _sast_window_contains(lines, i + 1, i + 4, vname + " != -1")) {
+            if str_len(vname) > 0 and (not is_ipv4_octet) and (_sast_code_window_contains(code_lines, i + 1, i + 4, vname + " >= 0") or _sast_code_window_contains(code_lines, i + 1, i + 4, vname + " < 0") or _sast_code_window_contains(code_lines, i + 1, i + 4, vname + " != -1")) {
                 _sast_push_checked(
                     mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-002", "CWE-613", file_path, lno,
                     f"Negative `-1` error-unwrap sentinel collides with legitimate negative integer input for `{vname}`",
@@ -609,27 +1572,18 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
         }
 
         // --- AX-SAST-003 (CWE-208): Non-constant-time `str_eq` on secret/token/MAC identifiers ---
-        if str_contains(masked, "str_eq(") and (not str_contains(masked, "ct_eq_str(")) and _sast_has_secret_ident(masked) {
-            if (not str_contains(masked, "assert")) and (not str_contains(masked, "println")) {
-                _sast_push_checked(
-                    mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-003", "CWE-208", file_path, lno,
-                    "Secret/authentication value compared using non-constant-time `str_eq` (timing side-channel)",
-                    code,
-                    "Replace `str_eq(a, b)` with `std::crypto::ct_eq_str(a, b)` to eliminate early-exit timing leaks."
-                )
-            }
-        }
+        _sast_check_secret_eq(file_path, code, masked, lines, i, lno, mut sr)
 
-        // --- AX-SAST-004 (CWE-476): `mem_alloc_aligned`/`ffi_alloc` written via `ptr_write_*`/`ffi_write_*`/`mem_set` without null guard ---
-        if str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "ffi_alloc(") {
+        // --- AX-SAST-004 (CWE-476): `mem_alloc_aligned`/`mem_alloc_raw`/`ffi_alloc` written via `ptr_write_*`/`ffi_write_*`/`mem_set` without null guard ---
+        if str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "mem_alloc_raw(") or str_contains(masked, "ffi_alloc(") {
             pvar := _sast_extract_assign_var(masked)
             if str_len(pvar) > 0 {
                 mut j := i + 1
                 mut checked_null := false
                 mut used_raw := false
                 while j < ln_cnt and j <= i + 12 {
-                    m2 := _sast_mask_strings(str_trim(_sast_strip_comment(svec_get(lines, j))))
-                    if str_starts_with(m2, "fn ") or str_starts_with(m2, "unsafe fn ") { break }
+                    m2 := _sast_mask_strings(str_trim(_sast_strip_comment(svec_get(code_lines, j))))
+                    if _sast_is_fn_header(m2) { break }
                     if str_contains(m2, pvar + " == 0") or str_contains(m2, pvar + " != 0") or str_contains(m2, pvar + " <= 0") {
                         checked_null = true
                         break
@@ -645,7 +1599,7 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
                 if used_raw and not checked_null {
                     _sast_push_checked(
                         mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-004", "CWE-476", file_path, lno,
-                        f"Raw pointer `{pvar}` from `mem_alloc_aligned`/`ffi_alloc` dereferenced before null check",
+                        f"Raw pointer `{pvar}` from `mem_alloc_aligned`/`mem_alloc_raw`/`ffi_alloc` dereferenced before null check",
                         code,
                         f"Add `if {pvar} == 0 {{ return ... }}` immediately after allocation before calling `ptr_write_*`, `ffi_write_*`, or `mem_set`."
                     )
@@ -653,10 +1607,9 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
             }
         }
 
-        // --- AX-SAST-005 (CWE-190): Unbounded VARIABLE multiplication inside `mem_alloc_aligned` / `ffi_alloc` ---
-        // Data-flow upgraded: ignores pure-constant math (`2048 * 8 + 64`) and already-bounded variables (`_VT_BOUNDED`)!
-        if (str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "ffi_alloc(")) and str_contains(masked, " * ") {
-            call_k := if str_contains(masked, "mem_alloc_aligned(") { "mem_alloc_aligned(" } else { "ffi_alloc(" }
+        // --- AX-SAST-005 (CWE-190): Unbounded VARIABLE multiplication inside `mem_alloc_aligned` / `mem_alloc_raw` / `ffi_alloc` ---
+        if (str_contains(masked, "mem_alloc_aligned(") or str_contains(masked, "mem_alloc_raw(") or str_contains(masked, "ffi_alloc(")) and str_contains(masked, " * ") {
+            call_k := if str_contains(masked, "mem_alloc_aligned(") { "mem_alloc_aligned(" } else if str_contains(masked, "mem_alloc_raw(") { "mem_alloc_raw(" } else { "ffi_alloc(" }
             arg_expr := _sast_extract_call_args(masked, call_k)
             if str_contains(arg_expr, " * ") {
                 a_ids := _sast_extract_idents(arg_expr)
@@ -684,23 +1637,8 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
             }
         }
 
-        // --- AX-SAST-006 (CWE-78 / CWE-89): Dynamic command/SQL sink with interpolation or concat ---
-        if (str_contains(masked, "os_exec(") or str_contains(masked, "shell_exec(")) and (str_contains(code, "f\"") or str_contains(masked, " + ")) {
-            _sast_push_checked(
-                mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-006", "CWE-78", file_path, lno,
-                "Dynamic string interpolation/concatenation passed into OS command execution sink",
-                code,
-                "Validate/allowlist every argument via `std::taint::sanitize_shell_arg` or use direct process spawning without shell interpolation."
-            )
-        }
-        if (str_contains(masked, "sqlite_exec(") or str_contains(masked, "pg_query(") or str_contains(masked, "mysql_query(")) and (str_contains(code, "f\"") or str_contains(masked, " + ")) {
-            _sast_push_checked(
-                mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-006", "CWE-89", file_path, lno,
-                "Dynamic string interpolation/concatenation passed into SQL execution sink",
-                code,
-                "Use parameterized prepared statements (`sqlite_prepare` + `sqlite_bind_*` / `pg_encode_extended_query`) instead of SQL string concatenation."
-            )
-        }
+        // --- AX-SAST-006 (CWE-78 / CWE-89): Dynamic command/SQL sink with interpolation, concat, or ByteBuf-built string ---
+        _sast_check_dyn_sinks(file_path, code, masked, lines, i, lno, vt, mut sr)
 
         // --- AX-SAST-007 (CWE-113): Unsanitized HTTP response header concatenation ---
         if str_contains(code, "\"Content-Type: \" +") or str_contains(code, "\"Location: \" +") or str_contains(code, "\"Set-Cookie: \" +") {
@@ -725,7 +1663,7 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
         }
 
         // --- AX-SAST-008 (CWE-377): Predictable hardcoded temp file path ---
-        if str_contains(code, ".tmp\"") and (not _sast_window_contains(lines, fn_start, i + 2, "sys_pid")) and (not _sast_window_contains(lines, fn_start, i + 2, "nonce")) {
+        if str_contains(code, ".tmp\"") and (not _sast_code_window_contains(code_lines, fn_start, i + 2, "sys_pid")) and (not _sast_code_window_contains(code_lines, fn_start, i + 2, "nonce")) {
             _sast_push_checked(
                 mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-008", "CWE-377", file_path, lno,
                 "Predictable static temporary filename (`.tmp`) without PID/random nonce entropy",
@@ -736,10 +1674,10 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
 
         // --- AX-SAST-009 (CWE-918 / CWE-436): Weak string-based IPv6 SSRF guard or first-`@` authority split ---
         if str_contains(masked, "str_eq(") and str_contains(code, "\"[::1]\"") {
-            fn_hdr := if fn_start >= 0 and fn_start < ln_cnt { svec_get(lines, fn_start) } else { "" }
+            fn_hdr := if fn_start >= 0 and fn_start < ln_cnt { svec_get(code_lines, fn_start) } else { "" }
             is_local_allowlist := str_contains(fn_hdr, "is_allowed") and (
                 str_starts_with(masked, "return ")
-                or _sast_window_contains(lines, i, i + 1, "return true")
+                or _sast_code_window_contains(code_lines, i, i + 1, "return true")
             )
             if not is_local_allowlist {
                 _sast_push_checked(
@@ -751,7 +1689,7 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
             }
         }
         if str_contains(masked, "str_find_byte(auth, 64, 0)") {
-            if not _sast_window_contains(lines, i + 1, i + 6, ", 64,") {
+            if not _sast_code_window_contains(code_lines, i + 1, i + 6, ", 64,") {
                 _sast_push_checked(
                     mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-009", "CWE-918", file_path, lno,
                     "URL authority splits on first `@` without rejecting multiple `@` or `\\` (SSRF authority confusion)",
@@ -763,13 +1701,13 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
 
         // --- AX-SAST-010 (CWE-444): Permissive bare-LF (`\n\n`) HTTP header fallback ---
         if str_contains(masked, "str_find(") and str_contains(code, "\"\\n\\n\"") {
-            has_reject_ret := _sast_window_contains(lines, i, i + 3, "return -1")
-                           or _sast_window_contains(lines, i, i + 3, "return err(")
-                           or _sast_window_contains(lines, i, i + 3, "return false")
+            has_reject_ret := _sast_code_window_contains(code_lines, i, i + 3, "return -1")
+                           or _sast_code_window_contains(code_lines, i, i + 3, "return err(")
+                           or _sast_code_window_contains(code_lines, i, i + 3, "return false")
             is_reject := has_reject_ret and (
                 (str_starts_with(masked, "if ") and (str_contains(masked, ">= 0") or str_contains(masked, "!= -1")))
-                or _sast_window_contains(lines, i + 1, i + 2, ">= 0")
-                or _sast_window_contains(lines, i + 1, i + 2, "!= -1")
+                or _sast_code_window_contains(code_lines, i + 1, i + 2, ">= 0")
+                or _sast_code_window_contains(code_lines, i + 1, i + 2, "!= -1")
             )
             if not is_reject {
                 _sast_push_checked(
@@ -782,77 +1720,10 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
         }
 
         // --- AX-SAST-011 (CWE-681): Unchecked `f64 as i64` cast without NaN/Inf/range guard ---
-        if str_contains(masked, " as i64") and (not fn_has_nan_guard) {
-            // Check if the expression being cast involves a float parameter/variable or float literal (`0.5`, `.0`)
-            p_as := str_find(masked, " as i64", 0)
-            lhs_cast := str_slice(masked, 0, p_as)
-            mut is_flt := str_contains(lhs_cast, " as f64") or str_contains(lhs_cast, ".5") or str_contains(lhs_cast, ".0")
-            if not is_flt {
-                c_ids := _sast_extract_idents(lhs_cast)
-                mut ci2 := 0
-                while ci2 < svec_len(c_ids) {
-                    if (_vt_get(vt, svec_get(c_ids, ci2)) & _VT_FLOAT()) != 0 { is_flt = true }
-                    ci2 += 1
-                }
-                svec_free(move c_ids)
-            }
-            if is_flt and (str_contains(lhs_cast, " * ") or str_contains(lhs_cast, " / ")) {
-                _sast_push_checked(
-                    mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-011", "CWE-681", file_path, lno,
-                    "Float-to-i64 cast (`as i64`) without NaN/Inf/overflow guard produces INT64_MIN corruption",
-                    code,
-                    "Guard `if val != val` (NaN), `±Inf`, and upper bound `< 9.22e18` before casting `f64 as i64`."
-                )
-            }
-        }
+        _sast_check_float_cast(file_path, code, masked, lines, i, lno, fn_has_nan_guard, vt, mut sr)
 
-        // --- AX-SAST-012 (CWE-190): Unbounded variable left-shift `<< var` ---
-        if str_contains(masked, " << ") {
-            p_sh := str_find(masked, " << ", 0)
-            rhs_sh := str_trim(str_slice(masked, p_sh + 4, str_len(masked)))
-            if str_len(rhs_sh) > 0 and _sast_is_id_start(str_byte(rhs_sh, 0)) {
-                r_ids := _sast_extract_idents(rhs_sh)
-                if svec_len(r_ids) > 0 {
-                    sv := svec_get(r_ids, 0)
-                    is_member := str_len(rhs_sh) > str_len(sv) and str_byte(rhs_sh, str_len(sv)) == 46
-                    fl := _vt_get(vt, sv)
-                    if (not is_member) and (not _sast_is_keyword(sv)) and ((fl & _VT_PARAM()) != 0) and ((fl & _VT_BOUNDED()) == 0) {
-                        _sast_push_checked(
-                            mut sr, lines, i, 2, SAST_CONF_HIGH(), "AX-SAST-012", "CWE-190", file_path, lno,
-                            f"Unbounded parameter `{sv}` used as shift count in `<<` without `< 63` clamp",
-                            code,
-                            f"Clamp shift amount (`if {sv} < 0 or {sv} >= 63 {{ return ... }}`) before shifting."
-                        )
-                    }
-                }
-                svec_free(move r_ids)
-            }
-        }
-
-        // --- AX-SAST-013 (CWE-369): Unchecked division/modulo by function parameter ---
-        if str_contains(masked, " / ") or str_contains(masked, " % ") {
-            mut p_op := str_find(masked, " / ", 0)
-            if p_op < 0 { p_op = str_find(masked, " % ", 0) }
-            if p_op >= 0 {
-                rhs_d := str_trim(str_slice(masked, p_op + 3, str_len(masked)))
-                if str_len(rhs_d) > 0 and _sast_is_id_start(str_byte(rhs_d, 0)) {
-                    d_ids := _sast_extract_idents(rhs_d)
-                    if svec_len(d_ids) > 0 {
-                        dv := svec_get(d_ids, 0)
-                        fl := _vt_get(vt, dv)
-                        if (not _sast_is_keyword(dv)) and ((fl & _VT_PARAM()) != 0) and ((fl & (_VT_NONZERO() | _VT_BOUNDED())) == 0) {
-                            _sast_push_checked(
-                                mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-013", "CWE-369", file_path, lno,
-                                f"Division/modulo by unguarded parameter `{dv}` without zero check (divide-by-zero trap)",
-                                code,
-                                f"Add `if {dv} == 0 {{ return ... }}` (and guard `INT64_MIN / -1` if signed) before division/modulo."
-                            )
-                        }
-                    }
-                    svec_free(move d_ids)
-                }
-            }
-        }
+        // --- AX-SAST-012 (`<< var`) & AX-SAST-013 (`/ param`, `% param`) ---
+        _sast_check_shift_and_div(file_path, code, masked, lines, i, lno, vt, mut sr)
 
         // --- AX-SAST-014 (CWE-88 / CWE-78): Unvalidated variable interpolated into CLI flag `--flag="{var}"` ---
         if str_contains(code, "f\"") and str_contains(code, "--") and (str_contains(code, "=\\\"{") or str_contains(code, "=\"{")) {
@@ -880,33 +1751,11 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
             }
         }
 
-        // --- AX-SAST-015 (CWE-401): Early-return raw heap leak inside `unsafe` ---
-        // Skip multi-line struct constructor returns (`return Foo(`) which transfer ownership into the returned struct.
-        if str_contains(masked, "return ") and (not str_ends_with(masked, "(")) and svec_len(fn_raw_allocs) > 0 and (fn_brace_depth >= 2 or str_starts_with(masked, "if ")) {
-            mut ri := 0
-            while ri < svec_len(fn_raw_allocs) {
-                av := svec_get(fn_raw_allocs, ri)
-                fl := _vt_get(vt, av)
-                if ((fl & _VT_RAW_ALLOC()) != 0) and ((fl & _VT_RAW_FREED()) == 0) and (not str_contains(masked, av)) {
-                    mut is_null_bail := str_contains(masked, av + " == 0")
-                    if (not is_null_bail) and i > 0 {
-                        prev_l := str_trim(_sast_strip_comment(svec_get(lines, i - 1)))
-                        if str_contains(prev_l, av + " == 0") and (not str_ends_with(prev_l, "}")) {
-                            is_null_bail = true
-                        }
-                    }
-                    if not is_null_bail {
-                        _sast_push_checked(
-                            mut sr, lines, i, 2, SAST_CONF_MEDIUM(), "AX-SAST-015", "CWE-401", file_path, lno,
-                            f"Early return path may leak raw heap allocation `{av}` without `mem_free_aligned`/`ffi_free`",
-                            code,
-                            f"Free `{av}` on early-return error branches before returning."
-                        )
-                    }
-                }
-                ri += 1
-            }
-        }
+        // --- AX-SAST-015 (CWE-401): Early-return raw heap leak ---
+        _sast_check_early_leak(file_path, code, masked, lines, code_lines, i, lno, fn_brace_depth, vt, fn_raw_allocs, mut sr)
+
+        // --- AX-SAST-027 (CWE-476): Unchecked FFI symbol function-pointer call ---
+        _sast_check_ffi_sym_deref(file_path, code, masked, lines, i, lno, vt, mut sr)
 
         // --- AX-SAST-016 (CWE-330): Weak non-cryptographic PRNG assigned to security-sensitive variable ---
         if str_contains(masked, "rng_next_u64(") or str_contains(masked, "clock_ns()") {
@@ -928,8 +1777,47 @@ fn sast_scan_source(file_path: str, src: str, mut sr: SastResults) {
     smap_free(move vt)
     svec_free(move fn_params)
     svec_free(move fn_raw_allocs)
+    dvec_free(move fn_raw_depths)
+    _sast_run_flow_pass(file_path, lines, code_lines, mut sr)
+    svec_free(move code_lines)
     _sast_scan_v4_rules(file_path, src, lines, true, mut sr)
     svec_free(move lines)
+}
+
+fn _sast_flow_field(rec: str, idx: i64) -> str {
+    mut cur := 0
+    mut p := 0
+    n := str_len(rec)
+    while p <= n {
+        t := str_find_byte(rec, 9, p)
+        e := if t < 0 { n } else { t }
+        if cur == idx { return str_slice(rec, p, e) }
+        if t < 0 { break }
+        cur += 1
+        p = t + 1
+    }
+    return ""
+}
+
+fn _sast_run_flow_pass(file_path: str, lines: StrVec, code_lines: StrVec, mut sr: SastResults) {
+    mut f_out := svec_new(16, 4096)
+    sast_flow_scan_lines(file_path, code_lines, mut f_out)
+    mut i := 0
+    while i < svec_len(f_out) {
+        rec := svec_get(f_out, i)
+        sev := parse_i64(_sast_flow_field(rec, 0)) or 2
+        conf := parse_i64(_sast_flow_field(rec, 1)) or 1
+        rid := _sast_flow_field(rec, 2)
+        cwe := _sast_flow_field(rec, 3)
+        lno := parse_i64(_sast_flow_field(rec, 4)) or 1
+        ttl := _sast_flow_field(rec, 5)
+        fix := _sast_flow_field(rec, 6)
+        li := if lno > 0 and lno <= svec_len(lines) { lno - 1 } else { 0 }
+        snip := if li < svec_len(lines) { str_trim(svec_get(lines, li)) } else { "" }
+        _sast_push_checked(mut sr, lines, li, sev, conf, rid, cwe, file_path, lno, ttl, snip, fix)
+        i += 1
+    }
+    svec_free(move f_out)
 }
 
 fn sast_scan_file(file_path: str, mut sr: SastResults) -> bool {
@@ -1005,9 +1893,19 @@ fn _sast_count_tok_len(s: str, start: i64) -> i64 {
     mut p := start
     while p < n {
         b := str_byte(s, p)
-        if _sast_is_id_char(b) or b == 45 or b == 46 { p += 1 } else { break }
+        if _sast_is_id_char(b) or b == 45 or b == 46 or b == 47 { p += 1 } else { break }
     }
     return p - start
+}
+
+fn _sast_has_pinned_ver(line: str) -> bool {
+    mut p := str_find_byte(line, 64, 0)
+    while p >= 0 and p + 2 < str_len(line) {
+        d := str_byte(line, p + 1)
+        if d >= 48 and d <= 57 and str_find_byte(line, 46, p + 2) > p + 1 { return true }
+        p = str_find_byte(line, 64, p + 1)
+    }
+    return false
 }
 
 fn _sast_is_agent_or_doc_file(fp: str) -> bool {
@@ -1083,13 +1981,37 @@ fn _sast_check_hidden_unicode(file_path: str, src: str, lines: StrVec, mut sr: S
     }
 }
 
+fn _sast_check_tok_prefix(file_path: str, raw_line: str, lines: StrVec, i: i64, lno: i64, pfx: str, tok_name: str, min_len: i64, word_left: bool, mut sr: SastResults) -> bool {
+    mut p := str_find(raw_line, pfx, 0)
+    while p >= 0 {
+        left_ok := (not word_left) or p == 0 or (not _sast_is_id_char(str_byte(raw_line, p - 1)))
+        if left_ok {
+            tlen := _sast_count_tok_len(raw_line, p)
+            if tlen >= min_len {
+                cand := str_slice(raw_line, p, p + tlen)
+                if not _sast_is_placeholder(cand) {
+                    _sast_push_checked(
+                        mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-021", "CWE-798", file_path, lno,
+                        f"Hardcoded {tok_name} detected",
+                        _sast_redact_line(raw_line, p, tlen),
+                        "Revoke the leaked credential immediately and load secrets from environment variables or a secret manager."
+                    )
+                    return true
+                }
+            }
+        }
+        p = str_find(raw_line, pfx, p + str_len(pfx))
+    }
+    return false
+}
+
 // AX-SAST-021 (CWE-798): Check a single line for 18+ secret/key provider signatures with redaction
 fn _sast_check_line_secrets(file_path: str, raw_line: str, lines: StrVec, i: i64, lno: i64, mut sr: SastResults) {
     pem_hdr := "-----BEGIN "
-    pem_tail := "PRIVATE KEY-----"
+    pem_tail := "PRIVATE KEY"
     p_pem := str_find(raw_line, pem_hdr, 0)
     p_tail := if p_pem >= 0 { str_find(raw_line, pem_tail, p_pem + 11) } else { -1 }
-    mut pem_single_lit := p_pem >= 0 and p_tail > p_pem and (p_tail - p_pem) <= 48
+    mut pem_single_lit := p_pem >= 0 and p_tail > p_pem and (p_tail - p_pem) <= 48 and str_contains(str_slice(raw_line, p_tail, str_len(raw_line)), "-----")
     if pem_single_lit {
         mut pk := p_pem + 11
         while pk < p_tail {
@@ -1107,113 +2029,52 @@ fn _sast_check_line_secrets(file_path: str, raw_line: str, lines: StrVec, i: i64
         return
     }
 
-    mut ak_pos := str_find(raw_line, "AK" + "IA", 0)
-    if ak_pos < 0 { ak_pos = str_find(raw_line, "AS" + "IA", 0) }
-    if ak_pos >= 0 and ak_pos + 20 <= str_len(raw_line) {
-        mut ok_ak := true
-        mut k := 4
-        while k < 20 {
-            if not _sast_is_upper_alnum(str_byte(raw_line, ak_pos + k)) { ok_ak = false; break }
-            k += 1
-        }
-        if ok_ak {
-            cand := str_slice(raw_line, ak_pos, ak_pos + 20)
-            if not _sast_is_placeholder(cand) {
-                _sast_push_checked(
-                    mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-021", "CWE-798", file_path, lno,
-                    "Hardcoded AWS Access Key ID detected",
-                    _sast_redact_line(raw_line, ak_pos, 20),
-                    "Revoke the AWS access key and supply credentials via environment variables or IAM roles."
-                )
-                return
+    mut aws_pass := 0
+    while aws_pass < 2 {
+        apfx := if aws_pass == 0 { "AK" + "IA" } else { "AS" + "IA" }
+        mut ak_pos := str_find(raw_line, apfx, 0)
+        while ak_pos >= 0 and ak_pos + 20 <= str_len(raw_line) {
+            left_ok := ak_pos == 0 or not _sast_is_id_char(str_byte(raw_line, ak_pos - 1))
+            if left_ok {
+                mut ok_ak := true
+                mut k := 4
+                while k < 20 {
+                    if not _sast_is_upper_alnum(str_byte(raw_line, ak_pos + k)) { ok_ak = false; break }
+                    k += 1
+                }
+                if ok_ak {
+                    cand := str_slice(raw_line, ak_pos, ak_pos + 20)
+                    if not _sast_is_placeholder(cand) {
+                        _sast_push_checked(
+                            mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-021", "CWE-798", file_path, lno,
+                            "Hardcoded AWS Access Key ID detected",
+                            _sast_redact_line(raw_line, ak_pos, 20),
+                            "Revoke the AWS access key and supply credentials via environment variables or IAM roles."
+                        )
+                        return
+                    }
+                }
             }
+            ak_pos = str_find(raw_line, apfx, ak_pos + 4)
         }
+        aws_pass += 1
     }
 
-    mut p_tok := -1
-    mut tok_name := ""
-    mut min_len := 20
-    p1 := str_find(raw_line, "gh" + "p_", 0)
-    if p1 >= 0 { p_tok = p1; tok_name = "GitHub Personal Access Token"; min_len = 24 }
-    if p_tok < 0 {
-        p2 := str_find(raw_line, "github_" + "pat_", 0)
-        if p2 >= 0 { p_tok = p2; tok_name = "GitHub Fine-Grained PAT"; min_len = 30 }
-    }
-    if p_tok < 0 {
-        p3 := str_find(raw_line, "gl" + "pat-", 0)
-        if p3 >= 0 { p_tok = p3; tok_name = "GitLab Personal Access Token"; min_len = 20 }
-    }
-    if p_tok < 0 {
-        p4 := str_find(raw_line, "sk_" + "live_", 0)
-        if p4 >= 0 { p_tok = p4; tok_name = "Stripe Live Secret Key"; min_len = 24 }
-    }
-    if p_tok < 0 {
-        p5 := str_find(raw_line, "sk-ant-" + "api", 0)
-        if p5 >= 0 { p_tok = p5; tok_name = "Anthropic API Key"; min_len = 28 }
-    }
-    if p_tok < 0 {
-        p6 := str_find(raw_line, "sk-" + "proj-", 0)
-        if p6 >= 0 { p_tok = p6; tok_name = "OpenAI Project API Key"; min_len = 28 }
-    }
-    if p_tok < 0 {
-        p7 := str_find(raw_line, "xo" + "xb-", 0)
-        if p7 >= 0 { p_tok = p7; tok_name = "Slack Bot Token"; min_len = 24 }
-    }
-    if p_tok < 0 {
-        p8 := str_find(raw_line, "xo" + "xp-", 0)
-        if p8 >= 0 { p_tok = p8; tok_name = "Slack User Token"; min_len = 24 }
-    }
-    if p_tok < 0 {
-        p9 := str_find(raw_line, "AI" + "za", 0)
-        if p9 >= 0 { p_tok = p9; tok_name = "Google API Key"; min_len = 35 }
-    }
-    if p_tok < 0 {
-        p10 := str_find(raw_line, "gs" + "k_", 0)
-        if p10 >= 0 { p_tok = p10; tok_name = "Groq API Key"; min_len = 28 }
-    }
-    if p_tok < 0 {
-        p11 := str_find(raw_line, "h" + "f_", 0)
-        if p11 >= 0 {
-            if p11 == 0 or (not _sast_is_id_char(str_byte(raw_line, p11 - 1))) {
-                p_tok = p11; tok_name = "HuggingFace Token"; min_len = 30
-            }
-        }
-    }
-    if p_tok < 0 {
-        p12 := str_find(raw_line, "np" + "m_", 0)
-        if p12 >= 0 {
-            if p12 == 0 or (not _sast_is_id_char(str_byte(raw_line, p12 - 1))) {
-                p_tok = p12; tok_name = "npm Access Token"; min_len = 30
-            }
-        }
-    }
-    if p_tok < 0 {
-        p13 := str_find(raw_line, "py" + "pi-", 0)
-        if p13 >= 0 { p_tok = p13; tok_name = "PyPI API Token"; min_len = 32 }
-    }
-    if p_tok < 0 {
-        p14 := str_find(raw_line, "hooks.slack.com/" + "services/T", 0)
-        if p14 >= 0 { p_tok = p14; tok_name = "Slack Incoming Webhook URL"; min_len = 36 }
-    }
-    if p_tok < 0 {
-        p15 := str_find(raw_line, "discord.com/api/" + "webhooks/", 0)
-        if p15 >= 0 { p_tok = p15; tok_name = "Discord Webhook URL"; min_len = 40 }
-    }
-    if p_tok >= 0 {
-        tlen := _sast_count_tok_len(raw_line, p_tok)
-        if tlen >= min_len {
-            cand := str_slice(raw_line, p_tok, p_tok + tlen)
-            if not _sast_is_placeholder(cand) {
-                _sast_push_checked(
-                    mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-021", "CWE-798", file_path, lno,
-                    f"Hardcoded {tok_name} detected",
-                    _sast_redact_line(raw_line, p_tok, tlen),
-                    "Revoke the leaked credential immediately and load secrets from environment variables or a secret manager."
-                )
-                return
-            }
-        }
-    }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "gh" + "p_", "GitHub Personal Access Token", 24, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "github_" + "pat_", "GitHub Fine-Grained PAT", 30, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "gl" + "pat-", "GitLab Personal Access Token", 20, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "sk_" + "live_", "Stripe Live Secret Key", 24, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "sk-ant-" + "api", "Anthropic API Key", 28, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "sk-" + "proj-", "OpenAI Project API Key", 28, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "xo" + "xb-", "Slack Bot Token", 24, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "xo" + "xp-", "Slack User Token", 24, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "AI" + "za", "Google API Key", 35, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "gs" + "k_", "Groq API Key", 28, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "h" + "f_", "HuggingFace Token", 30, true, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "np" + "m_", "npm Access Token", 30, true, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "py" + "pi-", "PyPI API Token", 32, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "hooks.slack.com/" + "services/T", "Slack Incoming Webhook URL", 36, false, mut sr) { return }
+    if _sast_check_tok_prefix(file_path, raw_line, lines, i, lno, "discord.com/api/" + "webhooks/", "Discord Webhook URL", 40, false, mut sr) { return }
 
     p_sch := str_find(raw_line, "://", 0)
     if p_sch > 0 {
@@ -1257,15 +2118,10 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
         raw_line := svec_get(lines, i)
         trimmed := str_trim(raw_line)
         lno := i + 1
-        if str_len(trimmed) == 0 {
-            i += 1
-            continue
-        }
-
+        if str_len(trimmed) == 0 { i += 1; continue }
         _sast_check_line_secrets(file_path, raw_line, lines, i, lno, mut sr)
-
-        code_line := if is_code { str_trim(_sast_strip_comment(raw_line)) } else { trimmed }
-        lo_line := _sast_to_lower_ascii(trimmed)
+        code_line := if is_code or is_gha { str_trim(_sast_strip_comment(raw_line)) } else { trimmed }
+        lo_line := _sast_to_lower_ascii(trimmed); lo_code := _sast_to_lower_ascii(code_line)
 
         if is_code and str_len(code_line) > 0 and (not str_starts_with(trimmed, "#")) {
             if str_contains(code_line, "inner" + "HTML =") or str_contains(code_line, "inner" + "HTML=")
@@ -1281,7 +2137,7 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
         }
 
         if is_code and str_len(code_line) > 0 and (not str_starts_with(trimmed, "#")) {
-            if (not str_contains(lo_fp, "sec_sast.vyn")) and (not str_contains(lo_fp, "sec_corpus.vyn")) and (str_contains(lo_line, "java" + "script:") and (str_contains(lo_line, "href") or str_contains(lo_line, "location") or str_contains(lo_line, "redirect"))) {
+            if (not str_contains(lo_fp, "sec_sast.vyn")) and (not str_contains(lo_fp, "sec_corpus.vyn")) and (str_contains(lo_code, "java" + "script:") and (str_contains(lo_code, "href") or str_contains(lo_code, "location") or str_contains(lo_code, "redirect"))) {
                 is_rej := str_starts_with(str_trim(code_line), "if ") and (str_contains(code_line, "return") or _sast_window_contains(lines, i + 1, i + 2, "return"))
                 if not is_rej {
                     _sast_push_checked(
@@ -1348,7 +2204,7 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
 
         if is_cfg or is_agent {
             if str_contains(raw_line, "np" + "x") and str_contains(raw_line, "-y") and str_contains(raw_line, "mcp") {
-                if not str_contains(raw_line, "@0.") and not str_contains(raw_line, "@1.") and not str_contains(raw_line, "@2.") {
+                if not _sast_has_pinned_ver(raw_line) {
                     _sast_push_checked(
                         mut sr, lines, i, 3, SAST_CONF_MEDIUM(), "AX-SAST-023", "CWE-829", file_path, lno,
                         "Unpinned `npx -y` MCP server execution (supply-chain hijack risk)",
@@ -1382,18 +2238,18 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
             }
         }
 
-        if is_py and (not str_starts_with(trimmed, "#")) {
-            if str_contains(raw_line, "sh" + "ell=True") or str_contains(raw_line, "sh" + "ell = True") or str_contains(raw_line, "os." + "system(") {
+        if is_py and str_len(code_line) > 0 {
+            if str_contains(code_line, "sh" + "ell=True") or str_contains(code_line, "sh" + "ell = True") or str_contains(code_line, "os." + "system(") {
                 _sast_push_checked(
                     mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-026", "CWE-78", file_path, lno,
                     "Python shell command execution (`shell=True` / `os.system`) risks command injection",
-                    trimmed,
+                    code_line,
                     "Pass an explicit argv list to `subprocess.run([...], shell=False)` instead of invoking a shell."
                 )
             }
         }
-        if is_js and (not str_starts_with(trimmed, "//")) {
-            if str_contains(code_line, "ev" + "al(") or str_contains(code_line, "new Func" + "tion(") {
+        if is_js and str_len(code_line) > 0 {
+            if _sast_has_word_call(code_line, "ev" + "al(") or str_contains(code_line, "new Func" + "tion(") {
                 _sast_push_checked(
                     mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-026", "CWE-95", file_path, lno,
                     "Dynamic JavaScript code evaluation (`eval`/`new Function`)",
@@ -1403,7 +2259,7 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
             }
         }
         if is_docker {
-            if str_starts_with(trimmed, "USER " + "root") {
+            if str_starts_with(lo_line, "user " + "root") or str_eq(lo_line, "user 0") or str_starts_with(lo_line, "user 0:") {
                 _sast_push_checked(
                     mut sr, lines, i, 3, SAST_CONF_HIGH(), "AX-SAST-026", "CWE-250", file_path, lno,
                     "Container explicitly configured to run as `USER root`",
@@ -1412,12 +2268,12 @@ fn _sast_scan_v4_rules(file_path: str, src: str, lines: StrVec, is_vyn: bool, mu
                 )
             }
         }
-        if is_gha {
-            if str_contains(raw_line, "pull_request_" + "target") or str_contains(raw_line, "write-" + "all") {
+        if is_gha and str_len(code_line) > 0 {
+            if str_contains(code_line, "pull_request_" + "target") or str_contains(code_line, "write-" + "all") {
                 _sast_push_checked(
                     mut sr, lines, i, 4, SAST_CONF_HIGH(), "AX-SAST-026", "CWE-269", file_path, lno,
                     "High-privilege GitHub Actions trigger/permission (`pull_request_target` / `write-all`)",
-                    trimmed,
+                    code_line,
                     "Use `pull_request` and least-privilege explicit `permissions:` blocks."
                 )
             }
@@ -1516,9 +2372,22 @@ fn sast_scan_file_any(file_path: str, mut sr: SastResults) -> bool {
     return true
 }
 
+fn _sast_strip_trail_sep(path: str) -> str {
+    mut end_p := str_len(path)
+    while end_p > 1 {
+        b := str_byte(path, end_p - 1)
+        if b != 47 and b != 92 { break }
+        if end_p == 3 and str_byte(path, 1) == 58 { break } // keep Windows drive root `C:\`
+        end_p -= 1
+    }
+    return str_slice(path, 0, end_p)
+}
+
 fn _sast_is_symlink_or_reparse(path: str, f_gfaw: i64, f_gfaa: i64, f_readlink: i64, rl_buf: i64) -> bool {
+    if str_len(path) == 0 { return true }
+    clean := _sast_strip_trail_sep(path)
     if f_gfaw != 0 {
-        wp := ffi_wstr(path)
+        wp := ffi_wstr(clean)
         if wp == 0 { return true }
         attr := ffi_call1(f_gfaw, wp) & 0xFFFFFFFF
         ffi_free(wp)
@@ -1526,26 +2395,29 @@ fn _sast_is_symlink_or_reparse(path: str, f_gfaw: i64, f_gfaa: i64, f_readlink: 
         return attr == 0xFFFFFFFF or (attr & 0x400) != 0
     }
     if f_gfaa != 0 {
-        cp := ffi_cstr(path)
+        cp := ffi_cstr(clean)
         if cp == 0 { return true }
         attr := ffi_call1(f_gfaa, cp) & 0xFFFFFFFF
         ffi_free(cp)
         return attr == 0xFFFFFFFF or (attr & 0x400) != 0
     }
     if f_readlink != 0 and rl_buf != 0 {
-        cp := ffi_cstr(path)
+        cp := ffi_cstr(clean)
         if cp == 0 { return true }
         // POSIX readlink returns >= 0 iff path is a symbolic link, -1 otherwise
         n := ffi_call3(f_readlink, cp, rl_buf, 1)
         ffi_free(cp)
         return n >= 0
     }
-    return false
+    // Fail-closed: if OS symlink-inspection APIs could not be loaded, treat entry as unsafe to traverse.
+    return true
 }
 
 // Recursive multi-language repository security scanner (skips binaries, >2MB, junk dirs,
 // symlinks/reparse points, and enforces max_depth=32 and max_entries=100000 DoS caps).
 fn sast_scan_repo(root_dir: str, mut sr: SastResults, include_tests: bool) -> i64 {
+    if str_len(root_dir) == 0 { return 0 }
+    clean_root := _sast_strip_trail_sep(root_dir)
     max_depth := 32
     max_entries := 100000
     mut os_lib := ffi_open_system("kernel32.dll")
@@ -1556,8 +2428,17 @@ fn sast_scan_repo(root_dir: str, mut sr: SastResults, include_tests: bool) -> i6
     if os_lib != 0 {
         f_gfaw = ffi_sym(os_lib, "GetFileAttributesW")
         f_gfaa = ffi_sym(os_lib, "GetFileAttributesA")
-    } else {
-        os_lib = ffi_open("", "libc.so.6", "libSystem.B.dylib")
+    } else if sys_target_os() != 1 {
+        mut libs := svec_new(8, 256)
+        svec_push(mut libs, "libc.so.6"); svec_push(mut libs, "libSystem.B.dylib")
+        svec_push(mut libs, "libc.so"); svec_push(mut libs, "libSystem.dylib")
+        svec_push(mut libs, "libc.musl-x86_64.so.1"); svec_push(mut libs, "libc.musl-aarch64.so.1")
+        mut li := 0
+        while os_lib == 0 and li < svec_len(libs) {
+            os_lib = ffi_open("", svec_get(libs, li), "")
+            li += 1
+        }
+        svec_free(move libs)
         if os_lib != 0 {
             f_readlink = ffi_sym(os_lib, "readlink")
             if f_readlink != 0 { rl_buf = ffi_alloc(8) }
@@ -1566,8 +2447,8 @@ fn sast_scan_repo(root_dir: str, mut sr: SastResults, include_tests: bool) -> i6
 
     mut queue := svec_new(64, 2048)
     mut depths := dvec_new(64)
-    if not _sast_is_symlink_or_reparse(root_dir, f_gfaw, f_gfaa, f_readlink, rl_buf) {
-        svec_push(mut queue, root_dir)
+    if not _sast_is_symlink_or_reparse(clean_root, f_gfaw, f_gfaa, f_readlink, rl_buf) {
+        svec_push(mut queue, clean_root)
         dvec_push(mut depths, 0)
     }
     mut qi := 0

@@ -15,7 +15,7 @@
 | [`sema/ty/`](sema/ty/) | `rustc_middle::ty`, `rustc_trait_selection`, `rustc_monomorphize`, `rustc_ty_utils::layout` | `types`, `layout`, `traits`, `generics`, `expr_check` |
 | [`sema/borrow/`](sema/borrow/) | `rustc_borrowck` (NLL / Polonius / dropck) | `check`, `drop_check`, `lifetimes`, `summary`, `oracle` |
 | [`sema/verify/`](sema/verify/) | Static safety gates | `smt`, `typestate`, `fortress`, `deadlock` |
-| [`mir/`](mir/) | `rustc_mir_build`, `rustc_mir_transform`, `miri` | `build`, `lower_str`, `opt`, `egraph`, `fusion_opt`, `rattle_passes`, `validate`, `borrow_perceus`, `vectorize`, `regalloc`, `coroutine`, `miri`, [`opt/`](mir/opt/), [`autodiff/`](mir/autodiff/) |
+| [`mir/`](mir/) | `rustc_mir_build`, `rustc_mir_transform`, `miri` | `build`, `lower_str`, `opt`, `egraph`, `fusion_opt`, `llvm_passes`, `rattle_passes`, `validate`, `borrow_perceus`, `vectorize`, `regalloc`, `coroutine`, `miri`, [`opt/`](mir/opt/), [`autodiff/`](mir/autodiff/) |
 | [`backend/x86_64/`](backend/x86_64/) | `rustc_codegen_ssa` (x86-64) | `mir_emit`, `mir_intr`, `asm`, `mc_{cfg,peephole,relax}`, `runtime_{core,ai_simd}`, [`legacy/`](backend/x86_64/legacy/) |
 | [`backend/arm64/`](backend/arm64/) | `rustc_codegen_ssa` (AArch64) | `mir_emit`, `mir_intr`, `peephole`, `runtime`, `legacy_ast` |
 | [`backend/rv64/`](backend/rv64/) | RISC-V 64 backend | `emit` |
