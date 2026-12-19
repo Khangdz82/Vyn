@@ -8,14 +8,14 @@
 | :--- | :--- | :--- |
 | [`main.vyn`](main.vyn) | `rustc_driver` | CLI commands (`build`, `run`, `check`, `test`, `miri`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & pass pipeline |
 | [`frontend/`](frontend/) | `rustc_ast`, `rustc_errors` | `ast`, `diagnostics` |
-| [`frontend/parse/`](frontend/parse/) | `rustc_lexer`, `rustc_parse` | `lexer`, `parser`, `expr`, `stmt`, `c_import` |
+| [`frontend/parse/`](frontend/parse/) | `rustc_lexer`, `rustc_parse` | `unicode_guard`, `lexer`, `parser`, `expr`, `stmt`, `c_import` |
 | [`frontend/expand/`](frontend/expand/) | `rustc_expand` | `derive_macro` (`@derive`, hygienic declarative `macro`) |
 | [`frontend/hir/`](frontend/hir/) | `rustc_ast_lowering` | `lower_adt` (`enum`/`match`/`defer` + E0504 cap sandbox), `lower_closure`, `lower_polyglot`, `lower_effects` |
-| [`sema/`](sema/) | `rustc_hir_analysis`, `rustc_const_eval` | `driver`, `const_eval`, `effects`, `pass_registry` |
+| [`sema/`](sema/) | `rustc_hir_analysis`, `rustc_const_eval` | `driver`, `const_eval`, `effects`, `limits`, `pass_registry` |
 | [`sema/ty/`](sema/ty/) | `rustc_middle::ty`, `rustc_trait_selection`, `rustc_monomorphize`, `rustc_ty_utils::layout` | `types`, `layout`, `traits`, `generics`, `expr_check` |
 | [`sema/borrow/`](sema/borrow/) | `rustc_borrowck` (NLL / Polonius / dropck) | `check`, `drop_check`, `lifetimes`, `summary`, `oracle` |
 | [`sema/verify/`](sema/verify/) | Static safety gates | `smt`, `typestate`, `fortress`, `deadlock` |
-| [`middle/mir/`](middle/mir/) | `rustc_mir_build`, `rustc_mir_transform`, `miri` | `build`, `opt`, `egraph`, `fusion_opt`, `borrow_perceus`, `vectorize`, `regalloc`, `coroutine`, `miri` |
+| [`middle/mir/`](middle/mir/) | `rustc_mir_build`, `rustc_mir_transform`, `miri` | `build`, `opt`, `egraph`, `fusion_opt`, `rattle_passes`, `validate`, `borrow_perceus`, `vectorize`, `regalloc`, `coroutine`, `miri` |
 | [`middle/opt/`](middle/opt/) | High-level & PGO opt | `vynir_opt`, `pgo_bolt`, `multiversion` |
 | [`middle/autodiff/`](middle/autodiff/) | Differentiable IR | `fwd`, `rev`, `gpu` |
 | [`codegen/`](codegen/) | `rustc_codegen_ssa` | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_{core,domain}`, `calls`, [`x86_64/`](codegen/x86_64/), `mir_x86_64`, `mir_arm64`, `arm64*`, `rv64`, `mc_{cfg,peephole,relax}` |

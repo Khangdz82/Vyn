@@ -13,6 +13,7 @@
 
 use compiler::frontend::ast
 use compiler::sema::pass_registry
+use compiler::sema::limits
 use compiler::middle::mir::build
 
 // Virtual heap allocator region:
@@ -25,17 +26,48 @@ fn miri_find_alloc_by_va(allocs: IntBuf, va: i64) -> i64 {
     acnt := ibuf_len(allocs) / 6
     if aid < 0 or aid >= acnt { return -1 }
     base := ibuf_get(allocs, aid * 6)
-    if va >= base and va < base + 0x100000 {
+    slot_end := 0x10000000 + (aid + 2) * 0x100000
+    if va >= base and va < slot_end {
         return aid
     }
     return -1
 }
 
-// Returns base VA (`>= 0x10100000`), or `-1` when Miri-Lite shadow-heap capacity/limits are exceeded (inconclusive `status = 2`).
-fn miri_alloc_mem(allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, byte_len: i64, kind: i64, zero_init: bool, sp: i64) -> i64 {
+// Deterministic SplitMix64 mixer for seeded Miri virtual addresses and fault injection (`--miri-seed`)
+fn miri_splitmix64(seed: i64, idx: i64) -> i64 {
+    mut z := seed +% ((idx +% 1) *% -7046029254386353131)
+    z = (z ^ ushr64(z, 30)) *% -4658895280553007687
+    z = (z ^ ushr64(z, 27)) *% -7723592293110705685
+    return z ^ ushr64(z, 31)
+}
+
+// Compute 16-byte-aligned randomized VA gap in `[16..4096]` when `seed != 0`, or `0` when unseeded.
+fn miri_seeded_va_gap(seed: i64, aid: i64) -> i64 {
+    if seed == 0 { return 0 }
+    h := miri_splitmix64(seed, aid)
+    return ((h & 255) + 1) * 16
+}
+
+// Deterministic bounded fault-injection predicate for `--miri-unreliable`:
+// triggers on oversized raw allocations (> 65536 bytes) or a seeded sentinel hash hit on late raw allocations.
+fn miri_unreliable_should_fail(seed: i64, aid: i64, byte_len: i64, kind: i64) -> bool {
+    if kind != 0 { return false }
+    if byte_len > 65536 { return true }
+    if aid >= 8 {
+        eff_seed := if seed != 0 { seed } else { 0x517CC1B727220A95 }
+        h := miri_splitmix64(eff_seed, aid +% 0x1000)
+        if (h & 63) == 0 { return true }
+    }
+    return false
+}
+
+// Returns base VA (`>= 0x10100000`), or `-1` strictly when Miri-Lite shadow-heap capacity/limits are exceeded (`status = 2`).
+fn miri_alloc_mem(allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, steps: IntBuf, byte_len: i64, kind: i64, zero_init: bool, sp: i64) -> i64 {
     aid := ibuf_len(allocs) / 6
     if aid >= 2048 or byte_len < 0 or byte_len > 262144 { return -1 }
-    base_va := 0x10000000 + (aid + 1) * 0x100000
+    seed := if ibuf_len(steps) > 2 { ibuf_get(steps, 2) } else { 0 }
+    va_gap := miri_seeded_va_gap(seed, aid)
+    base_va := 0x10000000 + (aid + 1) * 0x100000 + va_gap
     sh_off := buf_len(shadow)
     hdr := if kind != 0 { 16 } else { 0 }
     tot := hdr + byte_len
@@ -647,6 +679,40 @@ fn miri_cache_get_or_lower(mc: MiriCache, pool: ByteBuf, nodes: IntBuf, extra: I
     return slot
 }
 
+// Handle `mem_alloc_aligned` / `mem_alloc_raw` (`mintr_mem_alloc`) with `--miri-unreliable` NULL fault injection.
+// Fault injection yields NULL (`vals[v] = 0, provs[v] = 0`) and keeps `status = 1` so caller NULL handling (`E0823`),
+// subsequent UB (`E0820..E0824`), and exit leak checks (`E0825`) continue executing instead of aborting inconclusive.
+fn miri_exec_mem_alloc_raw(
+    allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, tb_tags: IntBuf, steps: IntBuf,
+    vals: IntBuf, provs: IntBuf, sym: IntBuf, v: i64, sz: i64, zero_init: bool, sp: i64
+) -> i64 {
+    if sz < 0 {
+        bt_record_err_ex(sym, sp, 822, 0)
+        return 0
+    }
+    if sz > 262144 { return 2 }
+    mut attempt := ibuf_len(allocs) / 6
+    if ibuf_len(steps) > 4 {
+        attempt = ibuf_get(steps, 4)
+        ibuf_set(steps, 4, attempt +% 1)
+    }
+    seed := if ibuf_len(steps) > 2 { ibuf_get(steps, 2) } else { 0 }
+    unreliable := ibuf_len(steps) > 3 and ibuf_get(steps, 3) != 0
+    if unreliable and miri_unreliable_should_fail(seed, attempt, sz, 0) {
+        ibuf_set(vals, v, 0)
+        ibuf_set(provs, v, 0)
+        return 1
+    }
+    va := miri_alloc_mem(allocs, shadow, init_map, steps, sz, 0, zero_init, sp)
+    if va < 0 { return 2 }
+    aid_n := (ibuf_len(allocs) / 6) - 1
+    rtid := miri_tb_new_tag(tb_tags, 0, 1, aid_n, sp)
+    if rtid < 0 { return 2 }
+    ibuf_set(vals, v, va)
+    ibuf_set(provs, v, miri_pack_prov(aid_n, rtid))
+    return 1
+}
+
 // Interpret a single MIR function (`fidx`) with `arg_vals[0..arg_cnt-1]` and `arg_provs[0..arg_cnt-1]`.
 // Returns `1` on clean completion (result in `ret_box[0]`, provenance in `ret_box[1]`), `0` if UB detected, `2` if inconclusive.
 fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mc: MiriCache, fidx: i64, arg_vals: IntBuf, arg_provs: IntBuf, arg_cnt: i64, allocs: IntBuf, shadow: ByteBuf, init_map: ByteBuf, tb_tags: IntBuf, steps: IntBuf, ret_box: IntBuf, depth: i64) -> i64 {
@@ -686,13 +752,14 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mc: Mi
     zi = 0
     while zi <= max_lid + 2 { ibuf_push(loc_mem, 0); ibuf_push(loc_prov, 0); zi += 1 }
     min_i64 := -9223372036854775807 -% 1
+    max_miri_steps := lim_default_value(lim_miri_steps())
 
     mut cur_b := 0
     mut status := 1
     while cur_b >= 0 and cur_b < bcnt and status == 1 {
         st_n := ibuf_get(steps, 0) + 1
         ibuf_set(steps, 0, st_n)
-        if st_n > 200000 { status = 2; break }
+        if st_n > max_miri_steps { status = 2; break }
 
         b_start := bi_off + ibuf_get(blk_off, bo_off + cur_b)
         b_len := ibuf_get(blk_cnt, bo_off + cur_b)
@@ -777,7 +844,7 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mc: Mi
                     status = 2
                 } else {
                     bl := if b != 0 { cap_v * 8 } else { cap_v }
-                    va := miri_alloc_mem(allocs, shadow, init_map, bl, if b != 0 { 2 } else { 1 }, true, sp)
+                    va := miri_alloc_mem(allocs, shadow, init_map, steps, bl, if b != 0 { 2 } else { 1 }, true, sp)
                     if va < 0 { status = 2 } else {
                         aid_n := (ibuf_len(allocs) / 6) - 1
                         rtid := miri_tb_new_tag(tb_tags, 0, 1, aid_n, sp)
@@ -792,22 +859,7 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mc: Mi
                 acnt := c & 0xFFFF
                 if a == mintr_mem_alloc() and acnt >= 1 {
                     sz := ibuf_get(vals, ibuf_get(margs, aoff))
-                    // `b == 0` is `mem_alloc_aligned` (zero-initialized); `b == 1` is `mem_alloc_raw` (UNINITIALIZED -> E0824 on unread!)
-                    if sz < 0 {
-                        bt_record_err_ex(sym, sp, 822, 0); status = 0
-                    } else if sz > 262144 {
-                        status = 2
-                    } else {
-                        va := miri_alloc_mem(allocs, shadow, init_map, sz, 0, b == 0, sp)
-                        if va < 0 { status = 2 } else {
-                            aid_n := (ibuf_len(allocs) / 6) - 1
-                            rtid := miri_tb_new_tag(tb_tags, 0, 1, aid_n, sp)
-                            if rtid < 0 { status = 2 } else {
-                                ibuf_set(vals, v, va)
-                                ibuf_set(provs, v, miri_pack_prov(aid_n, rtid))
-                            }
-                        }
-                    }
+                    status = miri_exec_mem_alloc_raw(allocs, shadow, init_map, tb_tags, steps, vals, provs, sym, v, sz, b == 0, sp)
                 } else if (a == mintr_mem_free() or a == mintr_buf_free()) and acnt >= 1 {
                     fv_id := ibuf_get(margs, aoff)
                     va := ibuf_get(vals, fv_id)
@@ -835,7 +887,7 @@ fn miri_exec_fn(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, mc: Mi
                         status = 2
                     } else {
                         bl := if b != 0 { cap_v * 8 } else { cap_v }
-                        va := miri_alloc_mem(allocs, shadow, init_map, bl, if b != 0 { 2 } else { 1 }, true, sp)
+                        va := miri_alloc_mem(allocs, shadow, init_map, steps, bl, if b != 0 { 2 } else { 1 }, true, sp)
                         if va < 0 { status = 2 } else {
                             aid_n := (ibuf_len(allocs) / 6) - 1
                             rtid := miri_tb_new_tag(tb_tags, 0, 1, aid_n, sp)
@@ -1122,7 +1174,10 @@ fn fusion_miri_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: I
     mut tz := 0
     while tz < 2048 { ibuf_push(tb_tags, 0); tz += 1 }
     mc := miri_cache_new(f_cnt)
-    steps := ibuf_new(4); ibuf_push(steps, 0); ibuf_push(steps, 0)
+    miri_seed := bt_ext_get(sym, btext_miri_seed())
+    miri_unrel := if bt_flag_has(sym, btflag_miri_unreliable()) { 1 } else { 0 }
+    steps := ibuf_new(6)
+    ibuf_push(steps, 0); ibuf_push(steps, 0); ibuf_push(steps, miri_seed); ibuf_push(steps, miri_unrel); ibuf_push(steps, 0)
     ret_box := ibuf_new(4); ibuf_push(ret_box, 0); ibuf_push(ret_box, 0)
     empty_args := ibuf_new(2)
     empty_provs := ibuf_new(2)

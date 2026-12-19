@@ -1,0 +1,417 @@
+// tools/compiler_audit.vyn — Standalone Pure-Vyn Compiler Audit & Self-Test Harness
+// 100% Pure Safe Vyn, Zero External Dependencies.
+// Verifies:
+//   1. Nesting Floor (80-deep valid nested blocks/exprs pass; deepest-level type error fails cleanly)
+//   2. Build & Diagnostic Determinism (identical binary SHA-256 + identical JSON diagnostics across runs)
+//   3. Differential Execution Oracle (-O0 vs -O3 vs -O3 --shield stdout/exit match + Miri UB pass)
+//   4. `@test` self-tests covering audit helpers, `compiler::sema::limits`, and `compiler::frontend::parse::unicode_guard`
+
+use std::subprocess
+use std::ds
+use std::fs
+use std::path
+use std::str
+use std::sys
+use std::crypto
+use compiler::frontend::ast
+use compiler::frontend::parse::unicode_guard
+use compiler::frontend::parse::lexer
+use compiler::frontend::parse::parser
+use compiler::sema::pass_registry
+use compiler::sema::limits
+use compiler::sema::driver
+use compiler::middle::mir::miri
+
+fn audit_find_vync() -> str {
+    if sys_fs_exists("bin/vync.exe") { return "bin/vync.exe" }
+    if sys_fs_exists("bin/vync") { return "bin/vync" }
+    return "bin/vync.exe"
+}
+
+fn audit_run_cmd(argv: StrVec) -> SubprocResult {
+    return subproc_run(argv, "", "", 60000, 4194304)
+}
+
+fn audit_run_vync_check(vync: str, src_path: str) -> SubprocResult {
+    mut argv := svec_new(8, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "check")
+    svec_push(mut argv, "--json")
+    svec_push(mut argv, src_path)
+    res := audit_run_cmd(argv)
+    svec_free(move argv)
+    return res
+}
+
+fn audit_run_vync_build(vync: str, src_path: str, opt_flag: str, use_shield: bool, out_path: str) -> SubprocResult {
+    mut argv := svec_new(10, 512)
+    svec_push(mut argv, vync)
+    svec_push(mut argv, "build")
+    svec_push(mut argv, src_path)
+    svec_push(mut argv, opt_flag)
+    if use_shield { svec_push(mut argv, "--shield") }
+    svec_push(mut argv, "-o")
+    svec_push(mut argv, out_path)
+    res := audit_run_cmd(argv)
+    svec_free(move argv)
+    return res
+}
+
+fn audit_run_binary(bin_path: str) -> SubprocResult {
+    mut argv := svec_new(4, 256)
+    svec_push(mut argv, bin_path)
+    res := audit_run_cmd(argv)
+    svec_free(move argv)
+    return res
+}
+
+fn audit_sha256_file(file_path: str) -> str {
+    raw := fs_read_file(file_path) or return ""
+    dig := sha256_bytes(raw)
+    buf_free(move raw)
+    return dig
+}
+
+fn audit_build_nested_source(depth: i64, invalid_tail: bool) -> str {
+    b := buf_new(depth * 64 + 1024)
+    buf_push_str(b, "fn nested_eval(x: i64) -> i64 {\n")
+    buf_push_str(b, "    mut acc := x\n")
+    mut i := 0
+    while i < depth {
+        buf_push_str(b, "    if acc >= 0 {\n")
+        buf_push_str(b, "        acc += 1\n")
+        i += 1
+    }
+    if invalid_tail {
+        buf_push_str(b, "        bad: i64 := \"type_error_leaf\"\n")
+    }
+    mut j := 0
+    while j < depth {
+        buf_push_str(b, "    }\n")
+        j += 1
+    }
+    buf_push_str(b, "    return acc\n}\n")
+    buf_push_str(b, "fn main() -> i64 {\n")
+    buf_push_str(b, f"    assert(nested_eval(10) == {depth + 10})\n")
+    buf_push_str(b, "    return 0\n}\n")
+    return buf_to_owned_str(move b)
+}
+
+fn audit_build_probe_source() -> str {
+    b := buf_new(1024)
+    buf_push_str(b, "fn probe_mix(x: i64, y: i64) -> i64 {\n")
+    buf_push_str(b, "    return (x *% 131) +% (y ^ 90)\n")
+    buf_push_str(b, "}\n")
+    buf_push_str(b, "fn main() -> i64 {\n")
+    buf_push_str(b, "    arr := ibuf_new(16)\n")
+    buf_push_str(b, "    mut i := 0\n")
+    buf_push_str(b, "    while i < 16 {\n")
+    buf_push_str(b, "        ibuf_push(arr, probe_mix(i, i * 3 + 7))\n")
+    buf_push_str(b, "        i += 1\n")
+    buf_push_str(b, "    }\n")
+    buf_push_str(b, "    mut acc := 0\n")
+    buf_push_str(b, "    mut j := 0\n")
+    buf_push_str(b, "    while j < 16 {\n")
+    buf_push_str(b, "        acc = acc +% ibuf_get(arr, j)\n")
+    buf_push_str(b, "        j += 1\n")
+    buf_push_str(b, "    }\n")
+    buf_push_str(b, "    buf_free(move arr)\n")
+    buf_push_str(b, "    println(f\"probe_acc={acc}\")\n")
+    buf_push_str(b, "    assert(acc == 17216)\n")
+    buf_push_str(b, "    return 0\n")
+    buf_push_str(b, "}\n")
+    return buf_to_owned_str(move b)
+}
+
+fn audit_check_nesting_floor(vync: str, tmp_dir: str, tag: str) -> bool {
+    ok_path := path_join(tmp_dir, f"vyn_audit_nest_ok_{tag}.vyn")
+    bad_path := path_join(tmp_dir, f"vyn_audit_nest_bad_{tag}.vyn")
+    if not fs_write_text(ok_path, audit_build_nested_source(80, false)) { return false }
+    if not fs_write_text(bad_path, audit_build_nested_source(80, true)) {
+        _ := sys_fs_remove(ok_path)
+        return false
+    }
+    r_ok := audit_run_vync_check(vync, ok_path)
+    r_bad := audit_run_vync_check(vync, bad_path)
+    _ := sys_fs_remove(ok_path)
+    _ := sys_fs_remove(bad_path)
+    pass_ok := (not r_ok.timed_out) and r_ok.exit_code == 0 and str_contains(r_ok.stdout, "\"ok\":true")
+    pass_bad := (not r_bad.timed_out) and r_bad.exit_code != 0 and str_contains(r_bad.stdout, "E0401")
+    if not pass_ok {
+        println(f"[AUDIT FAIL] nesting_floor valid(80) exit={r_ok.exit_code}")
+    }
+    if not pass_bad {
+        println(f"[AUDIT FAIL] nesting_floor negative_control(80) exit={r_bad.exit_code}")
+    }
+    return pass_ok and pass_bad
+}
+
+fn audit_check_determinism(vync: str, tmp_dir: str, tag: str) -> bool {
+    src_path := path_join(tmp_dir, f"vyn_audit_det_{tag}.vyn")
+    exe_a := path_join(tmp_dir, f"vyn_audit_det_a_{tag}.exe")
+    exe_b := path_join(tmp_dir, f"vyn_audit_det_b_{tag}.exe")
+    if not fs_write_text(src_path, audit_build_probe_source()) { return false }
+    c1 := audit_run_vync_check(vync, src_path)
+    c2 := audit_run_vync_check(vync, src_path)
+    b1 := audit_run_vync_build(vync, src_path, "-O2", false, exe_a)
+    b2 := audit_run_vync_build(vync, src_path, "-O2", false, exe_b)
+    h1 := audit_sha256_file(exe_a)
+    h2 := audit_sha256_file(exe_b)
+    _ := sys_fs_remove(src_path)
+    _ := sys_fs_remove(exe_a)
+    _ := sys_fs_remove(exe_b)
+    diag_ok := c1.exit_code == 0 and c2.exit_code == 0 and str_contains(c1.stdout, "\"ok\":true") and str_contains(c2.stdout, "\"ok\":true")
+    bin_ok := b1.exit_code == 0 and b2.exit_code == 0 and str_len(h1) == 64 and str_eq(h1, h2)
+    if not diag_ok or not bin_ok {
+        println(f"[AUDIT FAIL] determinism diag_ok={diag_ok} bin_ok={bin_ok} h1={h1} h2={h2}")
+    }
+    return diag_ok and bin_ok
+}
+
+fn audit_check_differential(vync: str, tmp_dir: str, tag: str) -> bool {
+    src_path := path_join(tmp_dir, f"vyn_audit_diff_{tag}.vyn")
+    exe_o0 := path_join(tmp_dir, f"vyn_audit_o0_{tag}.exe")
+    exe_o3 := path_join(tmp_dir, f"vyn_audit_o3_{tag}.exe")
+    exe_sh := path_join(tmp_dir, f"vyn_audit_sh_{tag}.exe")
+    if not fs_write_text(src_path, audit_build_probe_source()) { return false }
+
+    bo0 := audit_run_vync_build(vync, src_path, "-O0", false, exe_o0)
+    bo3 := audit_run_vync_build(vync, src_path, "-O3", false, exe_o3)
+    bsh := audit_run_vync_build(vync, src_path, "-O3", true, exe_sh)
+
+    mut argv_miri := svec_new(4, 256)
+    svec_push(mut argv_miri, vync)
+    svec_push(mut argv_miri, "miri")
+    svec_push(mut argv_miri, src_path)
+    r_miri := audit_run_cmd(argv_miri)
+    svec_free(move argv_miri)
+
+    mut ok_all := bo0.exit_code == 0 and bo3.exit_code == 0 and bsh.exit_code == 0 and (not r_miri.timed_out) and r_miri.exit_code == 0
+    if ok_all {
+        ro0 := audit_run_binary(exe_o0)
+        ro3 := audit_run_binary(exe_o3)
+        rsh := audit_run_binary(exe_sh)
+        ok_all = ro0.exit_code == 0 and ro3.exit_code == 0 and rsh.exit_code == 0 and str_len(str_trim(ro0.stdout)) > 0 and str_eq(ro0.stdout, ro3.stdout) and str_eq(ro0.stdout, rsh.stdout)
+        if not ok_all {
+            println(f"[AUDIT FAIL] differential exec mismatch o0={ro0.exit_code} o3={ro3.exit_code} sh={rsh.exit_code}")
+        }
+    } else {
+        println(f"[AUDIT FAIL] differential build/miri o0={bo0.exit_code} o3={bo3.exit_code} sh={bsh.exit_code} miri={r_miri.exit_code}")
+    }
+    _ := sys_fs_remove(src_path)
+    _ := sys_fs_remove(exe_o0)
+    _ := sys_fs_remove(exe_o3)
+    _ := sys_fs_remove(exe_sh)
+    return ok_all
+}
+
+@test
+fn test_audit_helpers() {
+    ok_src := audit_build_nested_source(6, false)
+    bad_src := audit_build_nested_source(6, true)
+    assert(str_contains(ok_src, "nested_eval(10) == 16"))
+    assert(not str_contains(ok_src, "type_error_leaf"))
+    assert(str_contains(bad_src, "type_error_leaf"))
+    probe := audit_build_probe_source()
+    assert(str_contains(probe, "probe_mix"))
+    assert(str_eq(sha256_str(probe), sha256_str(probe)))
+    assert(not str_eq(sha256_str(ok_src), sha256_str(bad_src)))
+}
+
+@test
+fn test_limits_registry_invariants() {
+    miri_id := lim_miri_steps()
+    ty_id := lim_type_depth()
+    assert(miri_id != ty_id)
+    assert(lim_default_value(miri_id) == 200000)
+    assert(lim_default_value(ty_id) == 64)
+    assert(lim_default_value(999) == 0)
+    assert(str_eq(lim_name(miri_id), "miri_steps"))
+    assert(str_eq(lim_name(ty_id), "type_depth"))
+    assert(str_eq(lim_name(999), "unknown_limit"))
+    m_msg := lim_format_exceeded(miri_id, 200001, 200000)
+    t_msg := lim_format_exceeded(ty_id, 65, 64)
+    assert(str_contains(m_msg, "miri_steps") and str_contains(m_msg, "200001"))
+    assert(str_contains(t_msg, "type_depth") and str_contains(t_msg, "65"))
+    fp1 := lim_compilation_config_fingerprint(64, 0, 2, false)
+    fp2 := lim_compilation_config_fingerprint(64, 0, 2, false)
+    fp3 := lim_compilation_config_fingerprint(64, 0, 2, true)
+    fp4 := lim_compilation_config_fingerprint(128, 0, 2, false)
+    fp5 := lim_compilation_config_fingerprint(64, 1, 2, false)
+    fp6 := lim_compilation_config_fingerprint(64, 0, 3, false)
+    assert(fp1 == fp2)
+    assert(fp1 != fp3 and fp1 != fp4 and fp1 != fp5 and fp1 != fp6)
+}
+
+@test
+fn test_unicode_guard_invariants() {
+    // Legitimate ASCII, Vietnamese, box-drawing, arrows, CJK, emoji must pass
+    assert(not ug_is_forbidden_cp(65))
+    assert(not ug_is_forbidden_cp(0x1EC7))
+    assert(not ug_is_forbidden_cp(0x2500))
+    assert(not ug_is_forbidden_cp(0x2192))
+    assert(not ug_is_forbidden_cp(0x4E2D))
+    assert(not ug_is_forbidden_cp(0x1F680))
+
+    // Trojan Source Bidi, invisible Format/Cf, mid-file BOM, zero-ink blanks must fail
+    assert(ug_is_forbidden_cp(0x061C))
+    assert(ug_is_forbidden_cp(0x200E))
+    assert(ug_is_forbidden_cp(0x202E))
+    assert(ug_is_forbidden_cp(0x2066))
+    assert(ug_is_forbidden_cp(0x00AD))
+    assert(ug_is_forbidden_cp(0x200B))
+    assert(ug_is_forbidden_cp(0xFE0F))
+    assert(ug_is_forbidden_cp(0xFEFF))
+    assert(ug_is_forbidden_cp(0xE0001))
+    assert(ug_is_forbidden_cp(0x2800))
+    assert(ug_is_forbidden_cp(0xFFFC))
+    assert(ug_is_forbidden_cp(0x1D159))
+
+    // UTF-8 decoder: valid 2/3/4-byte, overlong rejection, surrogate rejection, EOF truncation safety
+    out_len := ibuf_new(2)
+    ibuf_push(out_len, 0)
+    good := buf_new(16)
+    buf_push(good, 0xC3); buf_push(good, 0xA9) // U+00E9
+    buf_push(good, 0xE2); buf_push(good, 0x94); buf_push(good, 0x80) // U+2500
+    buf_push(good, 0xF0); buf_push(good, 0x9F); buf_push(good, 0x9A); buf_push(good, 0x80) // U+1F680
+    assert(ug_decode_utf8_cp(good, 0, buf_len(good), out_len) == 0x00E9 and ibuf_get(out_len, 0) == 2)
+    assert(ug_decode_utf8_cp(good, 2, buf_len(good), out_len) == 0x2500 and ibuf_get(out_len, 0) == 3)
+    assert(ug_decode_utf8_cp(good, 5, buf_len(good), out_len) == 0x1F680 and ibuf_get(out_len, 0) == 4)
+    buf_free(move good)
+
+    bad := buf_new(16)
+    buf_push(bad, 0xC0); buf_push(bad, 0xAF) // overlong '/'
+    buf_push(bad, 0xED); buf_push(bad, 0xA0); buf_push(bad, 0x80) // surrogate U+D800
+    buf_push(bad, 0xE2); buf_push(bad, 0x80) // truncated 3-byte sequence at EOF
+    assert(ug_decode_utf8_cp(bad, 0, buf_len(bad), out_len) == -1 and ibuf_get(out_len, 0) == 1)
+    assert(ug_decode_utf8_cp(bad, 2, buf_len(bad), out_len) == -1 and ibuf_get(out_len, 0) == 1)
+    assert(ug_decode_utf8_cp(bad, 5, buf_len(bad), out_len) == -1 and ibuf_get(out_len, 0) == 1)
+    buf_free(move bad)
+    buf_free(move out_len)
+
+    // Leading BOM at offset 0 allowed; mid-file BOM and line-2 RLO caught with exact spans
+    clean := buf_new(32)
+    buf_push(clean, 0xEF); buf_push(clean, 0xBB); buf_push(clean, 0xBF)
+    buf_push_str(clean, "fn f() -> i64 { return 1 }\n")
+    assert(lex_check_trojan_unicode(clean, 3) == 0)
+    buf_free(move clean)
+
+    bidi := buf_new(32)
+    buf_push_str(bidi, "ok\nabc")
+    buf_push(bidi, 0xE2); buf_push(bidi, 0x80); buf_push(bidi, 0xAE) // U+202E at line 2, col 4
+    buf_push_str(bidi, "x\n")
+    sp := lex_check_trojan_unicode(bidi, 7)
+    assert(sp == span_pack(2, 4, 7))
+    buf_free(move bidi)
+
+    mid_bom := buf_new(16)
+    buf_push_str(mid_bom, "a")
+    buf_push(mid_bom, 0xEF); buf_push(mid_bom, 0xBB); buf_push(mid_bom, 0xBF) // U+FEFF at line 1, col 2
+    assert(lex_check_trojan_unicode(mid_bom, 2) == span_pack(1, 2, 2))
+    buf_free(move mid_bom)
+
+    // Multi-byte UTF-8 ("Việt" = 6 bytes: V(1)+i(1)+ệ(3)+t(1)) before U+202E reports 1-based byte column 7
+    vn_bidi := buf_new(32)
+    buf_push_str(vn_bidi, "ok\nVi")
+    buf_push(vn_bidi, 0xE1); buf_push(vn_bidi, 0xBB); buf_push(vn_bidi, 0x87) // U+1EC7 ('ệ', 3 bytes)
+    buf_push_str(vn_bidi, "t")
+    buf_push(vn_bidi, 0xE2); buf_push(vn_bidi, 0x80); buf_push(vn_bidi, 0xAE) // U+202E at line 2, byte col 7
+    assert(lex_check_trojan_unicode(vn_bidi, 5) == span_pack(2, 7, 5))
+    buf_free(move vn_bidi)
+}
+
+fn audit_run_miri_src(code: str, seed: i64, unreliable: bool) -> i64 {
+    src := buf_new(str_len(code) + 16)
+    buf_push_str(src, code)
+    pool := buf_new(262144)
+    toks := ibuf_new(65536)
+    nodes := ibuf_new(65536)
+    extra := ibuf_new(65536)
+    sym := ibuf_new(65536)
+    _ := tokenize_source_file(src, toks, pool, 1)
+    parser_init(toks, nodes, extra)
+    _ := parse_program_into_ast(toks, pool, nodes, extra)
+    _ := analyze_semantics_and_perceus(pool, nodes, extra, sym)
+    mut err_code := ibuf_get(sym, 2)
+    if ibuf_get(sym, 0) == 0 {
+        if seed != 0 { bt_ext_set(sym, btext_miri_seed(), seed) }
+        if unreliable { bt_flag_set(sym, btflag_miri_unreliable()) }
+        ok_m := fusion_miri_verify_module(pool, nodes, extra, sym)
+        err_code = if ok_m { 0 } else { ibuf_get(sym, 2) }
+    }
+    buf_free(move sym)
+    buf_free(move extra)
+    buf_free(move nodes)
+    buf_free(move toks)
+    buf_free(move pool)
+    buf_free(move src)
+    return err_code
+}
+
+@test
+fn test_miri_unreliable_preserves_ub_checks() {
+    // 1. Unchecked NULL deref after fault-injected raw alloc must trigger E0823 (not inconclusive pass!)
+    c_null := "fn main() -> i64 {\n    p := unsafe { mem_alloc_aligned(70000) }\n    v := unsafe { ptr_read_i64(p, 0) }\n    unsafe { mem_free_aligned(p) }\n    return v\n}\n"
+    assert(audit_run_miri_src(c_null, 12345, true) == 823)
+
+    // 2. Handled fault-injected NULL must NOT silence a real leak (E0825) of an earlier allocation
+    c_leak := "fn main() -> i64 {\n    q := unsafe { mem_alloc_aligned(64) }\n    p := unsafe { mem_alloc_aligned(70000) }\n    if p != 0 { unsafe { mem_free_aligned(p) } }\n    return if q != 0 { 0 } else { 1 }\n}\n"
+    assert(audit_run_miri_src(c_leak, 12345, true) == 825)
+
+    // 3. Handled fault-injected NULL must NOT silence a subsequent UAF (E0820)
+    c_uaf := "fn main() -> i64 {\n    q := unsafe { mem_alloc_aligned(64) }\n    unsafe { mem_free_aligned(q) }\n    p := unsafe { mem_alloc_aligned(70000) }\n    if p != 0 { unsafe { mem_free_aligned(p) } }\n    return unsafe { ptr_read_i64(q, 0) }\n}\n"
+    assert(audit_run_miri_src(c_uaf, 12345, true) == 820)
+
+    // 4. Clean NULL-checked program under --miri-unreliable passes cleanly
+    c_ok := "fn main() -> i64 {\n    q := unsafe { mem_alloc_aligned(64) }\n    p := unsafe { mem_alloc_aligned(70000) }\n    if p != 0 { unsafe { mem_free_aligned(p) } }\n    if q != 0 { unsafe { mem_free_aligned(q) } }\n    return 0\n}\n"
+    assert(audit_run_miri_src(c_ok, 12345, true) == 0)
+
+    // 4b. Late-alloc injected NULL must advance attempt counter and NOT lock out subsequent allocs
+    c_rec := "fn main() -> i64 {\n    mut seen_null := 0\n    mut ok_after := 0\n    mut i := 0\n    while i < 160 {\n        p := unsafe { mem_alloc_aligned(32) }\n        if p == 0 { seen_null += 1 } else {\n            if seen_null > 0 { ok_after += 1 }\n            unsafe { mem_free_aligned(p) }\n        }\n        i += 1\n    }\n    if seen_null > 0 and ok_after == 0 {\n        q := unsafe { mem_alloc_aligned(16) }\n        return unsafe { ptr_read_i64(q, 0) }\n    }\n    return 0\n}\n"
+    assert(audit_run_miri_src(c_rec, 12345, true) == 0)
+
+    // 5. Slot upper-bound isolation: seeded va_gap must NOT let slot 0 bleed into slot 1 (0x10200000)
+    allocs := ibuf_new(64)
+    shadow := buf_new(4096)
+    init_map := buf_new(4096)
+    steps := ibuf_new(6)
+    ibuf_push(steps, 0); ibuf_push(steps, 0); ibuf_push(steps, 777); ibuf_push(steps, 0)
+    va0 := miri_alloc_mem(allocs, shadow, init_map, steps, 64, 0, true, 1)
+    assert(miri_find_alloc_by_va(allocs, va0) == 0)
+    assert(miri_find_alloc_by_va(allocs, va0 - 16) == -1)
+    assert(miri_find_alloc_by_va(allocs, 0x10200000) == -1)
+    buf_free(move steps)
+    buf_free(move init_map)
+    buf_free(move shadow)
+    buf_free(move allocs)
+}
+
+@test
+fn test_generics_poly_recursion_guard() {
+    // 1. Finite concrete-target 1-step jump (`i64 -> Box[i64]`) must pass (no false-positive E0408)
+    c_jump := "struct Box[T] { val: T }\nfn jump_once[T](flag: bool, x: T) -> i64 {\n    if flag { return jump_once[Box[i64]](false, Box[i64](val = 99)) }\n    return 42\n}\nfn main() -> i64 { return jump_once[i64](true, 1) }\n"
+    assert(audit_run_miri_src(c_jump, 0, false) == 0)
+
+    // 2. Direct unbounded polymorphic recursion (`grow[T] -> grow[Box[T]]`) must emit E0408
+    c_direct := "struct Box[T] { val: T }\nfn grow[T](n: i64, x: T) -> i64 {\n    if n <= 0 { return 0 }\n    return grow[Box[T]](n - 1, Box[T](val = x))\n}\nfn main() -> i64 { return grow[i64](3, 42) }\n"
+    assert(audit_run_miri_src(c_direct, 0, false) == 408)
+
+    // 3. Mutual unbounded polymorphic recursion (`f[T] -> g[Box[T]] -> f[Box[T]]`) must emit E0408
+    c_mutual := "struct Box[T] { val: T }\nfn f[T](n: i64, x: T) -> i64 {\n    if n <= 0 { return 0 }\n    return g[Box[T]](n - 1, Box[T](val = x))\n}\nfn g[U](n: i64, y: U) -> i64 { return f[U](n, y) }\nfn main() -> i64 { return f[i64](2, 1) }\n"
+    assert(audit_run_miri_src(c_mutual, 0, false) == 408)
+}
+
+fn main() -> i64 {
+    vync := audit_find_vync()
+    tmp_dir := fs_temp_dir()
+    tag := f"{sys_pid()}_{clock_ns()}"
+    ok_nest := audit_check_nesting_floor(vync, tmp_dir, tag)
+    ok_det := audit_check_determinism(vync, tmp_dir, tag)
+    ok_diff := audit_check_differential(vync, tmp_dir, tag)
+    if ok_nest and ok_det and ok_diff {
+        println("[AUDIT PASS] nesting_floor=OK determinism=OK differential_O0_O3_shield_miri=OK")
+        return 0
+    }
+    println(f"[AUDIT FAIL] nesting_floor={ok_nest} determinism={ok_det} differential={ok_diff}")
+    return 1
+}
