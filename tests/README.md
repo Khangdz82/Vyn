@@ -9,8 +9,8 @@ Counts are file counts and are checked by `strict_gate` (SG09): update them in t
 
 | Directory | Count | Contract |
 | :--- | :---: | :--- |
-| [`pass/`](pass/) | 285 | Valid `.vyn` programs: `check --json` clean, every file carries an oracle (assert / `@test` / non-zero exit guard), identical result at `-O0`, `-O3`, `-O3 --shield` |
-| [`fail_compile/`](fail_compile/) | 415 | Negative compile-time gates — every file MUST be rejected by `vync check` with exit 1 and exactly its declared diagnostics (`E0001`–`E0838`) |
+| [`pass/`](pass/) | 287 | Valid `.vyn` programs: `check --json` clean, every file carries an oracle (assert / `@test` / non-zero exit guard), identical result at `-O0`, `-O3`, `-O3 --shield` |
+| [`fail_compile/`](fail_compile/) | 416 | Negative compile-time gates — every file MUST be rejected by `vync check` with exit 1 and exactly its declared diagnostics (`E0001`–`E0838`) |
 | [`wasm/`](wasm/) | 10 | WebAssembly 2.0 + SIMD128 + W3C Threads + WASI runtime suite (`node tests/wasm/run_all_wasm_tests.mjs`) |
 | [`audit/`](audit/) | 8 | Crypto KAT / OWASP / safety certification runners, parser + MCP JSON-RPC stress fuzzers, Perceus memory-leak soak harness |
 | [`fixtures/`](fixtures/) | 1 | Non-`.vyn` test fixtures (`c_demo_header.h` for `@cImport` / JIT FFI tests) |
