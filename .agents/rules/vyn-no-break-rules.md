@@ -136,7 +136,7 @@ AI agents write code fast; without limits the tree drifts into giant functions, 
 | SG32 | gate self-tests (>=12 groups) pass inside the gate run | always |
 | SG33–SG38 | structural ratchets: fn/file size, verbatim copies, dead fns, `unsafe` growth, std name collisions, untested new std modules (trailers `STRUCTURE-WAIVER:` / `UNSAFE-REVIEWED:`) | default, `--base=<ref>` |
 
-Self-tests: `bin/vync.exe test tools/strict_gate.vyn` — 12 `@test` groups, 192 assertion cases. They include:
+Self-tests: `bin/vync.exe test tools/strict_gate.vyn` — 12 `@test` groups, 193 assertion cases. They include:
 - a dirty fixture repository that must produce exactly 13 planted findings, and a clean twin that must produce 0, both checked with the real compiler;
 - a throw-away git repository that exercises every ratchet, with and without trailers.
 - a second git repository proving untracked files are ratcheted, added lines are hygiene-checked and a re-blessed lock is caught.
